@@ -44,8 +44,10 @@
  */
 
 import { serializeImportedMesh } from '../importedMesh'
+import { buildExactCutterSupport } from './exactCutterSupport'
 import { generateFinishSurfaceToolpath } from './finishSurface'
-import { refineSurfacePathAtCliffs } from './surfacePathCliffs'
+import { buildHeightMap, queryHeightMapTopZ, smoothToolTipZAt } from './finishSurfaceParallel'
+import { buildHeightMapCliffOracle, fastSafeToolTipZAt, refineSurfacePathAtCliffs } from './surfacePathCliffs'
 import { buildExpandedTabFootprints, tabTopZAtPoint } from './modelProtection'
 import { defaultOperationForTarget } from '../../store/helpers/operationDefaults'
 import { projectWithFeatures } from '../../test/projectFixtures'
@@ -61,7 +63,7 @@ import {
   type Tab,
   type Tool,
 } from '../../types/project'
-import type { ToolpathMove, ToolpathPoint } from './types'
+import type { NormalizedTool, ToolpathMove, ToolpathPoint } from './types'
 
 function assert(condition: boolean, message: string): asserts condition {
   if (!condition) throw new Error('Assertion failed: ' + message)
@@ -424,4 +426,230 @@ function maxDipBelowRequired(
   }
   assert(checkedInsideTab > 0, 'angled parallel tab-corner test had no cut samples inside the expanded tab footprint')
   console.log(`  ✓ angled parallel holding-tab corner: 0 cuts below z = ${tab.z_top} across ${checkedInsideTab} tab-footprint samples`)
+}
+
+// 6a. Differential parity of buildHeightMapCliffOracle + ExactCutterSupport.canExceedOnSegment
+{
+  const domeMesh = slopeTestMesh((x, y) => {
+    const r = Math.hypot(x - 20, y - 20)
+    if (r >= 16) return 2
+    if (Math.abs(x - 26) < 0.6 && Math.abs(y - 20) < 4) return 7.5
+    return 2 + 4 * Math.cos((r / 16) * (Math.PI / 2))
+  }, 40, 40, 0.25)
+  const hm = buildHeightMap(domeMesh.positions, domeMesh.index, { minX: 0, maxX: 40, minY: 0, maxY: 40 }, 0.25)
+  const tools: NormalizedTool[] = [
+    { type: 'ball_endmill', diameter: 4, radius: 2, vBitAngle: null } as NormalizedTool,
+    { type: 'flat_endmill', diameter: 2, radius: 1, vBitAngle: null } as NormalizedTool,
+    { type: 'v_bit', diameter: 3, radius: 1.5, vBitAngle: 60 } as NormalizedTool,
+  ]
+
+  let totalPlainProbes = 0
+  let totalOracleProbes = 0
+  let waterlinePlainProbes = 0
+  let waterlineOracleProbes = 0
+  for (const tool of tools) {
+    const support = buildExactCutterSupport(domeMesh, hm, tool)
+    if (support) {
+      assert(typeof support.canExceedOnSegment === 'function', 'ExactCutterSupport missing canExceedOnSegment')
+      assert(
+        !support.canExceedOnSegment(1, 1, 5, 1, 2.5),
+        `${tool.type}: canExceedOnSegment should reject flat corner far from cliff/ridge`,
+      )
+      assert(
+        support.canExceedOnSegment(24, 20, 28, 20, 6.0),
+        `${tool.type}: canExceedOnSegment should detect tall ridge segment`,
+      )
+    }
+
+    const basePointZ = (x: number, y: number): number => {
+      const mapped = smoothToolTipZAt(x, y, hm, tool)
+      const tip = support && Number.isFinite(mapped) ? support.tipZAt(x, y, mapped) : mapped
+      return Math.max(queryHeightMapTopZ(hm, x, y) ?? Number.NEGATIVE_INFINITY, tip)
+    }
+    const oracle = buildHeightMapCliffOracle({
+      heightMap: hm,
+      tool,
+      axialLeave: 0,
+      smooth: true,
+      includeRawTopZ: true,
+      support,
+      endpointsDominateTipZ: true,
+    })
+
+    const waterlinePointZ = (x: number, y: number): number => {
+      const mapped = fastSafeToolTipZAt(x, y, hm, tool)
+      const tip = support && Number.isFinite(mapped) ? support.tipZAt(x, y, mapped) : mapped
+      return Number.isFinite(tip) ? Math.max(2, tip) : 4
+    }
+    const waterlineOracle = buildHeightMapCliffOracle({
+      heightMap: hm,
+      tool,
+      axialLeave: 0,
+      smooth: false,
+      includeRawTopZ: false,
+      support,
+      requireFiniteContactAlongChord: true,
+      constantFloorMax: 2,
+      endpointsDominateTipZ: true,
+    })
+
+    // Build open scanlines and a closed ring crossing flat floor, dome flank, and the narrow z = 7.5 ridge.
+    const paths: Array<{ points: ToolpathPoint[]; wlPoints: ToolpathPoint[]; closed: boolean }> = []
+    for (const y of [2, 10, 18, 20, 22, 34]) {
+      const pts: ToolpathPoint[] = []
+      const wlPts: ToolpathPoint[] = []
+      for (let x = 2; x <= 38; x += 1.5) {
+        pts.push({ x, y, z: basePointZ(x, y) })
+        wlPts.push({ x, y, z: waterlinePointZ(x, y) })
+      }
+      paths.push({ points: pts, wlPoints: wlPts, closed: false })
+    }
+    const ringCoords: Array<[number, number]> = [[3, 3], [37, 3], [26, 14], [26, 26], [3, 37]]
+    paths.push({
+      points: ringCoords.map(([x, y]) => ({ x, y, z: basePointZ(x, y) })),
+      wlPoints: ringCoords.map(([x, y]) => ({ x, y, z: waterlinePointZ(x, y) })),
+      closed: true,
+    })
+
+    for (const { points, wlPoints, closed } of paths) {
+      const plain = refineSurfacePathAtCliffs(
+        points,
+        (x, y) => {
+          totalPlainProbes += 1
+          return basePointZ(x, y)
+        },
+        hm.cellSize,
+        closed,
+      )
+      const fast = refineSurfacePathAtCliffs(
+        points,
+        (x, y) => {
+          totalOracleProbes += 1
+          return basePointZ(x, y)
+        },
+        hm.cellSize,
+        closed,
+        oracle,
+      )
+      assert(
+        fast.length === plain.length,
+        `${tool.type} parallel oracle point-count mismatch: ${fast.length} vs ${plain.length}`,
+      )
+      for (let i = 0; i < plain.length; i += 1) {
+        assert(
+          Math.abs(fast[i].x - plain[i].x) <= 1e-12
+          && Math.abs(fast[i].y - plain[i].y) <= 1e-12
+          && Math.abs(fast[i].z - plain[i].z) <= 1e-12,
+          `${tool.type} parallel oracle vertex[${i}] mismatch`,
+        )
+      }
+
+      const wlPlain = refineSurfacePathAtCliffs(
+        wlPoints,
+        (x, y) => {
+          waterlinePlainProbes += 1
+          return waterlinePointZ(x, y)
+        },
+        hm.cellSize,
+        closed,
+      )
+      const wlFast = refineSurfacePathAtCliffs(
+        wlPoints,
+        (x, y) => {
+          waterlineOracleProbes += 1
+          return waterlinePointZ(x, y)
+        },
+        hm.cellSize,
+        closed,
+        waterlineOracle,
+        4,
+      )
+      assert(
+        wlFast.length === wlPlain.length,
+        `${tool.type} waterline oracle point-count mismatch: ${wlFast.length} vs ${wlPlain.length}`,
+      )
+      for (let i = 0; i < wlPlain.length; i += 1) {
+        assert(
+          Math.abs(wlFast[i].x - wlPlain[i].x) <= 1e-12
+          && Math.abs(wlFast[i].y - wlPlain[i].y) <= 1e-12
+          && Math.abs(wlFast[i].z - wlPlain[i].z) <= 1e-12,
+          `${tool.type} waterline oracle vertex[${i}] mismatch`,
+        )
+      }
+    }
+  }
+  assert(
+    totalOracleProbes * 2 < totalPlainProbes && waterlineOracleProbes * 5 < waterlinePlainProbes,
+    `cliff oracle did not prune probes effectively (parallel ${totalOracleProbes}/${totalPlainProbes}, waterline ${waterlineOracleProbes}/${waterlinePlainProbes})`,
+  )
+  console.log(
+    `  ✓ cliff oracle differential parity (parallel & waterline, ball/flat/V-bit + exact support): exact match `
+    + `(parallel ${totalPlainProbes} -> ${totalOracleProbes}, waterline ${waterlinePlainProbes} -> ${waterlineOracleProbes} probes)`,
+  )
+}
+
+// 6b. Bit-exact parity of fastSafeToolTipZAt across small and wide (> 7 cell) footprints
+{
+  const width = 48
+  const height = 48
+  const cellSize = 0.25
+  const data = new Float64Array(width * height)
+  for (let r = 0; r < height; r += 1) {
+    for (let c = 0; c < width; c += 1) {
+      if (r > 36 && c > 36) {
+        data[r * width + c] = Number.NEGATIVE_INFINITY
+      } else {
+        data[r * width + c] = 3 + 2.5 * Math.sin(c * 0.21) * Math.cos(r * 0.17) + (c === 22 && r === 24 ? 4 : 0)
+      }
+    }
+  }
+  const hm = { data, width, height, originX: -2, originY: 1, cellSize }
+  const refUnpaddedTipZ = (x: number, y: number, tool: NormalizedTool): number => {
+    const reach = Math.ceil(tool.radius / cellSize)
+    const radiusSq = tool.radius * tool.radius
+    const isBall = tool.type === 'ball_endmill'
+    const cot = tool.type === 'v_bit' && tool.vBitAngle
+      ? 1 / Math.tan(((tool.vBitAngle / 2) * Math.PI) / 180)
+      : 0
+    const col = Math.floor((x - hm.originX) / cellSize)
+    const row = Math.floor((y - hm.originY) / cellSize)
+    let best = Number.NEGATIVE_INFINITY
+    for (let nr = Math.max(0, row - reach); nr <= Math.min(height - 1, row + reach); nr += 1) {
+      for (let nc = Math.max(0, col - reach); nc <= Math.min(width - 1, col + reach); nc += 1) {
+        const cz = data[nr * width + nc]
+        if (!Number.isFinite(cz)) continue
+        const dx = hm.originX + (nc + 0.5) * cellSize - x
+        const dy = hm.originY + (nr + 0.5) * cellSize - y
+        const dSq = dx * dx + dy * dy
+        if (dSq > radiusSq) continue
+        const z = isBall
+          ? cz - tool.radius + Math.sqrt(radiusSq - dSq)
+          : cot > 0
+            ? cz - Math.sqrt(dSq) * cot
+            : cz
+        if (z > best) best = z
+      }
+    }
+    return best
+  }
+
+  const tools: NormalizedTool[] = [
+    { type: 'ball_endmill', diameter: 2, radius: 1, vBitAngle: null } as NormalizedTool,     // reach = 4 (< 7)
+    { type: 'ball_endmill', diameter: 5, radius: 2.5, vBitAngle: null } as NormalizedTool,   // reach = 10 (>= 7, 4x4 pyramid)
+    { type: 'flat_endmill', diameter: 4.5, radius: 2.25, vBitAngle: null } as NormalizedTool, // reach = 9 (>= 7)
+    { type: 'v_bit', diameter: 5, radius: 2.5, vBitAngle: 60 } as NormalizedTool,             // reach = 10 (>= 7)
+  ]
+  for (const tool of tools) {
+    for (let xi = -4; xi <= 12; xi += 0.73) {
+      for (let yi = -1; yi <= 15; yi += 0.89) {
+        const fast = fastSafeToolTipZAt(xi, yi, hm, tool)
+        const ref = refUnpaddedTipZ(xi, yi, tool)
+        assert(
+          Object.is(fast, ref),
+          `fastSafeToolTipZAt(${xi.toFixed(2)}, ${yi.toFixed(2)}, ${tool.type} r=${tool.radius}) = ${fast} !== ${ref}`,
+        )
+      }
+    }
+  }
+  console.log('  ✓ fastSafeToolTipZAt bit-exact parity across <7 and >=7 cell footprints (ball/flat/V-bit + voids)')
 }

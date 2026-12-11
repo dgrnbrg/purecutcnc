@@ -28,7 +28,7 @@ import { appendAll } from './appendAll'
 import { finishScallopSpacing } from './scallopHeight'
 import type { RetainedMaterialCheck } from './retainedMaterial'
 import type { FinishModelSurface } from './finishModelSurface'
-import { refineSurfacePathAtCliffs } from './surfacePathCliffs'
+import { buildHeightMapCliffOracle, fastSafeToolTipZAt, refineSurfacePathAtCliffs } from './surfacePathCliffs'
 import { buildExactCutterSupport, type ExactCutterSupport } from './exactCutterSupport'
 import { buildLiftedLink, liftedLinkMoves } from './liftedLink'
 
@@ -144,14 +144,15 @@ function clampExpandedBoundsToModel(
 }
 
 function toOpenCutMoves3D(points: ToolpathPoint[]): ToolpathMove[] {
-  if (points.length < 2) return []
-  const moves: ToolpathMove[] = []
-  for (let i = 0; i < points.length - 1; i += 1) {
-    moves.push({
+  const count = points.length - 1
+  if (count < 1) return []
+  const moves = new Array<ToolpathMove>(count)
+  for (let i = 0; i < count; i += 1) {
+    moves[i] = {
       kind: 'cut',
       from: points[i],
       to: points[i + 1],
-    })
+    }
   }
   return moves
 }
@@ -159,11 +160,17 @@ function toOpenCutMoves3D(points: ToolpathPoint[]): ToolpathMove[] {
 function clampSurfaceSegmentToMinZ(
   segment: Array<{ x: number; y: number; z: number; rotX: number }>,
   minZAtPoint: (point: Point) => number,
-): Array<{ x: number; y: number; z: number; rotX: number }> {
-  return segment.map((point) => ({
-    ...point,
-    z: Math.max(point.z, minZAtPoint(point)),
-  }))
+): ToolpathPoint[] {
+  const clamped = new Array<ToolpathPoint>(segment.length)
+  for (let i = 0; i < segment.length; i += 1) {
+    const point = segment[i]
+    clamped[i] = {
+      x: point.x,
+      y: point.y,
+      z: Math.max(point.z, minZAtPoint(point)),
+    }
+  }
+  return clamped
 }
 
 /**
@@ -1002,6 +1009,7 @@ export function safeToolTipZAt(
 ): number {
   const toolRadius = tool.radius
   const pad = cellPad > 0 ? cellPad : 0
+  if (pad === 0) return fastSafeToolTipZAt(x, y, heightMap, tool)
   const neighbourRadius = toolRadius + pad
   const neighborCells = Math.ceil(neighbourRadius / heightMap.cellSize)
   const radiusSq = toolRadius * toolRadius
@@ -1219,19 +1227,35 @@ export function smoothToolTipZAt(
 
   // The single-sample read, as `safeToolTipZAt` computes it with no pad, and
   // the cell it touches.
-  const reach = Math.ceil(tool.radius / cellSize)
+  const radius = tool.radius
+  const radiusSq = radius * radius
+  const isBall = tool.type === 'ball_endmill'
+  const reach = Math.ceil(radius / cellSize)
   const col = Math.floor((x - originX) / cellSize)
   const row = Math.floor((y - originY) / cellSize)
+  const minR = Math.max(0, row - reach)
+  const maxR = Math.min(height - 1, row + reach)
+  const minC = Math.max(0, col - reach)
+  const maxC = Math.min(width - 1, col + reach)
   let direct = Number.NEGATIVE_INFINITY
   let contactCol = -1
   let contactRow = -1
-  for (let r = Math.max(0, row - reach); r <= Math.min(height - 1, row + reach); r += 1) {
-    for (let c = Math.max(0, col - reach); c <= Math.min(width - 1, col + reach); c += 1) {
-      const cellZ = data[r * width + c]
-      if (!Number.isFinite(cellZ)) continue
+  for (let r = minR; r <= maxR; r += 1) {
+    const dy = originY + (r + 0.5) * cellSize - y
+    const dySq = dy * dy
+    if (dySq > radiusSq) continue
+    const rowOff = r * width
+    for (let c = minC; c <= maxC; c += 1) {
+      const cellZ = data[rowOff + c]
+      if (!Number.isFinite(cellZ) || !(cellZ + 1e-12 > direct)) continue
       const dx = originX + (c + 0.5) * cellSize - x
-      const dy = originY + (r + 0.5) * cellSize - y
-      const z = constrainedTipZ(cellZ, dx * dx + dy * dy, tool, cotHalfAngle)
+      const dSq = dx * dx + dySq
+      if (dSq > radiusSq) continue
+      const z = isBall
+        ? cellZ - radius + Math.sqrt(radiusSq - dSq)
+        : cotHalfAngle > 0
+          ? cellZ - Math.sqrt(dSq) * cotHalfAngle
+          : cellZ
       if (z > direct) {
         direct = z
         contactCol = c
@@ -1337,8 +1361,9 @@ function applyGougeProtection(
 }
 
 export function queryHeightMapTopZ(heightMap: HeightMap, x: number, y: number): number | null {
-  const gridX = (x - heightMap.originX) / heightMap.cellSize - 0.5
-  const gridY = (y - heightMap.originY) / heightMap.cellSize - 0.5
+  const { width, height, originX, originY, cellSize, data } = heightMap
+  const gridX = (x - originX) / cellSize - 0.5
+  const gridY = (y - originY) / cellSize - 0.5
 
   const col0 = Math.floor(gridX)
   const row0 = Math.floor(gridY)
@@ -1347,35 +1372,61 @@ export function queryHeightMapTopZ(heightMap: HeightMap, x: number, y: number): 
   const tx = gridX - col0
   const ty = gridY - row0
 
-  const samples: Array<{ z: number; weight: number }> = []
-  const pushSample = (col: number, row: number, weight: number): void => {
-    if (weight <= 1e-12) return
-    if (col < 0 || col >= heightMap.width || row < 0 || row >= heightMap.height) return
-    const z = heightMap.data[row * heightMap.width + col]
-    if (!isFinite(z)) return
-    samples.push({ z, weight })
+  let weightedZ = 0
+  let totalWeight = 0
+  let sampleCount = 0
+
+  const w00 = (1 - tx) * (1 - ty)
+  if (w00 > 1e-12 && col0 >= 0 && col0 < width && row0 >= 0 && row0 < height) {
+    const z = data[row0 * width + col0]
+    if (isFinite(z)) {
+      weightedZ += z * w00
+      totalWeight += w00
+      sampleCount += 1
+    }
+  }
+  const w10 = tx * (1 - ty)
+  if (w10 > 1e-12 && col1 >= 0 && col1 < width && row0 >= 0 && row0 < height) {
+    const z = data[row0 * width + col1]
+    if (isFinite(z)) {
+      weightedZ += z * w10
+      totalWeight += w10
+      sampleCount += 1
+    }
+  }
+  const w01 = (1 - tx) * ty
+  if (w01 > 1e-12 && col0 >= 0 && col0 < width && row1 >= 0 && row1 < height) {
+    const z = data[row1 * width + col0]
+    if (isFinite(z)) {
+      weightedZ += z * w01
+      totalWeight += w01
+      sampleCount += 1
+    }
+  }
+  const w11 = tx * ty
+  if (w11 > 1e-12 && col1 >= 0 && col1 < width && row1 >= 0 && row1 < height) {
+    const z = data[row1 * width + col1]
+    if (isFinite(z)) {
+      weightedZ += z * w11
+      totalWeight += w11
+      sampleCount += 1
+    }
   }
 
-  pushSample(col0, row0, (1 - tx) * (1 - ty))
-  pushSample(col1, row0, tx * (1 - ty))
-  pushSample(col0, row1, (1 - tx) * ty)
-  pushSample(col1, row1, tx * ty)
-
-  if (samples.length === 0) {
-    const centerCol = Math.floor((x - heightMap.originX) / heightMap.cellSize)
-    const centerRow = Math.floor((y - heightMap.originY) / heightMap.cellSize)
+  if (sampleCount === 0) {
+    const centerCol = Math.floor((x - originX) / cellSize)
+    const centerRow = Math.floor((y - originY) / cellSize)
     let nearestZ: number | null = null
     let nearestDistSq = Infinity
 
-    for (let r = Math.max(0, centerRow - 2); r <= Math.min(heightMap.height - 1, centerRow + 2); r += 1) {
-      for (let c = Math.max(0, centerCol - 2); c <= Math.min(heightMap.width - 1, centerCol + 2); c += 1) {
-        const z = heightMap.data[r * heightMap.width + c]
+    for (let r = Math.max(0, centerRow - 2); r <= Math.min(height - 1, centerRow + 2); r += 1) {
+      const dy = originY + (r + 0.5) * cellSize - y
+      const dySq = dy * dy
+      for (let c = Math.max(0, centerCol - 2); c <= Math.min(width - 1, centerCol + 2); c += 1) {
+        const z = data[r * width + c]
         if (!isFinite(z)) continue
-        const cx = heightMap.originX + (c + 0.5) * heightMap.cellSize
-        const cy = heightMap.originY + (r + 0.5) * heightMap.cellSize
-        const dx = cx - x
-        const dy = cy - y
-        const distSq = dx * dx + dy * dy
+        const dx = originX + (c + 0.5) * cellSize - x
+        const distSq = dx * dx + dySq
         if (distSq < nearestDistSq) {
           nearestDistSq = distSq
           nearestZ = z
@@ -1386,12 +1437,6 @@ export function queryHeightMapTopZ(heightMap: HeightMap, x: number, y: number): 
     return nearestZ
   }
 
-  let weightedZ = 0
-  let totalWeight = 0
-  for (const sample of samples) {
-    weightedZ += sample.z * sample.weight
-    totalWeight += sample.weight
-  }
   return totalWeight > 1e-12 ? weightedZ / totalWeight : null
 }
 
@@ -1558,6 +1603,33 @@ export function generateFinishSurfaceParallel(
     if (!Number.isFinite(lifted)) return lifted
     return Math.max(lifted + axialLeave, minCutZAtPoint({ x, y }))
   }
+  const visibleTabs = (project.tabs ?? []).filter((t) => t.visible)
+  const hasVisibleTabs = visibleTabs.length > 0
+  const maxTabTop = hasVisibleTabs ? Math.max(...visibleTabs.map((t) => t.z_top)) : Number.NEGATIVE_INFINITY
+  const hasMultipleSubtractSteps = project.features.filter(
+    (f) => f.visible && project.featureDefinitions?.[f.definitionId]?.operation === 'subtract',
+  ).length > 1
+  const parallelCliffOracle = buildHeightMapCliffOracle({
+    heightMap,
+    tool,
+    axialLeave,
+    smooth: true,
+    includeRawTopZ: true,
+    support,
+    endpointsDominateTipZ: true,
+    checkExtraFloor: hasVisibleTabs || hasMultipleSubtractSteps
+      ? (ax, ay, bx, by, limit) => {
+          if (!hasMultipleSubtractSteps && maxTabTop <= limit) return false
+          const len = Math.hypot(bx - ax, by - ay)
+          const steps = Math.max(2, Math.ceil(len / (heightMapCellSize * 0.5)))
+          for (let i = 1; i < steps; i += 1) {
+            const t = i / steps
+            if (minCutZAtPoint({ x: ax + (bx - ax) * t, y: ay + (by - ay) * t }) > limit) return true
+          }
+          return false
+        }
+      : undefined,
+  })
   const liftedLink = buildLiftedLink({
     surfaceTipZ: scanPointZ,
     spacing: linkSampleSpacing,
@@ -1649,12 +1721,13 @@ export function generateFinishSurfaceParallel(
         // A scanline can now leave the surface part-way along it (issue #711),
         // so what used to be one emission is a run per machinable stretch.
         for (const machinable of splitSegmentAtUnmachinableSurface(segment, hasMachinableSurface)) {
-          const clampedSegment = clampSurfaceSegmentToMinZ(machinable, minCutZAtPoint)
-          const clampedPoints: ToolpathPoint[] = refineSurfacePathAtCliffs(clampedSegment.map((sp) => ({
-            x: sp.x,
-            y: sp.y,
-            z: sp.z,
-          })), scanPointZ, heightMapCellSize)
+          const clampedPoints = refineSurfacePathAtCliffs(
+            clampSurfaceSegmentToMinZ(machinable, minCutZAtPoint),
+            scanPointZ,
+            heightMapCellSize,
+            false,
+            parallelCliffOracle,
+          )
           // The mesh height map knows nothing of retained 2.5D material, so a
           // scanline runs straight over a plate or into a pocket wall; break it
           // where the cutter body would enter one (issue #773). The whole
