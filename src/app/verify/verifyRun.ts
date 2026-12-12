@@ -36,6 +36,8 @@
  */
 
 import { findOperationTool } from '../../toolPolicy'
+import { taperedBallGeometry } from '../../taperedBallGeometry'
+import { convertLength } from '../../utils/units'
 import { verifyExportedOperation } from '../../engine/gcode/exportParity'
 import type { ExportDeviationKind, ExportParityUnverifiedReason } from '../../engine/gcode/exportParity'
 import type { ExportedMotionReason, ExportedMotionReasonCode, ExportedOperationMotion } from '../../engine/gcode/exportedMotion'
@@ -169,6 +171,15 @@ export function internalReplayItem(project: Project, operation: Operation, toolp
   const tool = findOperationTool(project, operation)
   if (!tool) return null
   const normalized = normalizeToolForProject(tool, project)
+  const scale = tool.units === normalized.units ? 1 : convertLength(1, tool.units, normalized.units)
+  const taperedBall = tool.type === 'tapered_ball_endmill'
+    ? taperedBallGeometry({
+        diameter: normalized.diameter,
+        tipRadius: tool.tipRadius !== undefined ? tool.tipRadius * scale : undefined,
+        taperAngle: tool.taperAngle,
+        cuttingLength: tool.cuttingLength !== undefined ? tool.cuttingLength * scale : undefined,
+      }) ?? undefined
+    : undefined
   return {
     operationId: operation.id,
     operationName: operation.name,
@@ -177,6 +188,7 @@ export function internalReplayItem(project: Project, operation: Operation, toolp
     toolRadius: normalized.radius,
     vBitAngle: normalized.vBitAngle,
     ...(normalized.bowlTray ? { bowlTray: normalized.bowlTray } : {}),
+    ...(taperedBall ? { taperedBall } : {}),
     toolpath,
   }
 }

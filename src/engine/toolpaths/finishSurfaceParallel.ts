@@ -31,6 +31,7 @@ import type { FinishModelSurface } from './finishModelSurface'
 import { buildHeightMapCliffOracle, fastSafeToolTipZAt, refineSurfacePathAtCliffs } from './surfacePathCliffs'
 import { buildExactCutterSupport, type ExactCutterSupport } from './exactCutterSupport'
 import { buildLiftedLink, liftedLinkMoves } from './liftedLink'
+import { effectiveToolTipRadius, taperedBallSurfaceOffset, type TaperedBallProfile } from '../../taperedBallGeometry'
 
 function computeContourBounds(
   contours: Iterable<Array<Array<[number, number]>>>,
@@ -988,6 +989,69 @@ export function getCachedHeightMap(
   return heightMap
 }
 
+function taperedBallSafeToolTipZAt(
+  x: number,
+  y: number,
+  heightMap: HeightMap,
+  profile: TaperedBallProfile,
+  pad: number,
+  shankTracker?: { hit: boolean },
+): number {
+  const toolRadius = profile.outerRadius
+  const radiusSq = toolRadius * toolRadius
+  const neighbourRadius = toolRadius + pad
+  const neighborCells = Math.ceil(neighbourRadius / heightMap.cellSize)
+  const col = Math.floor((x - heightMap.originX) / heightMap.cellSize)
+  const row = Math.floor((y - heightMap.originY) / heightMap.cellSize)
+  const minC = Math.max(0, col - neighborCells)
+  const maxC = Math.min(heightMap.width - 1, col + neighborCells)
+  const minR = Math.max(0, row - neighborCells)
+  const maxR = Math.min(heightMap.height - 1, row + neighborCells)
+  if (minC > maxC || minR > maxR) return Number.NEGATIVE_INFINITY
+
+  let bestFluteZ = Number.NEGATIVE_INFINITY
+  let bestShankZ = Number.NEGATIVE_INFINITY
+  let safeZ = Number.NEGATIVE_INFINITY
+  const checkShank = profile.fluteTopRadius < profile.outerRadius - 1e-12
+
+  for (let nr = minR; nr <= maxR; nr += 1) {
+    const cy = heightMap.originY + (nr + 0.5) * heightMap.cellSize
+    const dy = cy - y
+    const dySq = dy * dy
+    if (pad === 0 && dySq > radiusSq) continue
+    const rowOff = nr * heightMap.width
+    for (let nc = minC; nc <= maxC; nc += 1) {
+      const idx = rowOff + nc
+      let cellZ = heightMap.data[idx]
+      const cx = heightMap.originX + (nc + 0.5) * heightMap.cellSize
+      const dx = cx - x
+      const dSq = dx * dx + dySq
+      const coverage = heightMap.wallCoverage?.[idx]
+      if (pad > 0 && coverage !== undefined && (coverage & 2) !== 0 && dSq > radiusSq) {
+        cellZ = heightMap.modelOnly?.[idx] ?? Number.NEGATIVE_INFINITY
+      }
+      if (!Number.isFinite(cellZ)) continue
+      if (pad === 0 && !(cellZ > safeZ)) continue
+      if (pad === 0 && dSq > radiusSq) continue
+      const d = pad > 0 ? Math.max(0, Math.sqrt(dSq) - pad) : Math.sqrt(dSq)
+      if (d > toolRadius) continue
+      if (d <= profile.fluteTopRadius) {
+        const z = cellZ - taperedBallSurfaceOffset(profile, d)
+        if (z > bestFluteZ) bestFluteZ = z
+        if (z > safeZ) safeZ = z
+      } else if (checkShank) {
+        const z = cellZ - profile.cuttingLength
+        if (z > bestShankZ) bestShankZ = z
+        if (z > safeZ) safeZ = z
+      }
+    }
+  }
+  if (shankTracker && bestShankZ > bestFluteZ + 1e-9) {
+    shankTracker.hit = true
+  }
+  return safeZ
+}
+
 /**
  * Minimum tool-tip Z at (x, y) given the height map and tool kinematics.
  * Same logic as `applyGougeProtection` but for a single XY query. Returns
@@ -1006,9 +1070,13 @@ export function safeToolTipZAt(
    * over-estimate of the true one.
    */
   cellPad = 0,
+  shankTracker?: { hit: boolean },
 ): number {
-  const toolRadius = tool.radius
   const pad = cellPad > 0 ? cellPad : 0
+  if (tool.type === 'tapered_ball_endmill' && tool.taperedBall) {
+    return taperedBallSafeToolTipZAt(x, y, heightMap, tool.taperedBall, pad, shankTracker)
+  }
+  const toolRadius = tool.radius
   if (pad === 0) return fastSafeToolTipZAt(x, y, heightMap, tool)
   const neighbourRadius = toolRadius + pad
   const neighborCells = Math.ceil(neighbourRadius / heightMap.cellSize)
@@ -1089,6 +1157,12 @@ function constrainedTipZ(sampleZ: number, dSq: number, tool: NormalizedTool, cot
   const radiusSq = tool.radius * tool.radius
   if (dSq > radiusSq) return Number.NEGATIVE_INFINITY
   if (tool.type === 'ball_endmill') return sampleZ - tool.radius + Math.sqrt(radiusSq - dSq)
+  if (tool.type === 'tapered_ball_endmill' && tool.taperedBall) {
+    const d = Math.sqrt(dSq)
+    return d <= tool.taperedBall.fluteTopRadius
+      ? sampleZ - taperedBallSurfaceOffset(tool.taperedBall, d)
+      : sampleZ - tool.taperedBall.cuttingLength
+  }
   return cotHalfAngle > 0 ? sampleZ - Math.sqrt(dSq) * cotHalfAngle : sampleZ
 }
 
@@ -1217,19 +1291,22 @@ export function smoothToolTipZAt(
   y: number,
   heightMap: HeightMap,
   tool: NormalizedTool,
+  shankTracker?: { hit: boolean },
 ): number {
   const { width, height, originX, originY, cellSize, data } = heightMap
   const maxRaise = latticeDipBound(cellSize, tool)
-  if (!(maxRaise > 0)) return safeToolTipZAt(x, y, heightMap, tool)
+  if (!(maxRaise > 0)) return safeToolTipZAt(x, y, heightMap, tool, 0, shankTracker)
   const cotHalfAngle = tool.type === 'v_bit' && tool.vBitAngle && tool.vBitAngle > 0
     ? 1 / Math.tan((tool.vBitAngle / 2) * Math.PI / 180)
     : 0
+  const taperedBall = tool.type === 'tapered_ball_endmill' ? tool.taperedBall ?? null : null
+  const checkShank = taperedBall !== null && taperedBall.fluteTopRadius < taperedBall.outerRadius - 1e-12
+  const fluteTopSq = taperedBall ? taperedBall.fluteTopRadius * taperedBall.fluteTopRadius : 0
 
   // The single-sample read, as `safeToolTipZAt` computes it with no pad, and
   // the cell it touches.
-  const radius = tool.radius
+  const radius = taperedBall ? taperedBall.outerRadius : tool.radius
   const radiusSq = radius * radius
-  const isBall = tool.type === 'ball_endmill'
   const reach = Math.ceil(radius / cellSize)
   const col = Math.floor((x - originX) / cellSize)
   const row = Math.floor((y - originY) / cellSize)
@@ -1238,6 +1315,8 @@ export function smoothToolTipZAt(
   const minC = Math.max(0, col - reach)
   const maxC = Math.min(width - 1, col + reach)
   let direct = Number.NEGATIVE_INFINITY
+  let bestFluteDirect = Number.NEGATIVE_INFINITY
+  let bestShankDirect = Number.NEGATIVE_INFINITY
   let contactCol = -1
   let contactRow = -1
   for (let r = minR; r <= maxR; r += 1) {
@@ -1251,11 +1330,14 @@ export function smoothToolTipZAt(
       const dx = originX + (c + 0.5) * cellSize - x
       const dSq = dx * dx + dySq
       if (dSq > radiusSq) continue
-      const z = isBall
-        ? cellZ - radius + Math.sqrt(radiusSq - dSq)
-        : cotHalfAngle > 0
-          ? cellZ - Math.sqrt(dSq) * cotHalfAngle
-          : cellZ
+      const z = constrainedTipZ(cellZ, dSq, tool, cotHalfAngle)
+      if (checkShank) {
+        if (dSq > fluteTopSq) {
+          if (z > bestShankDirect) bestShankDirect = z
+        } else if (z > bestFluteDirect) {
+          bestFluteDirect = z
+        }
+      }
       if (z > direct) {
         direct = z
         contactCol = c
@@ -1269,6 +1351,8 @@ export function smoothToolTipZAt(
   const step = 1 / SUBSAMPLES_PER_CELL
   const half = (SUBSAMPLES_PER_CELL - 1) / 2
   let best = direct
+  let bestFluteSub = bestFluteDirect
+  let bestShankSub = bestShankDirect
   for (let r = Math.max(0, contactRow - 1); r <= Math.min(height - 1, contactRow + 1); r += 1) {
     for (let c = Math.max(0, contactCol - 1); c <= Math.min(width - 1, contactCol + 1); c += 1) {
       for (let j = -half; j <= half; j += 1) {
@@ -1292,11 +1376,22 @@ export function smoothToolTipZAt(
           if (!Number.isFinite(z00) || !Number.isFinite(z10) || !Number.isFinite(z01) || !Number.isFinite(z11)) continue
           const dx = originX + (gu + 0.5) * cellSize - x
           const sampleZ = (z00 * (1 - fu) + z10 * fu) * (1 - fv) + (z01 * (1 - fu) + z11 * fu) * fv
-          const z = constrainedTipZ(sampleZ, dx * dx + dy * dy, tool, cotHalfAngle)
+          const dSq = dx * dx + dy * dy
+          const z = constrainedTipZ(sampleZ, dSq, tool, cotHalfAngle)
+          if (checkShank) {
+            if (dSq > fluteTopSq) {
+              if (z > bestShankSub) bestShankSub = z
+            } else if (z > bestFluteSub) {
+              bestFluteSub = z
+            }
+          }
           if (z > best) best = z
         }
       }
     }
+  }
+  if (shankTracker && checkShank && bestShankSub > bestFluteSub + 1e-9) {
+    shankTracker.hit = true
   }
   return best > ceiling ? ceiling : best
 }
@@ -1312,6 +1407,9 @@ function latticeDipBound(cellSize: number, tool: NormalizedTool): number {
   if (tool.type === 'ball_endmill') {
     const radius = tool.radius
     return h >= radius ? radius : radius - Math.sqrt(radius * radius - h * h)
+  }
+  if (tool.type === 'tapered_ball_endmill' && tool.taperedBall) {
+    return taperedBallSurfaceOffset(tool.taperedBall, Math.min(h, tool.taperedBall.outerRadius))
   }
   if (tool.type === 'v_bit' && tool.vBitAngle && tool.vBitAngle > 0) {
     return h / Math.tan((tool.vBitAngle / 2) * Math.PI / 180)
@@ -1338,20 +1436,27 @@ function applyGougeProtection(
   axialLeave: number,
   /** The exact drop where the map has a cliff in reach (issue #1301); absent: the map alone. */
   support: ExactCutterSupport | null = null,
+  onShankClearance?: () => void,
 ): void {
   // The kinematic constraint is `safeToolTipZAt`'s, read through its smooth
   // form so a scanline does not carry the height map's one-cell ripple (issue
   // #1212); this loop used to inline the unpadded lattice read. For a model
   // cell at lateral distance d (d <= R) and height cellZ, the tip must satisfy:
-  //   - Ball endmill:  sp.z >= cellZ - R + sqrt(R² - d²)   (sphere clearance)
-  //   - Flat endmill:  sp.z >= cellZ                       (cylinder clearance)
-  //   - V-bit (cone θ): sp.z >= cellZ - d / tan(θ/2)
-  //   - Other:         fall back to flat (conservative — never gouges)
+  //   - Ball endmill:          sp.z >= cellZ - R + sqrt(R² - d²)   (sphere clearance)
+  //   - Tapered ball endmill:  sp.z >= cellZ - taperedBallSurfaceOffset(d) (and >= cellZ - L)
+  //   - Flat endmill:          sp.z >= cellZ                       (cylinder clearance)
+  //   - V-bit (cone θ):        sp.z >= cellZ - d / tan(θ/2)
+  //   - Other:                 fall back to flat (conservative — never gouges)
+  const shankTracker = onShankClearance && tool.taperedBall ? { hit: false } : undefined
   for (let pi = 0; pi < scanPoints.length; pi++) {
     const sp = scanPoints[pi]
-    const mapped = smoothToolTipZAt(sp.x, sp.y, heightMap, tool)
+    if (shankTracker) shankTracker.hit = false
+    const mapped = smoothToolTipZAt(sp.x, sp.y, heightMap, tool, shankTracker)
     const constrained = support ? support.tipZAt(sp.x, sp.y, mapped) : mapped
     const safeZ = constrained > sp.z ? constrained : sp.z
+    if (onShankClearance && (support?.lastTipHitShank?.() || (shankTracker?.hit && constrained === mapped))) {
+      onShankClearance()
+    }
     // The leave lifts the cutter-location surface as a whole, so every point
     // rises by exactly it — matching `liftFragment`'s `surfaceZ + axialLeave`
     // in finishSurfaceConstantScallop.ts. At a leave of zero this is the
@@ -1530,8 +1635,9 @@ export function generateFinishSurfaceParallel(
   retainedCheck: RetainedMaterialCheck | null = null,
 ): { moves: ToolpathMove[]; stepLevels: Set<number> } {
   const stepoverRatio = operation.stepover ?? 0.5
+  const tipRadius = effectiveToolTipRadius(tool)
   const stepoverDistance = Math.max(
-    finishScallopSpacing(operation, tool) ?? stepoverRatio * tool.diameter,
+    finishScallopSpacing(operation, tool) ?? stepoverRatio * (2 * tipRadius),
     1e-3,
   )
   const angleDeg = operation.pocketAngle ?? 0
@@ -1554,14 +1660,14 @@ export function generateFinishSurfaceParallel(
   const heightMapBbox = regionBounds
     ? clampExpandedBoundsToModel(regionBounds, modelBbox, tool.radius)
     : modelBbox
-  const requestedWaterlineCellSize = Math.min(tool.radius / 3, stepoverDistance * 0.5)
+  const requestedWaterlineCellSize = Math.min(tipRadius / 3, stepoverDistance * 0.5)
   const heightMapCellSize = chooseHeightMapCellSize(heightMapBbox, requestedWaterlineCellSize, warnings)
   const heightMap = getCachedHeightMap(sliceIndexHost, transformedPos, index, heightMapBbox, heightMapCellSize)
   const slopeDomain = buildSurfaceSlopeDomain(operation, heightMap,
     (x, y) => safeToolTipZAt(x, y, heightMap, tool), warnings)
   if (slopeDomain !== null && slopeDomain.length === 0) return { moves: [], stepLevels: new Set() }
   let linkInSlopeDomain: ((from: Point, to: Point) => boolean) | null = null
-  const topSurfaceSampleDistance = Math.max(heightMapCellSize, Math.min(stepoverDistance, tool.radius * 0.5))
+  const topSurfaceSampleDistance = Math.max(heightMapCellSize, Math.min(stepoverDistance, tipRadius * 0.5))
   // Where the map has a cliff in reach, the cutter dropped exactly on the mesh
   // (issue #1301): a wall edge between cell centres is placed up to a cell off.
   const support = buildExactCutterSupport(surface.mesh, heightMap, tool)
@@ -1609,27 +1715,30 @@ export function generateFinishSurfaceParallel(
   const hasMultipleSubtractSteps = project.features.filter(
     (f) => f.visible && project.featureDefinitions?.[f.definitionId]?.operation === 'subtract',
   ).length > 1
-  const parallelCliffOracle = buildHeightMapCliffOracle({
-    heightMap,
-    tool,
-    axialLeave,
-    smooth: true,
-    includeRawTopZ: true,
-    support,
-    endpointsDominateTipZ: true,
-    checkExtraFloor: hasVisibleTabs || hasMultipleSubtractSteps
-      ? (ax, ay, bx, by, limit) => {
-          if (!hasMultipleSubtractSteps && maxTabTop <= limit) return false
-          const len = Math.hypot(bx - ax, by - ay)
-          const steps = Math.max(2, Math.ceil(len / (heightMapCellSize * 0.5)))
-          for (let i = 1; i < steps; i += 1) {
-            const t = i / steps
-            if (minCutZAtPoint({ x: ax + (bx - ax) * t, y: ay + (by - ay) * t }) > limit) return true
-          }
-          return false
-        }
-      : undefined,
-  })
+  const parallelCliffOracle = tool.type === 'tapered_ball_endmill'
+    ? undefined
+    : buildHeightMapCliffOracle({
+        heightMap,
+        tool,
+        axialLeave,
+        smooth: true,
+        includeRawTopZ: true,
+        support,
+        endpointsDominateTipZ: true,
+        checkExtraFloor: hasVisibleTabs || hasMultipleSubtractSteps
+          ? (ax, ay, bx, by, limit) => {
+              if (!hasMultipleSubtractSteps && maxTabTop <= limit) return false
+              const len = Math.hypot(bx - ax, by - ay)
+              const steps = Math.max(2, Math.ceil(len / (heightMapCellSize * 0.5)))
+              for (let i = 1; i < steps; i += 1) {
+                const t = i / steps
+                if (minCutZAtPoint({ x: ax + (bx - ax) * t, y: ay + (by - ay) * t }) > limit) return true
+              }
+              return false
+            }
+          : undefined,
+      })
+  let shankClearanceHit = false
   const liftedLink = buildLiftedLink({
     surfaceTipZ: scanPointZ,
     spacing: linkSampleSpacing,
@@ -1716,7 +1825,9 @@ export function generateFinishSurfaceParallel(
         const segment = remainingSegments.splice(bestIdx, 1)[0]
         if (bestReverse) segment.reverse()
 
-        applyGougeProtection(segment, heightMap, tool, axialLeave, support)
+        applyGougeProtection(segment, heightMap, tool, axialLeave, support, () => {
+          shankClearanceHit = true
+        })
 
         // A scanline can now leave the surface part-way along it (issue #711),
         // so what used to be one emission is a run per machinable stretch.
@@ -1826,6 +1937,9 @@ export function generateFinishSurfaceParallel(
     warnings.push({ code: 'debug', params: { text: 'Debug: region mask does not intersect the model silhouette' } })
   } else if (operation.debugToolpath) {
     warnings.push({ code: 'debug', params: { text: 'Debug: protected footprints remove all finish surface coverage' } })
+  }
+  if (shankClearanceHit) {
+    warnings.push({ code: 'taperedBallShankClearance' })
   }
 
   return { moves: allMoves, stepLevels: allStepLevels }

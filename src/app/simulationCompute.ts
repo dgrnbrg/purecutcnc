@@ -169,6 +169,7 @@ function selectedReplayItem(
     toolRadius: normalizedTool.radius,
     vBitAngle: normalizedTool.vBitAngle,
     ...(normalizedTool.bowlTray ? { bowlTray: normalizedTool.bowlTray } : {}),
+    ...(normalizedTool.taperedBall ? { taperedBall: normalizedTool.taperedBall } : {}),
     toolpath: selectedLocalToolpath,
   }
 }
@@ -218,6 +219,7 @@ function visibleReplayItems(
         toolRadius: normalizedTool.radius,
         vBitAngle: normalizedTool.vBitAngle,
         ...(normalizedTool.bowlTray ? { bowlTray: normalizedTool.bowlTray } : {}),
+        ...(normalizedTool.taperedBall ? { taperedBall: normalizedTool.taperedBall } : {}),
         toolpath,
       }
     })
@@ -333,6 +335,7 @@ export function buildPriorReplayItems(
         toolRadius: normalizedTool.radius,
         vBitAngle: normalizedTool.vBitAngle,
         ...(normalizedTool.bowlTray ? { bowlTray: normalizedTool.bowlTray } : {}),
+        ...(normalizedTool.taperedBall ? { taperedBall: normalizedTool.taperedBall } : {}),
         toolpath,
       }
     })
