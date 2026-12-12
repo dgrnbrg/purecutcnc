@@ -22,6 +22,7 @@ import { DEFAULT_CLIPPER_SCALE, fromClipperPath } from './geometry'
 import { intersectClipperPaths, unionClipperPaths } from './modelProtection'
 import { finishScallopSpacing, spacingToScallopHeight } from './scallopHeight'
 import type { SurfaceInProcessStockMap } from './surfaceStockMap'
+import { planSurfaceRest3dPeel, type SurfaceRest3dPeelPlan } from './surfaceRest3dPeel'
 import type { ClipperPath, NormalizedTool } from './types'
 
 export interface SurfaceRest3DPlan {
@@ -33,6 +34,7 @@ export interface SurfaceRest3DPlan {
 
 export interface SurfaceRest3DPlanWithPaths extends SurfaceRest3DPlan {
   readonly restClipperPaths: ClipperPath[]
+  readonly peelPlan?: SurfaceRest3dPeelPlan
 }
 
 export interface AutoBlendOverlapParams {
@@ -62,6 +64,7 @@ export interface PlanSurfaceRest3DParams {
   readonly prevOperation?: Operation
   readonly prevTool?: NormalizedTool
   readonly effectiveScallopHeight?: number
+  readonly minCutZAtPoint?: (point: Point) => number
 }
 
 const MIN_RESIDUAL_MM = 0.05
@@ -315,6 +318,7 @@ export function planSurfaceRest3d(params: PlanSurfaceRest3DParams): SurfaceRest3
     prevOperation,
     prevTool,
     effectiveScallopHeight: explicitScallopHeight,
+    minCutZAtPoint,
   } = params
 
   const { width, height, originX, originY, cellSize } = heightMap
@@ -407,12 +411,23 @@ export function planSurfaceRest3d(params: PlanSurfaceRest3DParams): SurfaceRest3
   const dilatedPaths = maskToClipperPaths(dilated, width, height, originX, originY, cellSize)
   const restClipperPaths = intersectClipperPaths(dilatedPaths, machinableDomain)
     .filter((path) => path.length >= 3)
+  const restRegions = restClipperPaths.map((path) => fromClipperPath(path))
+  const peelPlan = planSurfaceRest3dPeel({
+    stockMap,
+    finalCutZ: finalCutZAt,
+    tool: detailTool,
+    operation,
+    spacing: Math.max(sFlatDetail, 1e-3),
+    regions: restRegions,
+    minCutZAtPoint,
+  })
 
   return {
-    restRegions: restClipperPaths.map((path) => fromClipperPath(path)),
+    restRegions,
     restClipperPaths,
-    maxResidualDepth,
-    peelPassCount: 1,
+    maxResidualDepth: peelPlan.maxResidualDepth > 0 ? peelPlan.maxResidualDepth : maxResidualDepth,
+    peelPassCount: peelPlan.peelPassCount,
     autoBlendOverlap,
+    peelPlan,
   }
 }

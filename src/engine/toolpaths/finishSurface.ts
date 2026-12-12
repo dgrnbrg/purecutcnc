@@ -28,7 +28,7 @@ import { isBarStock } from '../../types/barStock'
 import { buildSurfaceSlopeDomain, intersectSurfaceSlopeDomain, surfaceSlopeRange } from './finishSurfaceSlope'
 import { polygonProfile, type Operation, type Point, type Project, type SketchFeature } from '../../types/project'
 import type { ToolpathWarning } from './warningCodes'
-import type { ClipperPath, NormalizedTool, PocketToolpathResult, ToolpathBounds } from './types'
+import type { ClipperPath, NormalizedTool, PocketToolpathResult, ToolpathBounds, ToolpathMove } from './types'
 import { fromClipperPath, getOperationSafeZ, normalizeToolForProject } from './geometry'
 import { generateStepLevels, retractToSafe, updateBounds } from './pocket'
 import { resolveFinishModelSurface } from './finishModelSurface'
@@ -67,6 +67,7 @@ import {
 import { appendAll } from './appendAll'
 import { buildSurfaceInProcessStockMap, type SurfaceStockSourcePass } from './surfaceStockMap'
 import { planSurfaceRest3d } from './surfaceRest3d'
+import { generateSurfaceRest3dPeelMoves } from './surfaceRest3dPeel'
 
 export { maxContourGap } from './finishSurfaceWaterline'
 
@@ -535,6 +536,8 @@ export function generateFinishSurfaceToolpath(
   )
   const retainedCheck = retainedMaterial ? buildRetainedMaterialCheck(retainedMaterial, tool, axialLeave) : null
 
+  let peelMoves: ToolpathMove[] = []
+  let peelStepLevels = new Set<number>()
   let effectiveRegionFeatures = regionFeatures
   let restDomainPaths: ClipperPath[] | null = null
   let generatedRestRegions: PocketToolpathResult['generatedRestRegions']
@@ -612,6 +615,7 @@ export function generateFinishSurfaceToolpath(
       stockFloorZ: Number.isFinite(stockFloor) ? stockFloor : Number.NEGATIVE_INFINITY,
     })
     const support = buildExactCutterSupport(surface.mesh, heightMap, tool)
+<<<<<<< HEAD
     const hmWidth = heightMap.width
     const hmHeight = heightMap.height
     const hmOriginX = heightMap.originX
@@ -674,12 +678,16 @@ export function generateFinishSurfaceToolpath(
       if (w11 > 1e-12 && Number.isFinite(z11)) { sum += w11 * z11; wSum += w11 }
       return wSum > 1e-12 ? sum / wSum : Number.NEGATIVE_INFINITY
     }
+    const minCutZWithRetained = (point: Point): number => {
+      const floor = minCutZAtPoint(point)
+      return retainedCheck ? Math.max(floor, retainedCheck.requiredTipZ(point.x, point.y)) : floor
+    }
     const finalCutZAt = (x: number, y: number): number => {
       const surfaceZ = cachedSurfaceZAt(x, y)
       if (!Number.isFinite(surfaceZ)) return Number.NEGATIVE_INFINITY
       const lifted = surfaceZ + axialLeave
       if (!hasMachinableSurface({ x, y }, lifted)) return Number.NEGATIVE_INFINITY
-      return Math.max(lifted, minCutZAtPoint({ x, y }))
+      return Math.max(lifted, minCutZWithRetained({ x, y }))
     }
 
     const restPlan = planSurfaceRest3d({
@@ -693,6 +701,7 @@ export function generateFinishSurfaceToolpath(
       finalCutZAt,
       prevOperation: surfaceRest.previousPass.operation,
       prevTool: surfaceRest.previousPass.tool,
+      minCutZAtPoint: minCutZWithRetained,
     })
     if (restPlan.restRegions.length === 0) {
       return {
@@ -702,6 +711,63 @@ export function generateFinishSurfaceToolpath(
         bounds: null,
         stepLevels: [],
         generatedRestRegions: [],
+      }
+    }
+
+    if (restPlan.peelPassCount > 1) {
+      const peel = generateSurfaceRest3dPeelMoves({
+        stockMap,
+        finalCutZ: finalCutZAt,
+        tool,
+        operation,
+        units: project.meta.units,
+        effectiveMaxStepdown: restPlan.peelPlan?.effectiveMaxStepdown,
+        spacing,
+        regions: restPlan.restRegions,
+        safeZ,
+        angleDeg: operation.pocketAngle ?? 0,
+        minCutZAtPoint: minCutZWithRetained,
+        maxResidualDepth: restPlan.maxResidualDepth,
+        includeFinalPass: false,
+      })
+      peelMoves = peel.moves
+      peelStepLevels = peel.stepLevels
+      if (support && peelMoves.length > 0) {
+        let lastX = Number.NaN
+        let lastY = Number.NaN
+        let lastMinZ = Number.NEGATIVE_INFINITY
+        const exactLiftedZ = (pt: Point, currentZ: number): number => {
+          if (pt.x !== lastX || pt.y !== lastY) {
+            const surfaceZ = support.tipZAt(pt.x, pt.y, currentZ - axialLeave)
+            lastMinZ = Number.isFinite(surfaceZ)
+              ? Math.max(surfaceZ + axialLeave, minCutZWithRetained(pt))
+              : Number.NEGATIVE_INFINITY
+            lastX = pt.x
+            lastY = pt.y
+          }
+          return Math.max(currentZ, lastMinZ)
+        }
+        for (const m of peelMoves) {
+          if (m.kind === 'rapid') continue
+          if (m.kind === 'plunge') {
+            const z1 = exactLiftedZ(m.to, m.to.z)
+            if (z1 > m.to.z) {
+              m.to.z = z1
+              peelStepLevels.add(z1)
+            }
+            continue
+          }
+          const z0 = exactLiftedZ(m.from, m.from.z)
+          const z1 = exactLiftedZ(m.to, m.to.z)
+          if (z0 > m.from.z) {
+            m.from.z = z0
+            peelStepLevels.add(z0)
+          }
+          if (z1 > m.to.z) {
+            m.to.z = z1
+            peelStepLevels.add(z1)
+          }
+        }
       }
     }
 
@@ -763,7 +829,11 @@ export function generateFinishSurfaceToolpath(
         restDomainPaths,
       )
 
-  const finalMoves = strategyResult.moves
+  const finalMoves: ToolpathMove[] = []
+  if (peelMoves.length > 0) {
+    appendAll(finalMoves, peelMoves)
+  }
+  appendAll(finalMoves, strategyResult.moves)
   const lastMove = finalMoves[finalMoves.length - 1]
   if (lastMove && lastMove.to.z !== safeZ) {
     retractToSafe(finalMoves, lastMove.to, safeZ)
@@ -775,12 +845,17 @@ export function generateFinishSurfaceToolpath(
     bounds = updateBounds(bounds, move.to)
   }
 
+  const combinedStepLevels = new Set<number>(strategyResult.stepLevels)
+  for (const z of peelStepLevels) {
+    combinedStepLevels.add(z)
+  }
+
   return {
     operationId: operation.id,
     moves: finalMoves,
     warnings,
     bounds,
-    stepLevels: [...strategyResult.stepLevels].sort((a, b) => b - a),
+    stepLevels: [...combinedStepLevels].sort((a, b) => b - a),
     ...(generatedRestRegions !== undefined ? { generatedRestRegions } : {}),
   }
 }
