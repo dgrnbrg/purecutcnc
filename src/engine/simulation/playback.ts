@@ -21,6 +21,7 @@ import type { ToolpathMove } from '../toolpaths/types'
 import { effectiveFeed } from '../toolpaths/feed'
 import { appendMoveTableEntry, extendMoveTable, moveTableToolSlot } from './moveTable'
 import { applyMoveToGrid } from './replay'
+import { createTileSegmentArena, type TileSegmentArena } from './tileSegmentArena'
 import type { DirtyRegion, SimulationGrid } from './types'
 
 export interface PlaybackToolInfo {
@@ -83,6 +84,7 @@ export function cloneSimulationGrid(source: SimulationGrid): SimulationGrid {
     ...(source.edgeCrossings ? { edgeCrossings: new Uint8Array(source.edgeCrossings) } : {}),
     // Winners are mutable; the move table they index is shared (issue #1209).
     ...(source.winners ? { winners: new Uint32Array(source.winners) } : {}),
+    ...(source.tileArena ? { tileArena: source.tileArena.clone() } : {}),
   }
 }
 
@@ -209,6 +211,7 @@ export class PlaybackController {
   private frameDirtyRegion: DirtyRegion | null = null
   private readonly referenceFeedPerSecond: number
   private readonly plungeFeedPerSecond: number
+  private readonly baseTileArena: TileSegmentArena | undefined
 
   constructor(
     baseGrid: SimulationGrid,
@@ -224,6 +227,7 @@ export class PlaybackController {
     this.moves = segments.map((segment) => segment.move)
     this.parents = segments.map((segment) => segment.parent)
     this.tableIndex = this.appendPiecesToMoveTable(tool)
+    this.baseTileArena = this.baseGrid.tileArena ?? this.liveGrid.tileArena?.clone(this.liveGrid.moveTable)
     this.tool = tool
     this.totalPathLength = this.moves.reduce((sum, move) => sum + moveLength(move), 0)
     this.referenceFeedPerSecond = options.referenceFeedPerSecond && options.referenceFeedPerSecond > 0
@@ -236,6 +240,7 @@ export class PlaybackController {
     if (this.moves.length === 0) {
       this.finished = true
     }
+    this.syncTileArenaProgress()
   }
 
   /**
@@ -270,6 +275,11 @@ export class PlaybackController {
     const cutting = this.moves.reduce((count, move) => count + (isCuttingMove(move) ? 1 : 0), 0)
     const table = extendMoveTable(this.baseGrid.moveTable, cutting)
     this.liveGrid.moveTable = table
+    if (this.liveGrid.tileArena) {
+      this.liveGrid.tileArena.setMoveTable(table)
+    } else {
+      this.liveGrid.tileArena = createTileSegmentArena(this.liveGrid, table)
+    }
     const slot = moveTableToolSlot(table, tool)
     const indices = new Int32Array(this.moves.length)
     for (let i = 0; i < this.moves.length; i += 1) {
@@ -303,17 +313,27 @@ export class PlaybackController {
     return { index, fraction: isCuttingMove(this.moves[this.moveIndex]) ? this.moveFraction : 0 }
   }
 
+  private syncTileArenaProgress(): void {
+    if (!this.liveGrid.tileArena) return
+    const progress = this.getWinnerProgress()
+    this.liveGrid.tileArena.setPlaybackProgress(progress.index, progress.fraction)
+  }
+
   reset(): void {
     this.liveGrid.topZ.set(this.baseGrid.topZ)
     if (this.liveGrid.winners && this.baseGrid.winners) this.liveGrid.winners.set(this.baseGrid.winners)
     if (this.liveGrid.edgeCrossings && this.baseGrid.edgeCrossings) {
       this.liveGrid.edgeCrossings.set(this.baseGrid.edgeCrossings)
     }
+    if (this.liveGrid.tileArena && this.baseTileArena) {
+      this.liveGrid.tileArena.resetFrom(this.baseTileArena)
+    }
     this.moveIndex = 0
     this.moveFraction = 0
     this.distanceTraveled = 0
     this.finished = this.moves.length === 0
     this.lastMoveApplied = -1
+    this.syncTileArenaProgress()
     // Restoring the base grid can RAISE cells (un-cut them), which per-move cut
     // tracking never reports — so a reset dirties the whole grid. Callers that
     // upload the dirty region to the GPU pick this up like any other change.
@@ -424,6 +444,10 @@ export class PlaybackController {
 
       if (length <= 1e-9) {
         if (isCuttingMove(move) && this.lastMoveApplied !== this.moveIndex) {
+          const winnerIdx = this.winnerIndexAt(this.moveIndex)
+          if (winnerIdx !== undefined && this.liveGrid.tileArena) {
+            this.liveGrid.tileArena.appendMove(winnerIdx, this.tool.bowlTray, move)
+          }
           const result = applyMoveToGrid(
             this.liveGrid,
             move,
@@ -432,7 +456,7 @@ export class PlaybackController {
             this.tool.vBitAngle,
             this.parents[this.moveIndex],
             elapsedFractionOf(move, this.parents[this.moveIndex]),
-            this.winnerIndexAt(this.moveIndex),
+            winnerIdx,
             this.tool.bowlTray,
             this.tool.taperedBall,
           )
@@ -457,6 +481,10 @@ export class PlaybackController {
 
       if (remaining >= budgetToFinish - 1e-9) {
         if (isCuttingMove(move) && this.lastMoveApplied !== this.moveIndex) {
+          const winnerIdx = this.winnerIndexAt(this.moveIndex)
+          if (winnerIdx !== undefined && this.liveGrid.tileArena) {
+            this.liveGrid.tileArena.appendMove(winnerIdx, this.tool.bowlTray, move)
+          }
           const result = applyMoveToGrid(
             this.liveGrid,
             move,
@@ -465,7 +493,7 @@ export class PlaybackController {
             this.tool.vBitAngle,
             this.parents[this.moveIndex],
             elapsedFractionOf(move, this.parents[this.moveIndex]),
-            this.winnerIndexAt(this.moveIndex),
+            winnerIdx,
             this.tool.bowlTray,
             this.tool.taperedBall,
           )
@@ -493,6 +521,10 @@ export class PlaybackController {
             from: prevPoint,
             to: nextPoint,
           }
+          const winnerIdx = this.winnerIndexAt(this.moveIndex)
+          if (winnerIdx !== undefined && this.liveGrid.tileArena) {
+            this.liveGrid.tileArena.appendMove(winnerIdx, this.tool.bowlTray, move)
+          }
           const result = applyMoveToGrid(
             this.liveGrid,
             partial,
@@ -501,7 +533,7 @@ export class PlaybackController {
             this.tool.vBitAngle,
             this.parents[this.moveIndex],
             elapsedFractionOf(partial, this.parents[this.moveIndex]),
-            this.winnerIndexAt(this.moveIndex),
+            winnerIdx,
             this.tool.bowlTray,
             this.tool.taperedBall,
           )
@@ -519,6 +551,7 @@ export class PlaybackController {
       }
     }
 
+    this.syncTileArenaProgress()
     return gridChanged
   }
 
