@@ -56,6 +56,7 @@ import type { FinishModelSurface } from './finishModelSurface'
 import { refineSurfacePathAtCliffs } from './surfacePathCliffs'
 import { buildExactCutterSupport, type ExactCutterSupport } from './exactCutterSupport'
 import { buildLiftedLink, liftedLinkMoves } from './liftedLink'
+import { contourMeanZ, isUphillFinishTool } from './surfaceDirectionPlanner'
 import {
   buildGeodesicDistanceField,
   extractConstantDistanceContours,
@@ -73,6 +74,7 @@ interface PlannedContour {
 interface LiftedContour {
   points: ToolpathPoint[]
   closed: boolean
+  keepOrientation?: boolean
 }
 
 function rowIntersections(paths: ClipperPath[], y: number): number[] {
@@ -208,7 +210,7 @@ function planContours(domain: ClipperPath[], distanceContours: ConstantDistanceC
 }
 
 function applyDirection(contours: PlannedContour[], direction: Operation['cutDirection']): PlannedContour[] {
-  if (direction === 'conventional') return contours
+  if (direction === 'conventional' || direction === 'either') return contours
   const byLevel = new Map<number, PlannedContour[]>()
   for (const contour of contours) {
     const entries = byLevel.get(contour.level) ?? []
@@ -346,7 +348,7 @@ function liftFragment(
  * nearer, which is what `finishSurfaceParallel.ts` does with its scanlines.
  */
 function presentToCutter(contour: LiftedContour, position: ToolpathPoint | null): LiftedContour {
-  if (!position || contour.points.length < 2) return contour
+  if (contour.keepOrientation || !position || contour.points.length < 2) return contour
   const distanceTo = (point: ToolpathPoint): number =>
     (point.x - position.x) ** 2 + (point.y - position.y) ** 2 + (point.z - position.z) ** 2
   if (!contour.closed) {
@@ -471,31 +473,110 @@ export function buildLinkCheck(
  * closed loop anywhere. Deterministic: it starts from the first piece in the
  * planned order and ties break on that same position.
  */
-function orderForTravel(
+function orderPiecesForTravel(
   pieces: LiftedContour[],
-  currentPosition: () => ToolpathPoint | null,
-): Iterable<LiftedContour> {
-  return {
-    *[Symbol.iterator](): Iterator<LiftedContour> {
-      const used = new Uint8Array(pieces.length)
-      for (let emitted = 0; emitted < pieces.length; emitted += 1) {
-        const from = currentPosition()
-        let best = -1
-        let bestDistance = Number.POSITIVE_INFINITY
-        for (let candidate = 0; candidate < pieces.length; candidate += 1) {
-          if (used[candidate] === 1) continue
-          if (from === null) { best = candidate; break }
-          for (const point of pieces[candidate].points) {
-            const distance = (point.x - from.x) ** 2 + (point.y - from.y) ** 2 + (point.z - from.z) ** 2
-            if (distance < bestDistance) { bestDistance = distance; best = candidate }
-          }
-        }
-        if (best < 0) break
-        used[best] = 1
-        yield pieces[best]
+  uphillOrdered: boolean,
+  spacing: number,
+  cellSize: number,
+  linkMaxDistance: number,
+  liftedLink: (from: ToolpathPoint, to: ToolpathPoint) => ToolpathPoint[] | null,
+  safeLinkCheck: (from: ToolpathPoint, to: ToolpathPoint) => boolean,
+): LiftedContour[] {
+  if (pieces.length <= 1) return pieces
+
+  const orderedByTravel: LiftedContour[] = []
+  const used = new Uint8Array(pieces.length)
+  let simPos: ToolpathPoint | null = null
+
+  for (let emitted = 0; emitted < pieces.length; emitted += 1) {
+    let best = -1
+    let bestDistance = Number.POSITIVE_INFINITY
+    for (let candidate = 0; candidate < pieces.length; candidate += 1) {
+      if (used[candidate] === 1) continue
+      if (simPos === null) { best = candidate; break }
+      for (const point of pieces[candidate].points) {
+        const distance = (point.x - simPos.x) ** 2 + (point.y - simPos.y) ** 2 + (point.z - simPos.z) ** 2
+        if (distance < bestDistance) { bestDistance = distance; best = candidate }
       }
-    },
+    }
+    if (best < 0) break
+    used[best] = 1
+    const presented = presentToCutter(pieces[best], simPos)
+    orderedByTravel.push(presented)
+    simPos = presented.closed
+      ? presented.points[0]
+      : presented.points[presented.points.length - 1]
   }
+
+  if (!uphillOrdered) return orderedByTravel
+
+  const canKeepDownBetween = (from: ToolpathPoint, entry: ToolpathPoint): boolean => {
+    const dist = Math.hypot(entry.x - from.x, entry.y - from.y)
+    if (dist > linkMaxDistance) return false
+    return liftedLink(from, entry) !== null || safeLinkCheck(from, entry)
+  }
+
+  const chains: LiftedContour[][] = []
+  let currentChain: LiftedContour[] = []
+  let chainEndPos: ToolpathPoint | null = null
+  for (const presented of orderedByTravel) {
+    const entry = presented.points[0]
+    if (chainEndPos !== null && !canKeepDownBetween(chainEndPos, entry)) {
+      if (currentChain.length > 0) chains.push(currentChain)
+      currentChain = [presented]
+    } else {
+      currentChain.push(presented)
+    }
+    chainEndPos = presented.closed
+      ? presented.points[0]
+      : presented.points[presented.points.length - 1]
+  }
+  if (currentChain.length > 0) chains.push(currentChain)
+
+  const reverseThreshold = Math.max(cellSize, spacing * 0.25)
+  const tryOrientChainBottomToTop = (chain: LiftedContour[]): LiftedContour[] => {
+    if (chain.length <= 1) return chain
+    const firstZ = contourMeanZ(chain[0].points, chain[0].closed)
+    const lastZ = contourMeanZ(chain[chain.length - 1].points, chain[chain.length - 1].closed)
+    if (!(firstZ - lastZ > reverseThreshold) || !chain.every((piece) => piece.closed)) {
+      return chain.map((piece) => ({ ...piece, keepOrientation: true }))
+    }
+    const reversed: LiftedContour[] = []
+    let pos: ToolpathPoint | null = null
+    for (let i = chain.length - 1; i >= 0; i -= 1) {
+      const candidate = presentToCutter({ points: chain[i].points, closed: chain[i].closed }, pos)
+      if (pos !== null && !canKeepDownBetween(pos, candidate.points[0])) {
+        return chain.map((piece) => ({ ...piece, keepOrientation: true }))
+      }
+      reversed.push({ ...candidate, keepOrientation: true })
+      pos = candidate.points[0]
+    }
+    return reversed
+  }
+
+  const orderedChains = chains.map((chain, chainIdx) => {
+    const arranged = tryOrientChainBottomToTop(chain)
+    let minMeanZ = Number.POSITIVE_INFINITY
+    for (const p of arranged) {
+      const mz = contourMeanZ(p.points, p.closed)
+      if (mz < minMeanZ) minMeanZ = mz
+    }
+    return { chain: arranged, minMeanZ, chainIdx }
+  })
+
+  if (orderedChains.length > 1) {
+    orderedChains.sort((a, b) => {
+      const dz = a.minMeanZ - b.minMeanZ
+      if (Math.abs(dz) > 1e-7) return dz
+      return a.chainIdx - b.chainIdx
+    })
+  }
+
+  const result: LiftedContour[] = []
+  for (const entry of orderedChains) {
+    appendAll(result, entry.chain)
+  }
+  return result
 }
 
 function emitContours(
@@ -566,8 +647,19 @@ function emitContours(
     }
   }
 
+  const uphillOrdered = isUphillFinishTool(tool)
+  const orderedPieces = orderPiecesForTravel(
+    pieces,
+    uphillOrdered,
+    spacing,
+    heightMap.cellSize,
+    linkMaxDistance,
+    liftedLink,
+    safeLinkCheck,
+  )
+
   let position: ToolpathPoint | null = null
-  for (const lifted of orderForTravel(pieces, () => position)) {
+  for (const lifted of orderedPieces) {
     const presented = presentToCutter(lifted, position)
     const entry = presented.points[0]
     // A link kept down follows the surface rather than cutting the chord

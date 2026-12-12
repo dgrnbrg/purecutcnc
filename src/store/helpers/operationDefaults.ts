@@ -484,7 +484,7 @@ export function defaultOperationForTarget(
     finishFloor: true,
     carveDepth: cannedCarveDepth ?? convertLength(1, 'mm', project.meta.units),
     maxCarveDepth: isVCarve ? vCarveMaxDepth : (cannedCarveDepth ?? convertLength(1, 'mm', project.meta.units)),
-    cutDirection: 'conventional',
+    cutDirection: kind === 'finish_surface' ? 'either' : 'conventional',
     machiningOrder: 'feature_first',
     // Rounded before it is stored (#893): the field shows the stored value as
     // is, so an unrounded default would read 0.0008051866.

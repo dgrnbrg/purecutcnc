@@ -51,6 +51,7 @@ import {
   toolChoiceReason,
 } from './toolPlanning'
 import { reconcileLinkedPocket } from './linkedPocket'
+import { groupCamPlanOperationsByTool } from '../toolChangeGrouping'
 import type {
   CamPlanCoverage,
   CamPlanDraft,
@@ -1164,6 +1165,7 @@ export function createCamPlan(stockProject: Project, libraryTools: ToolLibraryEn
 
   // Models are the one thing a rotary operation cuts. Plan them before the
   // sheet work so a bolt's head and shank are roughed and finished first.
+  const rotaryModelKeys: string[] = []
   if (face === 'around') {
     for (const feature of features.filter(isModelFeature)) {
       const result = rotaryModelCandidate(stockProject, feature)
@@ -1173,6 +1175,7 @@ export function createCamPlan(stockProject: Project, libraryTools: ToolLibraryEn
       }
       addRotaryModelPair(builder, result.candidate)
     }
+    for (const draft of builder.operations) rotaryModelKeys.push(draft.key)
   }
 
   if (aroundSheetPlanning) {
@@ -1275,6 +1278,15 @@ export function createCamPlan(stockProject: Project, libraryTools: ToolLibraryEn
 
     // Canned Thread/Flutes are planned as Engraves at their own depth.
     addAroundPatternOperation(builder, sheetFeatures.filter((feature) => isCannedPatternFeature(project, feature)))
+
+    if (rotaryModelKeys.length > 0) {
+      const rotaryKeySet = new Set(rotaryModelKeys)
+      for (const draft of builder.operations) {
+        if (!rotaryKeySet.has(draft.key) && draft.dependencies.length === 0) {
+          draft.dependencies = [...rotaryModelKeys]
+        }
+      }
+    }
   }
 
   // Tabs are a flat-stock hold-down; the unrolled sheet deliberately has none
@@ -1302,5 +1314,8 @@ export function createCamPlan(stockProject: Project, libraryTools: ToolLibraryEn
       plan = reconcileLinkedPocket(stockProject, plan, draft.key)
     }
   }
-  return plan
+  return {
+    ...plan,
+    operations: groupCamPlanOperationsByTool(plan.operations, plan.tools),
+  }
 }

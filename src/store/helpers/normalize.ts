@@ -310,10 +310,21 @@ export function normalizeOperation(rawOperation: Operation, project: Project, in
     verticalOvercut: operation.kind === 'edge_route_inside' || operation.kind === 'edge_route_outside'
       ? operation.verticalOvercut
       : undefined,
+    cutDirection: operation.kind === 'finish_surface'
+      ? (operation.cutDirection === 'climb' || operation.cutDirection === 'conventional' || operation.cutDirection === 'either'
+        ? operation.cutDirection
+        : (operation.pocketPattern === 'parallel' || !operation.pocketPattern ? 'either' : 'conventional'))
+      : (operation.cutDirection === 'climb' || operation.cutDirection === 'conventional'
+        ? operation.cutDirection
+        : defaults.cutDirection),
     finishParallelAdaptiveStyle: operation.kind === 'finish_surface'
       && (operation.finishParallelAdaptiveStyle === 'local_infill'
         || operation.finishParallelAdaptiveStyle === 'variable_pitch')
       ? operation.finishParallelAdaptiveStyle
+      : undefined,
+    finishParallelUphillSplit: operation.kind === 'finish_surface'
+      && operation.finishParallelUphillSplit === true
+      ? true
       : undefined,
   }
 

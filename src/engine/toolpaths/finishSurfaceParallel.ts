@@ -45,6 +45,13 @@ import {
 import { buildExactCutterSupport, type ExactCutterSupport } from './exactCutterSupport'
 import { buildLiftedLink, liftedLinkMoves } from './liftedLink'
 import { effectiveToolTipRadius, taperedBallSurfaceOffset, type TaperedBallProfile } from '../../taperedBallGeometry'
+import { convertLength } from '../../utils/units'
+import {
+  emitParallelSurfaceMoves,
+  isUphillFinishTool,
+  planParallelSurfaceRuns,
+  type ParallelScanlineRun,
+} from './surfaceDirectionPlanner'
 
 function computeContourBounds(
   contours: Iterable<Array<Array<[number, number]>>>,
@@ -1976,6 +1983,10 @@ export function generateFinishSurfaceParallel(
     1e-3,
   )
   const angleDeg = operation.pocketAngle ?? 0
+  const direction = operation.cutDirection ?? 'either'
+  const uphillSplit = operation.finishParallelUphillSplit === true && isUphillFinishTool(tool)
+  const useDirectionPlanner = uphillSplit || direction !== 'either'
+  const uphillLinkClearance = convertLength(0.5, 'mm', project.meta.units)
   // Issue #712: this strategy never read the field, so the value was stored,
   // shown in the panel, and silently dropped.
   const axialLeave = Math.max(0, operation.stockToLeaveAxial)
@@ -2038,6 +2049,7 @@ export function generateFinishSurfaceParallel(
     (x, y) => safeToolTipZAt(x, y, heightMap, tool), warnings)
   if (slopeDomain !== null && slopeDomain.length === 0) return { moves: [], stepLevels: new Set() }
   let linkInSlopeDomain: ((from: Point, to: Point) => boolean) | null = null
+  let linkInPlannedDomain: ((from: Point, to: Point) => boolean) | null = null
   const topSurfaceSampleDistance = adaptiveActive
     ? Math.max(heightMapCellSize, Math.min(effectiveSMin, tipRadius * 0.12))
     : Math.max(heightMapCellSize, Math.min(stepoverDistance, tipRadius * 0.5))
@@ -2173,6 +2185,47 @@ export function generateFinishSurfaceParallel(
     }
   }
 
+  const emitPlannedScanlines = (
+    scanlines: readonly ParallelScanlineRun[],
+    rowGapDistance: number,
+    moves: ToolpathMove[],
+    outStepLevels: Set<number>,
+    initialPosition: ToolpathPoint | null,
+  ): ToolpathPoint | null => {
+    if (scanlines.length === 0) return initialPosition
+    const plannedRuns = planParallelSurfaceRuns(scanlines, {
+      angleDeg,
+      stepoverDistance: rowGapDistance,
+      cellSize: heightMapCellSize,
+      tipRadius,
+      tool,
+      direction,
+      uphillSplit,
+    })
+    if (hasVisibleTabs || hasMultipleSubtractSteps) {
+      for (const run of plannedRuns) {
+        for (const pt of run.points) {
+          const floor = minCutZAtPoint(pt)
+          if (floor > pt.z) pt.z = floor
+        }
+      }
+    }
+    const emitted = emitParallelSurfaceMoves(plannedRuns, {
+      surfaceTipZ: scanPointZ,
+      safeZ,
+      linkSampleSpacing,
+      microClearance: uphillLinkClearance,
+      linkInside: linkInPlannedDomain ?? (() => true),
+      retainedCheck,
+      initialPosition,
+    })
+    for (const z of emitted.stepLevels) {
+      outStepLevels.add(z)
+    }
+    appendAll(moves, emitted.moves)
+    return emitted.finalPosition
+  }
+
   function emitScanlines(
     contours: CoverageContours,
     bbox: { minX: number; maxX: number; minY: number; maxY: number },
@@ -2270,6 +2323,7 @@ export function generateFinishSurfaceParallel(
       if (adaptiveStyle === 'local_infill') {
         adaptiveStripOriginY = rotMinY
         const collectedRuns: ToolpathPoint[][] = []
+        const collectedScanlines: ParallelScanlineRun[] = []
         const edgePad = Math.min(sBase, sFlat) * 0.5
         const firstY = rotMinY + edgePad
         const lastYTarget = rotMaxY - edgePad
@@ -2296,6 +2350,11 @@ export function generateFinishSurfaceParallel(
             processSurfaceSegmentToRuns(x1, x2, rotY, outStepLevels, collectedRuns)
             if (collectedRuns.length > beforeCount) {
               adaptiveStripRecords.push({ rotY, xStart: x1, xEnd: x2, spacing: sBase })
+              if (useDirectionPlanner) {
+                for (let k = beforeCount; k < collectedRuns.length; k += 1) {
+                  collectedScanlines.push({ rotY, points: collectedRuns[k] })
+                }
+              }
             }
           }
         }
@@ -2365,6 +2424,11 @@ export function generateFinishSurfaceParallel(
               processSurfaceSegmentToRuns(ix1, ix2, yMid, outStepLevels, collectedRuns)
               if (collectedRuns.length > beforeCount) {
                 adaptiveStripRecords.push({ rotY: yMid, xStart: ix1, xEnd: ix2, spacing: sChild })
+                if (useDirectionPlanner) {
+                  for (let k = beforeCount; k < collectedRuns.length; k += 1) {
+                    collectedScanlines.push({ rotY: yMid, points: collectedRuns[k] })
+                  }
+                }
               }
             }
 
@@ -2377,6 +2441,10 @@ export function generateFinishSurfaceParallel(
 
         for (let si = 0; si + 1 < scaffoldYs.length; si += 1) {
           bisectStrip(scaffoldYs[si], scaffoldYs[si + 1], rotMinX, rotMaxX, 1)
+        }
+
+        if (useDirectionPlanner) {
+          return emitPlannedScanlines(collectedScanlines, Math.max(stepoverDistance, sMax), moves, outStepLevels, pos)
         }
 
         if (collectedRuns.length > 0) {
@@ -2443,6 +2511,23 @@ export function generateFinishSurfaceParallel(
             rowPlans.push({ rotY: tailY, spacing: Math.min(sMax, Math.max(effectiveSMin, tailProbeStep)) })
           }
         }
+      }
+
+      if (useDirectionPlanner) {
+        const collectedScanlines: ParallelScanlineRun[] = []
+        for (let ri = 0; ri < rowPlans.length; ri += 1) {
+          const { rotY, spacing } = rowPlans[ri]
+          adaptiveRowSpacings.push({ rotY, spacing })
+          const intervals = scanlineIntervalsForContours(rotatedContours, rotY)
+          for (const [x1, x2] of intervals) {
+            const rowRuns: ToolpathPoint[][] = []
+            processSurfaceSegmentToRuns(x1, x2, rotY, outStepLevels, rowRuns)
+            for (const points of rowRuns) {
+              collectedScanlines.push({ rotY, points })
+            }
+          }
+        }
+        return emitPlannedScanlines(collectedScanlines, Math.max(stepoverDistance, sMax), moves, outStepLevels, pos)
       }
 
       for (let ri = 0; ri < rowPlans.length; ri += 1) {
@@ -2530,6 +2615,25 @@ export function generateFinishSurfaceParallel(
     }
 
     if (restDomainPaths) {
+      if (useDirectionPlanner) {
+        const collectedScanlines: ParallelScanlineRun[] = []
+        for (
+          let rotY = rotMinY + stepoverDistance / 2;
+          rotY < rotMaxY;
+          rotY += stepoverDistance
+        ) {
+          const intervals = scanlineIntervalsForContours(rotatedContours, rotY)
+          for (const [x1, x2] of intervals) {
+            const rowRuns: ToolpathPoint[][] = []
+            processSurfaceSegmentToRuns(x1, x2, rotY, outStepLevels, rowRuns)
+            for (const points of rowRuns) {
+              collectedScanlines.push({ rotY, points })
+            }
+          }
+        }
+        return emitPlannedScanlines(collectedScanlines, stepoverDistance, moves, outStepLevels, pos)
+      }
+
       const collectedRuns: ToolpathPoint[][] = []
       for (
         let rotY = rotMinY + stepoverDistance / 2;
@@ -2682,6 +2786,25 @@ export function generateFinishSurfaceParallel(
       }
 
       return pos
+    }
+
+    if (useDirectionPlanner) {
+      const collectedScanlines: ParallelScanlineRun[] = []
+      for (
+        let rotY = rotMinY + stepoverDistance / 2;
+        rotY < rotMaxY;
+        rotY += stepoverDistance
+      ) {
+        const intervals = scanlineIntervalsForContours(rotatedContours, rotY)
+        for (const [x1, x2] of intervals) {
+          const rowRuns: ToolpathPoint[][] = []
+          processSurfaceSegmentToRuns(x1, x2, rotY, outStepLevels, rowRuns)
+          for (const points of rowRuns) {
+            collectedScanlines.push({ rotY, points })
+          }
+        }
+      }
+      return emitPlannedScanlines(collectedScanlines, stepoverDistance, moves, outStepLevels, pos)
     }
 
     for (
@@ -2838,6 +2961,9 @@ export function generateFinishSurfaceParallel(
   }
   const clippedContours = subtractProtectedContours(slopeContours, protectedPaths)
   if (slopeDomain !== null) linkInSlopeDomain = createSurfaceDomainLinkCheck(coverageContoursToClipperPaths(clippedContours))
+  if (useDirectionPlanner && (slopeDomain !== null || regionMask !== null || restDomainPaths !== null || protectedPaths.length > 0)) {
+    linkInPlannedDomain = linkInSlopeDomain ?? createSurfaceDomainLinkCheck(coverageContoursToClipperPaths(clippedContours))
+  }
   const clippedBounds = computeContourBounds([clippedContours])
   if (clippedBounds) {
     emitScanlines(clippedContours, clippedBounds, scanIndex, allMoves, allStepLevels, null)

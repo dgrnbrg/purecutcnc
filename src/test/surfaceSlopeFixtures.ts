@@ -75,6 +75,7 @@ export function surfaceTestProject(mesh: SurfaceTestMesh, diameter = 2) {
   project.operations[0].name = 'Slope finish'
   project.operations[0].stepover = 0.25
   project.operations[0].pocketPattern = 'parallel'
+  project.operations[0].cutDirection = 'either'
   project.tools[0].maxCutDepth = maxZ - minZ
   return { project, operation: project.operations[0] }
 }

@@ -302,7 +302,7 @@ function seededRegions(testCase: Case): SeededRegion[] {
     )
     const tree = { region, children: built.children }
     const smoothRadius = cornerSmoothingRadius(operation.roundOutsideCorners, TOOL_RADIUS, stepover)
-    const direction = operation.cutDirection ?? 'conventional'
+    const direction = operation.cutDirection === 'climb' ? 'climb' : 'conventional'
     seeded.push({
       region,
       plans,
