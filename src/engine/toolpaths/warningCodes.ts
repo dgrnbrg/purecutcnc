@@ -226,6 +226,10 @@ export type ToolpathWarningCode =
   | 'finishBitFitUnreachedConcaveDetail'
   | 'finishBitFitDeadTipRubbing'
   | 'finishBitFitUndersizedPrimaryBall'
+  /** Target chip-load mode needs positive targetChipLoad, flutes, and rpm. */
+  | 'finishChipLoadInvalid'
+  /** Chip-load boost is enabled without a machine or operation max feed ceiling, so feedScale was capped at 1.0. */
+  | 'chipLoadBoostNeedsMaxFeed'
   /** The waterline adaptive refinement asked to cover more ground than its
    *  budget allows, so every band was machined at a proportionally coarser
    *  spacing than the one requested. Warn, not refuse: the program is safe and

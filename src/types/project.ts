@@ -746,6 +746,8 @@ export interface Tool {
   defaultStepdown: number
   defaultStepover: number
   maxCutDepth: number
+  /** Optional default chip load per tooth in tool units (`mm/tooth` or `in/tooth`). */
+  defaultChipLoad?: number
 }
 
 // ============================================================
@@ -796,6 +798,7 @@ export type CarveStrategy = 'direct' | 'trochoidal'
  */
 export type PocketPattern = 'offset' | 'parallel' | 'waterline' | 'constant_scallop' | 'seeded_offset' | 'trochoidal'
 export type FinishParallelAdaptiveStyle = 'local_infill' | 'variable_pitch'
+export type FinishFeedMode = 'fixed' | 'engagement' | 'chip_load'
 export type CutDirection = 'conventional' | 'climb' | 'either'
 /**
  * Drilling mode (issue #489 added `countersink`).
@@ -1004,6 +1007,14 @@ export interface Operation {
   finishParallelAdaptiveStyle?: FinishParallelAdaptiveStyle
   /** Opt-in ridge-splitting on Parallel finish_surface with ball/tapered-ball tools so passes cut uphill off the zero-speed tip. Missing or false keeps continuous rows. */
   finishParallelUphillSplit?: boolean
+  /** 3D finish_surface feed adaptation mode. Missing or `'fixed'` keeps programmed feed unchanged. */
+  finishFeedMode?: FinishFeedMode
+  /** Target chip load per tooth in project units (`mm/tooth` or `in/tooth`) for `'chip_load'` mode. */
+  targetChipLoad?: number
+  /** Whether `'chip_load'` mode may boost feed on shallow radial engagements up to the machine/op max feed. Defaults to true. */
+  chipLoadAllowBoost?: boolean
+  /** Optional per-operation max cutting feed ceiling in project units/min for `'chip_load'` mode. */
+  chipLoadMaxFeed?: number
   waterlineAdaptiveRefinement?: boolean
   waterlineMicroStepover?: number
   waterlineRefinementThreshold?: number

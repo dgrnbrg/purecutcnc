@@ -50,6 +50,7 @@ import { exportGeometryTolerance } from '../../utils/units'
 import { stockSpacePoint } from '../rotaryFrame'
 import { findOperationTool } from '../../toolPolicy'
 import { normalizeToolForProject } from '../toolpaths/geometry'
+import { resolveOperationCutFeed } from '../toolpaths/chipLoadFeed'
 import type { NormalizedTool, ToolpathMove, ToolpathPoint, ToolpathResult } from '../toolpaths/types'
 import { exportOperationMotion } from './exportedMotion'
 import type { ExportedMotionStatus, ExportedOperationMotion, ExportedToolpathMove } from './exportedMotion'
@@ -594,7 +595,7 @@ export function verifyExportedOperation(args: VerifyExportedOperationArgs): Veri
     operationId: operation.id,
     tolerance: args.tolerance ?? exportParityTolerance(units),
     stock: project.stock,
-    feeds: tool ? { cut: operation.feed || tool.defaultFeed, plunge: operation.plungeFeed || tool.defaultPlungeFeed } : null,
+    feeds: tool ? { cut: resolveOperationCutFeed(operation, tool), plunge: operation.plungeFeed || tool.defaultPlungeFeed } : null,
     feedQuantum: 0.5 * 10 ** -decimals,
     coordinateQuantum: 0.5 * 10 ** -decimals,
     exportStatus: motion.status,

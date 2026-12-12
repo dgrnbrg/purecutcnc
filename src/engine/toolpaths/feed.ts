@@ -22,9 +22,10 @@ export type FedMoveKind = Exclude<ToolpathMoveKind, 'rapid'>
 /**
  * Compute the effective feed rate for a toolpath move.
  *
- * Plunge moves return `plungeFeed` unchanged (feedScale never applies).
+ * Plunge moves return `plungeFeed` unchanged (feedScale and maxCutFeed never apply).
  * Cut, lead-in, and lead-out moves return `cutFeed` multiplied by
- * `feedScale` (defaulting to 1 when absent).
+ * `feedScale` (defaulting to 1 when absent), optionally clamped to `maxCutFeed`
+ * when a positive finite cutting ceiling is provided.
  *
  * `'rapid'` is excluded at the type level rather than by convention: a rapid
  * has no feed, and falling through to the cut branch would hand a real cutting
@@ -39,9 +40,14 @@ export function effectiveFeed(
   feedScale: number | undefined,
   cutFeed: number,
   plungeFeed: number,
+  maxCutFeed?: number,
 ): number {
   if (moveKind === 'plunge') {
     return plungeFeed
   }
-  return cutFeed * (feedScale ?? 1)
+  const scaled = cutFeed * (feedScale ?? 1)
+  if (maxCutFeed !== undefined && Number.isFinite(maxCutFeed) && maxCutFeed > 0 && scaled > maxCutFeed) {
+    return maxCutFeed
+  }
+  return scaled
 }

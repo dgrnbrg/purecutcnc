@@ -25,7 +25,9 @@ import ClipperLib from 'clipper-lib'
 import { findOperationTool } from '../../toolPolicy'
 import { effectiveToolTipRadius } from '../../taperedBallGeometry'
 import { isBarStock } from '../../types/barStock'
-import { convertToolUnits } from '../../utils/units'
+import { convertLength, convertToolUnits } from '../../utils/units'
+import { getActiveMachineDefinition } from '../gcode/definitions'
+import type { MachineDefinition } from '../gcode/types'
 import { buildSurfaceSlopeDomain, intersectSurfaceSlopeDomain, surfaceSlopeRange } from './finishSurfaceSlope'
 import { getProfileBounds, polygonProfile, type Operation, type Point, type Project, type SketchFeature } from '../../types/project'
 import type { ToolpathWarning } from './warningCodes'
@@ -84,6 +86,13 @@ import {
 } from './surfaceStockMap'
 import { planSurfaceRest3d } from './surfaceRest3d'
 import { generateSurfaceRest3dPeelMoves } from './surfaceRest3dPeel'
+import {
+  applyFinishSurfaceChipLoadFeed,
+  CHIP_LOAD_MAX_RADIAL_BOOST,
+  resolveChipLoadBaseFeed,
+} from './chipLoadFeed'
+import { generateRoughSurfaceToolpath } from './roughSurface'
+import { generateSurfaceCleanToolpath } from './surface'
 
 export { maxContourGap } from './finishSurfaceWaterline'
 
@@ -102,6 +111,12 @@ export interface FinishSurfaceOptions {
    * and byte-identical to its legacy behavior.
    */
   readonly precomputedCurvature?: SurfaceCurvatureField
+  /** Optional explicit machine definition for `chip_load` max-feed clamping. */
+  readonly machine?: Pick<MachineDefinition, 'feedSpeed'> | null
+  /** Optional precomputed preceding rough/clean passes for unchained `ap_local` tracking. */
+  readonly priorPasses?: readonly SurfaceStockSourcePass[]
+  /** Optional axial stock-to-leave from the preceding roughing pass. */
+  readonly precedingStockToLeaveAxial?: number
 }
 
 export interface FinishSurfaceCurvatureGridInput {
@@ -475,6 +490,22 @@ export function generateFinishSurfaceToolpath(
       warnings: [{ code: 'toolDiameterPositive' }],
       bounds: null,
       stepLevels: [],
+    }
+  }
+  const feedMode = operation.finishFeedMode ?? 'fixed'
+  const toolDefaultChipLoad = toolRecord.defaultChipLoad !== undefined && toolRecord.defaultChipLoad > 0
+    ? convertLength(toolRecord.defaultChipLoad, toolRecord.units, project.meta.units)
+    : undefined
+  if (feedMode === 'chip_load') {
+    const baseCheck = resolveChipLoadBaseFeed(operation, tool, toolDefaultChipLoad)
+    if (!baseCheck.valid) {
+      return {
+        operationId: operation.id,
+        moves: [],
+        warnings: [{ code: 'finishChipLoadInvalid' }],
+        bounds: null,
+        stepLevels: [],
+      }
     }
   }
   if (hasConfiguredFinishScallopHeight(operation) && !finishScallopHeightIsValid(operation, tool)) {
@@ -993,7 +1024,7 @@ export function generateFinishSurfaceToolpath(
         options?.precomputedCurvature,
       )
 
-  const finalMoves: ToolpathMove[] = []
+  let finalMoves: ToolpathMove[] = []
   if (peelMoves.length > 0) {
     appendAll(finalMoves, peelMoves)
   }
@@ -1001,6 +1032,115 @@ export function generateFinishSurfaceToolpath(
   const lastMove = finalMoves[finalMoves.length - 1]
   if (lastMove && lastMove.to.z !== safeZ) {
     retractToSafe(finalMoves, lastMove.to, safeZ)
+  }
+
+  const parallelStepoverRatioAtMove = !isWaterline && !isConstantScallop
+    ? (strategyResult as FinishSurfaceParallelResult).stepoverRatioAtMove
+    : undefined
+
+  let chipLoadRatioBuffer: Uint8Array | undefined
+  const precedingOpsForFeed = feedMode !== 'fixed' && !surfaceRest
+    ? precedingSurfaceStockOperations(project, operation)
+    : []
+  if (feedMode !== 'fixed' && finalMoves.length > 0) {
+    const tipRadius = effectiveToolTipRadius(tool)
+    const tipDiameter = 2 * tipRadius
+    const nominalSpacing = Math.max(
+      finishScallopSpacing(operation, tool) ?? (operation.stepover ?? 0.5) * tipDiameter,
+      1e-3,
+    )
+    let feedHeightMap = restHeightMap ?? findFinestCachedHeightMap(surface.mesh as FinishSurfaceParallelCacheHost)
+    let feedStockMap = restStockMap
+    let precedingAxialLeave = surfaceRest
+      ? (surfaceRest.previousPass.operation.stockToLeaveAxial > 0
+          ? surfaceRest.previousPass.operation.stockToLeaveAxial
+          : undefined)
+      : options?.precedingStockToLeaveAxial
+
+    if (!surfaceRest) {
+      let resolvedPriorPasses = options?.priorPasses
+      if (resolvedPriorPasses === undefined && precedingOpsForFeed.length > 0) {
+        const built: SurfaceStockSourcePass[] = []
+        for (const precedingOp of precedingOpsForFeed) {
+          const precedingToolRecord = findOperationTool(project, precedingOp)
+          if (!precedingToolRecord) continue
+          const precedingTool = normalizeToolForProject(precedingToolRecord, project)
+          const precedingResult = precedingOp.kind === 'rough_surface'
+            ? generateRoughSurfaceToolpath(project, precedingOp)
+            : generateSurfaceCleanToolpath(project, precedingOp)
+          if (precedingResult.moves.length > 0) {
+            built.push({ tool: precedingTool, moves: precedingResult.moves })
+          }
+        }
+        resolvedPriorPasses = built
+      }
+      if (precedingAxialLeave === undefined && precedingOpsForFeed.length > 0) {
+        for (let i = precedingOpsForFeed.length - 1; i >= 0; i -= 1) {
+          if (precedingOpsForFeed[i].stockToLeaveAxial > 0) {
+            precedingAxialLeave = precedingOpsForFeed[i].stockToLeaveAxial
+            break
+          }
+        }
+      }
+      if (resolvedPriorPasses && resolvedPriorPasses.length > 0) {
+        if (!feedHeightMap) {
+          const fallbackBbox = computeXYBounds(transformedPos)
+          const fallbackCellSize = chooseHeightMapCellSize(fallbackBbox, Math.max(1e-3, tipRadius / 3), [])
+          feedHeightMap = getCachedHeightMap(
+            surface.mesh as FinishSurfaceParallelCacheHost,
+            transformedPos,
+            index,
+            fallbackBbox,
+            fallbackCellSize,
+          )
+        }
+        const initialStockZ = !isBarStock(project.stock) && project.stock.thickness > 0
+          ? project.stock.thickness
+          : modelTopZ
+        feedStockMap = buildSurfaceInProcessStockMap({
+          heightMap: feedHeightMap,
+          initialStockZ,
+          passes: resolvedPriorPasses,
+          stockFloorZ: Number.isFinite(stockFloor) ? stockFloor : Number.NEGATIVE_INFINITY,
+        })
+      }
+    }
+
+    const machineForFeed = options?.machine !== undefined
+      ? options.machine
+      : getActiveMachineDefinition(project)
+    const aeAtMove = parallelStepoverRatioAtMove
+      ? (move: ToolpathMove): number | undefined => {
+          const ratio = parallelStepoverRatioAtMove(move)
+          return ratio !== undefined && Number.isFinite(ratio) ? ratio * tipDiameter : undefined
+        }
+      : undefined
+
+    const chipLoadRes = applyFinishSurfaceChipLoadFeed({
+      moves: finalMoves,
+      operation,
+      tool,
+      toolDefaultChipLoad,
+      units: project.meta.units,
+      machine: machineForFeed,
+      heightMap: feedHeightMap,
+      stockMap: feedStockMap,
+      precedingStockToLeaveAxial: precedingAxialLeave,
+      nominalStepover: nominalSpacing,
+      aeAtMove,
+    })
+    appendAll(warnings, chipLoadRes.warnings)
+    if (!chipLoadRes.valid) {
+      return {
+        operationId: operation.id,
+        moves: [],
+        warnings,
+        bounds: null,
+        stepLevels: [],
+      }
+    }
+    finalMoves = chipLoadRes.moves
+    chipLoadRatioBuffer = chipLoadRes.moveChipLoadRatio
   }
 
   let bounds: ToolpathBounds | null = null
@@ -1053,9 +1193,6 @@ export function generateFinishSurfaceToolpath(
         }
       }
     }
-    const parallelStepoverRatioAtMove = !isWaterline && !isConstantScallop
-      ? (strategyResult as FinishSurfaceParallelResult).stepoverRatioAtMove
-      : undefined
     ballContactTelemetry = analyzeBallContact({
       moves: finalMoves,
       tool: contactTool,
@@ -1071,6 +1208,12 @@ export function generateFinishSurfaceToolpath(
       shankClearanceHit: warnings.some((w) => w.code === 'taperedBallShankClearance'),
       ...(parallelStepoverRatioAtMove !== undefined
         ? { stepoverRatioAtMove: parallelStepoverRatioAtMove }
+        : {}),
+      ...(chipLoadRatioBuffer !== undefined
+        ? {
+            moveChipLoadRatio: chipLoadRatioBuffer,
+            chipLoadMaxBoostScale: CHIP_LOAD_MAX_RADIAL_BOOST,
+          }
         : {}),
       ...(matchingPrecomputedCurvature !== undefined
         ? { precomputedCurvature: matchingPrecomputedCurvature }

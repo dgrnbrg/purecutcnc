@@ -151,13 +151,23 @@ export function normalizeTool(tool: Tool, units: Project['meta']['units'], index
   }
   const invalidPreset = invalidToolPresetField(tool.presets, tool.type)
   if (invalidPreset) throw new Error(`Invalid tool preset field ${invalidPreset} on tool "${tool.name || tool.id}".`)
-  if (tool.type === 'plasma') return normalizePlasmaTool({ ...tool, units: tool.units ?? units })
+  if (tool.type === 'plasma') {
+    const { defaultChipLoad: _ignoredChipLoad, ...plasmaTool } = tool
+    return normalizePlasmaTool({ ...plasmaTool, units: tool.units ?? units })
+  }
   const defaults = defaultTool(units, index + 1)
-  return {
+  const normalized: Tool = {
     ...defaults,
     ...tool,
     vBitAngle: (tool.type ?? defaults.type) === 'v_bit' ? (tool.vBitAngle ?? 60) : null,
   }
+  if (normalized.defaultChipLoad !== undefined
+    && !(typeof normalized.defaultChipLoad === 'number'
+      && Number.isFinite(normalized.defaultChipLoad)
+      && normalized.defaultChipLoad > 0)) {
+    delete normalized.defaultChipLoad
+  }
+  return normalized
 }
 
 export function dedupeProjectIds(project: Project): Project {
@@ -325,6 +335,24 @@ export function normalizeOperation(rawOperation: Operation, project: Project, in
     finishParallelUphillSplit: operation.kind === 'finish_surface'
       && operation.finishParallelUphillSplit === true
       ? true
+      : undefined,
+    finishFeedMode: operation.kind === 'finish_surface'
+      && (operation.finishFeedMode === 'fixed'
+        || operation.finishFeedMode === 'engagement'
+        || operation.finishFeedMode === 'chip_load')
+      ? operation.finishFeedMode
+      : undefined,
+    targetChipLoad: operation.kind === 'finish_surface'
+      && typeof operation.targetChipLoad === 'number'
+      ? operation.targetChipLoad
+      : undefined,
+    chipLoadAllowBoost: operation.kind === 'finish_surface'
+      && typeof operation.chipLoadAllowBoost === 'boolean'
+      ? operation.chipLoadAllowBoost
+      : undefined,
+    chipLoadMaxFeed: operation.kind === 'finish_surface'
+      && typeof operation.chipLoadMaxFeed === 'number'
+      ? operation.chipLoadMaxFeed
       : undefined,
   }
 

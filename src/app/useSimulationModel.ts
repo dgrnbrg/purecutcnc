@@ -22,6 +22,7 @@ import type { SimulationPlaybackInput, SimulationSetupView } from '../components
 import type { FlatRoundBarDescriptor, SimulationGrid, SimulationResult } from '../engine/simulation'
 import type { ToolpathResult } from '../engine/toolpaths'
 import { normalizeToolForProject } from '../engine/toolpaths/geometry'
+import { resolveOperationCutFeed } from '../engine/toolpaths/chipLoadFeed'
 import type { Clamp, Operation, Project, Stock } from '../types/project'
 import { isSquareStock } from '../types/barStock'
 import { activeSetup } from '../store/helpers/activeFace'
@@ -488,7 +489,8 @@ export function useSimulationModel({
     // Operation feed is stored in project-units-per-minute. The viewport works in
     // units-per-second, so divide by 60. This becomes the "1×" playback speed so
     // users can intuitively speed up or slow down relative to the real feed rate.
-    const feedPerSecond = selectedInSetup.feed > 0 ? selectedInSetup.feed / 60 : undefined
+    const baseCutFeed = resolveOperationCutFeed(selectedInSetup, normalizedSelectedTool)
+    const feedPerSecond = baseCutFeed > 0 ? baseCutFeed / 60 : undefined
     const plungeFeedPerSecond = selectedInSetup.plungeFeed > 0 ? selectedInSetup.plungeFeed / 60 : undefined
     // `project.meta.units` uses 'inch'; the playback UI shows the short label 'in'.
     const units: 'mm' | 'in' = localProject.meta.units === 'inch' ? 'in' : 'mm'

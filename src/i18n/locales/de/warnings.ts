@@ -257,6 +257,8 @@ export const warningsDe: Record<keyof typeof warningsEn, string> = {
   'warnings.finishBitFitUnreachedConcaveDetail': '{areaMm2} mm² feiner konkaver Details sind enger als dieser Spitzenradius (benötigt Spitzenradius ≤ {recommendedMaxTipRadius} {units}). Mit + Restbearbeitung hinzufügen und einem kleineren Fräser nacharbeiten.',
   'warnings.finishBitFitDeadTipRubbing': '{deadTipPercent}% des Schnitts reiben auf der nahezu stillstehenden Spitze (< 12°). Flachen Schlichtgang, steileren Winkel oder größeren Kugelfräser erwägen.',
   'warnings.finishBitFitUndersizedPrimaryBall': 'Über 85 % dieser Fläche sind für einen unverknüpften {tipDiameter}-{units}-Detailfräser weit und flach. Einen größeren Haupt-Kugelfräser mit Restbearbeitung verwenden.',
+  'warnings.finishChipLoadInvalid': 'Zielspanbelastung, Schneidenanzahl und Drehzahl müssen für die Spanbelastungs-Vorschubanpassung positive Zahlen sein. Kein Werkzeugweg erzeugt.',
+  'warnings.chipLoadBoostNeedsMaxFeed': 'Die Spanabnahme-Vorschuberhöhung ist aktiviert, aber weder ein max. Schnittvorschub in der Maschine noch eine Operations-Obergrenze ist festgelegt; der Schnittvorschub wurde auf 100 % des Basisvorschubs begrenzt.',
   // pocket floors
   'warnings.pocketNoFloorRegion': 'Kein bearbeitbarer paralleler Bodenbereich für Band {topZ} -> {bottomZ}',
   'warnings.pocketNoFloorSegments': 'Keine bearbeitbaren parallelen Bodensegmente für Band {topZ} -> {bottomZ}',

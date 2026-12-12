@@ -713,6 +713,32 @@ function testFinishParallelUphillSplitVisibility() {
   )
 }
 
+function testFinishFeedControlsVisibility() {
+  const ballTool = { ...defaultTool('mm', 1), type: 'ball_endmill' as const }
+  const feedIds = (operation: Operation) =>
+    operationFieldsForGroup('feeds', operation, ballTool).map((field) => field.id)
+
+  assert(
+    feedIds(makeOperation({ kind: 'finish_surface', pass: 'finish', pocketPattern: 'parallel' })).includes('finishFeedControls'),
+    'finish_surface must offer finishFeedControls in feeds group',
+  )
+  assert(
+    feedIds(makeOperation({ kind: 'finish_surface', pass: 'finish', pocketPattern: 'constant_scallop' })).includes('finishFeedControls'),
+    'constant_scallop finish_surface must offer finishFeedControls in feeds group',
+  )
+  assert(
+    feedIds(makeOperation({ kind: 'finish_surface', pass: 'finish', pocketPattern: 'waterline' })).includes('finishFeedControls'),
+    'waterline finish_surface must offer finishFeedControls in feeds group',
+  )
+  for (const kind of ALL_KINDS) {
+    if (kind === 'finish_surface') continue
+    assert(
+      !feedIds(makeOperation({ kind })).includes('finishFeedControls'),
+      `non-finish_surface kind '${kind}' must hide finishFeedControls`,
+    )
+  }
+}
+
 testEveryDeclaredIdHasExactlyOneRow()
 testEveryFieldNamesADeclaredGroup()
 testEveryFieldIsReachable()
@@ -720,6 +746,7 @@ testEveryKindRendersAtLeastOneGroup()
 testScallopHeightIsOnlyOfferedForBallEndmillSurfaceFinishing()
 testFinishParallelAdaptiveStyleVisibility()
 testFinishParallelUphillSplitVisibility()
+testFinishFeedControlsVisibility()
 testGoldenRenderOrder()
 testSpeedsAndFeedsSitAboveTheFold()
 testGroupsWithNothingToShowDoNotRender()

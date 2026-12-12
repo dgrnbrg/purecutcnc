@@ -145,6 +145,10 @@ const OPERATION_FIELD_CLASSIFICATION: Record<keyof Operation, FieldClass> = {
   finishScallopHeight: 'compare',
   finishParallelAdaptiveStyle: 'compare',
   finishParallelUphillSplit: 'compare',
+  finishFeedMode: 'compare',
+  targetChipLoad: 'compare',
+  chipLoadAllowBoost: 'compare',
+  chipLoadMaxFeed: 'compare',
   waterlineAdaptiveRefinement: 'compare',
   waterlineMicroStepover: 'compare',
   waterlineRefinementThreshold: 'compare',
@@ -497,10 +501,61 @@ function testUnchainedFinishSurfacePrecedingRoughInvalidation() {
   console.log('Unchained finish_surface preceding rough invalidation: PASSED')
 }
 
+function testChipLoadMachineMaxFeedInvalidation() {
+  console.log('Testing finish_surface chip_load cache invalidation on machine maxFeedRate changes...')
+  const fixture = loadSweepFixture('issue-401-cone-finish.camj')
+  const finishOp = fixture.operations.find((op) => op.kind === 'finish_surface' && !op.chainLink)
+  assert(finishOp !== undefined, 'issue-401-cone-finish.camj must have a finish_surface operation')
+  const baseMachine = sweepMachineDefinition()
+  const unlimitedMachine: MachineDefinition = {
+    ...baseMachine,
+    feedSpeed: { ...baseMachine.feedSpeed, maxFeedRate: undefined },
+  }
+  const limitedMachine: MachineDefinition = {
+    ...baseMachine,
+    feedSpeed: { ...baseMachine.feedSpeed, maxFeedRate: 3810 },
+  }
+
+  const fixedOp: Operation = { ...finishOp, finishFeedMode: 'fixed' }
+  const fixedProject: Project = {
+    ...fixture,
+    meta: { ...fixture.meta, machineDefinitions: [unlimitedMachine], selectedMachineId: unlimitedMachine.id },
+    operations: [fixedOp],
+  }
+  const fixedResult = generateFinishSurfaceToolpath(fixedProject, fixedOp)
+  const fixedEntry = buildToolpathCacheEntry(fixedProject, fixedOp, fixedResult)
+  const fixedWithMachineLimit: Project = {
+    ...fixedProject,
+    meta: { ...fixedProject.meta, machineDefinitions: [limitedMachine], selectedMachineId: limitedMachine.id },
+  }
+  assert(isCacheHit(fixedEntry, fixedOp, fixedWithMachineLimit),
+    'fixed-feed finish_surface must remain cached when machine maxFeedRate changes')
+
+  const chipLoadOp: Operation = {
+    ...finishOp,
+    finishFeedMode: 'chip_load',
+    targetChipLoad: 0.05,
+    chipLoadAllowBoost: true,
+  }
+  const chipLoadProject: Project = {
+    ...fixedProject,
+    operations: [chipLoadOp],
+  }
+  const chipLoadEntry = buildToolpathCacheEntry(chipLoadProject, chipLoadOp, fixedResult)
+  const chipLoadWithMachineLimit: Project = {
+    ...chipLoadProject,
+    meta: { ...chipLoadProject.meta, machineDefinitions: [limitedMachine], selectedMachineId: limitedMachine.id },
+  }
+  assert(!isCacheHit(chipLoadEntry, chipLoadOp, chipLoadWithMachineLimit),
+    'chip_load finish_surface must invalidate when machine maxFeedRate changes')
+  console.log('finish_surface chip_load machine maxFeedRate invalidation: PASSED')
+}
+
 try {
   testFieldClassificationGuards()
   testFixtureCacheGcodeIdentity()
   testUnchainedFinishSurfacePrecedingRoughInvalidation()
+  testChipLoadMachineMaxFeedInvalidation()
   console.log('\nAll toolpathCacheGuards tests PASSED.')
 } catch (e) {
   console.error(e)
