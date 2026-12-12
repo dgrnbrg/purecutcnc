@@ -18,6 +18,7 @@ import type { BowlTrayGeometry } from '../../bowlTrayGeometry'
 import type { TaperedBallProfile } from '../../taperedBallGeometry'
 import type { Operation, Point, Tool, DrillType } from '../../types/project'
 import type { Units } from '../../utils/units'
+import type { BallContactTelemetry } from './ballContactAnalyzer'
 import type { EngagementTelemetry } from './engagement'
 import type { ToolpathWarning } from './warningCodes'
 
@@ -114,6 +115,8 @@ export interface PocketToolpathResult extends ToolpathResult {
    *  present only when the operation's pocketFeedReduction is
    *  'engagement' (issue #498 telemetry). */
   engagementTelemetry?: EngagementTelemetry
+  /** Ephemeral single-operation cutter-contact & bit-fit telemetry (never serialized to .camj). */
+  ballContactTelemetry?: BallContactTelemetry
 }
 
 /**

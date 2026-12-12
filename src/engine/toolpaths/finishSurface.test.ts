@@ -24,6 +24,7 @@ import { readFileSync } from 'fs'
 import { defaultTool, newProject, rectProfile, type Operation, type Project, type RegionMaskMode, type SketchFeature, type Tool } from '../../types/project'
 import { normalizeProject, useProjectStore } from '../../store/projectStore'
 import { convertProjectUnits } from '../../utils/units'
+import { BIT_FIT_WARNING_CODES } from './ballContactAnalyzer'
 import { generateFinishSurfaceToolpath, maxContourGap } from './finishSurface'
 import { snapClosedContourEntryToAnchor } from './finishSurfaceWaterline'
 import { generateRoughSurfaceToolpath } from './roughSurface'
@@ -36,10 +37,15 @@ import { resolveRegionDomainCentre } from './regionDomain'
 import { buildRegionMask } from './regions'
 import type { Point } from '../../types/project'
 import type { ClipperPath, PocketToolpathResult, ToolpathMove } from './types'
+import type { ToolpathWarning } from './warningCodes'
 import { simulateReplayItemsHeightfield } from '../simulation/replay'
 import type { SimulationGrid, SimulationReplayItem } from '../simulation/types'
 import { applyTabsToEdgeRoute } from './tabs'
 import { projectWithFeatures, replaceProjectFeatures, resolvedFeature } from '../../test/projectFixtures'
+
+const BIT_FIT_WARNING_SET = new Set<string>(BIT_FIT_WARNING_CODES)
+const nonBitFitWarnings = (warnings: readonly ToolpathWarning[]): ToolpathWarning[] =>
+  warnings.filter((w) => !BIT_FIT_WARNING_SET.has(w.code))
 
 const wtext = (w: { code: string; params?: Record<string, unknown> }): string =>
   w.code === 'debug' ? String(w.params?.text ?? '') : [w.code, ...Object.values(w.params ?? {})].join(' ')
@@ -963,7 +969,7 @@ function testFinishSurfaceCoversLowerTopPlateau(): void {
     return point.x > 1 && point.x < 7 && point.y > 1 && point.y < 9 && point.z <= 1.5
   })
 
-  assert(result.warnings.length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
+  assert(nonBitFitWarnings(result.warnings).length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
   assert(cutMoves(result.moves).length > 0, 'expected finish surface cut moves')
   assert(lowPlateauCuts.length > 0, 'expected finish cuts on lower top plateau outside the high boss')
 }
@@ -974,8 +980,8 @@ function testFinishSurfaceRepeatGenerationIsStable(): void {
   const first = generateFinishSurfaceToolpath(project, operation)
   const second = generateFinishSurfaceToolpath(project, operation)
 
-  assert(first.warnings.length === 0, `unexpected first warnings: ${first.warnings.join(', ')}`)
-  assert(second.warnings.length === 0, `unexpected second warnings: ${second.warnings.join(', ')}`)
+  assert(nonBitFitWarnings(first.warnings).length === 0, `unexpected first warnings: ${first.warnings.join(', ')}`)
+  assert(nonBitFitWarnings(second.warnings).length === 0, `unexpected second warnings: ${second.warnings.join(', ')}`)
   assert(first.moves.length === second.moves.length, `expected repeat move count ${first.moves.length}, got ${second.moves.length}`)
   assert(cutMoves(second.moves).length > 0, 'expected repeated finish surface cut moves')
 }
@@ -989,7 +995,7 @@ function testFinishSurfaceAvoidsSurroundingAddFeature(): void {
     pointInsideProtectedBoss(move.from) || pointInsideProtectedBoss(move.to)
   ))
 
-  assert(result.warnings.length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
+  assert(nonBitFitWarnings(result.warnings).length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
   assert(cutMoves(result.moves).length > 0, 'expected finish surface cut moves')
   assert(protectedCuts.length === 0, `expected no finish cuts inside protected add feature, got ${protectedCuts.length}`)
 }
@@ -1002,7 +1008,7 @@ function testFinishSurfaceRespectsContainingPocketDepth(): void {
   const cuts = cutMoves(result.moves)
   const minCutZ = Math.min(...cuts.map((move) => move.to.z))
 
-  assert(result.warnings.length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
+  assert(nonBitFitWarnings(result.warnings).length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
   assert(cuts.length > 0, 'expected finish surface cut moves above containing pocket bottom')
   assert(minCutZ >= 2 - 1e-9, `expected no finish cuts below containing pocket bottom, got min Z ${minCutZ}`)
 }
@@ -1023,7 +1029,7 @@ function testFinishSurfaceRespectsSplitPocketDepths(): void {
   ))
   const minCutZ = Math.min(...cuts.map((move) => move.to.z))
 
-  assert(result.warnings.length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
+  assert(nonBitFitWarnings(result.warnings).length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
   assert(cuts.length > 0, 'expected finish surface cut moves')
   assert(minCutZ >= 1 - 1e-9, `expected no finish cuts below deeper pocket bottom, got min Z ${minCutZ}`)
   assert(rightCutsBelowShallow.length > 0, 'expected finish cuts below shallow pocket bottom in deeper right pocket')
@@ -1105,7 +1111,7 @@ function testWaterlineGeneratesContourMoves(): void {
   project.operations = [operation]
   const result = generateFinishSurfaceToolpath(project, operation)
   const cuts = cutMoves(result.moves)
-  assert(result.warnings.length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
+  assert(nonBitFitWarnings(result.warnings).length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
   assert(cuts.length > 0, 'expected waterline contour cut moves')
 }
 
@@ -1799,7 +1805,7 @@ function testWaterlineReachesModelTop(): void {
   const topZ = 4
   const ballRadius = 0.5
 
-  assert(result.warnings.length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
+  assert(nonBitFitWarnings(result.warnings).length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
   assert(maxTipZ + ballRadius >= topZ - 1e-6,
     `expected swept Waterline cutter to reach top ${topZ}, got tip Z ${maxTipZ}`)
 }
@@ -1827,7 +1833,7 @@ function testWaterlineBlendsWithRoughInCombinedSimulation(): void {
   const roughPath = generateRoughSurfaceToolpath(project, rough)
   const finishPath = generateFinishSurfaceToolpath(project, finish)
   assert(roughPath.warnings.length === 0, `unexpected rough warnings: ${roughPath.warnings.join(', ')}`)
-  assert(finishPath.warnings.length === 0, `unexpected finish warnings: ${finishPath.warnings.join(', ')}`)
+  assert(nonBitFitWarnings(finishPath.warnings).length === 0, `unexpected finish warnings: ${finishPath.warnings.join(', ')}`)
 
   const tool = project.tools[0]
   const replayRough: SimulationReplayItem = {
@@ -1887,7 +1893,7 @@ function testWaterlinePocketBlockSimplification(): void {
       (nearVerticalWall || nearHorizontalWall)
   }))
 
-  assert(result.warnings.length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
+  assert(nonBitFitWarnings(result.warnings).length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
   assert(cuts.length > 0, 'expected waterline cut moves on pocket block')
   assert(outsideWallCuts.length > 0, 'expected waterline cuts around the outside wall')
   assert(pocketWallCuts.length > 0, 'expected waterline cuts around the pocket walls')
@@ -1909,7 +1915,7 @@ function testWaterlineIgnoresContainingAddAsIntersectingWall(): void {
   const cuts = cutMoves(result.moves)
   const cutsAboveModelTop = cuts.filter((move) => move.from.z > 4 + 1e-6 || move.to.z > 4 + 1e-6)
 
-  assert(result.warnings.length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
+  assert(nonBitFitWarnings(result.warnings).length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
   assert(cuts.length > 0, 'expected waterline cuts for model inside containing add feature')
   assert(cutsAboveModelTop.length === 0,
     `expected containing add not to create above-model waterline cuts, got ${cutsAboveModelTop.length}`)
@@ -1927,7 +1933,7 @@ function testWaterlineCutsIntersectingAddFeatureWalls(): void {
   project.operations = [operation]
   const result = generateFinishSurfaceToolpath(project, operation)
   const cuts = cutMoves(result.moves)
-  assert(result.warnings.length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
+  assert(nonBitFitWarnings(result.warnings).length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
   assert(cuts.length > 0, 'expected waterline cut moves')
 
   // The intersecting add pokes above the mesh top (4). Waterline must trace
@@ -1957,7 +1963,7 @@ function testWaterlineClipsIntersectingWallToActualModelSpan(): void {
   const { project, operation } = loadImportedBlockWaterlineProject()
   const result = generateFinishSurfaceToolpath(project, operation)
   const cuts = cutMoves(result.moves)
-  assert(result.warnings.length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
+  assert(nonBitFitWarnings(result.warnings).length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
   assert(cuts.length > 0, 'expected waterline cut moves')
 
   const overlapCuts = cuts.filter((move) => (
@@ -1993,7 +1999,7 @@ function testFinishSurfaceExcludesAddOwnedPocketFromZRange(): void {
   replaceProjectFeatures(project, [makeAddOwnedPocketParent(), makeAddOwnedPocketFeature(), ...project.features])
   const result = generateFinishSurfaceToolpath(project, operation)
   const cuts = cutMoves(result.moves)
-  assert(result.warnings.length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
+  assert(nonBitFitWarnings(result.warnings).length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
   assert(cuts.length > 0, 'expected finish surface cut moves')
   const minCutZ = Math.min(...cuts.map((m) => m.to.z))
   // Without the fix, the owned pocket (z_bottom=-2) would pull effectiveBottom
@@ -2046,9 +2052,9 @@ function testWaterlineRespectsTabZRange(): void {
     segmentIntersectsRect2D(move.from, move.to, tabRect)
   ))
 
-  assert(withTabRaw.warnings.length === 0, `unexpected raw warnings: ${withTabRaw.warnings.join(', ')}`)
-  assert(withTab.warnings.length === 0, `unexpected tab-aware warnings: ${withTab.warnings.join(', ')}`)
-  assert(withoutTab.warnings.length === 0, `unexpected baseline warnings: ${withoutTab.warnings.join(', ')}`)
+  assert(nonBitFitWarnings(withTabRaw.warnings).length === 0, `unexpected raw warnings: ${withTabRaw.warnings.join(', ')}`)
+  assert(nonBitFitWarnings(withTab.warnings).length === 0, `unexpected tab-aware warnings: ${withTab.warnings.join(', ')}`)
+  assert(nonBitFitWarnings(withoutTab.warnings).length === 0, `unexpected baseline warnings: ${withoutTab.warnings.join(', ')}`)
   assert(topCutsInTab.length === 0, `expected no below-tab cuts through tab area, got ${topCutsInTab.length}`)
   assert(lowerCutsInTabWithTab.length === lowerCutsInTabWithoutTab.length,
     `expected lower-level tab area cuts to match baseline when tab is inactive, withTab=${lowerCutsInTabWithTab.length}, baseline=${lowerCutsInTabWithoutTab.length}`)
@@ -2082,10 +2088,11 @@ function testWaterlineRespectsClampFootprint(): void {
 
   // Respecting the clamp is half of it; saying so is the other half. Avoiding it
   // silently leaves an unexplained bare patch on the finished surface (#458).
+  const warnings = nonBitFitWarnings(result.warnings)
   assert(
-    result.warnings.length === 1
-      && result.warnings[0].code === 'clampBlockedCut'
-      && result.warnings[0].params?.name === 'Corner clamp',
+    warnings.length === 1
+      && warnings[0].code === 'clampBlockedCut'
+      && warnings[0].params?.name === 'Corner clamp',
     `expected exactly one clampBlockedCut naming the clamp, got ${JSON.stringify(result.warnings)}`,
   )
   assert(cutsInClamp.length === 0, `expected no cuts in clamp footprint, got ${cutsInClamp.length}`)
@@ -2235,7 +2242,7 @@ function testWaterlineClimbWindsCorrectlyOnBothSides(): void {
   }
   project.operations = [op]
   const result = generateFinishSurfaceToolpath(project, op)
-  assert(result.warnings.length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
+  assert(nonBitFitWarnings(result.warnings).length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
   const cutsAtZ = result.stepLevels.find((z) => z > 2.5 && z < 3.5) ?? null
   assert(cutsAtZ !== null, 'expected at least one waterline Z between pocket floor (2) and top (4)')
 
@@ -2276,7 +2283,7 @@ function testWaterlineConventionalWindsOppositeOfClimb(): void {
   }
   project.operations = [op]
   const result = generateFinishSurfaceToolpath(project, op)
-  assert(result.warnings.length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
+  assert(nonBitFitWarnings(result.warnings).length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
   const cutsAtZ = result.stepLevels.find((z) => z > 2.5 && z < 3.5) ?? null
   assert(cutsAtZ !== null, 'expected at least one waterline Z')
 
@@ -2381,7 +2388,7 @@ function testWaterlineFinishesOneColumnBeforeNext(): void {
   }
   project.operations = [op]
   const result = generateFinishSurfaceToolpath(project, op)
-  assert(result.warnings.length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
+  assert(nonBitFitWarnings(result.warnings).length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
 
   const cuts = cutMoves(result.moves)
   assert(cuts.length > 0, 'expected cut moves')
@@ -2435,7 +2442,7 @@ function testWaterlineColumnDescentReusesSameXYWithPlunge(): void {
   }
   project.operations = [op]
   const result = generateFinishSurfaceToolpath(project, op)
-  assert(result.warnings.length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
+  assert(nonBitFitWarnings(result.warnings).length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
 
   // Count plunges that are direct descents from a cut Z to a lower cut Z at
   // the same XY. Each such plunge is one column-step that did not retract to
@@ -2512,7 +2519,7 @@ function testParallelFinishLinksScanlinesOnFlatPocket(): void {
   }
   project.operations = [op]
   const result = generateFinishSurfaceToolpath(project, op)
-  assert(result.warnings.length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
+  assert(nonBitFitWarnings(result.warnings).length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
 
   const cuts = cutMoves(result.moves)
   assert(cuts.length > 0, 'expected parallel finish cuts inside the pocket region')
@@ -2577,7 +2584,7 @@ function testParallelFinishCutsOverDeepTab(): void {
   }
   project.operations = [op]
   const result = generateFinishSurfaceToolpath(project, op)
-  assert(result.warnings.length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
+  assert(nonBitFitWarnings(result.warnings).length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
 
   const cutsOverTab = cutMoves(result.moves).filter((move) => (
     pointInsideRect(move.to, tabRect) || pointInsideRect(move.from, tabRect)
@@ -2617,7 +2624,7 @@ function testParallelFinishPreservesTabWhenSurfaceDipsIntoIt(): void {
   }
   project.operations = [op]
   const result = generateFinishSurfaceToolpath(project, op)
-  assert(result.warnings.length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
+  assert(nonBitFitWarnings(result.warnings).length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
 
   const eps = 1e-6
   const cutsBelowTabTopInTab = cutMoves(result.moves).filter((move) => (
@@ -2665,7 +2672,7 @@ function testParallelFinishHonorsOrderedRegionMaskModes(): void {
   const dilatedExclude = { x: 8 - ci, y: 4 - ci, w: 4 + 2 * ci, h: 2 + 2 * ci }
   const dilatedInner = { x: 9.25 - ci, y: 4.6 - ci, w: 1.5 + 2 * ci, h: 0.8 + 2 * ci }
 
-  assert(result.warnings.length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
+  assert(nonBitFitWarnings(result.warnings).length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
   assert(cuts.length > 0, 'expected parallel finish cuts inside the ordered region mask')
   for (const move of cuts) {
     const samples = [0.1, 0.25, 0.5, 0.75, 0.9].map((t) => ({
@@ -2710,7 +2717,7 @@ function testParallelFinishExcludeOnlyKeepsOuterCoverage(): void {
   let hasLeftCoverage = false
   let hasRightCoverage = false
 
-  assert(result.warnings.length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
+  assert(nonBitFitWarnings(result.warnings).length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
   assert(cuts.length > 0, 'expected parallel finish cuts outside the excluded region')
   for (const move of cuts) {
     const samples = [0.1, 0.25, 0.5, 0.75, 0.9].map((t) => ({

@@ -60,6 +60,7 @@ import { generateDrillingToolpath } from './drilling'
 import { edgeRouteTargetWalls, generateEdgeRouteToolpath } from './edge'
 import { generateFinishSurfaceCleanupToolpath } from './finishSurfaceCleanup'
 import { generateFinishSurfaceToolpath } from './finishSurface'
+import { refreshBallContactTelemetry } from './ballContactAnalyzer'
 import { generateFollowLineToolpath } from './carving'
 import { generatePocketToolpath } from './pocket'
 import { cutterProfileToolError } from './geometry'
@@ -481,8 +482,15 @@ function computeTopDownToolpath(
   } else if (operation.kind === 'rough_surface') {
     result = applyClampWarnings(project, optimizeAndCapture(applyTabWarnings(project, operation, generateRoughSurfaceToolpath(project, operation))), operation)
   } else if (operation.kind === 'finish_surface') {
-    const warned = applyTabWarnings(project, operation, generateFinishSurfaceToolpath(project, operation, restDomain?.surfaceRest))
+    const generated = generateFinishSurfaceToolpath(project, operation, restDomain?.surfaceRest)
+    const warned = applyTabWarnings(project, operation, generated)
     result = applyClampWarnings(project, optimizeAndCapture(applyTabsToEdgeRoute(project, operation, warned)), operation)
+    if (result.ballContactTelemetry && result.moves !== generated.moves) {
+      result = {
+        ...result,
+        ballContactTelemetry: refreshBallContactTelemetry(result.ballContactTelemetry, result.moves),
+      }
+    }
   } else if (operation.kind === 'finish_surface_cleanup') {
     const warned = applyTabWarnings(project, operation, generateFinishSurfaceCleanupToolpath(project, operation))
     result = applyClampWarnings(project, optimizeAndCapture(applyTabsToEdgeRoute(project, operation, warned)), operation)

@@ -16,6 +16,7 @@
 
 export * from './plasma'
 export * from './arcReconstruction'
+export * from './ballContactAnalyzer'
 export * from './clamps'
 export * from './carving'
 export * from './cornerRelief'
