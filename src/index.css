@@ -21,6 +21,9 @@
 @import './styles/model-recognition.css';
 @import './styles/verify.css';
 @import './styles/tablet.css';
+@import './components/cam/CAMPanel.css';
+@import './components/cam/BallWearProfileCard.css';
+@import './components/viewport3d/ToolpathInspectionHud.css';
 
 :root {
   color-scheme: dark;
