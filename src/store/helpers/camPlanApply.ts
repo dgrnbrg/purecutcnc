@@ -24,6 +24,8 @@ import { nextUniqueGeneratedId } from './ids'
 import { normalizeFeatureZRange, syncFeatureTreeProject } from './normalize'
 import { uniqueFolderName } from './naming'
 import { isOperationTargetValid, toolMatchesTemplate } from './operationDefaults'
+import { effectiveToolTipRadius } from '../../taperedBallGeometry'
+import { isToolCompatibleWithOperation } from '../../toolPolicy'
 import { flatBottomVCarveChain, isFlatBottomVCarveTarget, operationChainPrefix } from '../../engine/operations/operationChains'
 import { normalizeToolForProject } from '../../engine/toolpaths/geometry'
 import { realizeProvisionalSetup } from './provisionalSetup'
@@ -148,12 +150,15 @@ function plannedChainsAreValid(project: Project, operations: Iterable<Operation>
     if (pass.chainLink?.role !== 'rest') continue
     const previous = prefix.at(-1)
     const previousTool = previous?.toolRef ? tools.get(previous.toolRef) : undefined
-    if (pass.kind !== 'pocket' || pass.pass !== 'rough' || !tool || !previousTool
+    const validKind = (pass.kind === 'pocket' && pass.pass === 'rough')
+      || (pass.kind === 'finish_surface' && pass.pass === 'finish')
+    if (!validKind || !tool || !previousTool
       || tool.type === 'drill' || tool.type === 'plasma'
+      || !isToolCompatibleWithOperation(tool, pass.kind)
       || (prefix[0]?.flatBottomVCarve && tool.type !== 'flat_endmill')) return false
-    const radius = normalizeToolForProject(tool, project).radius
-    const previousRadius = normalizeToolForProject(previousTool, project).radius
-    if (!(radius > 0 && radius < previousRadius)) return false
+    const tipRadius = effectiveToolTipRadius(normalizeToolForProject(tool, project))
+    const previousTipRadius = effectiveToolTipRadius(normalizeToolForProject(previousTool, project))
+    if (!(tipRadius > 0 && tipRadius < previousTipRadius)) return false
   }
   return true
 }
@@ -177,8 +182,11 @@ export function materializeCamPlan(project: Project, plan: CamPlanDraft): CamPla
   const operationIds: string[] = []
   for (const draft of enabled) {
     const root = draft.chain && operationsByKey.get(draft.chain.rootKey)
-    if (draft.chain && (!root || root.chainLink || root.kind !== 'pocket' || root.pass !== 'rough' || draft.rest)) {
-      return { ok: false, reason: 'invalid', message: 'A linked pass must follow its Pocket Rough operation.' }
+    const isValidChainRoot = Boolean(
+      root && !root.chainLink && ((root.kind === 'pocket' && root.pass === 'rough') || (root.kind === 'finish_surface' && root.pass === 'finish')),
+    )
+    if (draft.chain && (!isValidChainRoot || draft.rest)) {
+      return { ok: false, reason: 'invalid', message: 'A linked pass must follow its Pocket Rough or Finish Surface operation.' }
     }
     const withRegions = appendRestRegions(next, draft)
     next = withRegions.project

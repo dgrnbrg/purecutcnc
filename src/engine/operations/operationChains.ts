@@ -29,7 +29,10 @@ export function isFlatBottomVCarveTarget(project: Project, target: OperationTarg
 
 export function isRestSource(operation: Operation): boolean {
   return operation.target.source === 'features'
-    && (operation.kind === 'pocket' || operation.kind === 'edge_route_inside' || operation.kind === 'edge_route_outside')
+    && (operation.kind === 'pocket'
+      || operation.kind === 'edge_route_inside'
+      || operation.kind === 'edge_route_outside'
+      || operation.kind === 'finish_surface')
 }
 
 export function operationChain(operations: readonly Operation[], rootId: string): Operation[] {
@@ -86,8 +89,25 @@ export function missingOperationChainPass(
   return operationChainPrefix(operations, operation)?.find((pass) => !selectedIds.has(pass.id))
 }
 
+/**
+ * Surface rest passes keep the child's strategy, scallop, stepdown, tool, and
+ * feeds while inheriting the root target and protected stock allowance.
+ */
+export function linkedSurfaceRestSettings(source: Operation, pass: Operation): Operation {
+  return {
+    ...pass,
+    target: source.target,
+    pass: source.pass,
+    stockToLeaveAxial: Math.max(source.stockToLeaveAxial, pass.stockToLeaveAxial),
+    stockToLeaveRadial: Math.max(source.stockToLeaveRadial, pass.stockToLeaveRadial),
+  }
+}
+
 /** Rest tools share the source domain and its protected stock allowance. */
 export function linkedRestSettings(source: Operation, pass: Operation): Operation {
+  if (source.kind === 'finish_surface') {
+    return linkedSurfaceRestSettings(source, pass)
+  }
   return {
     ...pass,
     target: source.target,
