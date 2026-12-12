@@ -25,10 +25,17 @@ import { resolveRegionDomainCentre } from './regionDomain'
 import { significantSilhouettePaths } from './silhouette'
 import { appendClampBlockedWarnings, buildProtectedFootprintPaths, clampsBlockingArea, clipperPathsToTupleContours, differenceClipperPaths, intersectClipperPaths, unionClipperPaths } from './modelProtection'
 import { appendAll } from './appendAll'
-import { finishScallopSpacing } from './scallopHeight'
+import { finishScallopSpacing, hasConfiguredFinishScallopHeight } from './scallopHeight'
 import type { RetainedMaterialCheck } from './retainedMaterial'
 import type { FinishModelSurface } from './finishModelSurface'
 import { buildHeightMapCliffOracle, refineSurfacePathAtCliffs } from './surfacePathCliffs'
+import {
+  adaptiveScallopSpacing,
+  buildSurfaceCurvatureField,
+  directionalCurvatureAndCosSlope,
+  type SurfaceCurvatureField,
+} from './surfaceCurvatureField'
+import { optimizeSurfaceLinks } from './surfaceLinkOptimizer'
 import {
   getCachedCircularRowChords,
   getCachedHeightBlockPyramid,
@@ -1768,6 +1775,177 @@ function subtractProtectedContours(contours: CoverageContours, protectedPaths: C
   return clipperPathsToTupleContours(clipped)
 }
 
+export interface FinishSurfaceParallelResult {
+  moves: ToolpathMove[]
+  stepLevels: Set<number>
+  stepoverRatioAtMove?: (move: ToolpathMove) => number | undefined
+}
+
+interface AdaptiveStripRecord {
+  rotY: number
+  xStart: number
+  xEnd: number
+  spacing: number
+}
+
+function isFiniteCurvatureCell(z: number): boolean {
+  return Number.isFinite(z) && Math.abs(z) < 1e30
+}
+
+function findNearestFiniteCurvatureCell(
+  field: SurfaceCurvatureField,
+  x: number,
+  y: number,
+  heightMap: HeightMap,
+): number {
+  const { width, height, smoothedZ } = field
+  const { originX, originY, cellSize } = heightMap
+  if (width <= 0 || height <= 0 || !(cellSize > 0)) return -1
+  const col = Math.floor((x - originX) / cellSize)
+  const row = Math.floor((y - originY) / cellSize)
+  if (col >= 0 && col < width && row >= 0 && row < height) {
+    const idx = row * width + col
+    if (isFiniteCurvatureCell(smoothedZ[idx])) return idx
+  }
+  const gx = (x - originX) / cellSize - 0.5
+  const gy = (y - originY) / cellSize - 0.5
+  const c0 = Math.max(0, Math.min(width - 1, Math.floor(gx)))
+  const r0 = Math.max(0, Math.min(height - 1, Math.floor(gy)))
+  const c1 = Math.min(width - 1, c0 + 1)
+  const r1 = Math.min(height - 1, r0 + 1)
+  let bestIdx = -1
+  let bestDistSq = Infinity
+  for (let r = r0; r <= r1; r += 1) {
+    const dy = originY + (r + 0.5) * cellSize - y
+    for (let c = c0; c <= c1; c += 1) {
+      const idx = r * width + c
+      if (!isFiniteCurvatureCell(smoothedZ[idx])) continue
+      const dx = originX + (c + 0.5) * cellSize - x
+      const d2 = dx * dx + dy * dy
+      if (d2 < bestDistSq) {
+        bestDistSq = d2
+        bestIdx = idx
+      }
+    }
+  }
+  return bestIdx
+}
+
+function findBallContactCell(
+  field: SurfaceCurvatureField,
+  worldX: number,
+  worldY: number,
+  heightMap: HeightMap,
+  tipRadius: number,
+): number {
+  const centerIdx = findNearestFiniteCurvatureCell(field, worldX, worldY, heightMap)
+  if (centerIdx < 0) return -1
+  const { width, height, smoothedZ } = field
+  const { originX, originY, cellSize } = heightMap
+  const cCol = centerIdx % width
+  const cRow = (centerIdx - cCol) / width
+  const rSearch = Math.min(tipRadius, tipRadius * 0.98)
+  const rSearchSq = rSearch * rSearch
+  const rTipSq = tipRadius * tipRadius
+  const reachCells = Math.ceil(rSearch / cellSize)
+  const stride = Math.max(1, Math.floor(tipRadius / (5 * cellSize)))
+
+  let bestIdx = centerIdx
+  let bestTipZ = smoothedZ[centerIdx]
+
+  const minR = Math.max(0, cRow - reachCells)
+  const maxR = Math.min(height - 1, cRow + reachCells)
+  const minC = Math.max(0, cCol - reachCells)
+  const maxC = Math.min(width - 1, cCol + reachCells)
+
+  for (let r = minR; r <= maxR; r += stride) {
+    const cy = originY + (r + 0.5) * cellSize
+    const dy = cy - worldY
+    const dySq = dy * dy
+    if (dySq > rSearchSq) continue
+    const rowOff = r * width
+    for (let c = minC; c <= maxC; c += stride) {
+      const idx = rowOff + c
+      const sz = smoothedZ[idx]
+      if (!isFiniteCurvatureCell(sz)) continue
+      const dx = originX + (c + 0.5) * cellSize - worldX
+      const dSq = dx * dx + dySq
+      if (dSq > rSearchSq) continue
+      const offset = tipRadius - Math.sqrt(Math.max(0, rTipSq - dSq))
+      const reqTipZ = sz - offset
+      if (reqTipZ > bestTipZ) {
+        bestTipZ = reqTipZ
+        bestIdx = idx
+      }
+    }
+  }
+  return bestIdx
+}
+
+function blockMaxPredictedScallop(
+  field: SurfaceCurvatureField,
+  blockIdx: number,
+  sCurr: number,
+  tipRadius: number,
+): number {
+  const gMax = field.maxGradBlock[blockIdx]
+  const kMax = field.maxCurvBlock[blockIdx]
+  const cosMin = 1 / Math.sqrt(1 + gMax * gMax)
+  const sBase3d = sCurr / Math.max(1e-6, cosMin)
+
+  const invReffConv = 1 / tipRadius + kMax
+  const rEffMin = Math.max(0.1 * tipRadius, 1 / invReffConv)
+  const hConv = sBase3d >= 2 * rEffMin
+    ? rEffMin
+    : rEffMin - Math.sqrt(Math.max(0, rEffMin * rEffMin - 0.25 * sBase3d * sBase3d))
+
+  const invReffConc = 1 / tipRadius - kMax
+  const rEffMax = invReffConc <= 1 / (6 * tipRadius)
+    ? 6 * tipRadius
+    : 1 / invReffConc
+  const sConc3d = sBase3d * (rEffMax / tipRadius)
+  const hConc = sConc3d >= 2 * rEffMax
+    ? rEffMax
+    : rEffMax - Math.sqrt(Math.max(0, rEffMax * rEffMax - 0.25 * sConc3d * sConc3d))
+
+  return hConv > hConc ? hConv : hConc
+}
+
+function cellPredictedScallop(
+  field: SurfaceCurvatureField,
+  cellIdx: number,
+  crossUx: number,
+  crossUy: number,
+  sCurr: number,
+  tipRadius: number,
+): number {
+  const { cosThetaPerp, kappaPerp } = directionalCurvatureAndCosSlope(field, cellIdx, crossUx, crossUy)
+  const invReff = 1 / tipRadius + kappaPerp
+  const rEff = invReff <= 1 / (6 * tipRadius)
+    ? 6 * tipRadius
+    : Math.max(0.1 * tipRadius, 1 / invReff)
+  const contactScale = rEff > tipRadius ? rEff / tipRadius : 1
+  const s3d = (sCurr * contactScale) / Math.max(1e-6, cosThetaPerp)
+  if (s3d >= 2 * rEff) return rEff
+  return rEff - Math.sqrt(Math.max(0, rEff * rEff - 0.25 * s3d * s3d))
+}
+
+function intersectSpanWithIntervals(
+  spanStart: number,
+  spanEnd: number,
+  intervals: ReadonlyArray<[number, number]>,
+): Array<[number, number]> {
+  const out: Array<[number, number]> = []
+  for (let i = 0; i < intervals.length; i += 1) {
+    const a = Math.max(spanStart, intervals[i][0])
+    const b = Math.min(spanEnd, intervals[i][1])
+    if (b - a > 1e-6) {
+      out.push([a, b])
+    }
+  }
+  return out
+}
+
 export function generateFinishSurfaceParallel(
   project: Project,
   operation: Operation,
@@ -1781,11 +1959,20 @@ export function generateFinishSurfaceParallel(
   warnings: ToolpathWarning[],
   retainedCheck: RetainedMaterialCheck | null = null,
   restDomainPaths: ClipperPath[] | null = null,
-): { moves: ToolpathMove[]; stepLevels: Set<number> } {
+  precomputedCurvature?: SurfaceCurvatureField,
+): FinishSurfaceParallelResult {
   const stepoverRatio = operation.stepover ?? 0.5
   const tipRadius = effectiveToolTipRadius(tool)
+  const configuredScallop = hasConfiguredFinishScallopHeight(operation)
+    ? finishScallopSpacing(operation, tool)
+    : null
+  const adaptiveActive = configuredScallop !== null
+  const hTarget = adaptiveActive ? (operation.finishScallopHeight ?? 0) : 0
+  const adaptiveStyle = operation.finishParallelAdaptiveStyle === 'variable_pitch'
+    ? 'variable_pitch'
+    : 'local_infill'
   const stepoverDistance = Math.max(
-    finishScallopSpacing(operation, tool) ?? stepoverRatio * (2 * tipRadius),
+    configuredScallop ?? stepoverRatio * (2 * tipRadius),
     1e-3,
   )
   const angleDeg = operation.pocketAngle ?? 0
@@ -1810,14 +1997,50 @@ export function generateFinishSurfaceParallel(
   const heightMapBbox = regionBounds
     ? clampExpandedBoundsToModel(regionBounds, modelBbox, tool.radius)
     : modelBbox
-  const requestedWaterlineCellSize = Math.min(tipRadius / 3, stepoverDistance * 0.5)
+  const requestedWaterlineCellSize = adaptiveActive
+    ? Math.min(tipRadius / 3, stepoverDistance * 0.5, Math.max(0.03 * tipRadius, stepoverDistance * 0.125))
+    : Math.min(tipRadius / 3, stepoverDistance * 0.5)
   const heightMapCellSize = chooseHeightMapCellSize(heightMapBbox, requestedWaterlineCellSize, warnings)
   const heightMap = getCachedHeightMap(sliceIndexHost, transformedPos, index, heightMapBbox, heightMapCellSize)
+  const sFlat = stepoverDistance
+  const sMinRaw = Math.max(2 * heightMapCellSize, 0.06 * tipRadius)
+  const sMax = Math.min(0.90 * tipRadius, 3.0 * sFlat)
+  const effectiveSMin = Math.min(sMinRaw, sMax)
+  const adaptiveBounds = { sFlat, sMin: effectiveSMin, sMax }
+  const curvatureField = adaptiveActive
+    ? (precomputedCurvature !== undefined
+      && precomputedCurvature.width === heightMap.width
+      && precomputedCurvature.height === heightMap.height
+      && Math.abs(precomputedCurvature.cellSize - heightMap.cellSize) <= 1e-9
+      ? precomputedCurvature
+      : buildSurfaceCurvatureField(heightMap, tipRadius))
+    : null
+  let hasConcaveWidening = false
+  if (curvatureField !== null) {
+    const { smoothedZ, gradX, gradY, kappa1, kappa2 } = curvatureField
+    for (let i = 0; i < smoothedZ.length; i += 1) {
+      if (!isFiniteCurvatureCell(smoothedZ[i])) continue
+      const kMin = kappa1[i] < kappa2[i] ? kappa1[i] : kappa2[i]
+      if (!(kMin < -1e-4)) continue
+      const gx = gradX[i]
+      const gy = gradY[i]
+      const cosTheta = 1 / Math.sqrt(1 + gx * gx + gy * gy)
+      if (adaptiveScallopSpacing(hTarget, tipRadius, cosTheta, kMin, adaptiveBounds) > 1.05 * sFlat) {
+        hasConcaveWidening = true
+        break
+      }
+    }
+  }
+  const sBase = hasConcaveWidening
+    ? (2 * sFlat <= sMax ? Math.max(effectiveSMin, 2 * sFlat) : Math.max(effectiveSMin, Math.min(sMax, sFlat)))
+    : Math.max(effectiveSMin, Math.min(sMax, sFlat))
   const slopeDomain = buildSurfaceSlopeDomain(operation, heightMap,
     (x, y) => safeToolTipZAt(x, y, heightMap, tool), warnings)
   if (slopeDomain !== null && slopeDomain.length === 0) return { moves: [], stepLevels: new Set() }
   let linkInSlopeDomain: ((from: Point, to: Point) => boolean) | null = null
-  const topSurfaceSampleDistance = Math.max(heightMapCellSize, Math.min(stepoverDistance, tipRadius * 0.5))
+  const topSurfaceSampleDistance = adaptiveActive
+    ? Math.max(heightMapCellSize, Math.min(effectiveSMin, tipRadius * 0.12))
+    : Math.max(heightMapCellSize, Math.min(stepoverDistance, tipRadius * 0.5))
   // Where the map has a cliff in reach, the cutter dropped exactly on the mesh
   // (issue #1301): a wall edge between cell centres is placed up to a cell off.
   const support = buildExactCutterSupport(surface.mesh, heightMap, tool)
@@ -1847,7 +2070,10 @@ export function generateFinishSurfaceParallel(
   // the natural Y jump between adjacent scanlines so segments with small X
   // misalignment still link. For 3D rest passes with curved pocket boundaries,
   // allow up to 4x stepover so angled pocket walls keep down via liftedLink.
-  const linkMaxDistance = restDomainPaths ? stepoverDistance * 4 : stepoverDistance * 2
+  const baseLinkMaxDistance = restDomainPaths ? stepoverDistance * 4 : stepoverDistance * 2
+  const linkMaxDistance = adaptiveActive
+    ? Math.max(baseLinkMaxDistance, 4 * sMax)
+    : baseLinkMaxDistance
 
   /**
    * The Z this strategy gives a scan point at (x, y), every clamp included:
@@ -1904,6 +2130,48 @@ export function generateFinishSurfaceParallel(
   const sinNeg = Math.sin(-angleRad)
   const cosPos = Math.cos(angleRad)
   const sinPos = Math.sin(angleRad)
+  const crossUx = -sinPos
+  const crossUy = cosPos
+
+  const adaptiveStripRecords: AdaptiveStripRecord[] = []
+  let adaptiveStripOriginY = 0
+  const adaptiveRowSpacings: Array<{ rotY: number; spacing: number }> = []
+
+  const processSurfaceSegmentToRuns = (
+    x1: number,
+    x2: number,
+    rotY: number,
+    outStepLevels: Set<number>,
+    outRuns: ToolpathPoint[][],
+  ): void => {
+    const segment = buildTopSurfaceSegment(x1, x2, rotY, cosPos, sinPos, heightMap, topSurfaceSampleDistance)
+    if (segment.length < 2) return
+    for (const floorSegment of splitSurfaceSegmentOnFloorChange(segment, minCutZAtPoint)) {
+      applyGougeProtection(floorSegment, heightMap, tool, axialLeave, support, () => {
+        shankClearanceHit = true
+      })
+      for (const machinable of splitSegmentAtUnmachinableSurface(floorSegment, hasMachinableSurface)) {
+        const clampedPoints = refineSurfacePathAtCliffs(
+          clampSurfaceSegmentToMinZ(machinable, minCutZAtPoint),
+          scanPointZ,
+          heightMapCellSize,
+          false,
+          parallelCliffOracle,
+        )
+        const runs = retainedCheck === null
+          ? [clampedPoints]
+          : retainedCheck
+            .splitPolyline(clampedPoints, false, (point) => point.z, (x, y, z) => ({ x, y, z }))
+            .map((run) => run.points)
+        for (const cutPoints3D of runs) {
+          if (cutPoints3D.length >= 2) {
+            for (const sp of cutPoints3D) outStepLevels.add(sp.z)
+            outRuns.push(cutPoints3D)
+          }
+        }
+      }
+    }
+  }
 
   function emitScanlines(
     contours: CoverageContours,
@@ -1920,6 +2188,8 @@ export function generateFinishSurfaceParallel(
       { x: bbox.minX, y: bbox.maxY },
     ].map((p) => rotatePoint(p, cosNeg, sinNeg))
 
+    const rotMinX = Math.min(...corners.map((c) => c.x))
+    const rotMaxX = Math.max(...corners.map((c) => c.x))
     const rotMinY = Math.min(...corners.map((c) => c.y))
     const rotMaxY = Math.max(...corners.map((c) => c.y))
     const rotatedContours = contours.map((contour) => contour.map(([x, y]) => rotatePoint({ x, y }, cosNeg, sinNeg)))
@@ -1928,6 +2198,336 @@ export function generateFinishSurfaceParallel(
     // longer drives an even/odd zigzag flip — phase 5 of the link-optimization
     // plan replaces that with closer-endpoint pickup per segment.
     void startScanIndex
+
+    if (adaptiveActive && curvatureField !== null) {
+      const bCols = (curvatureField.width + 3) >> 2
+      const bRows = (curvatureField.height + 3) >> 2
+      const blockReach = Math.ceil(tipRadius / (4 * heightMapCellSize))
+      const scallopLimit = 1.05 * hTarget
+
+      const needsInfillAtRotXY = (rotX: number, rotY: number, sCurr: number): boolean => {
+        const worldX = rotX * cosPos - rotY * sinPos
+        const worldY = rotX * sinPos + rotY * cosPos
+        const centerIdx = findNearestFiniteCurvatureCell(curvatureField, worldX, worldY, heightMap)
+        if (centerIdx < 0) return false
+        const col = centerIdx % curvatureField.width
+        const row = (centerIdx - col) / curvatureField.width
+        const bcCenter = col >> 2
+        const brCenter = row >> 2
+        const bcLo = Math.max(0, bcCenter - blockReach)
+        const bcHi = Math.min(bCols - 1, bcCenter + blockReach)
+        const brLo = Math.max(0, brCenter - blockReach)
+        const brHi = Math.min(bRows - 1, brCenter + blockReach)
+        let anyBlockNeeds = false
+        for (let br = brLo; br <= brHi && !anyBlockNeeds; br += 1) {
+          const bRowOff = br * bCols
+          for (let bc = bcLo; bc <= bcHi; bc += 1) {
+            if (blockMaxPredictedScallop(curvatureField, bRowOff + bc, sCurr, tipRadius) > scallopLimit) {
+              anyBlockNeeds = true
+              break
+            }
+          }
+        }
+        if (!anyBlockNeeds) return false
+
+        const contactIdx = findBallContactCell(curvatureField, worldX, worldY, heightMap, tipRadius)
+        if (contactIdx < 0) return false
+        return cellPredictedScallop(curvatureField, contactIdx, crossUx, crossUy, sCurr, tipRadius) > scallopLimit
+          || (contactIdx !== centerIdx
+            && cellPredictedScallop(curvatureField, centerIdx, crossUx, crossUy, sCurr, tipRadius) > scallopLimit)
+      }
+
+      const localAdaptiveSpacingAtRotXY = (rotX: number, rotY: number): number => {
+        const worldX = rotX * cosPos - rotY * sinPos
+        const worldY = rotX * sinPos + rotY * cosPos
+        const centerIdx = findNearestFiniteCurvatureCell(curvatureField, worldX, worldY, heightMap)
+        if (centerIdx < 0) return Math.min(sMax, Math.max(effectiveSMin, sFlat))
+        const contactIdx = findBallContactCell(curvatureField, worldX, worldY, heightMap, tipRadius)
+        const evalSpacing = (cellIdx: number): number => {
+          const { cosThetaPerp, kappaPerp } = directionalCurvatureAndCosSlope(
+            curvatureField,
+            cellIdx,
+            crossUx,
+            crossUy,
+          )
+          const spacing = adaptiveScallopSpacing(hTarget, tipRadius, cosThetaPerp, kappaPerp, adaptiveBounds)
+          if (kappaPerp < 0) {
+            const invReff = 1 / tipRadius + kappaPerp
+            const rEff = invReff <= 1 / (6 * tipRadius)
+              ? 6 * tipRadius
+              : Math.max(0.1 * tipRadius, 1 / invReff)
+            if (rEff > tipRadius) {
+              return Math.min(sMax, Math.max(effectiveSMin, spacing * (tipRadius / rEff)))
+            }
+          }
+          return spacing
+        }
+        const sCenter = evalSpacing(centerIdx)
+        if (contactIdx < 0 || contactIdx === centerIdx) return sCenter
+        return Math.min(sCenter, evalSpacing(contactIdx))
+      }
+
+      if (adaptiveStyle === 'local_infill') {
+        adaptiveStripOriginY = rotMinY
+        const collectedRuns: ToolpathPoint[][] = []
+        const edgePad = Math.min(sBase, sFlat) * 0.5
+        const firstY = rotMinY + edgePad
+        const lastYTarget = rotMaxY - edgePad
+        const scaffoldYs: number[] = []
+        if (lastYTarget <= firstY + 1e-6) {
+          scaffoldYs.push(0.5 * (rotMinY + rotMaxY))
+        } else {
+          for (let y = firstY; y < lastYTarget - 1e-6; y += sBase) {
+            scaffoldYs.push(y)
+          }
+          const prevY = scaffoldYs[scaffoldYs.length - 1]
+          if (lastYTarget - prevY > 0.25 * effectiveSMin) {
+            scaffoldYs.push(lastYTarget)
+          }
+        }
+
+        // Emit full-width scaffold passes at s_base = min(s_max, 2.5 * s_flat).
+        for (let si = 0; si < scaffoldYs.length; si += 1) {
+          const rotY = scaffoldYs[si]
+          const intervals = scanlineIntervalsForContours(rotatedContours, rotY)
+          for (let ii = 0; ii < intervals.length; ii += 1) {
+            const [x1, x2] = intervals[ii]
+            const beforeCount = collectedRuns.length
+            processSurfaceSegmentToRuns(x1, x2, rotY, outStepLevels, collectedRuns)
+            if (collectedRuns.length > beforeCount) {
+              adaptiveStripRecords.push({ rotY, xStart: x1, xEnd: x2, spacing: sBase })
+            }
+          }
+        }
+
+        // Recursively bisect strips where h_pred(x) > 1.05 * h_target (depth <= 4).
+        const minStripLength = 1.5 * tipRadius
+        const feather = 0.5 * tipRadius
+        const sampleStep = Math.max(heightMapCellSize * 0.75, Math.min(heightMapCellSize, 0.25 * tipRadius))
+        const bisectStrip = (
+          yLo: number,
+          yHi: number,
+          xLo: number,
+          xHi: number,
+          depth: number,
+        ): void => {
+          const sCurr = yHi - yLo
+          if (depth > 4 || sCurr <= effectiveSMin || xHi - xLo < minStripLength - 1e-6) return
+          const yMid = 0.5 * (yLo + yHi)
+          const yQuarterLo = yLo + 0.25 * sCurr
+          const yQuarterHi = yLo + 0.75 * sCurr
+          const sChild = 0.5 * sCurr
+
+          const sampleCount = Math.max(2, Math.ceil((xHi - xLo) / sampleStep))
+          const rawSpans: Array<[number, number]> = []
+          let runStart: number | null = null
+          let prevX = xLo
+
+          for (let k = 0; k <= sampleCount; k += 1) {
+            const rotX = xLo + ((xHi - xLo) * k) / sampleCount
+            const needs = needsInfillAtRotXY(rotX, yMid, sCurr)
+              || needsInfillAtRotXY(rotX, yQuarterLo, sCurr)
+              || needsInfillAtRotXY(rotX, yQuarterHi, sCurr)
+            if (needs) {
+              if (runStart === null) runStart = rotX
+            } else if (runStart !== null) {
+              rawSpans.push([runStart, prevX])
+              runStart = null
+            }
+            prevX = rotX
+          }
+          if (runStart !== null) {
+            rawSpans.push([runStart, xHi])
+          }
+          if (rawSpans.length === 0) return
+
+          // Apply +-0.5 * r_tip feather and merge overlapping spans.
+          const feathered: Array<[number, number]> = []
+          for (let r = 0; r < rawSpans.length; r += 1) {
+            const fStart = Math.max(xLo, rawSpans[r][0] - feather)
+            const fEnd = Math.min(xHi, rawSpans[r][1] + feather)
+            if (feathered.length > 0 && fStart <= feathered[feathered.length - 1][1] + 1e-6) {
+              feathered[feathered.length - 1][1] = Math.max(feathered[feathered.length - 1][1], fEnd)
+            } else {
+              feathered.push([fStart, fEnd])
+            }
+          }
+
+          const intervalsAtMid = scanlineIntervalsForContours(rotatedContours, yMid)
+          for (let f = 0; f < feathered.length; f += 1) {
+            const [mStart, mEnd] = feathered[f]
+            if (mEnd - mStart < minStripLength - 1e-6) continue
+
+            const clippedIntervals = intersectSpanWithIntervals(mStart, mEnd, intervalsAtMid)
+            for (let ci = 0; ci < clippedIntervals.length; ci += 1) {
+              const [ix1, ix2] = clippedIntervals[ci]
+              const beforeCount = collectedRuns.length
+              processSurfaceSegmentToRuns(ix1, ix2, yMid, outStepLevels, collectedRuns)
+              if (collectedRuns.length > beforeCount) {
+                adaptiveStripRecords.push({ rotY: yMid, xStart: ix1, xEnd: ix2, spacing: sChild })
+              }
+            }
+
+            if (depth < 4 && sChild > effectiveSMin) {
+              bisectStrip(yLo, yMid, mStart, mEnd, depth + 1)
+              bisectStrip(yMid, yHi, mStart, mEnd, depth + 1)
+            }
+          }
+        }
+
+        for (let si = 0; si + 1 < scaffoldYs.length; si += 1) {
+          bisectStrip(scaffoldYs[si], scaffoldYs[si + 1], rotMinX, rotMaxX, 1)
+        }
+
+        if (collectedRuns.length > 0) {
+          const optimized = optimizeSurfaceLinks({
+            segments: collectedRuns,
+            maxStepover: sMax,
+            maxLinkDistance: linkMaxDistance,
+            safeZ,
+            startPoint: pos,
+            liftedLink,
+            straightLinkCheck: safeLinkCheck,
+            retainedCheck,
+          })
+          appendAll(moves, optimized.moves)
+          pos = optimized.endPoint
+        }
+
+        return pos
+      }
+
+      // 'variable_pitch': continuous unbroken full-width rows with half-step lookahead
+      // and strictly zero mid-surface retract/plunge hops across unmasked rows.
+      const rowStepSampleDist = Math.max(heightMapCellSize, Math.min(effectiveSMin * 0.5, tipRadius * 0.25))
+      const rowStepAt = (rotY: number): number => {
+        const intervals = scanlineIntervalsForContours(rotatedContours, rotY)
+        if (intervals.length === 0) return effectiveSMin
+        const samples: number[] = []
+        for (let ii = 0; ii < intervals.length; ii += 1) {
+          const [x1, x2] = intervals[ii]
+          const len = x2 - x1
+          const count = Math.max(2, Math.ceil(len / rowStepSampleDist))
+          for (let k = 0; k <= count; k += 1) {
+            const rotX = x1 + (len * k) / count
+            samples.push(localAdaptiveSpacingAtRotXY(rotX, rotY))
+          }
+        }
+        if (samples.length === 0) return effectiveSMin
+        samples.sort((a, b) => a - b)
+        const p5Idx = Math.max(0, Math.min(samples.length - 1, Math.floor(0.05 * (samples.length - 1))))
+        return Math.min(sMax, Math.max(effectiveSMin, samples[p5Idx]))
+      }
+
+      const rowPlans: Array<{ rotY: number; spacing: number }> = []
+      const startLookaheadStep = rowStepAt(rotMinY + 0.5 * Math.min(sFlat, sBase))
+      let curRotY = rotMinY + 0.5 * Math.min(sFlat, startLookaheadStep)
+      while (curRotY < rotMaxY - 1e-6) {
+        const stepCurr = rowStepAt(curRotY)
+        const stepHalf = rowStepAt(Math.min(rotMaxY, curRotY + 0.5 * stepCurr))
+        const probeStep = Math.min(stepCurr, stepHalf)
+        const stepEnd = rowStepAt(Math.min(rotMaxY, curRotY + probeStep))
+        const step = Math.min(sMax, Math.max(effectiveSMin, Math.min(probeStep, stepEnd)))
+        rowPlans.push({ rotY: curRotY, spacing: step })
+        curRotY += step
+      }
+      if (rowPlans.length === 0) {
+        const midY = 0.5 * (rotMinY + rotMaxY)
+        rowPlans.push({ rotY: midY, spacing: rowStepAt(midY) })
+      } else {
+        const lastPlan = rowPlans[rowPlans.length - 1]
+        if (rotMaxY - lastPlan.rotY > 0.65 * lastPlan.spacing) {
+          const tailProbeStep = rowStepAt(Math.max(rotMinY, rotMaxY - 0.5 * effectiveSMin))
+          const tailY = rotMaxY - 0.5 * Math.min(sFlat, tailProbeStep)
+          if (tailY > lastPlan.rotY + 0.25 * effectiveSMin) {
+            rowPlans.push({ rotY: tailY, spacing: Math.min(sMax, Math.max(effectiveSMin, tailProbeStep)) })
+          }
+        }
+      }
+
+      for (let ri = 0; ri < rowPlans.length; ri += 1) {
+        const { rotY, spacing } = rowPlans[ri]
+        adaptiveRowSpacings.push({ rotY, spacing })
+        const scanSegments: Array<Array<{ x: number; y: number; z: number; rotX: number }>> = []
+        const intervals = scanlineIntervalsForContours(rotatedContours, rotY)
+        for (const [x1, x2] of intervals) {
+          const segment = buildTopSurfaceSegment(x1, x2, rotY, cosPos, sinPos, heightMap, topSurfaceSampleDistance)
+          if (segment.length >= 2) {
+            appendAll(scanSegments, splitSurfaceSegmentOnFloorChange(segment, minCutZAtPoint))
+          }
+        }
+        if (scanSegments.length === 0) continue
+
+        scanSegments.sort((a, b) => a[0].rotX - b[0].rotX)
+        const remainingSegments = [...scanSegments]
+        while (remainingSegments.length > 0) {
+          let bestIdx = 0
+          let bestReverse = false
+          let bestDist = Number.POSITIVE_INFINITY
+          for (let i = 0; i < remainingSegments.length; i += 1) {
+            const seg = remainingSegments[i]
+            const startP = seg[0]
+            const endP = seg[seg.length - 1]
+            const dStart = pos ? (startP.x - pos.x) ** 2 + (startP.y - pos.y) ** 2 : 0
+            const dEnd = pos ? (endP.x - pos.x) ** 2 + (endP.y - pos.y) ** 2 : 0
+            const local = Math.min(dStart, dEnd)
+            if (local < bestDist) {
+              bestDist = local
+              bestIdx = i
+              bestReverse = dEnd < dStart
+            }
+          }
+          const segment = remainingSegments.splice(bestIdx, 1)[0]
+          if (bestReverse) segment.reverse()
+
+          applyGougeProtection(segment, heightMap, tool, axialLeave, support, () => {
+            shankClearanceHit = true
+          })
+
+          for (const machinable of splitSegmentAtUnmachinableSurface(segment, hasMachinableSurface)) {
+            const clampedPoints = refineSurfacePathAtCliffs(
+              clampSurfaceSegmentToMinZ(machinable, minCutZAtPoint),
+              scanPointZ,
+              heightMapCellSize,
+              false,
+              parallelCliffOracle,
+            )
+            const runs = retainedCheck === null
+              ? [clampedPoints]
+              : retainedCheck
+                .splitPolyline(clampedPoints, false, (point) => point.z, (x, y, z) => ({ x, y, z }))
+                .map((run) => run.points)
+
+            for (const cutPoints3D of runs) {
+              for (const sp of cutPoints3D) {
+                outStepLevels.add(sp.z)
+              }
+              const entryPoint = cutPoints3D[0]
+
+              if (pos && pos.z < safeZ) {
+                const lifted = liftedLink(pos, entryPoint)
+                if (lifted) {
+                  appendAll(moves, liftedLinkMoves(lifted))
+                  pos = lifted[lifted.length - 1]
+                }
+              }
+
+              if (pos && pos.z < safeZ && (
+                (slopeDomain !== null && !safeLinkCheck(pos, entryPoint))
+                || (retainedCheck !== null && !retainedCheck.segmentIsClear(pos, entryPoint))
+              )) {
+                pos = retractToSafe(moves, pos, safeZ)
+              }
+              pos = transitionToCutEntry(moves, pos, entryPoint, safeZ, linkMaxDistance, safeLinkCheck)
+              appendAll(moves, toOpenCutMoves3D(cutPoints3D))
+              pos = cutPoints3D[cutPoints3D.length - 1]
+            }
+          }
+        }
+      }
+
+      return pos
+    }
 
     if (restDomainPaths) {
       const collectedRuns: ToolpathPoint[][] = []
@@ -2250,5 +2850,75 @@ export function generateFinishSurfaceParallel(
     warnings.push({ code: 'taperedBallShankClearance' })
   }
 
-  return { moves: allMoves, stepLevels: allStepLevels }
+  if (!adaptiveActive) {
+    return { moves: allMoves, stepLevels: allStepLevels }
+  }
+
+  const tipDiameter = 2 * tipRadius
+  let stepoverRatioAtMove: ((move: ToolpathMove) => number | undefined) | undefined
+  if (adaptiveStyle === 'variable_pitch' && adaptiveRowSpacings.length > 0) {
+    const rows = adaptiveRowSpacings
+    stepoverRatioAtMove = (move: ToolpathMove): number | undefined => {
+      if (move.kind === 'rapid' || move.kind === 'plunge') return undefined
+      const mx = 0.5 * (move.from.x + move.to.x)
+      const my = 0.5 * (move.from.y + move.to.y)
+      const rotY = mx * sinNeg + my * cosNeg
+      let lo = 0
+      let hi = rows.length - 1
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1
+        if (rows[mid].rotY < rotY) lo = mid + 1
+        else hi = mid
+      }
+      let bestIdx = lo
+      if (lo > 0 && Math.abs(rows[lo - 1].rotY - rotY) < Math.abs(rows[lo].rotY - rotY)) {
+        bestIdx = lo - 1
+      }
+      return rows[bestIdx].spacing / tipDiameter
+    }
+  } else if (adaptiveStyle === 'local_infill' && adaptiveStripRecords.length > 0) {
+    const bandHeight = Math.max(sBase, 1e-6)
+    const stripBands = new Map<number, AdaptiveStripRecord[]>()
+    for (let i = 0; i < adaptiveStripRecords.length; i += 1) {
+      const rec = adaptiveStripRecords[i]
+      const band = Math.floor((rec.rotY - adaptiveStripOriginY) / bandHeight)
+      let list = stripBands.get(band)
+      if (!list) {
+        list = []
+        stripBands.set(band, list)
+      }
+      list.push(rec)
+    }
+    stepoverRatioAtMove = (move: ToolpathMove): number | undefined => {
+      if (move.kind === 'rapid' || move.kind === 'plunge') return undefined
+      const mx = 0.5 * (move.from.x + move.to.x)
+      const my = 0.5 * (move.from.y + move.to.y)
+      const rotX = mx * cosNeg - my * sinNeg
+      const rotY = mx * sinNeg + my * cosNeg
+      const centerBand = Math.floor((rotY - adaptiveStripOriginY) / bandHeight)
+      let bestSpacing = sBase
+      for (let b = centerBand - 1; b <= centerBand + 1; b += 1) {
+        const list = stripBands.get(b)
+        if (!list) continue
+        for (let i = 0; i < list.length; i += 1) {
+          const rec = list[i]
+          if (
+            rec.spacing < bestSpacing
+            && Math.abs(rec.rotY - rotY) <= 1.05 * rec.spacing
+            && rotX >= rec.xStart - 1e-4
+            && rotX <= rec.xEnd + 1e-4
+          ) {
+            bestSpacing = rec.spacing
+          }
+        }
+      }
+      return bestSpacing / tipDiameter
+    }
+  }
+
+  return {
+    moves: allMoves,
+    stepLevels: allStepLevels,
+    ...(stepoverRatioAtMove !== undefined ? { stepoverRatioAtMove } : {}),
+  }
 }

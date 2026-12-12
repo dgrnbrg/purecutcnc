@@ -795,6 +795,7 @@ export type CarveStrategy = 'direct' | 'trochoidal'
  * legacy output is untouched.
  */
 export type PocketPattern = 'offset' | 'parallel' | 'waterline' | 'constant_scallop' | 'seeded_offset' | 'trochoidal'
+export type FinishParallelAdaptiveStyle = 'local_infill' | 'variable_pitch'
 export type CutDirection = 'conventional' | 'climb'
 /**
  * Drilling mode (issue #489 added `countersink`).
@@ -999,6 +1000,8 @@ export interface Operation {
   finishSlopeMax?: number
   /** Desired cusp height for ball-endmill finish_surface passes, in project units. */
   finishScallopHeight?: number
+  /** Adaptive stepover style for Parallel finish_surface when finishScallopHeight is configured. */
+  finishParallelAdaptiveStyle?: FinishParallelAdaptiveStyle
   waterlineAdaptiveRefinement?: boolean
   waterlineMicroStepover?: number
   waterlineRefinementThreshold?: number

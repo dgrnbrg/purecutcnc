@@ -206,6 +206,7 @@ export function operationComputationEquals(a: Operation, b: Operation): boolean 
     && a.finishSlopeMin === b.finishSlopeMin
     && a.finishSlopeMax === b.finishSlopeMax
     && a.finishScallopHeight === b.finishScallopHeight
+    && (a.finishParallelAdaptiveStyle ?? 'local_infill') === (b.finishParallelAdaptiveStyle ?? 'local_infill')
     && a.waterlineAdaptiveRefinement === b.waterlineAdaptiveRefinement
     && a.waterlineMicroStepover === b.waterlineMicroStepover
     && a.waterlineRefinementThreshold === b.waterlineRefinementThreshold

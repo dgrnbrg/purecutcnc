@@ -143,6 +143,7 @@ const OPERATION_FIELD_CLASSIFICATION: Record<keyof Operation, FieldClass> = {
   finishSlopeMin: 'compare',
   finishSlopeMax: 'compare',
   finishScallopHeight: 'compare',
+  finishParallelAdaptiveStyle: 'compare',
   waterlineAdaptiveRefinement: 'compare',
   waterlineMicroStepover: 'compare',
   waterlineRefinementThreshold: 'compare',

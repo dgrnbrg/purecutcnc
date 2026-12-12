@@ -310,6 +310,11 @@ export function normalizeOperation(rawOperation: Operation, project: Project, in
     verticalOvercut: operation.kind === 'edge_route_inside' || operation.kind === 'edge_route_outside'
       ? operation.verticalOvercut
       : undefined,
+    finishParallelAdaptiveStyle: operation.kind === 'finish_surface'
+      && (operation.finishParallelAdaptiveStyle === 'local_infill'
+        || operation.finishParallelAdaptiveStyle === 'variable_pitch')
+      ? operation.finishParallelAdaptiveStyle
+      : undefined,
   }
 
   // Never silently retarget a plasma cut when saved geometry becomes open or missing.

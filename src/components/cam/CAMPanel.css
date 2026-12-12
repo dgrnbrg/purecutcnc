@@ -14,15 +14,18 @@
  * limitations under the License.
  */
 
-.tapered-ball-fields {
+.tapered-ball-fields,
+.finish-adaptive-style-field {
   display: contents;
 }
 
 @media (pointer: coarse) {
   .tapered-ball-fields .properties-field input,
   .tapered-ball-fields .properties-field select,
-  .tapered-ball-fields .properties-field button {
-    min-height: var(--touch-target, 44px);
-    min-width: var(--touch-target, 44px);
+  .tapered-ball-fields .properties-field button,
+  .finish-adaptive-style-field .properties-field select,
+  .finish-adaptive-style-field .properties-field button {
+    min-height: 44px;
+    min-width: 44px;
   }
 }
