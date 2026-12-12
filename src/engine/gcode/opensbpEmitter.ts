@@ -60,7 +60,7 @@
  */
 
 import type { PostProcessorInput, PostProcessorResult, OperationMotionTrace } from './types'
-import { pinRotaryAxis } from './types'
+import { clampCuttingFeed, pinRotaryAxis } from './types'
 import type { ToolpathWarning } from '../toolpaths/warningCodes'
 import type { ToolpathPoint } from '../toolpaths/types'
 import { effectiveFeed } from '../toolpaths/feed'
@@ -127,6 +127,7 @@ export function emitOpenSbpProgram(input: PostProcessorInput, linkedComments: re
 
   const formatNumber = (value: number): string => formatGCodeNumber(value, definition, outputUnits)
   const formatValue = createEmittedValueFormatter(definition, outputUnits)
+  const clampCutFeed = (feed: number): number => clampCuttingFeed(feed, definition, outputUnits)
   // `CG` takes its centre as an offset from the start point, like I/J.
   const arcEmitOptions = createArcEmitOptions(definition, outputUnits, 'ij')
 
@@ -294,7 +295,7 @@ export function emitOpenSbpProgram(input: PostProcessorInput, linkedComments: re
     // would have allowed. A move that does not travel on an axis leaves that
     // axis's speed alone, which is what keeps a plunge between two cuts from
     // rewriting the XY speed twice.
-    let wantedXY = cutFeed
+    let wantedXY = clampCutFeed(cutFeed)
     let wantedZ = plungeFeed
     const emitSpeedsFor = (target: ToolpathPoint, feed: number) => {
       const from = currentPosition
@@ -350,13 +351,16 @@ export function emitOpenSbpProgram(input: PostProcessorInput, linkedComments: re
 
     for (const step of plan.steps) {
       if (step.kind === 'arc') {
-        emitArc(step, effectiveFeed('cut', step.feedScale, cutFeed, plungeFeed))
+        emitArc(step, clampCutFeed(effectiveFeed('cut', step.feedScale, cutFeed, plungeFeed)))
       } else if (step.moveKind === 'rapid') {
         for (const axes of splitRapid(currentPosition, step.point)) {
           emitJog(axes)
         }
       } else {
-        emitMove(step.point, effectiveFeed(step.moveKind, step.feedScale, cutFeed, plungeFeed))
+        const feed = step.moveKind === 'plunge'
+          ? effectiveFeed('plunge', step.feedScale, cutFeed, plungeFeed)
+          : clampCutFeed(effectiveFeed('cut', step.feedScale, cutFeed, plungeFeed))
+        emitMove(step.point, feed)
       }
     }
 

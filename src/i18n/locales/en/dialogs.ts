@@ -412,6 +412,11 @@ export const dialogsEn = {
   'dialogs.machineEditor.rotaryBorrowedMmOnly': 'A borrowed motor reads the angle as a length, so rotary programs are exported in mm only.',
   'dialogs.machineEditor.rotaryZeroA': 'Zero A line (optional)',
   'dialogs.machineEditor.rotaryZeroAHint': 'Runs before every rotary operation; leave empty to pause and zero A by hand.',
+  'dialogs.machineEditor.maxFeedRate': 'Max cutting feed',
+  'dialogs.machineEditor.maxFeedRateUnitMm': 'mm/min',
+  'dialogs.machineEditor.maxFeedRateUnitInch': 'in/min',
+  'dialogs.machineEditor.maxFeedRatePlaceholder': 'No limit',
+  'dialogs.machineEditor.maxFeedRateHint': 'Optional hard ceiling on cutting feed rates (plunge feed is unaffected).',
 
   // ── Machine template diagnostics (#1119) ──
   'dialogs.machineDiagnostics.line': 'line {line}',

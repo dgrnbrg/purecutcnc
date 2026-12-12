@@ -461,4 +461,24 @@ for (const about of ['x', 'y'] as const) {
   )
 }
 
+{
+  // maxFeedRate round-trip in mm and inch, plus omitting when blank
+  const def = makeTestDef()
+  const formMm = toFormData(def, 'mm')
+  assert(formMm.maxFeedRate === '', 'toFormData: absent maxFeedRate is blank')
+  const untouched = mergeFormData(def, formMm, 'mm')
+  assert(!('maxFeedRate' in untouched.feedSpeed), 'mergeFormData: untouched blank maxFeedRate stays absent')
+
+  const formInch = toFormData(def, 'inch')
+  formInch.maxFeedRate = '150'
+  const withCap = mergeFormData(def, formInch, 'inch')
+  assert(withCap.feedSpeed.maxFeedRate === 3810, 'mergeFormData: 150 in/min converts to 3810 mm/min')
+  const roundTripInch = toFormData(withCap, 'inch')
+  assert(roundTripInch.maxFeedRate === '150', 'toFormData: 3810 mm/min displays as 150 in/min')
+
+  roundTripInch.maxFeedRate = ''
+  const cleared = mergeFormData(withCap, roundTripInch, 'inch')
+  assert(!('maxFeedRate' in cleared.feedSpeed), 'mergeFormData: clearing maxFeedRate removes key')
+}
+
 console.log('machineDefinitionForm.test.ts — all assertions passed')

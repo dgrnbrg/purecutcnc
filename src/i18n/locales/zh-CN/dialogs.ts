@@ -414,6 +414,11 @@ export const dialogsZhCN: Record<keyof typeof dialogsEn, string> = {
   'dialogs.machineEditor.rotaryBorrowedMmOnly': '借用的电机把角度当作长度读取，因此旋转程序仅以 mm 导出。',
   'dialogs.machineEditor.rotaryZeroA': 'A 轴归零行（可选）',
   'dialogs.machineEditor.rotaryZeroAHint': '在每个旋转工序前执行；留空则暂停并手动将 A 归零。',
+  'dialogs.machineEditor.maxFeedRate': '最大切削进给',
+  'dialogs.machineEditor.maxFeedRateUnitMm': 'mm/min',
+  'dialogs.machineEditor.maxFeedRateUnitInch': 'in/min',
+  'dialogs.machineEditor.maxFeedRatePlaceholder': '无限制',
+  'dialogs.machineEditor.maxFeedRateHint': '切削进给速度的可选硬上限（下刀进给不受影响）。',
 
   // ── Machine template diagnostics (#1119) ──
   'dialogs.machineDiagnostics.line': '第 {line} 行',

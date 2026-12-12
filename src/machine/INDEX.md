@@ -57,3 +57,6 @@ is always an explicit user action. See
   never persisted as an "invalid" flag.
 - Compare definitions with `machinesFunctionallyEqual` (ignores the
   non-functional `builtin` flag), never with raw deep equality.
+- Optional `feedSpeed.maxFeedRate` is stored in canonical `mm/min` (omitted when
+  unset so bundled definitions stay byte-identical); machine UI converts
+  between `mm/min` and `in/min`.

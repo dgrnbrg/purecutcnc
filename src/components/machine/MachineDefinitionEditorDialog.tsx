@@ -18,9 +18,11 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { pinRotaryAxis, resolveOutputDialect, rotaryWord } from '../../engine/gcode/types'
 import type { MachineDefinition } from '../../engine/gcode/types'
+import { convertLength, formatLength, type Units } from '../../utils/units'
 import { DisclosureSection } from '../common/DisclosureSection'
 import { formHasChanges } from '../common/formDraft'
 import {
+  formatMaxFeedRate,
   toFormData,
   mergeFormData,
   validateDef,
@@ -35,12 +37,14 @@ import { PlasmaMachineFields } from './PlasmaMachineFields'
 
 export interface MachineDefinitionEditorDialogProps {
   definition: MachineDefinition
+  units?: Units
   onSave: (definition: MachineDefinition) => void
   onClose: () => void
 }
 
 export function MachineDefinitionEditorDialog({
   definition,
+  units = 'mm',
   onSave,
   onClose,
 }: MachineDefinitionEditorDialogProps) {
@@ -50,7 +54,8 @@ export function MachineDefinitionEditorDialog({
     return t(key, params)
   }
 
-  const [form, setForm] = useState<MachineFormData>(() => toFormData(definition))
+  const [maxFeedUnit, setMaxFeedUnit] = useState<Units>(units)
+  const [form, setForm] = useState<MachineFormData>(() => toFormData(definition, units))
   const [advancedJson, setAdvancedJson] = useState<string>(() =>
     JSON.stringify(definition, null, 2),
   )
@@ -83,7 +88,7 @@ export function MachineDefinitionEditorDialog({
       // JSON syntax error — fall back to merging the focused form.
       const jsonErr = td('dialogs.machineEditor.invalidJson')
       try {
-        const merged = mergeFormData(definition, form)
+        const merged = mergeFormData(definition, form, maxFeedUnit)
         const result = validateDef(merged)
         if (result.ok) {
           return { mergedDef: result.ok, jsonError: jsonErr, validationError: null }
@@ -94,7 +99,7 @@ export function MachineDefinitionEditorDialog({
       }
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps -- td wraps stable context t; languageTag drives locale recomputes
-  }, [advancedJson, definition, form, languageTag])
+  }, [advancedJson, definition, form, languageTag, maxFeedUnit])
 
   // Persistent template-rule diagnostics for the content being edited, not the
   // strict schema's first message (#1119). They update as each line is fixed
@@ -113,7 +118,7 @@ export function MachineDefinitionEditorDialog({
     try {
       const parsed = JSON.parse(advancedJson)
       const base = validateDef(parsed).ok ?? lastValidDefinition.current
-      const merged = mergeFormData(base, next)
+      const merged = mergeFormData(base, next, maxFeedUnit)
       const valid = validateDef(merged).ok
       if (valid) lastValidDefinition.current = valid
       setAdvancedJson(JSON.stringify(merged, null, 2))
@@ -132,11 +137,31 @@ export function MachineDefinitionEditorDialog({
       if (result.ok) {
         invalidAdvancedEdit.current = false
         lastValidDefinition.current = result.ok
-        setForm(toFormData(result.ok))
+        setForm(toFormData(result.ok, maxFeedUnit))
       }
     } catch {
       // JSON syntax error — jsonError is derived from advancedJson in useMemo.
     }
+  }
+
+  function handleMaxFeedUnitChange(nextUnit: Units) {
+    if (nextUnit === maxFeedUnit) return
+    setMaxFeedUnit(nextUnit)
+    setForm((prev) => {
+      const trimmed = prev.maxFeedRate.trim()
+      if (!trimmed) return prev
+      const currentMm = mergedDef?.feedSpeed.maxFeedRate
+      if (currentMm !== undefined && prev.maxFeedRate === formatMaxFeedRate(currentMm, maxFeedUnit)) {
+        return { ...prev, maxFeedRate: formatMaxFeedRate(currentMm, nextUnit) }
+      }
+      const parsed = Number(trimmed)
+      if (!Number.isFinite(parsed) || parsed <= 0) return prev
+      const converted = convertLength(parsed, maxFeedUnit, nextUnit)
+      return {
+        ...prev,
+        maxFeedRate: formatLength(converted, nextUnit, { maximumFractionDigits: nextUnit === 'inch' ? 4 : 3 }),
+      }
+    })
   }
 
   function handleSave() {
@@ -153,7 +178,7 @@ export function MachineDefinitionEditorDialog({
       if (result.ok) {
         invalidAdvancedEdit.current = false
         lastValidDefinition.current = result.ok
-        setForm(toFormData(result.ok))
+        setForm(toFormData(result.ok, maxFeedUnit))
       }
     } catch {
       // JSON still invalid — nothing to sync.
@@ -192,7 +217,7 @@ function renderVar(name: string, desc: string, context?: string) {
   // project Y to machine X shows that letter instead of a hard-coded one.
   // The editor always holds an explicit axis (the manager pins one on open,
   // #1153), so the pin only satisfies the type.
-  const rotaryProgramWord = rotaryWord(pinRotaryAxis(mergeFormData(mergedDef ?? definition, form), null))
+  const rotaryProgramWord = rotaryWord(pinRotaryAxis(mergeFormData(mergedDef ?? definition, form, maxFeedUnit), null))
   // A block error belongs on the Driven by field it names, but only while that
   // field is on screen; otherwise the Advanced section keeps showing it.
   const rotaryFieldVisible = rotaryAvailable && form.rotaryAbout !== 'none'
@@ -261,6 +286,33 @@ function renderVar(name: string, desc: string, context?: string) {
                   value={form.fileExtension}
                   onChange={(e) => handleFormChange({ fileExtension: e.target.value })}
                 />
+              </label>
+              <label className="machine-editor-field">
+                <span className="machine-editor-label">{td('dialogs.machineEditor.maxFeedRate')}</span>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: '8px' }}>
+                  <input
+                    className="machine-editor-input"
+                    type="number"
+                    min={0}
+                    step="any"
+                    data-testid="machine-max-feed-rate"
+                    value={form.maxFeedRate}
+                    placeholder={td('dialogs.machineEditor.maxFeedRatePlaceholder')}
+                    onChange={(e) => handleFormChange({ maxFeedRate: e.target.value })}
+                  />
+                  <select
+                    className="machine-editor-input"
+                    data-testid="machine-max-feed-unit"
+                    aria-label={td('dialogs.machineEditor.maxFeedRate')}
+                    style={{ width: 'auto' }}
+                    value={maxFeedUnit}
+                    onChange={(e) => handleMaxFeedUnitChange(e.target.value === 'inch' ? 'inch' : 'mm')}
+                  >
+                    <option value="mm">{td('dialogs.machineEditor.maxFeedRateUnitMm')}</option>
+                    <option value="inch">{td('dialogs.machineEditor.maxFeedRateUnitInch')}</option>
+                  </select>
+                </div>
+                <span className="machine-editor-note">{td('dialogs.machineEditor.maxFeedRateHint')}</span>
               </label>
               {usesGcodeFields ? null : (
                 <p className="machine-editor-note">{td('dialogs.machineEditor.opensbpNote')}</p>
