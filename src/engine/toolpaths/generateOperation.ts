@@ -59,8 +59,20 @@ import { optimizeLinearMoves } from './linearMoveOptimization'
 import { generateDrillingToolpath } from './drilling'
 import { edgeRouteTargetWalls, generateEdgeRouteToolpath } from './edge'
 import { generateFinishSurfaceCleanupToolpath } from './finishSurfaceCleanup'
-import { generateFinishSurfaceToolpath } from './finishSurface'
+import { generateFinishSurfaceToolpath, resolveFinishSurfaceCurvatureGrid } from './finishSurface'
 import { refreshBallContactTelemetry } from './ballContactAnalyzer'
+import { buildSurfaceCurvatureField, type SurfaceCurvatureField } from './surfaceCurvatureField'
+import {
+  buildSurfaceCurvatureFieldAsync,
+  type SurfaceComputePoolOptions,
+  type SurfaceComputePoolStats,
+  type SurfaceComputeWorkerSource,
+} from './surfaceComputePool'
+import {
+  probeSurfaceWebGL2Capabilities,
+  runCurvatureShaderTiled,
+  type CurvatureShaderRunOptions,
+} from './surfaceCurvatureShader'
 import { generateFollowLineToolpath } from './carving'
 import { generatePocketToolpath } from './pocket'
 import { cutterProfileToolError } from './geometry'
@@ -104,9 +116,21 @@ export interface ComputeOperationOptions {
   trace?: boolean
   /** Successful flat clearance checks, owned by one immutable project snapshot. */
   validatedFlatBottomClearance?: Set<string>
+  /**
+   * Optional precomputed curvature field for `finish_surface` (S4b).
+   * Omitted on all synchronous calls so `computeOperationToolpath()` stays
+   * 100% deterministic and byte-identical.
+   */
+  precomputedCurvature?: SurfaceCurvatureField
 }
 
-/** The asynchronous entry's options: the synchronous ones plus the batch seam. */
+export interface SurfaceCurvatureComputeInfo {
+  readonly backend: 'webgl2' | 'injected-evaluator' | 'pool-parallel' | 'pool-serial' | 'cpu-fallback'
+  readonly field: SurfaceCurvatureField
+  readonly poolStats?: SurfaceComputePoolStats
+}
+
+/** The asynchronous entry's options: the synchronous ones plus the batch/compute seams. */
 export interface ComputeOperationAsyncOptions extends ComputeOperationOptions {
   /**
    * The per-angle batch runner rotary sampling dispatches through. Omitted, the
@@ -114,6 +138,25 @@ export interface ComputeOperationAsyncOptions extends ComputeOperationOptions {
    * with an `await` in the middle; a worker pool supplies its own (p-d2).
    */
   rotaryRunBatch?: RotaryBatchFactory
+  /**
+   * Optional `#675`-safe tile worker source for asynchronous curvature field
+   * pre-computation on `finish_surface` operations (S4b).
+   */
+  surfaceComputeSource?: SurfaceComputeWorkerSource
+  /** Optional pool tuning for `surfaceComputePool` (S4b Tier 2). */
+  surfacePoolOptions?: SurfaceComputePoolOptions & {
+    readonly tileSize?: number
+    readonly haloOverride?: number
+  }
+  /** Optional `OffscreenCanvas` WebGL2 shader options (S4b Tier 1). */
+  surfaceShaderOptions?: CurvatureShaderRunOptions
+  /**
+   * Set `false` to bypass Tier 1 `OffscreenCanvas` WebGL2 probing and evaluate
+   * Tier 2 (`surfaceComputeSource`) or Tier 3 CPU directly.
+   */
+  surfaceUseWebGL2?: boolean
+  /** Optional diagnostic callback reporting which curvature tier executed. */
+  onSurfaceCurvatureComputed?: (info: SurfaceCurvatureComputeInfo) => void
 }
 
 export interface OperationToolpathEnvelope {
@@ -385,30 +428,124 @@ export function computeOperationToolpath(
   }
 }
 
+async function precomputeFinishSurfaceCurvatureAsync(
+  project: Project,
+  operation: Operation,
+  options: ComputeOperationAsyncOptions,
+): Promise<SurfaceCurvatureField | undefined> {
+  if (operation.kind !== 'finish_surface') return undefined
+  if (cutterProfileToolError(project, operation)) return undefined
+  const prefix = operationChainPrefix(project.operations, operation)
+  if (prefix === null) return undefined
+  const root = prefix[0]
+  if (root && setupGenerationBlock(project, root)) return undefined
+  if (setupGenerationBlock(project, operation)) return undefined
+
+  const face = operationFace(project, operation)
+  const reference = aroundFrameForOperation(project, operation)
+  let localProject: Project
+  if (reference) {
+    const surfaceRadius = operationTurnSurfaceRadius(project, root ?? operation)
+    const around = surfaceRadius !== null ? surfaceAroundFrame(reference, surfaceRadius) : reference
+    const sheetProject = surfaceRadius !== null
+      ? acrossScaledAroundProject(project, reference, surfaceRadius / reference.radius)
+      : project
+    localProject = withoutUnreachableSubtracts(unrolledProject(sheetProject, around), face)
+  } else {
+    const frame = setupFrameForOperation(project, operation)
+    const flat = flatFaceProject(project)
+    localProject = withoutUnreachableSubtracts(frame ? projectInSetupFrame(flat, frame) : flat, face)
+  }
+
+  const gridInput = resolveFinishSurfaceCurvatureGrid(localProject, operation, Boolean(operation.chainLink))
+  if (!gridInput) return undefined
+
+  const { heightMap, effectiveTipRadius } = gridInput
+  const grid = {
+    data: heightMap.data,
+    width: heightMap.width,
+    height: heightMap.height,
+    cellSize: heightMap.cellSize,
+  }
+
+  // Tier 1: OffscreenCanvas WebGL2 (or injected shader evaluator) when available.
+  if (options.surfaceUseWebGL2 !== false) {
+    const hasInjectedShader = options.surfaceShaderOptions?.tileEvaluator !== undefined
+      || options.surfaceShaderOptions?.createCanvas !== undefined
+    if (hasInjectedShader || probeSurfaceWebGL2Capabilities().available) {
+      const shaderResult = runCurvatureShaderTiled(grid, effectiveTipRadius, options.surfaceShaderOptions)
+      if (shaderResult.backend !== 'cpu-fallback') {
+        options.onSurfaceCurvatureComputed?.({
+          backend: shaderResult.backend,
+          field: shaderResult.field,
+        })
+        return shaderResult.field
+      }
+    }
+  }
+
+  // Tier 2: Bounded #675-safe tile worker pool when a worker source is supplied.
+  if (options.surfaceComputeSource !== undefined) {
+    const { field, stats } = await buildSurfaceCurvatureFieldAsync(
+      grid,
+      effectiveTipRadius,
+      options.surfaceComputeSource,
+      options.surfacePoolOptions,
+    )
+    options.onSurfaceCurvatureComputed?.({
+      backend: stats.mode === 'parallel' ? 'pool-parallel' : 'pool-serial',
+      field,
+      poolStats: stats,
+    })
+    return field
+  }
+
+  // Tier 3: Synchronous CPU fallback (`buildSurfaceCurvatureField`).
+  const field = buildSurfaceCurvatureField(grid, effectiveTipRadius)
+  options.onSurfaceCurvatureComputed?.({
+    backend: 'cpu-fallback',
+    field,
+  })
+  return field
+}
+
 /**
  * The asynchronous counterpart of {@link computeOperationToolpath} (#1115 slice
- * p-d1).
+ * p-d1, extended for S4b curvature pre-compute).
  *
- * Only the rotary kinds differ, and only in *where an angle's row comes from*:
- * their sampling is dispatched through `options.rotaryRunBatch` and awaited,
- * while every other kind -- and every rotary refusal -- runs exactly the
- * synchronous code. The synchronous entry above stays the default; p-d3's
- * worker is what will call this one.
+ * Rotary kinds dispatch angle sampling through `options.rotaryRunBatch`.
+ * `finish_surface` operations pre-compute their `SurfaceCurvatureField` via
+ * Tier 1 (`OffscreenCanvas` WebGL2) -> Tier 2 (`surfaceComputePool`) ->
+ * Tier 3 (`buildSurfaceCurvatureField`) and pass it to the pure synchronous
+ * core. Every other kind stays on the synchronous path untouched.
  */
 export async function computeOperationToolpathAsync(
   project: Project,
   operation: Operation,
   options: ComputeOperationAsyncOptions = {},
 ): Promise<OperationToolpathEnvelope | null> {
-  // Every non-rotary kind -- plasma's setup diagnosis, the Around unwrap, the
-  // face and setup frames -- stays on the synchronous path untouched.
-  if (!isRotaryOperationKind(operation.kind) || operation.chainLink) return computeOperationToolpath(project, operation, options)
-  const block = setupGenerationBlock(project, operation)
-  if (block) return blockedToolpath(project, operation, block)
-  return {
-    result: await generateRotaryOperationAsync(project, operation, options.rotaryRunBatch),
-    raw: null,
+  if (isRotaryOperationKind(operation.kind) && !operation.chainLink) {
+    const block = setupGenerationBlock(project, operation)
+    if (block) return blockedToolpath(project, operation, block)
+    return {
+      result: await generateRotaryOperationAsync(project, operation, options.rotaryRunBatch),
+      raw: null,
+    }
   }
+
+  if (operation.kind === 'finish_surface' && options.precomputedCurvature === undefined) {
+    const precomputedCurvature = await precomputeFinishSurfaceCurvatureAsync(project, operation, options)
+    if (precomputedCurvature !== undefined) {
+      return computeOperationToolpath(project, operation, {
+        ...options,
+        precomputedCurvature,
+      })
+    }
+  }
+
+  // Every other non-rotary kind -- plasma's setup diagnosis, the Around unwrap,
+  // the face and setup frames -- stays on the synchronous path untouched.
+  return computeOperationToolpath(project, operation, options)
 }
 
 /**
@@ -482,7 +619,14 @@ function computeTopDownToolpath(
   } else if (operation.kind === 'rough_surface') {
     result = applyClampWarnings(project, optimizeAndCapture(applyTabWarnings(project, operation, generateRoughSurfaceToolpath(project, operation))), operation)
   } else if (operation.kind === 'finish_surface') {
-    const generated = generateFinishSurfaceToolpath(project, operation, restDomain?.surfaceRest)
+    const generated = generateFinishSurfaceToolpath(
+      project,
+      operation,
+      restDomain?.surfaceRest,
+      options.precomputedCurvature !== undefined
+        ? { precomputedCurvature: options.precomputedCurvature }
+        : undefined,
+    )
     const warned = applyTabWarnings(project, operation, generated)
     result = applyClampWarnings(project, optimizeAndCapture(applyTabsToEdgeRoute(project, operation, warned)), operation)
     if (result.ballContactTelemetry && result.moves !== generated.moves) {

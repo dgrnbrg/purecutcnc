@@ -27,7 +27,7 @@ import { effectiveToolTipRadius } from '../../taperedBallGeometry'
 import { isBarStock } from '../../types/barStock'
 import { convertToolUnits } from '../../utils/units'
 import { buildSurfaceSlopeDomain, intersectSurfaceSlopeDomain, surfaceSlopeRange } from './finishSurfaceSlope'
-import { polygonProfile, type Operation, type Point, type Project, type SketchFeature } from '../../types/project'
+import { getProfileBounds, polygonProfile, type Operation, type Point, type Project, type SketchFeature } from '../../types/project'
 import type { ToolpathWarning } from './warningCodes'
 import type { ClipperPath, NormalizedTool, PocketToolpathResult, ToolpathBounds, ToolpathMove } from './types'
 import { fromClipperPath, getOperationSafeZ, normalizeToolForProject } from './geometry'
@@ -74,6 +74,7 @@ import {
   type BallContactSurfaceMeshInput,
   type BallContactTelemetry,
 } from './ballContactAnalyzer'
+import type { SurfaceCurvatureField } from './surfaceCurvatureField'
 import {
   buildSurfaceInProcessStockMap,
   precedingSurfaceStockOperations,
@@ -91,6 +92,144 @@ export interface SurfaceRestInput {
     readonly operation: Operation
     readonly tool: NormalizedTool
   }
+}
+
+export interface FinishSurfaceOptions {
+  /**
+   * Optional precomputed curvature field (S4b async pre-compute hook).
+   * When omitted, `generateFinishSurfaceToolpath` stays 100% synchronous
+   * and byte-identical to its legacy behavior.
+   */
+  readonly precomputedCurvature?: SurfaceCurvatureField
+}
+
+export interface FinishSurfaceCurvatureGridInput {
+  readonly heightMap: HeightMap
+  readonly effectiveTipRadius: number
+}
+
+function computeRegionBoundsForCurvature(
+  regionFeatures: SketchFeature[],
+): { minX: number; maxX: number; minY: number; maxY: number } | null {
+  if (regionFeatures.length === 0) return null
+  let minX = Infinity
+  let maxX = -Infinity
+  let minY = Infinity
+  let maxY = -Infinity
+  for (const region of regionFeatures) {
+    const bounds = getProfileBounds(region.sketch.profile)
+    if (bounds.minX < minX) minX = bounds.minX
+    if (bounds.maxX > maxX) maxX = bounds.maxX
+    if (bounds.minY < minY) minY = bounds.minY
+    if (bounds.maxY > maxY) maxY = bounds.maxY
+  }
+  return Number.isFinite(minX) && Number.isFinite(maxX) && Number.isFinite(minY) && Number.isFinite(maxY)
+    ? { minX, maxX, minY, maxY }
+    : null
+}
+
+function clampExpandedBoundsToModelForCurvature(
+  bounds: { minX: number; maxX: number; minY: number; maxY: number },
+  modelBounds: { minX: number; maxX: number; minY: number; maxY: number },
+  padding: number,
+): { minX: number; maxX: number; minY: number; maxY: number } {
+  const expanded = {
+    minX: Math.max(modelBounds.minX, bounds.minX - padding),
+    maxX: Math.min(modelBounds.maxX, bounds.maxX + padding),
+    minY: Math.max(modelBounds.minY, bounds.minY - padding),
+    maxY: Math.min(modelBounds.maxY, bounds.maxY + padding),
+  }
+  return expanded.maxX > expanded.minX && expanded.maxY > expanded.minY
+    ? expanded
+    : modelBounds
+}
+
+function findFinestCachedHeightMap(host: FinishSurfaceParallelCacheHost): HeightMap | undefined {
+  const cache = host.finishHeightMapCache
+  if (!cache || cache.size === 0) return undefined
+  let best: HeightMap | undefined
+  for (const candidate of cache.values()) {
+    if (!best || candidate.cellSize < best.cellSize) {
+      best = candidate
+    }
+  }
+  return best
+}
+
+/**
+ * Resolve the exact height-map grid and tip radius used by `finish_surface`
+ * curvature analysis so async pre-computation (`ComputeOperationAsyncOptions`)
+ * matches the grid dimensions consumed by `ballContactAnalyzer`.
+ */
+export function resolveFinishSurfaceCurvatureGrid(
+  project: Project,
+  operation: Operation,
+  isRestOperation = false,
+): FinishSurfaceCurvatureGridInput | null {
+  if (operation.kind !== 'finish_surface') return null
+  if (surfaceSlopeRange(operation) === 'invalid') return null
+  const target = operation.target
+  if (target.source !== 'features' || target.featureIds.length === 0) return null
+
+  const splitTargets = splitFeatureTargets(project, target.featureIds)
+  if (splitTargets.missingFeatureIds.length > 0) return null
+
+  const modelFeatures = splitTargets.machiningFeatures.filter((f) => f.operation === 'model' && f.kind === 'stl')
+  if (modelFeatures.length === 0) return null
+  const regionFeatures = splitTargets.regionFeatures.filter((f) => f.sketch.profile.closed)
+
+  const toolRecord = findOperationTool(project, operation)
+  if (!toolRecord) return null
+  const tool = normalizeToolForProject(toolRecord, project)
+  if (!(tool.diameter > 0) || (tool.type === 'tapered_ball_endmill' && !tool.taperedBall)) return null
+  if (!isBallContactSupportedTool(tool)) return null
+
+  const surface = resolveFinishModelSurface(project, modelFeatures)
+  if (!surface) return null
+  const { positions: transformedPos, index } = surface.mesh
+  if (transformedPos.length === 0 || index.length === 0) return null
+
+  const effectivePattern = effectivePocketPattern(operation.kind, operation.pocketPattern)
+  const isWaterline = effectivePattern === 'waterline'
+  const isConstantScallop = effectivePattern === 'constant_scallop'
+  const modelBbox = computeXYBounds(transformedPos)
+  const tipRadius = effectiveToolTipRadius(tool)
+  const stepoverRatio = operation.stepover ?? 0.5
+  const spacing = Math.max(
+    finishScallopSpacing(operation, tool) ?? stepoverRatio * (2 * tipRadius),
+    1e-3,
+  )
+
+  let bbox = modelBbox
+  let requestedCellSize: number
+  if (isRestOperation) {
+    requestedCellSize = isConstantScallop
+      ? Math.max(1e-6, Math.min(tipRadius / 5, spacing))
+      : Math.max(1e-6, Math.min(tipRadius / 3, spacing * 0.5))
+  } else if (isWaterline) {
+    requestedCellSize = Math.max(1e-3, tipRadius / 3)
+  } else if (isConstantScallop) {
+    requestedCellSize = Math.max(1e-6, Math.min(tipRadius / 5, spacing))
+  } else {
+    const regionMask = buildRegionMask(regionFeatures)
+    const regionBounds = regionMask && !regionMask.baseIncludesSubject
+      ? computeRegionBoundsForCurvature(regionFeatures)
+      : null
+    bbox = regionBounds
+      ? clampExpandedBoundsToModelForCurvature(regionBounds, modelBbox, tool.radius)
+      : modelBbox
+    requestedCellSize = Math.min(tipRadius / 3, spacing * 0.5)
+  }
+
+  const cellSize = chooseHeightMapCellSize(bbox, requestedCellSize, [])
+  const heightMap = getCachedHeightMap(
+    surface.mesh as FinishSurfaceParallelCacheHost,
+    transformedPos,
+    index,
+    bbox,
+    cellSize,
+  )
+  return { heightMap, effectiveTipRadius: tipRadius }
 }
 
 const FLOOR_Z_TOLERANCE = 1e-6
@@ -265,6 +404,7 @@ export function generateFinishSurfaceToolpath(
   project: Project,
   operation: Operation,
   surfaceRest?: SurfaceRestInput,
+  options?: FinishSurfaceOptions,
 ): PocketToolpathResult {
   if (surfaceSlopeRange(operation) === 'invalid') {
     return { operationId: operation.id, moves: [], warnings: [{ code: 'finishSlopeInvalid' }], bounds: null, stepLevels: [] }
@@ -879,6 +1019,33 @@ export function generateFinishSurfaceToolpath(
     const contactTool = contactCuttingLength !== undefined && tool.cuttingLength === undefined
       ? { ...tool, cuttingLength: contactCuttingLength }
       : tool
+    let matchingPrecomputedCurvature: SurfaceCurvatureField | undefined
+    if (options?.precomputedCurvature !== undefined) {
+      const pre = options.precomputedCurvature
+      const targetHm = restHeightMap ?? findFinestCachedHeightMap(surface.mesh as FinishSurfaceParallelCacheHost)
+      if (targetHm !== undefined) {
+        if (
+          pre.width === targetHm.width
+          && pre.height === targetHm.height
+          && Math.abs(pre.cellSize - targetHm.cellSize) <= 1e-9
+        ) {
+          matchingPrecomputedCurvature = pre
+        }
+      } else {
+        const fallbackBbox = computeXYBounds(transformedPos)
+        const fallbackRTip = Math.max(1e-3, effectiveToolTipRadius(contactTool))
+        const fallbackCellSize = chooseHeightMapCellSize(fallbackBbox, Math.max(1e-3, fallbackRTip / 3), [])
+        const fallbackWidth = Math.max(1, Math.ceil((fallbackBbox.maxX - fallbackBbox.minX) / fallbackCellSize))
+        const fallbackHeight = Math.max(1, Math.ceil((fallbackBbox.maxY - fallbackBbox.minY) / fallbackCellSize))
+        if (
+          pre.width === fallbackWidth
+          && pre.height === fallbackHeight
+          && Math.abs(pre.cellSize - fallbackCellSize) <= 1e-9
+        ) {
+          matchingPrecomputedCurvature = pre
+        }
+      }
+    }
     ballContactTelemetry = analyzeBallContact({
       moves: finalMoves,
       tool: contactTool,
@@ -892,6 +1059,9 @@ export function generateFinishSurfaceToolpath(
       isRestOperation: Boolean(surfaceRest),
       hasPrecedingRough: precedingSurfaceStockOperations(project, operation).length > 0,
       shankClearanceHit: warnings.some((w) => w.code === 'taperedBallShankClearance'),
+      ...(matchingPrecomputedCurvature !== undefined
+        ? { precomputedCurvature: matchingPrecomputedCurvature }
+        : {}),
     })
     appendAll(
       warnings,
