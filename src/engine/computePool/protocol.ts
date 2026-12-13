@@ -23,6 +23,8 @@
  * (`nodeTransport.ts`), and future LAN/SAB transports.
  */
 
+import { isSharedBuffer, isSharedBufferView } from './sharedMemory'
+
 export const COMPUTE_POOL_PROTOCOL_VERSION = 1
 export const MAX_COMPUTE_POOL_WORKERS = 8
 export const COMPUTE_POOL_BUDGET_BYTES = 512 * 1024 * 1024
@@ -57,6 +59,7 @@ export interface ComputeKernel<TSetup, TJob, TResult> {
   readonly kernelId: string
   create(setup: TSetup): ComputeKernelInstance<TJob, TResult>
   estimateSetupBytes?(setup: TSetup): number
+  estimateSharedSetupBytes?(setup: TSetup): number
   estimatePerWorkerBytes?(setup: TSetup): number
   copySetup?(setup: TSetup): TSetup
   copyJobs?(jobs: readonly ComputeJob<TJob>[]): readonly ComputeJob<TJob>[]
@@ -76,11 +79,17 @@ export interface ComputeInstallRequest<TSetup = unknown> {
   readonly parentLockName?: string
 }
 
+export interface ComputeWorkQueueDescriptor {
+  readonly buffer: ArrayBufferLike
+  readonly totalJobs: number
+}
+
 export interface ComputeBatchRequest<TJob = unknown> {
   readonly kind: 'batch'
   readonly epoch: number
   readonly batchId: number
   readonly jobs: readonly ComputeJob<TJob>[]
+  readonly workQueue?: ComputeWorkQueueDescriptor
 }
 
 export interface ComputeReleaseContextRequest {
@@ -146,6 +155,7 @@ export interface ComputeWorkerPort<TSetup = unknown, TJob = unknown, TResult = u
 
 export interface ComputeWorkerSource<TSetup = unknown, TJob = unknown, TResult = unknown> {
   readonly availableParallelism?: number
+  readonly supportsSharedMemory?: boolean
   create(index: number): ComputeWorkerPort<TSetup, TJob, TResult>
 }
 
@@ -159,6 +169,8 @@ export interface ComputePoolOptions {
   readonly maxWorkers?: number
   readonly maxBufferBytes?: number
   readonly perWorkerBytes?: number
+  readonly sharedSetupBytes?: number
+  readonly useWorkStealing?: boolean
   readonly estimateSetupBytes?: (setup: unknown) => number
 }
 
@@ -167,6 +179,8 @@ export interface ComputePoolStats {
   readonly workers: number
   readonly fallback: 'none' | 'startup'
   readonly setupBytes: number
+  readonly sharedSetupBytes: number
+  readonly inflightBytes: number
   readonly batches: number
   readonly rejectedReplies: number
   readonly installs: number
@@ -176,6 +190,8 @@ export interface ComputePoolWorkerPlan {
   readonly workers: number
   readonly availableParallelism: number | null
   readonly perWorkerBytes: number
+  readonly sharedSetupBytes: number
+  readonly inflightBytes: number
   readonly budgetWorkers: number
   readonly reason:
     | 'parallel'
@@ -252,48 +268,89 @@ function cloneArrayBufferView(view: ArrayBufferView): ArrayBufferView {
   return new DataView(copy.buffer)
 }
 
-function walkSetupBytes(value: unknown, visited: Set<object>, seenBuffers: Set<ArrayBufferLike>): number {
-  if (value === null || typeof value !== 'object') return 0
-  if (isArrayBufferInstance(value)) {
-    if (seenBuffers.has(value)) return 0
+export interface SetupByteBreakdown {
+  readonly totalBytes: number
+  readonly sharedBytes: number
+  readonly privateBytes: number
+}
+
+function walkSetupByteBreakdown(
+  value: unknown,
+  visited: Set<object>,
+  seenBuffers: Set<ArrayBufferLike>,
+  counts: { sharedBytes: number; privateBytes: number },
+): void {
+  if (value === null || typeof value !== 'object') return
+  if (isSharedBuffer(value)) {
+    if (seenBuffers.has(value)) return
     seenBuffers.add(value)
-    return value.byteLength
+    counts.sharedBytes += value.byteLength
+    return
+  }
+  if (isArrayBufferInstance(value)) {
+    if (seenBuffers.has(value)) return
+    seenBuffers.add(value)
+    counts.privateBytes += value.byteLength
+    return
   }
   if (ArrayBuffer.isView(value)) {
-    if (seenBuffers.has(value.buffer)) return 0
+    if (seenBuffers.has(value.buffer)) return
     seenBuffers.add(value.buffer)
-    return value.byteLength
+    if (isSharedBufferView(value)) {
+      counts.sharedBytes += value.buffer.byteLength
+    } else {
+      counts.privateBytes += value.byteLength
+    }
+    return
   }
-  if (visited.has(value)) return 0
+  if (visited.has(value)) return
   visited.add(value)
 
-  let total = 0
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i += 1) {
-      total += walkSetupBytes(value[i], visited, seenBuffers)
+      walkSetupByteBreakdown(value[i], visited, seenBuffers, counts)
     }
-    return total
+    return
   }
   const record = value as Record<string, unknown>
   for (const key of Object.keys(record)) {
-    total += walkSetupBytes(record[key], visited, seenBuffers)
+    walkSetupByteBreakdown(record[key], visited, seenBuffers, counts)
   }
-  return total
+}
+
+/**
+ * Measure total, shared, and private typed-array / buffer bytes reachable
+ * from `setup`. Shared buffers are counted once for their backing length.
+ */
+export function estimateSetupByteBreakdown(setup: unknown): SetupByteBreakdown {
+  const counts = { sharedBytes: 0, privateBytes: 0 }
+  walkSetupByteBreakdown(setup, new Set<object>(), new Set<ArrayBufferLike>(), counts)
+  return {
+    totalBytes: counts.sharedBytes + counts.privateBytes,
+    sharedBytes: counts.sharedBytes,
+    privateBytes: counts.privateBytes,
+  }
 }
 
 /**
  * Measure total unique typed-array / ArrayBuffer bytes reachable from `setup`.
  */
 export function estimateSetupBytes(setup: unknown): number {
-  return walkSetupBytes(setup, new Set<object>(), new Set<ArrayBufferLike>())
+  return estimateSetupByteBreakdown(setup).totalBytes
 }
 
 function cloneSetupValue<T>(value: T, cloned: WeakMap<object, unknown>): T {
   if (value === null || typeof value !== 'object') return value
+  if (isSharedBuffer(value)) {
+    return value
+  }
   if (isArrayBufferInstance(value)) {
     return value.slice(0) as unknown as T
   }
   if (ArrayBuffer.isView(value)) {
+    if (isSharedBufferView(value)) {
+      return value
+    }
     return cloneArrayBufferView(value) as unknown as T
   }
   const existing = cloned.get(value)
@@ -398,6 +455,12 @@ export function isComputeWorkerRequest(value: unknown): value is ComputeWorkerRe
           && Number.isInteger(job.jobIndex)
           && job.jobIndex >= 0
           && 'payload' in job)
+        && (value.workQueue === undefined
+          || (isRecord(value.workQueue)
+            && typeof value.workQueue.totalJobs === 'number'
+            && Number.isInteger(value.workQueue.totalJobs)
+            && value.workQueue.totalJobs >= 0
+            && isSharedBuffer(value.workQueue.buffer)))
     case 'releaseContext':
       return typeof value.epoch === 'number' && Number.isInteger(value.epoch)
     case 'ping':
