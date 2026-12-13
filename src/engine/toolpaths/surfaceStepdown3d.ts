@@ -1160,7 +1160,7 @@ function runResolve3DSurfaceStepdownPipeline(
           }
         }
         if (pathsAtLevel.length > 0) {
-          cumulativeTargetSections = unionClipperPaths([...cumulativeTargetSections, ...pathsAtLevel])
+          cumulativeTargetSections = stepdownUnion([...cumulativeTargetSections, ...pathsAtLevel])
         }
         targetSectionKeepOuts.push(cumulativeTargetSections)
       }
@@ -1181,7 +1181,7 @@ function runResolve3DSurfaceStepdownPipeline(
           const section = levelResult.models[mIdx].section
           if (section.paths.length > 0) {
             if (section.deviation > 0) {
-              appendAll(pathsAtLevel, offsetClipperPaths(section.paths, section.deviation))
+              appendAll(pathsAtLevel, stepdownOffset(section.paths, section.deviation))
             } else {
               appendAll(pathsAtLevel, section.paths)
             }
@@ -1190,7 +1190,7 @@ function runResolve3DSurfaceStepdownPipeline(
           }
         }
         if (pathsAtLevel.length > 0) {
-          cumulativeNeighbourSections = unionClipperPaths([...cumulativeNeighbourSections, ...pathsAtLevel])
+          cumulativeNeighbourSections = stepdownUnion([...cumulativeNeighbourSections, ...pathsAtLevel])
         }
         neighbourSectionKeepOuts.push(cumulativeNeighbourSections)
       }
