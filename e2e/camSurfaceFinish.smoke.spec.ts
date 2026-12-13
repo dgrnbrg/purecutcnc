@@ -354,3 +354,52 @@ test('tapered-ball-endmill finish uses tip-radius scallop height, hides stepover
   await ui.simSetup.playTool(page).click()
   await expect(ui.simSetup.viewport(page)).toHaveAttribute('data-simulation-playback-surface', 'heightfield')
 })
+
+test('ball finish shows Cutter contact histogram card and 3D viewport inspection overlay pills', async ({ app, ui }) => {
+  const { page } = app
+  const project = JSON.parse(readFileSync(new URL('../src/engine/test-fixtures/3d-imported-block-test3.camj', import.meta.url), 'utf8'))
+  const finishOp = project.operations.find((operation: { kind: string }) => operation.kind === 'finish_surface')
+  finishOp.name = 'Ball Contact Finish'
+  finishOp.pocketPattern = 'parallel'
+  project.operations = [finishOp]
+  project.tools[0] = {
+    ...project.tools[0],
+    type: 'ball_endmill',
+    diameter: 0.25,
+  }
+  await seedProject(page, JSON.stringify(project))
+  await ui.operations.rowByName(page, 'Ball Contact Finish').click()
+
+  await expect(ui.generation.gearStatus(page)).toHaveAttribute('aria-label', /up to date/, { timeout: 60_000 })
+
+  const wearHeader = ui.cam.ballWearHeader(page)
+  await expect(wearHeader).toBeVisible({ timeout: 20_000 })
+  if ((await wearHeader.getAttribute('aria-expanded')) === 'false') {
+    await wearHeader.click()
+  }
+  await expect(wearHeader).toHaveAttribute('aria-expanded', 'true')
+  await expect(ui.cam.ballWearBinRows(page)).toHaveCount(9)
+  await expect(ui.cam.ballWearSection(page).getByText('Wear uniformity', { exact: true })).toBeVisible()
+  await expect(ui.cam.ballWearSection(page).getByText('Dead-tip (<12°)', { exact: true })).toBeVisible()
+  await expect(ui.cam.ballWearAdvisories(page).first()).toBeVisible()
+
+  await ui.viewMenu.tab3d(page).click()
+  const hud = ui.viewport3d.inspectionHud(page)
+  await expect(hud).toBeVisible({ timeout: 20_000 })
+  await expect(ui.viewport3d.inspectionPill(page, 'Default')).toBeVisible()
+  await expect(ui.viewport3d.inspectionPill(page, 'Contact angle')).toBeVisible()
+  await expect(ui.viewport3d.inspectionPill(page, 'Stepover')).toHaveCount(0)
+  await expect(ui.viewport3d.inspectionPill(page, 'Chip load')).toHaveCount(0)
+  await expect(ui.viewport3d.inspectionPill(page, 'Stock left')).toHaveCount(0)
+
+  await ui.viewport3d.inspectionPill(page, 'Contact angle').click()
+  await expect(ui.viewport3d.inspectionPill(page, 'Contact angle')).toHaveAttribute('aria-checked', 'true')
+  await expect(hud).toHaveAttribute('data-inspection-mode', 'contact_angle')
+  await expect(ui.viewport3d.inspectionLegend(page)).toBeVisible()
+  await expect(ui.viewport3d.inspectionLegend(page)).toContainText('0°')
+  await expect(ui.viewport3d.inspectionLegend(page)).toContainText('90°')
+
+  await ui.viewport3d.inspectionPill(page, 'Default').click()
+  await expect(ui.viewport3d.inspectionPill(page, 'Default')).toHaveAttribute('aria-checked', 'true')
+  await expect(hud).toHaveAttribute('data-inspection-mode', 'default')
+})

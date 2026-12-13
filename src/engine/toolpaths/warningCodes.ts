@@ -220,6 +220,12 @@ export type ToolpathWarningCode =
   /** Where relief depth exceeds cutting length inside the shank radius, the
    *  tapered ball tip is lifted so the shank clears the wall. */
   | 'taperedBallShankClearance'
+  /** Single-operation bit-fit advisories emitted by `ballContactAnalyzer.ts` (S3a). */
+  | 'finishBitFitExceedsCuttingLength'
+  | 'finishBitFitDeepUnroughedPlug'
+  | 'finishBitFitUnreachedConcaveDetail'
+  | 'finishBitFitDeadTipRubbing'
+  | 'finishBitFitUndersizedPrimaryBall'
   /** The waterline adaptive refinement asked to cover more ground than its
    *  budget allows, so every band was machined at a proportionally coarser
    *  spacing than the one requested. Warn, not refuse: the program is safe and

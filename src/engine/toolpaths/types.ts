@@ -18,8 +18,11 @@ import type { BowlTrayGeometry } from '../../bowlTrayGeometry'
 import type { TaperedBallProfile } from '../../taperedBallGeometry'
 import type { Operation, Point, Tool, DrillType } from '../../types/project'
 import type { Units } from '../../utils/units'
+import type { BallContactTelemetry, ToolFitAdvisory } from './ballContactAnalyzer'
 import type { EngagementTelemetry } from './engagement'
 import type { ToolpathWarning } from './warningCodes'
+
+export type { BallContactTelemetry, ToolFitAdvisory }
 
 export type ToolpathMoveKind = 'rapid' | 'plunge' | 'cut' | 'lead_in' | 'lead_out'
 
@@ -106,6 +109,8 @@ export interface ToolpathResult {
    *  machine definition supports the cycle, the post-processor emits
    *  G81/G82/G83/G73 blocks instead of expanded G0/G1 moves. */
   drillCycles?: DrillCycle[]
+  /** Ephemeral single-operation cutter-contact & bit-fit telemetry (never serialized to .camj). */
+  ballContactTelemetry?: BallContactTelemetry
 }
 
 export interface PocketToolpathResult extends ToolpathResult {

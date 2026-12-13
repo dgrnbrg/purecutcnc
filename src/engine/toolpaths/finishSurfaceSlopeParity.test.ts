@@ -19,9 +19,11 @@ import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { normalizeProject } from '../../store/projectStore'
+import { BIT_FIT_WARNING_CODES } from './ballContactAnalyzer'
 import { generateFinishSurfaceToolpath } from './finishSurface'
 import { optimizeLinearMoves } from './linearMoveOptimization'
 import { normalizeToolForProject } from './geometry'
+import type { PocketToolpathResult } from './types'
 import { runPostProcessor } from '../gcode/postprocessor'
 import { validateMachineDefinition, type MachineDefinition } from '../gcode/types'
 import type { Project } from '../../types/project'
@@ -212,6 +214,15 @@ function testMachineDefinition(): MachineDefinition {
 
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex')
+const BIT_FIT_CODES = new Set<string>(BIT_FIT_WARNING_CODES)
+const preS3Result = (result: PocketToolpathResult): PocketToolpathResult => {
+  const { ballContactTelemetry: _telemetry, ...rest } = result
+  void _telemetry
+  return {
+    ...rest,
+    warnings: result.warnings.filter((w) => !BIT_FIT_CODES.has(w.code)),
+  }
+}
 for (const name of ['3d-imported-block-test3.camj', 'issue-401-cone-finish.camj', 'model-in-pocket.camj']) {
   test(`${name}: omitted slope and scallop settings preserve pre-change moves and G-code`, () => {
     const serialized = readFileSync(new URL(`../test-fixtures/${name}`, import.meta.url), 'utf8')
@@ -226,7 +237,7 @@ for (const name of ['3d-imported-block-test3.camj', 'issue-401-cone-finish.camj'
       const result = generateFinishSurfaceToolpath(project, operation)
       const expected = baseline[`${name}/${original.id}/${pocketPattern}`]
       assert.equal(result.moves.length, expected.moves)
-      assert.equal(sha(JSON.stringify(result)), expected.motion)
+      assert.equal(sha(JSON.stringify(preS3Result(result))), expected.motion)
       const tool = normalizeToolForProject(project.tools.find(t => t.id === operation.toolRef)!, project)
       const post = runPostProcessor({ project, definition: testMachineDefinition(),
         operations: [{ operation, tool, toolpath: optimizeLinearMoves(result) }],
@@ -234,7 +245,7 @@ for (const name of ['3d-imported-block-test3.camj', 'issue-401-cone-finish.camj'
       })
       assert.equal(sha(post.gcode), expected.gcode)
       const cleared = generateFinishSurfaceToolpath(project, { ...operation, finishSlopeMin: undefined, finishSlopeMax: undefined })
-      assert.equal(sha(JSON.stringify(cleared)), expected.motion)
+      assert.equal(sha(JSON.stringify(preS3Result(cleared))), expected.motion)
     }
   })
 }

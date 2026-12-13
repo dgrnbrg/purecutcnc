@@ -234,7 +234,7 @@ const NO_AROUND_MATERIALS: readonly AroundMaterialBand[] = []
 const NO_SURFACE_PRECEDING_OPS: readonly Operation[] = []
 
 function surfacePrecedingOpInputs(project: Project, operation: Operation): readonly Operation[] {
-  if (operation.kind !== 'finish_surface' || !operation.chainLink) return NO_SURFACE_PRECEDING_OPS
+  if (operation.kind !== 'finish_surface') return NO_SURFACE_PRECEDING_OPS
   return precedingSurfaceStockOperations(project, operation)
 }
 
@@ -374,10 +374,6 @@ export function cacheInputsValid(
       || inputs.project.modelAssets !== project.modelAssets
       || inputs.project.meta.units !== project.meta.units
       || inputs.project.meta.maxSpoilboardCutDepth !== project.meta.maxSpoilboardCutDepth) return false
-    if (operation.kind === 'finish_surface'
-      && !sameSurfacePrecedingOps(inputs.surfacePrecedingOps, surfacePrecedingOpInputs(project, operation))) {
-      return false
-    }
   }
 
   // Tools are narrowed to the operation's own tool (issue #518, S5): every
@@ -453,6 +449,17 @@ export function cacheInputsValid(
   if (
     operation.kind === 'rotary_finish'
     && !sameRotaryPrecedingRoughs(inputs.rotaryPrecedingRoughs, rotaryPrecedingRoughs(project, operation))
+  ) {
+    return false
+  }
+
+  // Preceding same-setup/same-target rough_surface / surface_clean operations
+  // feed both unchained finish_surface (hasPrecedingRough advisory) and
+  // linked 3D rest passes (surfaceStockMap). Placed ahead of the feature diff
+  // because toggling/adding/removing a preceding rough moves no feature.
+  if (
+    operation.kind === 'finish_surface'
+    && !sameSurfacePrecedingOps(inputs.surfacePrecedingOps, surfacePrecedingOpInputs(project, operation))
   ) {
     return false
   }

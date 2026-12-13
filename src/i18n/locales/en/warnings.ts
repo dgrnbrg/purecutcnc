@@ -254,6 +254,11 @@ export const warningsEn = {
   'warnings.surfaceSilhouetteDegenerate': 'Model silhouette is degenerate — no finish surface coverage generated',
   'warnings.cleanupStockToLeaveOffsets': '3D surface cleanup uses stock-to-leave values; non-zero radial or axial leave offsets cleanup from the final surface',
   'warnings.cleanupNoContours': 'No cleanup contours available for this 3D surface operation',
+  'warnings.finishBitFitExceedsCuttingLength': 'Relief depth exceeds this cutter’s cutting length by {excessMm} mm; the shank may rub or lift near deep walls. Use a longer-flute bit or limit cut depth.',
+  'warnings.finishBitFitDeepUnroughedPlug': 'This unchained finish pass enters unroughed stock deeper than 3× the tip radius (by {excessMm} mm). Add a roughing pass before finishing.',
+  'warnings.finishBitFitUnreachedConcaveDetail': '{areaMm2} mm² of tight concave detail is sharper than this tip radius (needs tip radius ≤ {recommendedMaxTipRadius} {units}). Add a rest pass with a smaller bit.',
+  'warnings.finishBitFitDeadTipRubbing': '{deadTipPercent}% of the cut rubs on the near-zero-speed tip (< 12°). Consider a flat shallow pass, steeper angle, or a larger ball bit.',
+  'warnings.finishBitFitUndersizedPrimaryBall': 'Over 85% of this surface is broad and gentle for an unchained {tipDiameter} {units} detail bit. Use a larger primary ball bit with a rest pass for faster cutting.',
   // pocket floors
   'warnings.pocketNoFloorRegion': 'No machinable parallel floor region for band {topZ} -> {bottomZ}',
   'warnings.pocketNoFloorSegments': 'No machinable parallel floor segments for band {topZ} -> {bottomZ}',
