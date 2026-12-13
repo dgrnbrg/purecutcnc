@@ -39,8 +39,10 @@ import type {
   ComputeWorkerSource,
 } from './protocol'
 import { isComputeWorkerReply } from './protocol'
+import { isSharedMemoryAvailable } from './sharedMemory'
 
 const PROTOCOL_URL = new URL('./protocol.ts', import.meta.url).href
+const SHARED_MEMORY_URL = new URL('./sharedMemory.ts', import.meta.url).href
 const registeredKernelModules = new Set<string>()
 
 function resolveModuleUrl(moduleSpecifier: string): string {
@@ -67,6 +69,7 @@ const { parentPort, workerData } = require('node:worker_threads');
 import('tsx/esm/api')
   .then(async (tsx) => {
     const protocol = await tsx.tsImport(workerData.protocolUrl, workerData.baseUrl);
+    const sharedMemory = await tsx.tsImport(workerData.sharedMemoryUrl, workerData.baseUrl);
     for (const moduleUrl of workerData.kernelModuleUrls) {
       await tsx.tsImport(moduleUrl, workerData.baseUrl);
     }
@@ -132,7 +135,26 @@ import('tsx/esm/api')
               );
               return;
             }
-            const results = kernel.run(message.jobs);
+            let results;
+            if (message.workQueue) {
+              const queue = sharedMemory.AtomicsWorkQueue.fromBuffer(
+                message.workQueue.buffer,
+                message.workQueue.totalJobs,
+              );
+              results = [];
+              while (true) {
+                const idx = queue.claimNext();
+                if (idx < 0) break;
+                const job = message.jobs[idx];
+                if (!job) continue;
+                const one = kernel.run([job]);
+                for (let i = 0; i < one.length; i += 1) {
+                  results.push(one[i]);
+                }
+              }
+            } else {
+              results = kernel.run(message.jobs);
+            }
             const transfer = factory && typeof factory.resultTransfer === 'function'
               ? factory.resultTransfer(results)
               : protocol.collectTransferables(results);
@@ -198,6 +220,7 @@ class NodeComputeWorkerPort<TSetup, TJob, TResult> implements ComputeWorkerPort<
       eval: true,
       workerData: {
         protocolUrl: PROTOCOL_URL,
+        sharedMemoryUrl: SHARED_MEMORY_URL,
         baseUrl: import.meta.url,
         kernelModuleUrls,
       },
@@ -294,6 +317,7 @@ export function createNodeComputeWorkerSource<TSetup = unknown, TJob = unknown, 
   ]
   return {
     availableParallelism: options.availableParallelism ?? availableParallelism(),
+    supportsSharedMemory: isSharedMemoryAvailable(),
     create: () => new NodeComputeWorkerPort<TSetup, TJob, TResult>(kernelModuleUrls),
   }
 }

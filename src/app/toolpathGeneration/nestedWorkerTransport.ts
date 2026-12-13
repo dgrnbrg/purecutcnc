@@ -41,6 +41,7 @@ import type {
 } from '../../engine/computePool/protocol'
 import { createComputePool } from '../../engine/computePool/pool'
 import type { ComputePool } from '../../engine/computePool/pool'
+import { isSharedMemoryAvailable } from '../../engine/computePool/sharedMemory'
 
 export interface NestedWorkerLike {
   postMessage(message: unknown, transfer?: Transferable[]): void
@@ -292,6 +293,7 @@ export function createNestedWorkerTransport(
         get availableParallelism() {
           return parallelism
         },
+        supportsSharedMemory: isSharedMemoryAvailable(),
         create: (index) => createPort(index),
       }
     : null

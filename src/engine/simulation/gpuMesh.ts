@@ -16,6 +16,7 @@
 
 import * as THREE from 'three'
 import type { AroundFrame } from '../aroundFrame'
+import { cloneToNonShared, isSharedArrayBufferView } from '../computePool/sharedMemory'
 import { aroundBounds } from './aroundWrap'
 import { createSimulationGrid } from './grid'
 import {
@@ -91,8 +92,9 @@ export function gpuTestCpuVerifyFromTarget(
  * using `updateHeightfieldRegion`) pushes changes to the GPU.
  */
 export function createHeightfieldTexture(grid: SimulationGrid): THREE.DataTexture {
+  const initialData = isSharedArrayBufferView(grid.topZ) ? cloneToNonShared(grid.topZ) : grid.topZ
   const texture = new THREE.DataTexture(
-    grid.topZ,
+    initialData,
     grid.cols,
     grid.rows,
     THREE.RedFormat,
@@ -180,7 +182,95 @@ export function uploadHeightfieldRegion(
 ): boolean {
   const gl = renderer.getContext()
   if (!(gl instanceof WebGL2RenderingContext)) return false
-  return uploadTextureRegion(renderer, texture, grid.cols, grid.rows, region, gl.RED, gl.FLOAT, grid.topZ)
+  const uploaded = uploadTextureRegion(renderer, texture, grid.cols, grid.rows, region, gl.RED, gl.FLOAT, grid.topZ)
+  if (!uploaded && isSharedArrayBufferView(grid.topZ)) {
+    const imageData = (texture.image as { data?: unknown } | undefined)?.data
+    if (imageData instanceof Float32Array && !isSharedArrayBufferView(imageData) && imageData.length === grid.topZ.length) {
+      imageData.set(grid.topZ)
+    }
+  }
+  return uploaded
+}
+
+let sharedUploadStagingBuffer = new ArrayBuffer(0)
+
+function acquireNonSharedStagingBytes(neededBytes: number): ArrayBuffer {
+  if (sharedUploadStagingBuffer.byteLength < neededBytes) {
+    sharedUploadStagingBuffer = new ArrayBuffer(neededBytes)
+  }
+  return sharedUploadStagingBuffer
+}
+
+/**
+ * Copy a dirty sub-rectangle from a `SharedArrayBuffer`-backed (or arbitrary)
+ * `cols x rows` `ArrayBufferView` into a tightly packed non-shared staging view
+ * safe for WebGL2 `texSubImage2D` (which throws `TypeError` on shared views).
+ */
+export function copyDirtyRectToNonSharedStaging(
+  data: ArrayBufferView,
+  cols: number,
+  rows: number,
+  region: DirtyRegion,
+): {
+  readonly view: ArrayBufferView
+  readonly colMin: number
+  readonly rowMin: number
+  readonly width: number
+  readonly height: number
+  readonly bytesPerTexel: number
+} {
+  const colMin = Math.max(0, Math.min(region.colMin, cols - 1))
+  const colMax = Math.max(colMin, Math.min(region.colMax, cols - 1))
+  const rowMin = Math.max(0, Math.min(region.rowMin, rows - 1))
+  const rowMax = Math.max(rowMin, Math.min(region.rowMax, rows - 1))
+  const width = colMax - colMin + 1
+  const height = rowMax - rowMin + 1
+  const totalCells = Math.max(1, cols * rows)
+  const bytesPerTexel = Math.max(1, Math.floor(data.byteLength / totalCells))
+  const rowBytes = width * bytesPerTexel
+  const neededBytes = rowBytes * height
+  const stagingBuf = acquireNonSharedStagingBytes(neededBytes)
+
+  if (data instanceof Float32Array) {
+    const components = Math.max(1, Math.round(data.length / totalCells))
+    const out = new Float32Array(stagingBuf, 0, width * height * components)
+    const rowStride = width * components
+    for (let r = 0; r < height; r += 1) {
+      const srcStart = ((rowMin + r) * cols + colMin) * components
+      out.set(data.subarray(srcStart, srcStart + rowStride), r * rowStride)
+    }
+    return { view: out, colMin, rowMin, width, height, bytesPerTexel }
+  }
+
+  if (data instanceof Uint8Array) {
+    const components = Math.max(1, Math.round(data.length / totalCells))
+    const out = new Uint8Array(stagingBuf, 0, width * height * components)
+    const rowStride = width * components
+    for (let r = 0; r < height; r += 1) {
+      const srcStart = ((rowMin + r) * cols + colMin) * components
+      out.set(data.subarray(srcStart, srcStart + rowStride), r * rowStride)
+    }
+    return { view: out, colMin, rowMin, width, height, bytesPerTexel }
+  }
+
+  if (data instanceof Uint32Array) {
+    const components = Math.max(1, Math.round(data.length / totalCells))
+    const out = new Uint32Array(stagingBuf, 0, width * height * components)
+    const rowStride = width * components
+    for (let r = 0; r < height; r += 1) {
+      const srcStart = ((rowMin + r) * cols + colMin) * components
+      out.set(data.subarray(srcStart, srcStart + rowStride), r * rowStride)
+    }
+    return { view: out, colMin, rowMin, width, height, bytesPerTexel }
+  }
+
+  const srcBytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+  const outBytes = new Uint8Array(stagingBuf, 0, neededBytes)
+  for (let r = 0; r < height; r += 1) {
+    const srcStart = ((rowMin + r) * cols + colMin) * bytesPerTexel
+    outBytes.set(srcBytes.subarray(srcStart, srcStart + rowBytes), r * rowBytes)
+  }
+  return { view: outBytes, colMin, rowMin, width, height, bytesPerTexel }
 }
 
 /**
@@ -220,13 +310,25 @@ export function uploadTextureRegion(
   const previousBinding = gl.getParameter(gl.TEXTURE_BINDING_2D) as WebGLTexture | null
   gl.bindTexture(gl.TEXTURE_2D, glTexture)
   gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
-  gl.pixelStorei(gl.UNPACK_ROW_LENGTH, cols)
-  gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, colMin)
-  gl.pixelStorei(gl.UNPACK_SKIP_ROWS, rowMin)
-  gl.texSubImage2D(gl.TEXTURE_2D, 0, colMin, rowMin, width, height, format, type, data)
-  gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0)
-  gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0)
-  gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0)
+  if (isSharedArrayBufferView(data)) {
+    const staged = copyDirtyRectToNonSharedStaging(data, cols, rows, region)
+    const prevAlignment = gl.getParameter(gl.UNPACK_ALIGNMENT) as number
+    const needsByteAlign = (staged.width * staged.bytesPerTexel) % 4 !== 0
+    if (needsByteAlign) gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
+    gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0)
+    gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0)
+    gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0)
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, staged.colMin, staged.rowMin, staged.width, staged.height, format, type, staged.view)
+    if (needsByteAlign) gl.pixelStorei(gl.UNPACK_ALIGNMENT, prevAlignment)
+  } else {
+    gl.pixelStorei(gl.UNPACK_ROW_LENGTH, cols)
+    gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, colMin)
+    gl.pixelStorei(gl.UNPACK_SKIP_ROWS, rowMin)
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, colMin, rowMin, width, height, format, type, data)
+    gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0)
+    gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0)
+    gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0)
+  }
   gl.bindTexture(gl.TEXTURE_2D, previousBinding)
   return true
 }

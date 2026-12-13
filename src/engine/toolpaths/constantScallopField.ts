@@ -15,6 +15,7 @@
  */
 
 import type { Point } from '../../types/project'
+import { solveFastSweepingGeodesic } from './fastSweepingGeodesic'
 
 export interface ConstantScallopGrid {
   width: number
@@ -50,12 +51,13 @@ export interface BuildGeodesicDistanceOptions {
    */
   localSpacing?: Float32Array | Float64Array
   /**
-   * Priority queue implementation: `'dial'` (2-level Dial radix queue with
-   * `Δw = 0.005`-pass buckets) or `'heap'` (binary `DistanceHeap`).
-   * Defaults to `'dial'` when `localSpacing` is provided and `'heap'` when
-   * omitted so unconfigured legacy runs remain 100% byte-identical.
+   * Priority queue / solver implementation:
+   * - `'dial'`: 2-level Dial radix queue with `Δw = 0.005`-pass buckets
+   * - `'heap'`: binary `DistanceHeap`
+   * - `'fast-sweep'`: 4-sweep alternating Gauss-Seidel Fast-Sweeping solver
+   * Defaults to `'dial'` when `localSpacing` is provided, and `'heap'` otherwise.
    */
-  queueMode?: 'dial' | 'heap'
+  queueMode?: 'dial' | 'heap' | 'fast-sweep'
   /** Override bucket width for `'dial'` mode (defaults to `0.005` pass units). */
   bucketWidth?: number
   /** Optional pop counter / observer for deterministic work-count tests. */
@@ -920,6 +922,18 @@ export function buildGeodesicDistanceField(
   const distance = new Float64Array(cellCount)
   distance.fill(Infinity)
   const queueMode = options?.queueMode ?? (localSpacing ? 'dial' : 'heap')
+  if (queueMode === 'fast-sweep') {
+    const solved = solveFastSweepingGeodesic(grid, {
+      localSpacing,
+      recordMedialPeaks: options?.recordMedialPeaks,
+    })
+    if (!solved) return null
+    return {
+      ...grid,
+      distance: solved.distance,
+      ...(solved.peakAhead ? { peakAhead: solved.peakAhead } : {}),
+    }
+  }
   const bucketWidth = options?.bucketWidth !== undefined && options.bucketWidth > 0 && Number.isFinite(options.bucketWidth)
     ? options.bucketWidth
     : localSpacing

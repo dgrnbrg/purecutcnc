@@ -74,6 +74,7 @@ const sha256 = (value: string): string => createHash('sha256').update(value, 'ut
 interface ParitySuitePool {
   readonly provider: SurfaceComputePoolProvider
   readonly maxWorkersUsed: () => number
+  readonly maxSharedSetupBytes: () => number
   readonly batchCount: () => number
   dispose(): Promise<void>
 }
@@ -82,6 +83,7 @@ function createRealNodeWorkerPool(): ParitySuitePool {
   const source = createNodeComputeWorkerSource({ availableParallelism: 6 })
   const pools = new Map<string, ComputePool<unknown, unknown, unknown>>()
   let peakWorkers = 0
+  let peakSharedSetupBytes = 0
   let batches = 0
 
   return {
@@ -106,10 +108,12 @@ function createRealNodeWorkerPool(): ParitySuitePool {
         batches += 1
         const stats = pool.stats()
         if (stats.workers > peakWorkers) peakWorkers = stats.workers
+        if (stats.sharedSetupBytes > peakSharedSetupBytes) peakSharedSetupBytes = stats.sharedSetupBytes
         return results as readonly ComputeJobResult<TResult>[]
       },
     },
     maxWorkersUsed: () => peakWorkers,
+    maxSharedSetupBytes: () => peakSharedSetupBytes,
     batchCount: () => batches,
     async dispose() {
       for (const pool of pools.values()) {
@@ -1070,7 +1074,8 @@ async function main(): Promise<void> {
     // 8. Multi-worker proof
     assert.ok(nodePool.batchCount() >= 5, `expected multiple pooled kernel batches, got ${nodePool.batchCount()}`)
     assert.ok(nodePool.maxWorkersUsed() >= 2, `expected real parallel workers >= 2, got ${nodePool.maxWorkersUsed()}`)
-    console.log(`   ✓ 4-thread pool verified: ${nodePool.batchCount()} batches, peak ${nodePool.maxWorkersUsed()} workers`)
+    assert.ok(nodePool.maxSharedSetupBytes() > 0, `expected SAB sharedSetupBytes > 0, got ${nodePool.maxSharedSetupBytes()}`)
+    console.log(`   ✓ 4-thread pool verified: ${nodePool.batchCount()} batches, peak ${nodePool.maxWorkersUsed()} workers, sharedSetup=${nodePool.maxSharedSetupBytes()}B`)
 
     // 9. Worker geometry cache reuse on parameter edits
     clearWorkerGeometryCache()

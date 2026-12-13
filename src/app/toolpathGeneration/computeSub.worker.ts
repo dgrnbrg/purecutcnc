@@ -38,10 +38,12 @@ import {
   registerComputeKernel,
 } from '../../engine/computePool/protocol'
 import type {
+  ComputeJobResult,
   ComputeKernel,
   ComputeKernelInstance,
   ComputeWorkerReply,
 } from '../../engine/computePool/protocol'
+import { AtomicsWorkQueue } from '../../engine/computePool/sharedMemory'
 import '../../engine/toolpaths/surfaceParallelKernels'
 import { initClipperWasm, isClipperWasmReady } from '../../engine/clipperWasm'
 
@@ -228,7 +230,24 @@ export function attachComputeSubWorker(
             )
             return
           }
-          const results = activeKernel.run(raw.jobs)
+          let results: readonly ComputeJobResult<unknown>[]
+          if (raw.workQueue !== undefined) {
+            const queue = AtomicsWorkQueue.fromBuffer(raw.workQueue.buffer, raw.workQueue.totalJobs)
+            const stolen: ComputeJobResult<unknown>[] = []
+            while (true) {
+              const idx = queue.claimNext()
+              if (idx < 0) break
+              const job = raw.jobs[idx]
+              if (job === undefined) continue
+              const one = activeKernel.run([job])
+              for (let i = 0; i < one.length; i += 1) {
+                stolen.push(one[i])
+              }
+            }
+            results = stolen
+          } else {
+            results = activeKernel.run(raw.jobs)
+          }
           const transfer = activeFactory?.resultTransfer
             ? activeFactory.resultTransfer(results)
             : collectTransferables(results)
