@@ -57,17 +57,28 @@ import {
   differenceClipperPaths,
   featureFootprintPaths,
   intersectClipperPaths,
-  pointInClipperPaths,
   relatedSubtractFeatures,
   relatedIntersectingAddFeatures,
   unionClipperPaths,
 } from './modelProtection'
 import { splitFeatureTargets } from './regions'
 import {
+  clipperPolyRegionsToResolvedPocketRegions,
   collectPocketRegionContours,
   resolve3DSurfaceStepdown,
   resolve3DSurfaceStepdownAsync,
 } from './surfaceStepdown3d'
+import {
+  CLIPPER_WASM_CLIP_TYPE,
+  CLIPPER_WASM_JOIN_TYPE,
+  booleanOpPolyTree,
+  differencePathsWasm,
+  intersectPathsWasm,
+  pointInPathsWasm,
+  runInsetRingLoopWasm,
+  unionPathsWasm,
+  type ClipperPolyRegion,
+} from '../clipperWasm'
 import type { Resolved3DSurfaceLevel } from './surfaceStepdown3d'
 import { restoreCurveChords, serializeCurveChords, type SerializedCurveChord } from './curveChordEvidence'
 import type { ClipperPath } from './types'
@@ -176,8 +187,24 @@ function contourPath(points: Point[]) {
   return toClipperPath(normalizeWinding(trimClosedLoop(points), false), DEFAULT_CLIPPER_SCALE)
 }
 
+function cleanupUnion(paths: ClipperPath[]): ClipperPath[] {
+  return serializeCurveChords(paths).length > 0 ? unionClipperPaths(paths) : unionPathsWasm(paths)
+}
+
+function cleanupDifference(subject: ClipperPath[], clip: ClipperPath[]): ClipperPath[] {
+  return serializeCurveChords(subject).length > 0 || serializeCurveChords(clip).length > 0
+    ? differenceClipperPaths(subject, clip)
+    : differencePathsWasm(subject, clip)
+}
+
+function cleanupIntersect(subject: ClipperPath[], clip: ClipperPath[]): ClipperPath[] {
+  return serializeCurveChords(subject).length > 0 || serializeCurveChords(clip).length > 0
+    ? intersectClipperPaths(subject, clip)
+    : intersectPathsWasm(subject, clip)
+}
+
 function regionAreaPaths(region: ResolvedPocketRegion) {
-  return differenceClipperPaths(
+  return cleanupDifference(
     [contourPath(region.outer)],
     region.islands.map((island) => contourPath(island)),
   )
@@ -187,7 +214,7 @@ function contourOverlapScore(left: CleanupWallPath, right: CleanupWallPath): num
   let areaScore = 0
   if (left.path && right.path && left.area > 1e-6 && right.area > 1e-6) {
     const intersectionArea = Math.abs(calculateClipperArea(
-      intersectClipperPaths([left.path], [right.path]),
+      cleanupIntersect([left.path], [right.path]),
     ))
     if (intersectionArea > 1e-6) {
       const unionArea = left.area + right.area - intersectionArea
@@ -222,7 +249,7 @@ function regionIntersectsTargetFootprint(
   if (targetFootprintPaths.length === 0) {
     return false
   }
-  const intersection = intersectClipperPaths(regionAreaPaths(region), targetFootprintPaths)
+  const intersection = cleanupIntersect(regionAreaPaths(region), targetFootprintPaths)
   return Math.abs(calculateClipperArea(intersection)) > 1e-6
 }
 
@@ -318,8 +345,16 @@ function classifyTargetSide(
     x: midpoint.x + rightNormal.x * probeDistance,
     y: midpoint.y + rightNormal.y * probeDistance,
   }
-  const leftInside = pointInClipperPaths(targetFootprintPaths, leftProbe)
-  const rightInside = pointInClipperPaths(targetFootprintPaths, rightProbe)
+  const leftInside = pointInPathsWasm(
+    targetFootprintPaths,
+    Math.round(leftProbe.x * DEFAULT_CLIPPER_SCALE),
+    Math.round(leftProbe.y * DEFAULT_CLIPPER_SCALE),
+  )
+  const rightInside = pointInPathsWasm(
+    targetFootprintPaths,
+    Math.round(rightProbe.x * DEFAULT_CLIPPER_SCALE),
+    Math.round(rightProbe.y * DEFAULT_CLIPPER_SCALE),
+  )
 
   if (leftInside && rightInside) return 'both'
   if (leftInside) return 'left'
@@ -445,6 +480,69 @@ function buildCleanupFloorOffsetPasses(
     const insetSource = seedIslands.length === 0
       ? region
       : { ...region, islands: [...region.islands, ...seedIslands] }
+    const stepoverScaled = Math.round(stepoverDistance * DEFAULT_CLIPPER_SCALE)
+    if (
+      depth === 0
+      && stepoverScaled > 0
+      && serializeCurveChords([insetSource.outer, ...insetSource.islands]).length === 0
+    ) {
+      const emitWasmRingsDepthFirst = (initialFrontier: ClipperPolyRegion[]): void => {
+        let frontier = initialFrontier
+        while (frontier.length > 0) {
+          const rings = runInsetRingLoopWasm({
+            baseRegions: frontier,
+            initialInsetScaled: stepoverScaled,
+            stepoverScaled,
+            maxRings: 512,
+            outerJoinType: CLIPPER_WASM_JOIN_TYPE.Miter,
+            islandJoinType: CLIPPER_WASM_JOIN_TYPE.Miter,
+          })
+          if (rings.length === 0) break
+          for (let r = 0; r < rings.length; r += 1) {
+            const ringRegions = rings[r]
+            if (ringRegions.length > 1) {
+              for (let c = 0; c < ringRegions.length; c += 1) {
+                const branch = ringRegions[c]
+                const children = clipperPolyRegionsToResolvedPocketRegions(
+                  [branch],
+                  insetSource.targetFeatureIds,
+                  insetSource.islandFeatureIds,
+                )
+                for (let k = 0; k < children.length; k += 1) {
+                  const childContours = [children[k].outer, ...children[k].islands].filter((points) => points.length >= 3)
+                  for (const contour of childContours) {
+                    pushPass({ points: contour, closed: true })
+                  }
+                }
+                emitWasmRingsDepthFirst([branch])
+              }
+              return
+            }
+            const children = clipperPolyRegionsToResolvedPocketRegions(
+              ringRegions,
+              insetSource.targetFeatureIds,
+              insetSource.islandFeatureIds,
+            )
+            for (let c = 0; c < children.length; c += 1) {
+              const child = children[c]
+              const childContours = [child.outer, ...child.islands].filter((points) => points.length >= 3)
+              for (const contour of childContours) {
+                pushPass({ points: contour, closed: true })
+              }
+            }
+          }
+          if (rings.length < 512) break
+          frontier = rings[rings.length - 1]
+        }
+      }
+      emitWasmRingsDepthFirst([{
+        outer: contourPath(insetSource.outer),
+        islands: insetSource.islands
+          .filter((island) => island.length >= 3)
+          .map((island) => contourPath(island)),
+      }])
+      return
+    }
     for (const child of buildInsetRegions(insetSource, stepoverDistance)) {
       visitRegion(child, depth + 1, [])
     }
@@ -876,7 +974,7 @@ function runFinishSurfaceCleanupPipeline(
     ) ?? []
     const modelFootprintPaths = modelFeatures.length === 1
       ? featureFootprintPaths(modelFeatures[0])
-      : unionClipperPaths(modelFeatures.flatMap((feature) => featureFootprintPaths(feature)))
+      : cleanupUnion(modelFeatures.flatMap((feature) => featureFootprintPaths(feature)))
     const relatedSubtracts = modelFeatures.length > 0
       ? relatedSubtractFeatures(
         project,
@@ -893,7 +991,7 @@ function runFinishSurfaceCleanupPipeline(
       : []
     const levelContexts = new Map<number, CleanupLevelContext>()
     for (const level of resolved.levels) {
-      const activeSubtractPaths = unionClipperPaths(
+      const activeSubtractPaths = cleanupUnion(
         relatedSubtracts
           .filter((subtract) => level.z <= subtract.topZ + 1e-9 && level.z >= subtract.bottomZ - 1e-9)
           .flatMap((subtract) => subtract.paths),
@@ -902,7 +1000,7 @@ function runFinishSurfaceCleanupPipeline(
         .filter((feature) => level.z <= feature.topZ + 1e-9 && level.z >= feature.bottomZ - 1e-9)
         .flatMap((feature) => feature.paths)
       levelContexts.set(level.z, {
-        targetFootprintPaths: unionClipperPaths([
+        targetFootprintPaths: cleanupUnion([
           ...modelFootprintPaths,
           ...activeSubtractPaths,
           ...activeIntersectingAddPaths,
@@ -929,13 +1027,17 @@ function runFinishSurfaceCleanupPipeline(
           continue
         }
 
-        const currentLevelPaths = unionClipperPaths(level.insetRegions.flatMap((region) => regionAreaPaths(region)))
+        const currentLevelPaths = cleanupUnion(level.insetRegions.flatMap((region) => regionAreaPaths(region)))
         const residualPaths = coveredByDeeper.length > 0
-          ? differenceClipperPaths(currentLevelPaths, coveredByDeeper)
+          ? cleanupDifference(currentLevelPaths, coveredByDeeper)
           : currentLevelPaths
 
         if (residualPaths.length > 0) {
-          const residualRegions = polyTreeToRegions(executeDifference(residualPaths, []), [], [])
+          const residualRegions = serializeCurveChords(residualPaths).length > 0
+            ? polyTreeToRegions(executeDifference(residualPaths, []), [], [])
+            : clipperPolyRegionsToResolvedPocketRegions(
+              booleanOpPolyTree(residualPaths, [], CLIPPER_WASM_CLIP_TYPE.Union),
+            )
           const levelTargetFootprintPaths = levelContexts.get(level.z)?.targetFootprintPaths ?? []
           for (const region of residualRegions) {
             if (!regionIntersectsTargetFootprint(region, levelTargetFootprintPaths)) {
@@ -945,7 +1047,7 @@ function runFinishSurfaceCleanupPipeline(
           }
         }
 
-        coveredByDeeper = unionClipperPaths([
+        coveredByDeeper = cleanupUnion([
           ...coveredByDeeper,
           ...currentLevelPaths,
         ])
