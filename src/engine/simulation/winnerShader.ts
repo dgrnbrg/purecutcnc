@@ -35,8 +35,21 @@
 export const MOVE_TABLE_TEXTURE_WIDTH = 2048
 /** The most rows the table may use, for the same reason. */
 export const MOVE_TABLE_TEXTURE_MAX_ROWS = 2048
+/** Maximum moves representable in a `MOVE_TABLE_TEXTURE_WIDTH × MOVE_TABLE_TEXTURE_MAX_ROWS` texture (2 texels/move). */
+export const MOVE_TABLE_MAX_MOVES = (MOVE_TABLE_TEXTURE_WIDTH * MOVE_TABLE_TEXTURE_MAX_ROWS) / 2
 /** A cutter height meaning "this move does not reach the point". */
 export const WINNER_NO_CUT = 1e30
+
+/**
+ * Shared texel lookup into the `RGBA32F` `uMoveTable` texture (2 texels per
+ * move). Shared identically between `#1209` surface shading and GPU replay.
+ */
+export const MOVE_TABLE_LOOKUP_GLSL = /* glsl */ `
+  vec4 moveTableTexel(int texel) {
+    int row = texel / ${MOVE_TABLE_TEXTURE_WIDTH};
+    return texelFetch(uMoveTable, ivec2(texel - row * ${MOVE_TABLE_TEXTURE_WIDTH}, row), 0);
+  }
+`
 
 export const WINNER_CUT_GLSL = /* glsl */ `
   // How far along the move's XY segment its closest point to (px, py) lies,
@@ -251,10 +264,7 @@ export const WINNER_SURFACE_GLSL = /* glsl */ `
   uniform int uMoveCurrent;
   uniform float uMoveElapsed;
 
-  vec4 moveTableTexel(int texel) {
-    int row = texel / ${MOVE_TABLE_TEXTURE_WIDTH};
-    return texelFetch(uMoveTable, ivec2(texel - row * ${MOVE_TABLE_TEXTURE_WIDTH}, row), 0);
-  }
+  ${MOVE_TABLE_LOOKUP_GLSL}
 
   float winnerEntryCut(int entry, vec2 p, float bottom) {
     vec4 from = moveTableTexel(2 * entry);

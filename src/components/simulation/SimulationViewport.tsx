@@ -21,8 +21,19 @@ import { toolpathWarningText } from '../../i18n/warningText'
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
 import * as THREE from 'three'
 import { buildClampMesh, buildOriginTriad } from '../../engine/csg'
-import { updateHeightfieldTexture, uploadHeightfieldRegion } from '../../engine/simulation/gpuMesh'
-import type { OutlineCorners } from '../../engine/simulation/outlineCorners'
+import {
+  bindGpuSimulationTextures,
+  canUseGpuSimulation,
+  createGpuPlaybackDriver,
+  createGpuReplaySession,
+  registerSimulationViewportDebug,
+  type GpuBoundStockTextures,
+  updateHeightfieldTexture,
+  uploadHeightfieldRegion,
+} from '../../engine/simulation/gpuMesh'
+import type { GpuPlaybackDriver, GpuReplaySession } from '../../engine/simulation/gpuReplay'
+import type { GpuVerifySession } from '../../engine/simulation/gpuVerify'
+import { OUTLINE_PASS_FRAGMENT_GLSL, type OutlineCorners } from '../../engine/simulation/outlineCorners'
 import type { WinnerShading } from '../../engine/simulation/winnerShading'
 import { createZoomTileCache, type ZoomTileCache } from '../../engine/simulation/zoomTileCache'
 import { buildSimulationStockScene } from '../../engine/simulation/simulationScene'
@@ -335,6 +346,7 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
   bar,
   flatRoundBar,
   stockColor,
+  stockHasProfile = false,
   zoomWindowActive = false,
   onZoomWindowComplete,
   playbackInput,
@@ -473,7 +485,16 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
   const latestPoseRef = useRef<PlaybackPose>(EMPTY_PLAYBACK_POSE)
   // Throttled state for the UI readout — updated at ~10 Hz to avoid re-render churn.
   const [displayPose, setDisplayPose] = useState<PlaybackPose>(EMPTY_PLAYBACK_POSE)
-  const playbackControllerRef = useRef<PlaybackController | null>(null)
+  const playbackControllerRef = useRef<PlaybackController | GpuPlaybackDriver | null>(null)
+  const playbackGpuDriverRef = useRef<GpuPlaybackDriver | null>(null)
+  const playbackGpuTexturesRef = useRef<GpuBoundStockTextures | null>(null)
+  const staticGpuSessionRef = useRef<GpuReplaySession | null>(null)
+  const staticGpuTexturesRef = useRef<GpuBoundStockTextures | null>(null)
+  const verifyGpuSessionRef = useRef<GpuVerifySession | null>(null)
+  const gpuReadbackEpochRef = useRef(0)
+  const [staticGpuActive, setStaticGpuActive] = useState(false)
+  const [playbackGpuActive, setPlaybackGpuActive] = useState(false)
+  const [gpuStaticStats, setGpuStaticStats] = useState<{ removedCellCount: number; minTopZ: number } | null>(null)
   const toolMeshRef = useRef<THREE.Group | null>(null)
   // The complete stock scenes both views mount. Holding the group (not just
   // its pieces) is what lets one disposal remove surface, walls and lower half
@@ -547,8 +568,15 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
   zoomWindowBoxRef.current = zoomWindowBox
 
   const disposeCurrentMesh = useCallback(() => {
+    gpuReadbackEpochRef.current += 1
     staticZoomCacheRef.current?.dispose()
     staticZoomCacheRef.current = null
+    staticGpuTexturesRef.current?.dispose()
+    staticGpuTexturesRef.current = null
+    staticGpuSessionRef.current?.dispose()
+    staticGpuSessionRef.current = null
+    verifyGpuSessionRef.current?.dispose()
+    verifyGpuSessionRef.current = null
     if (staticSceneGroupRef.current) {
       staticSceneGroupRef.current.removeFromParent()
       disposeSceneObject(staticSceneGroupRef.current)
@@ -563,12 +591,19 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
     flatRoundBarLowerHalfRef.current = null
     setStaticSurfaceMounted(false)
     setStaticLowerHalfMounted(false)
+    setStaticGpuActive(false)
+    setGpuStaticStats(null)
     needsRenderRef.current = true
   }, [])
 
   const disposePlaybackScene = useCallback(() => {
+    gpuReadbackEpochRef.current += 1
     playbackZoomCacheRef.current?.dispose()
     playbackZoomCacheRef.current = null
+    playbackGpuTexturesRef.current?.dispose()
+    playbackGpuTexturesRef.current = null
+    playbackGpuDriverRef.current?.dispose()
+    playbackGpuDriverRef.current = null
     if (playbackSceneGroupRef.current) {
       playbackSceneGroupRef.current.removeFromParent()
       disposeSceneObject(playbackSceneGroupRef.current)
@@ -583,6 +618,7 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
     playbackFlatRoundBarLowerHalfRef.current = null
     setPlaybackSurfaceMounted(false)
     setPlaybackLowerHalfMounted(false)
+    setPlaybackGpuActive(false)
     needsRenderRef.current = true
   }, [])
 
@@ -677,6 +713,12 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
     mount.appendChild(renderer.domElement)
      
     rendererRef.current = renderer
+    registerSimulationViewportDebug({
+      getRenderer: () => rendererRef.current,
+      getStaticSession: () => staticGpuSessionRef.current,
+      getPlaybackSession: () => playbackGpuDriverRef.current?.session ?? null,
+      getVerifySession: () => verifyGpuSessionRef.current,
+    })
 
     const scene = new THREE.Scene()
      
@@ -758,15 +800,17 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
 
     return () => {
       cancelAnimationFrame(frameRef.current)
+      registerSimulationViewportDebug(null)
       detachContextGuard()
       disposeCurrentMesh()
+      disposePlaybackScene()
       disposeClampMeshes()
       controls.dispose()
       resizeObserver.disconnect()
       renderer.dispose()
       mount.removeChild(renderer.domElement)
     }
-  }, [disposeClampMeshes, disposeCurrentMesh])
+  }, [disposeClampMeshes, disposeCurrentMesh, disposePlaybackScene])
 
   useEffect(() => {
     rendererRef.current?.setClearColor(threePalette.background, 1)
@@ -839,7 +883,43 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
     // — for a flat round bar — the static lower half the top-down heightfield
     // cannot represent. The static and playback views share it, so neither can
     // mount a bar without the half below its equator (issue #1049).
+    let cancelled = false
     const built = buildSimulationStockScene(grid, color, frame, flatRoundBarRef.current, squareBlankSideRef.current, tint ?? undefined)
+    const gl = renderer?.getContext()
+    const gpuSession = (
+      !verifyDisplay
+      && !frame
+      && squareBlankSideRef.current === undefined
+      && (!stockHasProfile || Boolean(grid.initialTopZ))
+      && renderer
+      && gl instanceof WebGL2RenderingContext
+      && grid.moveTable
+      && grid.moveTable.count > 0
+      && canUseGpuSimulation(gl, grid, { flatRoundBar: flatRoundBarRef.current })
+    )
+      ? createGpuReplaySession(gl, grid, {
+          outlinePassFragmentGlsl: OUTLINE_PASS_FRAGMENT_GLSL,
+          onResetGlState: () => renderer.state.reset(),
+        })
+      : null
+    if (gpuSession && grid.moveTable) {
+      gpuSession.executeTo(grid.moveTable.count - 1, 1)
+      const gpuTextures = bindGpuSimulationTextures(built, gpuSession, grid)
+      staticGpuSessionRef.current = gpuSession
+      staticGpuTexturesRef.current = gpuTextures
+      setStaticGpuActive(true)
+      const readbackEpoch = ++gpuReadbackEpochRef.current
+      void gpuSession.readbackStatsAsync(grid, grid.moveTable.count).then((stats) => {
+        if (!cancelled && gpuReadbackEpochRef.current === readbackEpoch && stats) {
+          setGpuStaticStats({ removedCellCount: stats.removedCellCount, minTopZ: stats.minTopZ })
+        }
+      }).catch(() => {
+        // Ignore stale or context-lost async readback.
+      })
+    } else {
+      setStaticGpuActive(false)
+      setGpuStaticStats(null)
+    }
     const zoomCache = !frame && !flatRoundBarRef.current && squareBlankSideRef.current === undefined && !verifyDisplay && renderer
       ? createZoomTileCache(renderer, grid, color, { surfaceObject: built.surface, winnerShading: built.winners })
       : null
@@ -852,7 +932,7 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
     // what the builder returned, so a dropped mount cannot read as mounted.
     const sceneMounted = built.group.parent === parent
     staticSceneGroupRef.current = built.group
-    staticOutlineRef.current = built.outline
+    staticOutlineRef.current = gpuSession?.outlineCornersTex ? null : built.outline
     staticWinnersRef.current = built.winners
     objectRef.current = built.surface
     boundaryMeshRef.current = built.boundary
@@ -873,12 +953,13 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       }
     }
     return () => {
+      cancelled = true
       built.heightfieldTexture.dispose()
       tint?.dispose()
       if (verifyTintRef.current === tint) verifyTintRef.current = null
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps -- threePalette is read from a stable theme; adding it would rebuild geometry on theme toggle (the verify tint follows it in its own effect below). `frameKey` and `flatRoundBarKey` stand in for the objects read through refs (`squareBlankSideRef` is the bar's own side, so it can only change with `frameKey`), so a rebuilt identical input does not rebuild the mesh.
-  }, [disposeCurrentMesh, playbackEnabled, simulation, stockColor, frameKey, flatRoundBarKey, verifyDisplay])
+  }, [disposeCurrentMesh, playbackEnabled, simulation, stockColor, stockHasProfile, frameKey, flatRoundBarKey, verifyDisplay])
 
   // A theme change recolours the verify tint in place instead of rebuilding the scene.
   useEffect(() => {
@@ -927,7 +1008,12 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
     const progress = controller.getWinnerProgress()
     playbackWinnersRef.current?.setProgress(progress.index, progress.fraction)
     playbackZoomCacheRef.current?.setProgress(progress.index, progress.fraction)
-    const region = controller.getDirtyRegion()
+    if (playbackGpuDriverRef.current) {
+      needsRenderRef.current = true
+      return
+    }
+    const cpuController = controller as PlaybackController
+    const region = cpuController.getDirtyRegion()
     if (!region) {
       return
     }
@@ -937,7 +1023,7 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
     }
     const renderer = rendererRef.current
     const uploaded = renderer
-      ? uploadHeightfieldRegion(renderer, texture, controller.liveGrid, region)
+      ? uploadHeightfieldRegion(renderer, texture, cpuController.liveGrid, region)
       : false
     if (!uploaded) {
       updateHeightfieldTexture(texture)
@@ -946,7 +1032,7 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
     // that changed, or every corner after a full re-upload (issue #973).
     playbackOutlineRef.current?.invalidate(uploaded ? region : undefined)
     playbackWinnersRef.current?.invalidate(uploaded ? region : undefined)
-    controller.clearDirtyRegion()
+    cpuController.clearDirtyRegion()
     needsRenderRef.current = true
   }, [])
 
@@ -980,6 +1066,18 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
    * reset/seek so the evidence never lags the visible state.
    */
   const syncPlaybackStats = useCallback(() => {
+    const gpuDriver = playbackGpuDriverRef.current
+    if (gpuDriver) {
+      const readbackEpoch = ++gpuReadbackEpochRef.current
+      void gpuDriver.session.readbackStatsAsync(gpuDriver.liveGrid, gpuDriver.session.moveCount).then((stats) => {
+        if (gpuReadbackEpochRef.current === readbackEpoch && playbackGpuDriverRef.current === gpuDriver && stats) {
+          setPlaybackStats({ removedCells: stats.removedCellCount, minTopZ: stats.minTopZ })
+        }
+      }).catch(() => {
+        // Ignore stale or context-lost async readback.
+      })
+      return
+    }
     const controller = playbackControllerRef.current
     setPlaybackStats(controller ? playbackGridStats(controller.liveGrid) : null)
   }, [])
@@ -1039,16 +1137,46 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
     const buildHandle = requestAnimationFrame(() => {
       if (cancelled) return
 
-      const controller = new PlaybackController(
-        playbackInput.getBaseGrid(),
+      const renderer = rendererRef.current
+      const gl = renderer?.getContext()
+      const baseGrid = playbackInput.getBaseGrid()
+      const playbackTool = {
+        toolType: playbackInput.toolType,
+        toolRadius: playbackInput.toolRadius,
+        vBitAngle: playbackInput.vBitAngle,
+        ...(playbackInput.bowlTray ? { bowlTray: playbackInput.bowlTray } : {}),
+        ...(playbackInput.taperedBall ? { taperedBall: playbackInput.taperedBall } : {}),
+      }
+      const gpuDriver = (
+        !wrappedFrameRef.current
+        && squareBlankSideRef.current === undefined
+        && (!stockHasProfile || Boolean(baseGrid.initialTopZ))
+        && renderer
+        && gl instanceof WebGL2RenderingContext
+        && canUseGpuSimulation(gl, baseGrid, {
+          flatRoundBar: flatRoundBarRef.current,
+          moveCount: (baseGrid.moveTable?.count ?? 0) + playbackInput.moves.length,
+        })
+      )
+        ? createGpuPlaybackDriver(
+            gl,
+            baseGrid,
+            playbackInput.moves,
+            playbackTool,
+            {
+              maxSegmentLength: playbackInput.maxSegmentLength,
+              referenceFeedPerSecond: playbackInput.feedPerSecond,
+              plungeFeedPerSecond: playbackInput.plungeFeedPerSecond,
+              outlinePassFragmentGlsl: OUTLINE_PASS_FRAGMENT_GLSL,
+              onResetGlState: () => renderer.state.reset(),
+            },
+          )
+        : null
+
+      const controller = gpuDriver ?? new PlaybackController(
+        baseGrid,
         playbackInput.moves,
-        {
-          toolType: playbackInput.toolType,
-          toolRadius: playbackInput.toolRadius,
-          vBitAngle: playbackInput.vBitAngle,
-          ...(playbackInput.bowlTray ? { bowlTray: playbackInput.bowlTray } : {}),
-          ...(playbackInput.taperedBall ? { taperedBall: playbackInput.taperedBall } : {}),
-        },
+        playbackTool,
         {
           maxSegmentLength: playbackInput.maxSegmentLength,
           // Anchor the tool's motion to the operation's cut feed so reduced
@@ -1059,6 +1187,7 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
         },
       )
       playbackControllerRef.current = controller
+      playbackGpuDriverRef.current = gpuDriver
 
       const grid = controller.liveGrid
       // Under the Verify overlay the stock is the theme's neutral default, so a
@@ -1071,9 +1200,14 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       // lower half of a flat round bar; only the upper heightfield changes
       // during playback (issue #1049).
       const built = buildSimulationStockScene(grid, color, frame, flatRoundBarRef.current, squareBlankSideRef.current)
+      if (gpuDriver) {
+        playbackGpuTexturesRef.current = bindGpuSimulationTextures(built, gpuDriver.session, grid)
+        setPlaybackGpuActive(true)
+      } else {
+        setPlaybackGpuActive(false)
+      }
       const progress = controller.getWinnerProgress()
       built.winners?.setProgress(progress.index, progress.fraction)
-      const renderer = rendererRef.current
       const zoomCache = !frame && !flatRoundBarRef.current && squareBlankSideRef.current === undefined && renderer
         ? createZoomTileCache(renderer, grid, color, { surfaceObject: built.surface, winnerShading: built.winners })
         : null
@@ -1088,7 +1222,7 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       const sceneMounted = built.group.parent === parent
       playbackSceneGroupRef.current = built.group
       playbackHeightfieldTextureRef.current = built.heightfieldTexture
-      playbackOutlineRef.current = built.outline
+      playbackOutlineRef.current = gpuDriver?.session.outlineCornersTex ? null : built.outline
       playbackWinnersRef.current = built.winners
       playbackMaterialMeshRef.current = built.surface
       playbackBoundaryMeshRef.current = built.boundary
@@ -1457,8 +1591,9 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       data-simulation-setup={setup?.id}
       // The Verify mode's overlay (issue #1269): set while a run's coloured stock is shown.
       data-verify-overlay={verifyDisplay ? 'cells' : undefined}
-      data-simulation-removed-cells={simulation?.stats.removedCellCount}
-      data-simulation-min-z={simulation?.stats.minTopZ}
+      data-simulation-removed-cells={gpuStaticStats?.removedCellCount ?? simulation?.stats.removedCellCount}
+      data-simulation-min-z={gpuStaticStats?.minTopZ ?? simulation?.stats.minTopZ}
+      data-simulation-gpu-engine={(staticGpuActive || playbackGpuActive) ? 'webgl2' : undefined}
       // The mounted surface, shared by every bar shape (#1016 C2). A shape that
       // skipped the heightfield would leave these unset.
       data-simulation-surface={staticSurfaceMounted ? 'heightfield' : undefined}
