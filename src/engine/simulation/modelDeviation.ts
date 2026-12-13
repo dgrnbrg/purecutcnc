@@ -51,14 +51,31 @@
  */
 
 import { getManifoldModule } from '../csg'
+import type { ComputeWorkerSource } from '../computePool/pool'
 import { toolpathInSetupFrame } from '../setupFrameProject'
 import { isRotaryOperationKind, isRoundStock, type MachiningSetup, type Operation, type Project, type RoundStock, type Tab } from '../../types/project'
 import { barCentre, barInscribedRadius, barLength, barPivotZ } from '../../types/barStock'
 import { applyFlatBottomModelTarget } from './flatBottomModelTarget'
+import { rasterModelTargetHeightsGpuAsync, type GpuVerifyContext } from './gpuVerify'
 import { createSimulationGrid } from './grid'
-import { modelSetupView, modelTessellationTolerances, rasterModelTargetHeights } from './modelTarget'
+import {
+  collectModelTargetMeshes,
+  modelSetupView,
+  modelTessellationTolerances,
+  rasterModelTargetHeights,
+  rasterModelTargetHeightsTiled,
+} from './modelTarget'
 import { spacingToScallopHeight } from '../toolpaths/scallopHeight'
 import { finalizeEdgeCrossings, moveIsMaterialRemoving, replayItemsIntoGrid } from './replay'
+import {
+  classifyModelDeviationTiledAsync,
+  extractDeviationStripComponentsAsync,
+  getDefaultSimulationWorkerSource,
+  rasterModelTargetMeshesTiledAsync,
+  tiledReplayItemsIntoGridAsync,
+  type ModelDeviationRegionsResult,
+  type StripDeviationComponent,
+} from './tiledReplay'
 import type { FlatRoundBarDescriptor, SimulationBuildOptions, SimulationGrid, SimulationReplayItem } from './types'
 
 // ── Public types (consumed by the Verify view, #1269) ───────────────────────
@@ -213,6 +230,11 @@ export type ModelVerificationResult =
     summary: null
   }
 
+export interface ModelVerifyTiledOptions {
+  readonly stripCount?: number
+  readonly workerSource?: ComputeWorkerSource<unknown, unknown, unknown> | null
+}
+
 export interface VerifyAgainstModelInput {
   /** The canonical (stock-space) project. */
   project: Project
@@ -234,6 +256,12 @@ export interface VerifyAgainstModelInput {
   tolerance?: number
   /** Grid cells along the stock's long axis (the simulation's detail). */
   detailCells?: number
+  /** Optional tiled multi-worker execution override. */
+  tiled?: ModelVerifyTiledOptions
+  /** Optional WebGL2 context for Pass 1 GPU model-target rasterization. */
+  gpuVerifyContext?: GpuVerifyContext | null
+  /** Optional abort signal for cancelling async GPU readback. */
+  signal?: AbortSignal
 }
 
 // ── Attribution replay ──────────────────────────────────────────────────────
@@ -269,6 +297,26 @@ export function replayItemsWithRemovalAttribution(
   // Each call above finalized the crossings of its own item only.
   if (items.length > 1) finalizeEdgeCrossings(grid, items)
   return { lastItem, processedMoveCount }
+}
+
+/**
+ * Strip-tiled parallel counterpart of {@link replayItemsWithRemovalAttribution}:
+ * replays all items in one tiled pass with per-move item attribution, yielding
+ * byte-identical `topZ`, `winners`, `edgeCrossings`, and `lastItem`.
+ */
+export async function replayItemsWithRemovalAttributionTiled(
+  grid: SimulationGrid,
+  items: readonly SimulationReplayItem[],
+  options: ModelVerifyTiledOptions = {},
+): Promise<RemovalAttribution> {
+  const outcome = await tiledReplayItemsIntoGridAsync(grid, items, {
+    ...options,
+    trackAttribution: true,
+  })
+  if (!outcome || !outcome.lastItem) {
+    return replayItemsWithRemovalAttribution(grid, items)
+  }
+  return { lastItem: outcome.lastItem, processedMoveCount: outcome.processedMoveCount }
 }
 
 // ── Classification ──────────────────────────────────────────────────────────
@@ -821,7 +869,7 @@ export function modelDeviationRegions(
       const size = code === MODEL_DEVIATION_GOUGE
         ? gougeDepth(target, topZ, cols, rows, cellSize, col, row)
         : Math.abs(deviation[cell])
-      if (size > maxDeviation) {
+      if (size > maxDeviation || (size === maxDeviation && cell < maxCell)) {
         maxDeviation = size
         maxCell = cell
       }
@@ -888,6 +936,291 @@ export function modelDeviationRegions(
   const order = (region: ModelDeviationRegion) => MODEL_DEVIATION_CLASSES.indexOf(region.class)
   grouped.sort((a, b) => order(a) - order(b) || b.cellCount - a.cellCount)
   return grouped
+}
+
+/**
+ * Strip-tiled parallel counterpart of {@link classifyModelDeviation}.
+ */
+export async function classifyModelDeviationTiled(
+  simulated: Pick<SimulationGrid, 'topZ' | 'cols' | 'rows' | 'cellSize'>,
+  target: Float32Array,
+  allowances: ModelCellAllowances,
+  tolerance: number | ModelDeviationTolerance,
+  intendedCeilings?: Float32Array,
+  options: ModelVerifyTiledOptions = {},
+): Promise<ModelDeviationClassification> {
+  const { topZ, cols, rows, cellSize } = simulated
+  const count = cols * rows
+  if (target.length !== count || allowances.radial.length !== count || allowances.axial.length !== count) {
+    throw new RangeError('classifyModelDeviationTiled: every raster must have one value per grid cell')
+  }
+  const lat = Math.max(0, typeof tolerance === 'number' ? tolerance : tolerance.lateral)
+  const vert = Math.max(0, typeof tolerance === 'number' ? tolerance : tolerance.vertical)
+  return classifyModelDeviationTiledAsync(
+    cols, rows, cellSize, lat, vert, topZ, target,
+    allowances.radial, allowances.axial, intendedCeilings, options,
+  )
+}
+
+/**
+ * 1D boundary Union-Find pass merging strip-local 4-connected gouge/leftover
+ * components across strip seams into exact full-grid {@link ModelDeviationRegion}s.
+ */
+export function mergeStripDeviationRegionsAtSeams(
+  grid: Pick<SimulationGrid, 'topZ' | 'cols' | 'rows' | 'cellSize' | 'originX' | 'originY'>,
+  target: Float32Array,
+  cellClasses: Uint8Array,
+  cellOperation: Int32Array,
+  operationIds: readonly string[],
+  stripResults: readonly ModelDeviationRegionsResult[],
+  groupReach?: (operationId: string | null) => number,
+): ModelDeviationRegion[] {
+  const { cols, rows, cellSize, originX, originY, topZ } = grid
+  const orderedStrips = [...stripResults].sort((a, b) => a.rowStart - b.rowStart)
+  const offsets: number[] = []
+  let totalLocal = 0
+  for (let s = 0; s < orderedStrips.length; s += 1) {
+    offsets.push(totalLocal)
+    totalLocal += orderedStrips[s].components.length
+  }
+  if (totalLocal === 0) return []
+
+  const parent = new Int32Array(totalLocal)
+  for (let i = 0; i < totalLocal; i += 1) parent[i] = i
+  const find = (x: number): number => {
+    let curr = x
+    while (parent[curr] !== curr) {
+      parent[curr] = parent[parent[curr]]
+      curr = parent[curr]
+    }
+    return curr
+  }
+  const union = (a: number, b: number): void => {
+    const ra = find(a)
+    const rb = find(b)
+    if (ra !== rb) {
+      if (ra < rb) parent[rb] = ra
+      else parent[ra] = rb
+    }
+  }
+
+  // 1D boundary Union-Find pass across every horizontal strip seam.
+  for (let s = 0; s + 1 < orderedStrips.length; s += 1) {
+    const upper = orderedStrips[s]
+    const lower = orderedStrips[s + 1]
+    if (upper.rowEnd + 1 !== lower.rowStart) continue
+    const rowA = upper.rowEnd
+    const rowB = lower.rowStart
+    const upperRowOff = (rowA - upper.rowStart) * cols
+    const fullRowA = rowA * cols
+    const fullRowB = rowB * cols
+    const offA = offsets[s]
+    const offB = offsets[s + 1]
+    for (let col = 0; col < cols; col += 1) {
+      const clsA = cellClasses[fullRowA + col]
+      if (clsA === MODEL_DEVIATION_OK || clsA !== cellClasses[fullRowB + col]) continue
+      const localA = upper.stripLabels[upperRowOff + col]
+      const localB = lower.stripLabels[col]
+      if (localA >= 0 && localB >= 0) {
+        union(offA + localA, offB + localB)
+      }
+    }
+  }
+
+  interface MergedAccumulator {
+    code: number
+    cellCount: number
+    minCol: number
+    maxCol: number
+    minRow: number
+    maxRow: number
+    sumCol: number
+    sumRow: number
+    maxDeviation: number
+    maxCell: number
+    minZ: number
+    maxZ: number
+    votes: Map<number, number>
+    borderVotes: Map<number, number>
+  }
+
+  const mergedByRoot = new Map<number, MergedAccumulator>()
+  const rootToRegionIndex = new Map<number, number>()
+  const addComp = (globalId: number, comp: StripDeviationComponent): void => {
+    const root = find(globalId)
+    let acc = mergedByRoot.get(root)
+    if (!acc) {
+      acc = {
+        code: comp.code,
+        cellCount: 0,
+        minCol: cols,
+        maxCol: -1,
+        minRow: rows,
+        maxRow: -1,
+        sumCol: 0,
+        sumRow: 0,
+        maxDeviation: -1,
+        maxCell: comp.maxCell,
+        minZ: Infinity,
+        maxZ: -Infinity,
+        votes: new Map(),
+        borderVotes: new Map(),
+      }
+      mergedByRoot.set(root, acc)
+    }
+    acc.cellCount += comp.cellCount
+    if (comp.minCol < acc.minCol) acc.minCol = comp.minCol
+    if (comp.maxCol > acc.maxCol) acc.maxCol = comp.maxCol
+    if (comp.minRow < acc.minRow) acc.minRow = comp.minRow
+    if (comp.maxRow > acc.maxRow) acc.maxRow = comp.maxRow
+    acc.sumCol += comp.sumCol
+    acc.sumRow += comp.sumRow
+    if (
+      comp.maxDeviation > acc.maxDeviation
+      || (comp.maxDeviation === acc.maxDeviation && comp.maxCell < acc.maxCell)
+    ) {
+      acc.maxDeviation = comp.maxDeviation
+      acc.maxCell = comp.maxCell
+    }
+    if (comp.minZ < acc.minZ) acc.minZ = comp.minZ
+    if (comp.maxZ > acc.maxZ) acc.maxZ = comp.maxZ
+    for (let i = 0; i < comp.votes.length; i += 1) {
+      const [op, n] = comp.votes[i]
+      acc.votes.set(op, (acc.votes.get(op) ?? 0) + n)
+    }
+    for (let i = 0; i < comp.borderVotes.length; i += 1) {
+      const [op, n] = comp.borderVotes[i]
+      acc.borderVotes.set(op, (acc.borderVotes.get(op) ?? 0) + n)
+    }
+  }
+
+  for (let s = 0; s < orderedStrips.length; s += 1) {
+    const strip = orderedStrips[s]
+    const off = offsets[s]
+    for (let c = 0; c < strip.components.length; c += 1) {
+      addComp(off + c, strip.components[c])
+    }
+  }
+
+  const regions: ModelDeviationRegion[] = []
+  for (const [root, acc] of mergedByRoot.entries()) {
+    rootToRegionIndex.set(root, regions.length)
+    let operation = -1
+    if (acc.code === MODEL_DEVIATION_GOUGE) {
+      operation = cellOperation[acc.maxCell]
+    } else {
+      let bestVotes = 0
+      for (const [op, n] of acc.votes.size > 0 ? acc.votes : acc.borderVotes) {
+        if (n > bestVotes || (n === bestVotes && op > operation)) {
+          bestVotes = n
+          operation = op
+        }
+      }
+    }
+    const maxCol0 = acc.maxCell % cols
+    const maxRow0 = (acc.maxCell - maxCol0) / cols
+    regions.push({
+      class: MODEL_DEVIATION_CLASSES[acc.code] as ModelDeviationRegion['class'],
+      cellCount: acc.cellCount,
+      area: acc.cellCount * cellSize * cellSize,
+      bounds: {
+        minX: originX + acc.minCol * cellSize,
+        minY: originY + acc.minRow * cellSize,
+        maxX: originX + (acc.maxCol + 1) * cellSize,
+        maxY: originY + (acc.maxRow + 1) * cellSize,
+      },
+      centroid: {
+        x: originX + (acc.sumCol / acc.cellCount + 0.5) * cellSize,
+        y: originY + (acc.sumRow / acc.cellCount + 0.5) * cellSize,
+      },
+      maxDeviation: acc.maxDeviation,
+      maxDeviationAt: {
+        x: originX + (maxCol0 + 0.5) * cellSize,
+        y: originY + (maxRow0 + 0.5) * cellSize,
+        simulatedZ: topZ[acc.maxCell],
+        targetZ: target[acc.maxCell],
+      },
+      zRange: { min: acc.minZ, max: acc.maxZ },
+      operationId: operation >= 0 ? operationIds[operation] ?? null : null,
+    })
+  }
+
+  let grouped = regions
+  if (groupReach) {
+    const label = new Int32Array(cols * rows).fill(-1)
+    for (let s = 0; s < orderedStrips.length; s += 1) {
+      const strip = orderedStrips[s]
+      const off = offsets[s]
+      const dstOff = strip.rowStart * cols
+      const labels = strip.stripLabels
+      for (let i = 0; i < labels.length; i += 1) {
+        const localId = labels[i]
+        if (localId >= 0) {
+          label[dstOff + i] = rootToRegionIndex.get(find(off + localId)) ?? -1
+        }
+      }
+    }
+    grouped = groupNearbyRegions(regions, label, grid, groupReach)
+  }
+
+  const order = (region: ModelDeviationRegion) => MODEL_DEVIATION_CLASSES.indexOf(region.class)
+  grouped.sort((a, b) => order(a) - order(b) || b.cellCount - a.cellCount)
+  return grouped
+}
+
+/**
+ * Strip-partitioned parallel counterpart of {@link modelDeviationRegions}
+ * with 1D boundary seam Union-Find region merging.
+ */
+export async function modelDeviationRegionsTiled(
+  grid: Pick<SimulationGrid, 'topZ' | 'cols' | 'rows' | 'cellSize' | 'originX' | 'originY'>,
+  target: Float32Array,
+  classification: ModelDeviationClassification,
+  cellOperation: Int32Array,
+  operationIds: readonly string[],
+  groupReach?: (operationId: string | null) => number,
+  options: ModelVerifyTiledOptions = {},
+): Promise<ModelDeviationRegion[]> {
+  const stripResults = await extractDeviationStripComponentsAsync(
+    {
+      cols: grid.cols,
+      rows: grid.rows,
+      cellSize: grid.cellSize,
+      topZ: grid.topZ,
+      target,
+      cellClasses: classification.cellClasses,
+      deviation: classification.deviation,
+      cellOperation,
+    },
+    options,
+  )
+  return mergeStripDeviationRegionsAtSeams(
+    grid, target, classification.cellClasses, cellOperation, operationIds, stripResults, groupReach,
+  )
+}
+
+/**
+ * Combined parallel strip-tiled model deviation classification + seam-merged
+ * connected-region extraction.
+ */
+export async function computeModelDeviationTiled(
+  grid: Pick<SimulationGrid, 'topZ' | 'cols' | 'rows' | 'cellSize' | 'originX' | 'originY'>,
+  target: Float32Array,
+  allowances: ModelCellAllowances,
+  tolerance: number | ModelDeviationTolerance,
+  cellOperation: Int32Array,
+  operationIds: readonly string[],
+  intendedCeilings?: Float32Array,
+  groupReach?: (operationId: string | null) => number,
+  options: ModelVerifyTiledOptions = {},
+): Promise<{ readonly classification: ModelDeviationClassification; readonly regions: ModelDeviationRegion[] }> {
+  const classification = await classifyModelDeviationTiled(
+    grid, target, allowances, tolerance, intendedCeilings, options,
+  )
+  const regions = await modelDeviationRegionsTiled(
+    grid, target, classification, cellOperation, operationIds, groupReach, options,
+  )
+  return { classification, regions }
 }
 
 /**
@@ -1113,12 +1446,50 @@ export async function verifyAgainstModel(input: VerifyAgainstModelInput): Promis
 
   const grid = createSimulationGrid(view.localProject, modelVerificationGridOptions(view.localProject, input.detailCells))
   const module = await getManifoldModule()
-  const target = rasterModelTargetHeights(module, grid, project, setup)
+  const defaultSource = getDefaultSimulationWorkerSource()
+  const useTiled = input.tiled !== undefined || (defaultSource !== null && grid.cols * grid.rows >= 4096)
+  const tiledOptions: ModelVerifyTiledOptions = input.tiled ?? (defaultSource ? { workerSource: defaultSource } : {})
+
+  const gpuCtx = input.gpuVerifyContext
+  let target: Float32Array | null = null
+  if (gpuCtx && !input.tiled) {
+    const meshes = collectModelTargetMeshes(module, project, setup)
+    if (!meshes) return unverified('noModel', warnings, operationIds)
+    target = await rasterModelTargetHeightsGpuAsync(gpuCtx.gl, grid, meshes, {
+      onResetGlState: gpuCtx.onResetGlState,
+      forceSoftwareGpu: gpuCtx.forceSoftwareGpu,
+      signal: input.signal,
+    })
+    if (!target) {
+      if (input.signal?.aborted) return unverified('noModel', warnings, operationIds)
+      target = useTiled
+        ? await rasterModelTargetMeshesTiledAsync(grid, meshes, tiledOptions)
+        : rasterModelTargetHeights(module, grid, project, setup)
+    }
+  } else {
+    target = useTiled
+      ? await rasterModelTargetHeightsTiled(module, grid, project, setup, {
+          ...tiledOptions,
+          ...(gpuCtx
+            ? {
+                gpuTargetRasterizer: (targetGrid, meshes) =>
+                  rasterModelTargetHeightsGpuAsync(gpuCtx.gl, targetGrid, meshes, {
+                    onResetGlState: gpuCtx.onResetGlState,
+                    forceSoftwareGpu: gpuCtx.forceSoftwareGpu,
+                    signal: input.signal,
+                  }),
+              }
+            : {}),
+        })
+      : rasterModelTargetHeights(module, grid, project, setup)
+  }
   if (!target) return unverified('noModel', warnings, operationIds)
   const flatBottomPasses = applyFlatBottomModelTarget(grid, target, view.localProject, view.face, operationIds)
 
   const localItems = items.map((item) => ({ ...item, toolpath: toolpathInSetupFrame(item.toolpath, view.frame) }))
-  const { lastItem } = replayItemsWithRemovalAttribution(grid, localItems)
+  const { lastItem } = useTiled
+    ? await replayItemsWithRemovalAttributionTiled(grid, localItems, tiledOptions)
+    : replayItemsWithRemovalAttribution(grid, localItems)
 
   const floor = modelDeviationToleranceFloor(grid, view.localProject)
   const requested = input.tolerance ?? defaultModelVerticalTolerance(view.localProject.meta.units)
@@ -1150,7 +1521,9 @@ export async function verifyAgainstModel(input: VerifyAgainstModelInput): Promis
     return kind === 'edge_route_inside' || kind === 'edge_route_outside' ? Math.max(radius, item.toolRadius) : radius
   }, 0)
   const tabCeilings = tabIntendedCeilings(grid, view.localProject.tabs ?? [], routeToolRadius)
-  const classification = classifyModelDeviation(grid, target, allowances, tolerance, tabCeilings ?? undefined)
+  const classification = useTiled
+    ? await classifyModelDeviationTiled(grid, target, allowances, tolerance, tabCeilings ?? undefined, tiledOptions)
+    : classifyModelDeviation(grid, target, allowances, tolerance, tabCeilings ?? undefined)
   const swept = cellsSweptByCutter(grid, localItems)
   const scrapCells = releaseScrap(grid, target, classification, lastItem, swept, tolerance.vertical)
   // A region joins its neighbours of the same kind within its operation's tool
@@ -1159,8 +1532,12 @@ export async function verifyAgainstModel(input: VerifyAgainstModelInput): Promis
   for (const item of localItems) {
     toolRadiusByOperation.set(item.operationId, Math.max(toolRadiusByOperation.get(item.operationId) ?? 0, item.toolRadius))
   }
-  const regions = modelDeviationRegions(grid, target, classification, lastItem, operationIds,
-    (operationId) => (operationId === null ? 0 : toolRadiusByOperation.get(operationId) ?? 0))
+  const groupReachFn = (operationId: string | null) => (
+    operationId === null ? 0 : toolRadiusByOperation.get(operationId) ?? 0
+  )
+  const regions = useTiled
+    ? await modelDeviationRegionsTiled(grid, target, classification, lastItem, operationIds, groupReachFn, tiledOptions)
+    : modelDeviationRegions(grid, target, classification, lastItem, operationIds, groupReachFn)
   const summary: ModelDeviationSummary = { gougeCells: 0, intendedLeftoverCells: 0, unintendedLeftoverCells: 0, scrapCells }
   for (const code of classification.cellClasses) {
     if (code === MODEL_DEVIATION_GOUGE) summary.gougeCells += 1

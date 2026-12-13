@@ -17,7 +17,72 @@
 import * as THREE from 'three'
 import type { AroundFrame } from '../aroundFrame'
 import { aroundBounds } from './aroundWrap'
-import type { DirtyRegion, SimulationGrid } from './types'
+import { createSimulationGrid } from './grid'
+import {
+  cellsSweptByCutter,
+  classifyModelDeviation,
+  modelDeviationRegions,
+  releaseScrap,
+  type ModelCellAllowances,
+  type ModelDeviationClassification,
+  type ModelDeviationRegion,
+  type ModelDeviationTolerance,
+} from './modelDeviation'
+import {
+  canUseGpuSimulation,
+  createGpuPlaybackDriver,
+  createGpuReplaySession,
+  disposeCachedGpuReplayResources,
+  getCachedGpuReplayProgramCount,
+  type GpuReplayResourceCounts,
+  type GpuReplaySession,
+} from './gpuReplay'
+import {
+  createGpuVerifySession,
+  disposeCachedGpuVerifyResources,
+  getCachedGpuVerifyResourceCounts,
+  rasterModelTargetHeightsGpuAsync,
+  runGpuModelVerifyAsync,
+  type GpuVerifyContext,
+  type GpuVerifySession,
+} from './gpuVerify'
+import type { OutlineCorners } from './outlineCorners'
+import type { DirtyRegion, SimulationGrid, SimulationReplayItem } from './types'
+import type { WinnerShading } from './winnerShading'
+
+export {
+  canUseGpuSimulation,
+  createGpuPlaybackDriver,
+  createGpuReplaySession,
+  createGpuVerifySession,
+  disposeCachedGpuReplayResources,
+  disposeCachedGpuVerifyResources,
+  getCachedGpuReplayProgramCount,
+  getCachedGpuVerifyResourceCounts,
+  rasterModelTargetHeightsGpuAsync,
+  runGpuModelVerifyAsync,
+  type GpuVerifyContext,
+}
+
+export const gpuTestCreateSimulationGrid = createSimulationGrid
+
+export function gpuTestCpuVerifyFromTarget(
+  grid: SimulationGrid,
+  target: Float32Array,
+  allowances: ModelCellAllowances,
+  tolerance: ModelDeviationTolerance,
+  cellOperation: Int32Array,
+  operationIds: readonly string[],
+  items?: readonly SimulationReplayItem[],
+): { classification: ModelDeviationClassification; regions: ModelDeviationRegion[] } {
+  const classification = classifyModelDeviation(grid, target, allowances, tolerance)
+  if (items && items.length > 0) {
+    const swept = cellsSweptByCutter(grid, items)
+    releaseScrap(grid, target, classification, cellOperation, swept, tolerance.vertical)
+  }
+  const regions = modelDeviationRegions(grid, target, classification, cellOperation, operationIds)
+  return { classification, regions }
+}
 
 /**
  * Build a `DataTexture` backed by the grid's `topZ` Float32Array. The texture
@@ -164,4 +229,131 @@ export function uploadTextureRegion(
   gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0)
   gl.bindTexture(gl.TEXTURE_2D, previousBinding)
   return true
+}
+
+export interface GpuBoundStockTextures {
+  readonly heightTexture: THREE.ExternalTexture
+  readonly outlineTexture: THREE.ExternalTexture | null
+  readonly winnerTexture: THREE.ExternalTexture | null
+  readonly moveTableTexture: THREE.ExternalTexture | null
+  dispose(): void
+}
+
+export function makeNearestExternalTexture(glTex: WebGLTexture, name: string): THREE.ExternalTexture {
+  const tex = new THREE.ExternalTexture(glTex)
+  tex.minFilter = THREE.NearestFilter
+  tex.magFilter = THREE.NearestFilter
+  tex.generateMipmaps = false
+  tex.name = name
+  return tex
+}
+
+export function disposeGpuBoundStockTextures(textures: GpuBoundStockTextures | null | undefined): void {
+  if (!textures) return
+  textures.heightTexture.dispose()
+  textures.outlineTexture?.dispose()
+  textures.winnerTexture?.dispose()
+  textures.moveTableTexture?.dispose()
+}
+
+function setUniformOnObject(root: THREE.Object3D, key: string, value: unknown): void {
+  root.traverse((obj) => {
+    if (obj instanceof THREE.Mesh && obj.material instanceof THREE.ShaderMaterial) {
+      if (key in obj.material.uniforms) {
+        obj.material.uniforms[key].value = value
+      }
+    }
+  })
+}
+
+export interface BindableStockScene {
+  readonly surface: THREE.Object3D
+  readonly boundary: THREE.Object3D
+  readonly heightfieldTexture: THREE.Texture
+  readonly outline: OutlineCorners | null
+  readonly winners: WinnerShading | null
+}
+
+/**
+ * Bind FBO-produced GPU simulation textures (`topZ`, `winners`, `moveTable`,
+ * `outlineCorners`) directly into a `SimulationStockScene` via
+ * `THREE.ExternalTexture`, eliminating CPU `texImage2D`/`texSubImage2D` uploads
+ * on static builds and incremental forward seeks.
+ */
+export function bindGpuSimulationTextures(
+  scene: BindableStockScene,
+  session: GpuReplaySession,
+  grid: Pick<SimulationGrid, 'moveTable'>,
+): GpuBoundStockTextures {
+  const heightTexture = makeNearestExternalTexture(session.topZTex, 'gpuSimTopZ')
+  setUniformOnObject(scene.surface, 'uHeightfield', heightTexture)
+  setUniformOnObject(scene.boundary, 'uHeightfield', heightTexture)
+  scene.heightfieldTexture.dispose()
+
+  let outlineTexture: THREE.ExternalTexture | null = null
+  if (session.outlineCornersTex) {
+    outlineTexture = makeNearestExternalTexture(session.outlineCornersTex, 'gpuSimOutlineCorners')
+    setUniformOnObject(scene.surface, 'uOutlineCorners', outlineTexture)
+    setUniformOnObject(scene.boundary, 'uOutlineCorners', outlineTexture)
+    scene.outline?.dispose()
+  }
+
+  let winnerTexture: THREE.ExternalTexture | null = null
+  let moveTableTexture: THREE.ExternalTexture | null = null
+  if (scene.winners && session.hasWinners && session.winnersTex && scene.winners.bindExternalTextures) {
+    winnerTexture = makeNearestExternalTexture(session.winnersTex, 'gpuSimWinners')
+    moveTableTexture = makeNearestExternalTexture(session.moveTableTex, 'gpuSimMoveTable')
+    scene.winners.bindExternalTextures(
+      winnerTexture,
+      moveTableTexture,
+      session.moveCount,
+      grid.moveTable?.tools,
+    )
+  }
+
+  return {
+    heightTexture,
+    outlineTexture,
+    winnerTexture,
+    moveTableTexture,
+    dispose() {
+      heightTexture.dispose()
+      outlineTexture?.dispose()
+      winnerTexture?.dispose()
+      moveTableTexture?.dispose()
+    },
+  }
+}
+
+export interface SimulationViewportDebugHooks {
+  readonly getRenderer: () => THREE.WebGLRenderer | null
+  readonly getStaticSession: () => GpuReplaySession | null
+  readonly getPlaybackSession: () => GpuReplaySession | null
+  readonly getVerifySession?: () => GpuVerifySession | null
+}
+
+export interface SimulationGpuDebugSnapshot {
+  readonly rendererTextures: number
+  readonly rendererGeometries: number
+  readonly staticResources: GpuReplayResourceCounts | null
+  readonly playbackResources: GpuReplayResourceCounts | null
+  readonly verifyResources: GpuReplayResourceCounts | null
+}
+
+let activeViewportDebugHooks: SimulationViewportDebugHooks | null = null
+
+export function registerSimulationViewportDebug(hooks: SimulationViewportDebugHooks | null): void {
+  activeViewportDebugHooks = hooks
+}
+
+export function getSimulationGpuDebugSnapshot(): SimulationGpuDebugSnapshot | null {
+  if (!activeViewportDebugHooks) return null
+  const renderer = activeViewportDebugHooks.getRenderer()
+  return {
+    rendererTextures: renderer ? renderer.info.memory.textures : 0,
+    rendererGeometries: renderer ? renderer.info.memory.geometries : 0,
+    staticResources: activeViewportDebugHooks.getStaticSession()?.getLiveResourceCounts() ?? null,
+    playbackResources: activeViewportDebugHooks.getPlaybackSession()?.getLiveResourceCounts() ?? null,
+    verifyResources: activeViewportDebugHooks.getVerifySession?.()?.getLiveResourceCounts() ?? null,
+  }
 }
