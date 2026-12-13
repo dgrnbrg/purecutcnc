@@ -14,9 +14,31 @@
  * limitations under the License.
  */
 
+import {
+  freeSoaMeshHandle,
+  getMeshSimdTier,
+  sliceMeshBatchAtZsWasm,
+  uploadSoaMeshHandle,
+  type MeshSimdHandle,
+} from '../meshSimdWasm'
+import { registerWorkerCacheEvictHook } from './workerGeometryCache'
+
 const Z_EPS = 1e-8
 const PT_EPS = 1e-6
 const STITCH_TOLERANCE_SCALE = 1e-5
+
+interface MeshSliceSource {
+  readonly positions: Float32Array
+  readonly index: Uint32Array
+  handle: MeshSimdHandle | null
+}
+
+const sliceMeshSourceMap = new WeakMap<MeshSliceIndex, MeshSliceSource>()
+const sliceHandleFinalizer = typeof FinalizationRegistry === 'function'
+  ? new FinalizationRegistry<MeshSimdHandle>((handle) => {
+      freeSoaMeshHandle(handle)
+    })
+  : null
 
 interface Vec3 { x: number; y: number; z: number }
 
@@ -117,7 +139,7 @@ export function buildMeshSliceIndex(
   }
 
   if (!Number.isFinite(minZ) || !Number.isFinite(maxZ) || maxZ - minZ <= Z_EPS) {
-    return {
+    const ret: MeshSliceIndex = {
       triangles,
       minZ,
       maxZ,
@@ -126,6 +148,8 @@ export function buildMeshSliceIndex(
       wideTriangles: triangles,
       sliceCache: new Map(),
     }
+    sliceMeshSourceMap.set(ret, { positions, index, handle: null })
+    return ret
   }
 
   const bucketCount = Math.max(16, Math.min(256, Math.ceil(Math.sqrt(Math.max(1, triangles.length)))))
@@ -149,7 +173,9 @@ export function buildMeshSliceIndex(
     }
   }
 
-  return { triangles, minZ, maxZ, bucketStep, buckets, wideTriangles, sliceCache: new Map() }
+  const ret: MeshSliceIndex = { triangles, minZ, maxZ, bucketStep, buckets, wideTriangles, sliceCache: new Map() }
+  sliceMeshSourceMap.set(ret, { positions, index, handle: null })
+  return ret
 }
 
 export function getMeshSliceIndex(host: MeshSliceIndexHost): MeshSliceIndex {
@@ -164,6 +190,77 @@ export function sliceMeshAtZ(
   z: number,
 ): Array<Array<[number, number]>> {
   return sliceMeshAtZDetailed(mesh, z).polygons
+}
+
+/**
+ * Batch-slice `mesh` across all `zLevels` in one WASM SIMD sweep (populating
+ * `mesh.sliceCache` for downstream `sliceMeshAtZ` / `sliceMeshAtZDetailed` hits),
+ * falling back to per-Z TS slicing when WASM SIMD is unavailable or disabled.
+ */
+export function sliceMeshAtLevelsBatch(
+  mesh: MeshSliceIndex,
+  zLevels: readonly number[],
+): MeshSliceResult[] {
+  if (zLevels.length === 0) return []
+  const uncachedKeys: number[] = []
+  const uncachedZs: number[] = []
+  const seenKeys = new Set<number>()
+
+  for (let i = 0; i < zLevels.length; i += 1) {
+    const z = zLevels[i]
+    const cacheKey = Math.round(z / Z_EPS)
+    if (mesh.sliceCache.has(cacheKey) || seenKeys.has(cacheKey)) continue
+    seenKeys.add(cacheKey)
+    uncachedKeys.push(cacheKey)
+    uncachedZs.push(z)
+  }
+
+  if (uncachedZs.length > 0) {
+    const source = sliceMeshSourceMap.get(mesh)
+    const activeTier = getMeshSimdTier()
+    let wasmResults: MeshSliceResult[] | null = null
+
+    if (source && activeTier !== 'ts') {
+      try {
+        if (source.handle === null || source.handle.tier !== activeTier || source.handle.freed) {
+          if (source.handle !== null) {
+            freeSoaMeshHandle(source.handle)
+            source.handle = null
+          }
+          const handle = uploadSoaMeshHandle(source.positions, source.index)
+          if (handle.wasmPtr !== 0) {
+            source.handle = handle
+            sliceHandleFinalizer?.register(mesh, handle, handle)
+            registerWorkerCacheEvictHook(mesh, () => {
+              if (source.handle !== null) {
+                const h = source.handle
+                source.handle = null
+                sliceHandleFinalizer?.unregister(h)
+                freeSoaMeshHandle(h)
+              }
+            })
+          }
+        }
+        if (source.handle !== null) {
+          wasmResults = sliceMeshBatchAtZsWasm(source.handle, uncachedZs)
+        }
+      } catch {
+        wasmResults = null
+      }
+    }
+
+    if (wasmResults !== null && wasmResults.length === uncachedZs.length) {
+      for (let i = 0; i < uncachedKeys.length; i += 1) {
+        mesh.sliceCache.set(uncachedKeys[i], wasmResults[i])
+      }
+    } else {
+      for (let i = 0; i < uncachedZs.length; i += 1) {
+        sliceMeshAtZDetailed(mesh, uncachedZs[i])
+      }
+    }
+  }
+
+  return zLevels.map((z) => mesh.sliceCache.get(Math.round(z / Z_EPS))!)
 }
 
 export function sliceMeshAtZDetailed(

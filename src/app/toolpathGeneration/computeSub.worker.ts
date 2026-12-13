@@ -44,6 +44,7 @@ import type {
 } from '../../engine/computePool/protocol'
 import '../../engine/toolpaths/surfaceParallelKernels'
 import { initClipperWasm, isClipperWasmReady } from '../../engine/clipperWasm'
+import { initMeshSimdWasm, isMeshSimdWasmReady } from '../../engine/meshSimdWasm'
 
 export interface ComputeSubWorkerScope {
   postMessage(message: unknown, transfer?: Transferable[]): void
@@ -180,7 +181,9 @@ export function attachComputeSubWorker(
     })
   }
 
-  const readyPromise = isClipperWasmReady() ? null : initClipperWasm()
+  const readyPromise = isClipperWasmReady() && isMeshSimdWasmReady()
+    ? null
+    : Promise.all([initClipperWasm(), initMeshSimdWasm()])
   let messageChain: Promise<void> = Promise.resolve()
 
   const handleMessage = (raw: unknown): void => {
@@ -262,7 +265,7 @@ export function attachComputeSubWorker(
 
   scope.onmessage = (event: MessageEvent<unknown>): void => {
     if (closed) return
-    if (isClipperWasmReady() || readyPromise === null) {
+    if ((isClipperWasmReady() && isMeshSimdWasmReady()) || readyPromise === null) {
       handleMessage(event.data)
       return
     }

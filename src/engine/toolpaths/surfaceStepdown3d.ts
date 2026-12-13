@@ -46,12 +46,13 @@ import {
   polyTreeToRegions,
 } from './pocket'
 import { loadSTLTransformedGeometry, type STLTransformedData } from '../csg'
-import type { MeshSliceIndexHost } from './meshSlicing'
+import { sliceMeshAtLevelsBatch, type MeshSliceIndexHost } from './meshSlicing'
 import { resolvedProjectFeatures } from '../../store/helpers/resolveFeatures'
 import { buildRegionMask, splitFeatureTargets } from './regions'
 import { resolveRegionDomainArea } from './regionDomain'
 import {
   finishModelSlabUndercutFromShadow,
+  getCachedModelSliceIndex,
   modelMayHaveUndercut,
   modelSilhouetteClipperPaths,
   modelSlabUndercutShadowPaths,
@@ -224,6 +225,26 @@ export function createStepdownSliceKernelInstance(
   const scratch: UndercutRasterScratch = { buffers: null }
   return {
     run(jobs) {
+      if (jobs.length > 1) {
+        for (let m = 0; m < setup.models.length; m += 1) {
+          const spec = setup.models[m]
+          const index = getCachedModelSliceIndex({ positions: spec.positions, index: spec.index })
+          const sampleEpsilon = Math.max(Math.abs(index.maxZ - index.minZ) * 1e-6, 1e-6)
+          const sampleZs: number[] = []
+          for (let j = 0; j < jobs.length; j += 1) {
+            const z = setup.protectionLevels[jobs[j].payload.levelIndex]
+            if (z <= index.maxZ - sampleEpsilon && z >= index.minZ - sampleEpsilon) {
+              sampleZs.push(Math.min(
+                index.maxZ - sampleEpsilon,
+                Math.max(index.minZ + sampleEpsilon, z + sampleEpsilon),
+              ))
+            }
+          }
+          if (sampleZs.length > 0) {
+            sliceMeshAtLevelsBatch(index, sampleZs)
+          }
+        }
+      }
       return jobs.map((job) => {
         const i = job.payload.levelIndex
         const z = setup.protectionLevels[i]

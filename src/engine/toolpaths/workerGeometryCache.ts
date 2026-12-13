@@ -70,14 +70,17 @@ export interface WorkerGeometryCacheStats {
 export interface GetOrBuildCachedArtifactOptions<T> {
   readonly estimateBytes?: (artifact: T) => number
   readonly freeze?: boolean
+  readonly onEvict?: (artifact: T) => void
 }
 
 interface CacheEntry {
   readonly bytes: number
   readonly value: unknown
+  readonly onEvict?: (value: unknown) => void
 }
 
 const entries = new Map<string, CacheEntry>()
+const evictHooks = new WeakMap<object, () => void>()
 let residentBytes = 0
 let hits = 0
 let misses = 0
@@ -207,6 +210,26 @@ export function getCachedArtifact<T>(key: string): Readonly<T> | undefined {
 }
 
 /**
+ * Register a disposal callback invoked when `artifact` is evicted by LRU or
+ * cleared via `clearWorkerGeometryCache()` (used to release WASM handles).
+ */
+export function registerWorkerCacheEvictHook(artifact: object, onEvict: () => void): void {
+  evictHooks.set(artifact, onEvict)
+}
+
+function invokeEntryEvict(entry: CacheEntry | undefined): void {
+  if (!entry) return
+  entry.onEvict?.(entry.value)
+  if (entry.value !== null && typeof entry.value === 'object') {
+    const hook = evictHooks.get(entry.value as object)
+    if (hook) {
+      evictHooks.delete(entry.value as object)
+      hook()
+    }
+  }
+}
+
+/**
  * Return a cached derived artifact or build, freeze, and insert it under the
  * 128 MiB LRU budget. Entries exceeding 128 MiB are returned directly without
  * retaining or evicting smaller entries.
@@ -242,17 +265,26 @@ export function getOrBuildCachedArtifact<T>(
     entries.delete(oldestKey)
     if (oldest) {
       residentBytes = Math.max(0, residentBytes - oldest.bytes)
+      invokeEntryEvict(oldest)
     }
     evictions += 1
   }
 
-  entries.set(key, { bytes, value })
+  const onEvict = options?.onEvict
+    ? (v: unknown) => {
+        options.onEvict?.(v as T)
+      }
+    : undefined
+  entries.set(key, { bytes, value, ...(onEvict ? { onEvict } : {}) })
   residentBytes += bytes
   return value
 }
 
 /** Clear all cached worker geometry artifacts and reset `residentBytes` to 0. */
 export function clearWorkerGeometryCache(): void {
+  for (const entry of entries.values()) {
+    invokeEntryEvict(entry)
+  }
   entries.clear()
   residentBytes = 0
 }

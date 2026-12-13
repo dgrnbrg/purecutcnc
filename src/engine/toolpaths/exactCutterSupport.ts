@@ -38,6 +38,18 @@ import type { HeightMap } from './finishSurfaceParallel'
 import type { NormalizedTool } from './types'
 import { taperedBallSurfaceOffset, type TaperedBallProfile } from '../../taperedBallGeometry'
 import {
+  freeSoaMeshHandle,
+  getMeshSimdTier,
+  getSoaMeshHandleBytes,
+  isSoaMeshHandleValid,
+  queryExactCutterSupportBatchWasm,
+  queryExactCutterSupportOneWasm,
+  uploadSoaMeshHandle,
+  type ExactSupportBatchResult,
+  type ExactSupportToolSpec,
+  type MeshSimdHandle,
+} from '../meshSimdWasm'
+import {
   buildWorkerGeometryCacheKey,
   getOrBuildCachedArtifact,
 } from './workerGeometryCache'
@@ -68,6 +80,11 @@ export interface ExactCutterSupport {
   tipZAt(x: number, y: number, atLeast: number): number
   /** True when the most recent `tipZAt` call was lifted by the tapered-ball shank above `cuttingLength`. */
   lastTipHitShank?(): boolean
+  /**
+   * Batch exact cutter drop over `(xs[i], ys[i], atLeasts[i])`, delegating to
+   * 4-wide WASM SIMD when active or falling back to per-point TS evaluation.
+   */
+  tipZBatch?(xs: ArrayLike<number>, ys: ArrayLike<number>, atLeasts: ArrayLike<number>): ExactSupportBatchResult
   /**
    * Fast conservative check whether any point along segment `(ax, ay) -> (bx, by)`
    * lies near a cliff/crest cell AND overlaps a triangle bucket whose tallest
@@ -141,6 +158,7 @@ export function fingerprintHeightMap(heightMap: HeightMap): string {
 interface CachedExactCutterSupportBox {
   readonly support: ExactCutterSupport | null
   readonly byteSize: number
+  readonly wasmHandle: MeshSimdHandle | null
 }
 
 /**
@@ -170,6 +188,7 @@ export function buildExactCutterSupport(
   const taperedExtra = taperedBall
     ? `:tb:${taperedBall.tipRadius}:${taperedBall.outerRadius}:${taperedBall.cuttingLength}:${taperedBall.taperAngle}:${taperedBall.apexOffset}`
     : ''
+  const activeTier = getMeshSimdTier()
   const workerKey = buildWorkerGeometryCacheKey({
     kind: 'exactCutterSupport',
     definitionId: 'mesh-support',
@@ -188,20 +207,28 @@ export function buildExactCutterSupport(
       toolRadius: radius,
       toolType: tool.type,
       vBitAngle: isVBit ? (tool.vBitAngle ?? null) : null,
-      extraKey: `${fingerprintHeightMap(heightMap)}${taperedExtra}`,
+      extraKey: `${fingerprintHeightMap(heightMap)}${taperedExtra}:simd:${activeTier}`,
     },
   })
 
   return getOrBuildCachedArtifact<CachedExactCutterSupportBox>(
     workerKey,
-    () => buildExactCutterSupportUncached(mesh, heightMap, radius, isBall, isVBit, vBitInvSlope, taperedBall),
-    { estimateBytes: (box) => box.byteSize },
+    () => buildExactCutterSupportUncached(mesh, heightMap, tool, radius, isBall, isVBit, vBitInvSlope, taperedBall),
+    {
+      estimateBytes: (box) => box.byteSize,
+      onEvict: (box) => {
+        if (box.wasmHandle !== null) {
+          freeSoaMeshHandle(box.wasmHandle)
+        }
+      },
+    },
   ).support
 }
 
 function buildExactCutterSupportUncached(
   mesh: SupportMesh,
   heightMap: HeightMap,
+  tool: NormalizedTool,
   radius: number,
   isBall: boolean,
   isVBit: boolean,
@@ -209,15 +236,10 @@ function buildExactCutterSupportUncached(
   taperedBall: TaperedBallProfile | null,
 ): CachedExactCutterSupportBox {
   const near = cliffReach(heightMap, radius)
-  if (!near) return { support: null, byteSize: 64 }
+  if (!near) return { support: null, byteSize: 64, wasmHandle: null }
 
   const { positions, index } = mesh
   const triangleCount = Math.floor(index.length / 3)
-  const triangleMaxZ = new Float64Array(triangleCount)
-  // Each triangle's plan box, for a bound on its contact before the exact test.
-  const box = new Float64Array(triangleCount * 4)
-  // Triangles bucketed by plan box; use finer buckets on dense meshes so queries
-  // skip distant or low-Z buckets at the bucket header before walking triangles.
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
   for (let i = 0; i < positions.length; i += 3) {
     if (positions[i] < minX) minX = positions[i]
@@ -231,6 +253,208 @@ function buildExactCutterSupportUncached(
     : radius
   const cols = Math.max(1, Math.ceil((maxX - minX) / bucket) + 1)
   const rows = Math.max(1, Math.ceil((maxY - minY) / bucket) + 1)
+
+  const hmWidth = heightMap.width
+  const hmHeight = heightMap.height
+  const hmOriginX = heightMap.originX
+  const hmOriginY = heightMap.originY
+  const hmCellSize = heightMap.cellSize
+  const nearBlockCols = (hmWidth + 3) >> 2
+  let nearBlock: Uint8Array | null = null
+  let lastQueryShankHit = false
+
+  const buildNearBlock = (): Uint8Array => {
+    if (nearBlock === null) {
+      const nb = new Uint8Array(nearBlockCols * ((hmHeight + 3) >> 2))
+      for (let r = 0; r < hmHeight; r += 1) {
+        const y = hmOriginY + (r + 0.5) * hmCellSize
+        const brOff = (r >> 2) * nearBlockCols
+        for (let c = 0; c < hmWidth; c += 1) {
+          if (nb[brOff + (c >> 2)] === 0 && near(hmOriginX + (c + 0.5) * hmCellSize, y)) {
+            nb[brOff + (c >> 2)] = 1
+          }
+        }
+      }
+      nearBlock = nb
+    }
+    return nearBlock
+  }
+
+  const checkAnyNearOnSegment = (ax: number, ay: number, bx: number, by: number): { anyNear: boolean; xLo: number; xHi: number; yLo: number; yHi: number } => {
+    const nb = buildNearBlock()
+    const xLo = ax < bx ? ax : bx
+    const xHi = ax > bx ? ax : bx
+    const yLo = ay < by ? ay : by
+    const yHi = ay > by ? ay : by
+    const cMin = Math.floor((xLo - hmOriginX) / hmCellSize)
+    const cMax = Math.floor((xHi - hmOriginX) / hmCellSize)
+    const rMin = Math.floor((yLo - hmOriginY) / hmCellSize)
+    const rMax = Math.floor((yHi - hmOriginY) / hmCellSize)
+    let anyNear = cMin < 0 || rMin < 0 || cMax >= hmWidth || rMax >= hmHeight
+    if (!anyNear) {
+      for (let br = rMin >> 2; br <= (rMax >> 2) && !anyNear; br += 1) {
+        const brOff = br * nearBlockCols
+        for (let bc = cMin >> 2; bc <= (cMax >> 2); bc += 1) {
+          if (nb[brOff + bc] === 1) {
+            anyNear = true
+            break
+          }
+        }
+      }
+    }
+    return { anyNear, xLo, xHi, yLo, yHi }
+  }
+
+  const wasmToolSpec: ExactSupportToolSpec = {
+    type: tool.type as ExactSupportToolSpec['type'],
+    radius,
+    vBitAngle: isVBit ? (tool.vBitAngle ?? null) : null,
+    taperedBall,
+  }
+
+  const activeTier = getMeshSimdTier()
+  let wasmHandle: MeshSimdHandle | null = null
+  if (activeTier !== 'ts') {
+    try {
+      wasmHandle = uploadSoaMeshHandle(positions, index, { supportBucketRadius: radius })
+      if (!isSoaMeshHandleValid(wasmHandle)) {
+        freeSoaMeshHandle(wasmHandle)
+        wasmHandle = null
+      }
+    } catch {
+      wasmHandle = null
+    }
+  }
+
+  if (wasmHandle !== null) {
+    const bucketTopZ = new Float64Array(cols * rows).fill(Number.NEGATIVE_INFINITY)
+    for (let t = 0; t < triangleCount; t += 1) {
+      const a = index[t * 3] * 3, b = index[t * 3 + 1] * 3, c = index[t * 3 + 2] * 3
+      const x0 = Math.min(positions[a], positions[b], positions[c])
+      const x1 = Math.max(positions[a], positions[b], positions[c])
+      const y0 = Math.min(positions[a + 1], positions[b + 1], positions[c + 1])
+      const y1 = Math.max(positions[a + 1], positions[b + 1], positions[c + 1])
+      const tmax = Math.max(positions[a + 2], positions[b + 2], positions[c + 2])
+      const c0 = Math.max(0, Math.min(cols - 1, Math.floor((x0 - minX) / bucket)))
+      const c1 = Math.max(0, Math.min(cols - 1, Math.floor((x1 - minX) / bucket)))
+      const r0 = Math.max(0, Math.min(rows - 1, Math.floor((y0 - minY) / bucket)))
+      const r1 = Math.max(0, Math.min(rows - 1, Math.floor((y1 - minY) / bucket)))
+      for (let r = r0; r <= r1; r += 1) {
+        const rowOff = r * cols
+        for (let col = c0; col <= c1; col += 1) {
+          if (tmax > bucketTopZ[rowOff + col]) bucketTopZ[rowOff + col] = tmax
+        }
+      }
+    }
+
+    const wasmBytes = getSoaMeshHandleBytes(wasmHandle)
+    const byteSize = 256 + wasmBytes + bucketTopZ.byteLength + nearBlockCols * ((hmHeight + 3) >> 2)
+    const evalFallbackSingle = (x: number, y: number, atLeast: number): number => {
+      let best = atLeast
+      for (let t = 0; t < triangleCount; t += 1) {
+        const z = isBall
+          ? ballContact(positions, index, t, x, y, radius)
+          : taperedBall
+            ? taperedBallContact(positions, index, t, x, y, taperedBall)
+            : isVBit
+              ? vBitContact(positions, index, t, x, y, radius, vBitInvSlope)
+              : flatContact(positions, index, t, x, y, radius)
+        if (z > best) {
+          best = z
+          if (taperedBall) lastQueryShankHit = lastTaperedBallShankHit
+        }
+      }
+      return best
+    }
+
+    const support: ExactCutterSupport = {
+      lastTipHitShank(): boolean {
+        return lastQueryShankHit
+      },
+      canExceedOnSegment(ax: number, ay: number, bx: number, by: number, minZLimit: number): boolean {
+        const { anyNear, xLo, xHi, yLo, yHi } = checkAnyNearOnSegment(ax, ay, bx, by)
+        if (!anyNear) return false
+        const c0 = Math.max(0, Math.floor((xLo - radius - minX) / bucket))
+        const c1 = Math.min(cols - 1, Math.floor((xHi + radius - minX) / bucket))
+        const r0 = Math.max(0, Math.floor((yLo - radius - minY) / bucket))
+        const r1 = Math.min(rows - 1, Math.floor((yHi + radius - minY) / bucket))
+        for (let r = r0; r <= r1; r += 1) {
+          const rowOff = r * cols
+          for (let col = c0; col <= c1; col += 1) {
+            if (bucketTopZ[rowOff + col] > minZLimit) return true
+          }
+        }
+        return false
+      },
+      tipZAt(x: number, y: number, atLeast: number): number {
+        lastQueryShankHit = false
+        if (Number.isFinite(atLeast) && !near(x, y)) return atLeast
+        if (isSoaMeshHandleValid(wasmHandle)) {
+          const res = queryExactCutterSupportOneWasm(wasmHandle!, x, y, atLeast, wasmToolSpec)
+          if (res !== null) {
+            if (taperedBall) lastQueryShankHit = res.shankHit
+            return res.tipZ
+          }
+        }
+        return evalFallbackSingle(x, y, atLeast)
+      },
+      tipZBatch(xs: ArrayLike<number>, ys: ArrayLike<number>, atLeasts: ArrayLike<number>): ExactSupportBatchResult {
+        const count = xs.length
+        const tipZs = new Float64Array(count)
+        const shankHits = new Uint8Array(count)
+        const activeIndices: number[] = []
+        const activeXs: number[] = []
+        const activeYs: number[] = []
+        const activeAtLeasts: number[] = []
+        for (let i = 0; i < count; i += 1) {
+          const x = xs[i]
+          const y = ys[i]
+          const al = atLeasts[i]
+          if (Number.isFinite(al) && !near(x, y)) {
+            tipZs[i] = al
+          } else {
+            activeIndices.push(i)
+            activeXs.push(x)
+            activeYs.push(y)
+            activeAtLeasts.push(al)
+          }
+        }
+        if (activeIndices.length > 0) {
+          if (isSoaMeshHandleValid(wasmHandle)) {
+            const batchRes = queryExactCutterSupportBatchWasm(
+              wasmHandle!,
+              activeXs,
+              activeYs,
+              activeAtLeasts,
+              wasmToolSpec,
+            )
+            if (batchRes !== null) {
+              for (let k = 0; k < activeIndices.length; k += 1) {
+                const idx = activeIndices[k]
+                tipZs[idx] = batchRes.tipZs[k]
+                shankHits[idx] = batchRes.shankHits[k]
+              }
+              return { tipZs, shankHits }
+            }
+          }
+          for (let k = 0; k < activeIndices.length; k += 1) {
+            const idx = activeIndices[k]
+            lastQueryShankHit = false
+            tipZs[idx] = evalFallbackSingle(activeXs[k], activeYs[k], activeAtLeasts[k])
+            shankHits[idx] = lastQueryShankHit ? 1 : 0
+          }
+        }
+        return { tipZs, shankHits }
+      },
+    }
+    return { support, byteSize, wasmHandle }
+  }
+
+  const triangleMaxZ = new Float64Array(triangleCount)
+  // Each triangle's plan box, for a bound on its contact before the exact test.
+  const box = new Float64Array(triangleCount * 4)
+  // Triangles bucketed by plan box; use finer buckets on dense meshes so queries
+  // skip distant or low-Z buckets at the bucket header before walking triangles.
   const counts = new Int32Array(cols * rows + 1)
   // Each triangle's bucket span (first column, last column, first row, last
   // row), kept from the counting pass for the filling pass.
@@ -272,14 +496,6 @@ function buildExactCutterSupportUncached(
   const seen = new Int32Array(triangleCount).fill(-1)
   const radiusSq = radius * radius
   let query = 0
-  const hmWidth = heightMap.width
-  const hmHeight = heightMap.height
-  const hmOriginX = heightMap.originX
-  const hmOriginY = heightMap.originY
-  const hmCellSize = heightMap.cellSize
-  const nearBlockCols = (hmWidth + 3) >> 2
-  let nearBlock: Uint8Array | null = null
-  let lastQueryShankHit = false
 
   const byteSize = (
     256
@@ -297,39 +513,7 @@ function buildExactCutterSupportUncached(
       return lastQueryShankHit
     },
     canExceedOnSegment(ax: number, ay: number, bx: number, by: number, minZLimit: number): boolean {
-      if (nearBlock === null) {
-        const nb = new Uint8Array(nearBlockCols * ((hmHeight + 3) >> 2))
-        for (let r = 0; r < hmHeight; r += 1) {
-          const y = hmOriginY + (r + 0.5) * hmCellSize
-          const brOff = (r >> 2) * nearBlockCols
-          for (let c = 0; c < hmWidth; c += 1) {
-            if (nb[brOff + (c >> 2)] === 0 && near(hmOriginX + (c + 0.5) * hmCellSize, y)) {
-              nb[brOff + (c >> 2)] = 1
-            }
-          }
-        }
-        nearBlock = nb
-      }
-      const xLo = ax < bx ? ax : bx
-      const xHi = ax > bx ? ax : bx
-      const yLo = ay < by ? ay : by
-      const yHi = ay > by ? ay : by
-      const cMin = Math.floor((xLo - hmOriginX) / hmCellSize)
-      const cMax = Math.floor((xHi - hmOriginX) / hmCellSize)
-      const rMin = Math.floor((yLo - hmOriginY) / hmCellSize)
-      const rMax = Math.floor((yHi - hmOriginY) / hmCellSize)
-      let anyNear = cMin < 0 || rMin < 0 || cMax >= hmWidth || rMax >= hmHeight
-      if (!anyNear) {
-        for (let br = rMin >> 2; br <= (rMax >> 2) && !anyNear; br += 1) {
-          const brOff = br * nearBlockCols
-          for (let bc = cMin >> 2; bc <= (cMax >> 2); bc += 1) {
-            if (nearBlock[brOff + bc] === 1) {
-              anyNear = true
-              break
-            }
-          }
-        }
-      }
+      const { anyNear, xLo, xHi, yLo, yHi } = checkAnyNearOnSegment(ax, ay, bx, by)
       if (!anyNear) return false
       const c0 = Math.max(0, Math.floor((xLo - radius - minX) / bucket))
       const c1 = Math.min(cols - 1, Math.floor((xHi + radius - minX) / bucket))
@@ -342,6 +526,16 @@ function buildExactCutterSupportUncached(
         }
       }
       return false
+    },
+    tipZBatch(xs: ArrayLike<number>, ys: ArrayLike<number>, atLeasts: ArrayLike<number>): ExactSupportBatchResult {
+      const count = xs.length
+      const tipZs = new Float64Array(count)
+      const shankHits = new Uint8Array(count)
+      for (let i = 0; i < count; i += 1) {
+        tipZs[i] = support.tipZAt(xs[i], ys[i], atLeasts[i])
+        shankHits[i] = lastQueryShankHit ? 1 : 0
+      }
+      return { tipZs, shankHits }
     },
     tipZAt(x: number, y: number, atLeast: number): number {
       lastQueryShankHit = false
@@ -427,7 +621,7 @@ function buildExactCutterSupportUncached(
       return best
     },
   }
-  return { support, byteSize }
+  return { support, byteSize, wasmHandle: null }
 }
 
 const MAX_PACKED_TRIANGLES = 2 ** 21
