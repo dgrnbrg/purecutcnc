@@ -20,6 +20,7 @@ import App from './App.tsx'
 import { AppErrorBoundary } from './components/AppErrorBoundary'
 import { renderErrorHTML } from './components/errorFormat'
 import { IconGalleryRoute } from './components/IconGallery'
+import { LanComputeHelperView } from './components/settings/LanComputeDialog'
 import { UnsupportedMobileScreen } from './components/UnsupportedMobileScreen'
 import { isDesktop } from './platform'
 import { installAnalytics } from './utils/analytics'
@@ -77,19 +78,25 @@ const isIconGalleryRoute =
   typeof window !== 'undefined' &&
   window.location.hash === '#icons'
 
+const isLanHelperRoute =
+  typeof window !== 'undefined' &&
+  new URLSearchParams(window.location.search).get('worker') === '1'
+
 function rootElement() {
   return (
     <ThemeProvider>
       <I18nProvider>
-        {isPhoneSizedTouchDevice()
-          ? <UnsupportedMobileScreen />
-          : isIconGalleryRoute
-            ? <IconGalleryRoute />
-            : (
-                <AppErrorBoundary>
-                  <App />
-                </AppErrorBoundary>
-              )}
+        {isLanHelperRoute
+          ? <LanComputeHelperView />
+          : isPhoneSizedTouchDevice()
+            ? <UnsupportedMobileScreen />
+            : isIconGalleryRoute
+              ? <IconGalleryRoute />
+              : (
+                  <AppErrorBoundary>
+                    <App />
+                  </AppErrorBoundary>
+                )}
       </I18nProvider>
     </ThemeProvider>
   )

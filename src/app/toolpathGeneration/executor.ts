@@ -28,6 +28,7 @@ import type {
   ExecutorKind,
   GenerationOutcome,
   GenerationStage,
+  LanPeerEndpoint,
   RequestIdentity,
 } from './types'
 
@@ -38,6 +39,7 @@ export interface ExecutorRequest {
    * this side — it is only cloned if the backend actually crosses a thread.
    */
   project: Project
+  readonly lanPeers?: readonly LanPeerEndpoint[]
 }
 
 export interface GenerationExecutor {
