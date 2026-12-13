@@ -462,7 +462,7 @@ function makeOperation(): Operation {
     finishFloor: true,
     carveDepth: 1,
     maxCarveDepth: 1,
-    cutDirection: 'conventional',
+    cutDirection: 'either',
     machiningOrder: 'feature_first',
   }
 }
@@ -1100,6 +1100,7 @@ function makeWaterlineOperation(): Operation {
   return {
     ...makeOperation(),
     pocketPattern: 'waterline',
+    cutDirection: 'conventional',
     stepover: 0.5,
   }
 }
@@ -2430,66 +2431,81 @@ function testWaterlineFinishesOneColumnBeforeNext(): void {
 }
 
 function testWaterlineColumnDescentReusesSameXYWithPlunge(): void {
-  console.log('Testing waterline column descent reuses XY and emits plunge instead of retract...')
-  const { project } = makeProject()
-  replaceProjectFeatures(project, [makePocketBlockModelFeature()])
-  const op: Operation = {
-    ...makeWaterlineOperation(),
-    target: { source: 'features', featureIds: ['model1'] },
-    cutDirection: 'climb',
-    stepdown: 0.5,
-    stepover: 0.5,
-  }
-  project.operations = [op]
-  const result = generateFinishSurfaceToolpath(project, op)
-  assert(nonBitFitWarnings(result.warnings).length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
+  console.log('Testing waterline column descent (flat) and ascent (ball) reuse XY without retracting...')
+  for (const toolType of ['flat_endmill', 'ball_endmill'] as const) {
+    const { project } = makeProject()
+    project.tools = [{ ...project.tools[0], type: toolType }]
+    replaceProjectFeatures(project, [makePocketBlockModelFeature()])
+    const op: Operation = {
+      ...makeWaterlineOperation(),
+      target: { source: 'features', featureIds: ['model1'] },
+      cutDirection: 'climb',
+      stepdown: 0.5,
+      stepover: 0.5,
+    }
+    project.operations = [op]
+    const result = generateFinishSurfaceToolpath(project, op)
+    assert(nonBitFitWarnings(result.warnings).length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
 
-  // Count plunges that are direct descents from a cut Z to a lower cut Z at
-  // the same XY. Each such plunge is one column-step that did not retract to
-  // safe Z. With column ordering + ring rotation, most Z transitions inside
-  // a column should be of this kind.
-  type Col = 'outer' | 'pocket' | 'other'
-  const classifyPoint = (point: { x: number; y: number }): Col => {
-    if (point.x < 0 || point.x > 20 || point.y < 0 || point.y > 10) return 'outer'
-    if (point.x > 5.5 && point.x < 14.5 && point.y > 2.5 && point.y < 7.5) return 'pocket'
-    return 'other'
-  }
-  const safeZ = Math.max(...result.moves.flatMap((move) => [move.from.z, move.to.z]))
-  let columnPlunges = 0
-  let sameColumnSafeZRoundTrips = 0
-  const eps = 1e-3
-  for (let i = 0; i < result.moves.length; i += 1) {
-    const m = result.moves[i]
-    if (m.kind === 'plunge') {
-      // A "column plunge" lands directly from a previous cut Z (m.from.z is well
-      // below safeZ — i.e., not coming from the safe-Z lane).
-      if (m.from.z <= safeZ - eps && m.from.z - m.to.z > 0) {
-        columnPlunges += 1
+    // Count intra-column Z transitions that reuse XY without retracting to safe Z:
+    // flat_endmill descends via plunge (cut-Z -> lower cut-Z);
+    // ball_endmill ascends bottom-to-top via local rapid (cut-Z -> higher cut-Z below safeZ).
+    type Col = 'outer' | 'pocket' | 'other'
+    const classifyPoint = (point: { x: number; y: number }): Col => {
+      if (point.x < 0 || point.x > 20 || point.y < 0 || point.y > 10) return 'outer'
+      if (point.x > 5.5 && point.x < 14.5 && point.y > 2.5 && point.y < 7.5) return 'pocket'
+      return 'other'
+    }
+    const safeZ = Math.max(...result.moves.flatMap((move) => [move.from.z, move.to.z]))
+    let columnPlunges = 0
+    let columnAscents = 0
+    let sameColumnSafeZRoundTrips = 0
+    const eps = 1e-3
+    for (let i = 0; i < result.moves.length; i += 1) {
+      const m = result.moves[i]
+      if (m.kind === 'plunge') {
+        if (m.from.z <= safeZ - eps && m.from.z - m.to.z > 0) {
+          columnPlunges += 1
+        }
+        continue
       }
-      continue
-    }
+      if (
+        m.kind === 'rapid'
+        && m.to.z <= safeZ - eps
+        && m.to.z - m.from.z > eps
+        && Math.hypot(m.to.x - m.from.x, m.to.y - m.from.y) <= eps
+      ) {
+        columnAscents += 1
+        continue
+      }
 
-    if (m.kind !== 'rapid' || m.from.z >= safeZ - eps || m.to.z < safeZ - eps) continue
-    const previousCut = result.moves.slice(0, i).findLast((candidate) => candidate.kind === 'cut')
-    const nextPlungeIndex = result.moves.findIndex((candidate, index) => (
-      index > i && candidate.kind === 'plunge'
-    ))
-    if (!previousCut || nextPlungeIndex < 0) continue
-    const nextPlunge = result.moves[nextPlungeIndex]
-    if (nextPlunge.kind !== 'plunge' || nextPlunge.to.z >= previousCut.to.z - eps) continue
+      if (m.kind !== 'rapid' || m.from.z >= safeZ - eps || m.to.z < safeZ - eps) continue
+      const previousCut = result.moves.slice(0, i).findLast((candidate) => candidate.kind === 'cut')
+      const nextPlungeIndex = result.moves.findIndex((candidate, index) => (
+        index > i && candidate.kind === 'plunge'
+      ))
+      if (!previousCut || nextPlungeIndex < 0) continue
+      const nextPlunge = result.moves[nextPlungeIndex]
+      if (nextPlunge.kind !== 'plunge' || nextPlunge.to.z >= previousCut.to.z - eps) continue
 
-    const nextCut = result.moves.slice(nextPlungeIndex + 1).find((candidate) => candidate.kind === 'cut')
-    if (!nextCut) continue
-    const previousColumn = classifyPoint(previousCut.to)
-    const nextColumn = classifyPoint(nextCut.from)
-    if (previousColumn !== 'other' && previousColumn === nextColumn) {
-      sameColumnSafeZRoundTrips += 1
+      const nextCut = result.moves.slice(nextPlungeIndex + 1).find((candidate) => candidate.kind === 'cut')
+      if (!nextCut) continue
+      const previousColumn = classifyPoint(previousCut.to)
+      const nextColumn = classifyPoint(nextCut.from)
+      if (previousColumn !== 'other' && previousColumn === nextColumn) {
+        sameColumnSafeZRoundTrips += 1
+      }
     }
+    if (toolType === 'flat_endmill') {
+      assert(columnPlunges >= 1,
+        `expected at least one column-descent plunge (cut-Z to cut-Z) for flat_endmill, got ${columnPlunges}`)
+    } else {
+      assert(columnAscents >= 1,
+        `expected at least one column-ascent step (cut-Z to higher cut-Z) for ball_endmill, got ${columnAscents}`)
+    }
+    assert(sameColumnSafeZRoundTrips === 0,
+      `expected no safe-Z retract/rapid/plunge cycles between adjacent rings in the same column (${toolType}), got ${sameColumnSafeZRoundTrips}`)
   }
-  assert(columnPlunges >= 1,
-    `expected at least one column-descent plunge (cut-Z to cut-Z), got ${columnPlunges}; column ordering is not reusing XY between Z levels`)
-  assert(sameColumnSafeZRoundTrips === 0,
-    `expected no safe-Z retract/rapid/plunge cycles between adjacent rings in the same column, got ${sameColumnSafeZRoundTrips}`)
 }
 
 testWaterlineFinishesOneColumnBeforeNext()

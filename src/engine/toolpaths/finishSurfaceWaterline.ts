@@ -83,6 +83,7 @@ import {
 import type { RetainedMaterialCheck } from './retainedMaterial'
 import type { FinishModelSurface } from './finishModelSurface'
 import { buildHeightMapCliffOracle, refineSurfacePathAtCliffs, type CliffRefineOracle } from './surfacePathCliffs'
+import { isUphillFinishTool } from './surfaceDirectionPlanner'
 
 const WATERLINE_LENGTH_EPSILON_MM = 0.01
 
@@ -2812,11 +2813,12 @@ export function generateFinishSurfaceWaterline(
     }
     bucket.push(allRingEntries[i])
   }
+  const uphillOrdered = isUphillFinishTool(tool)
   const clusters: RingEntry[][] = [...clusterMap.values()]
   for (const cluster of clusters) {
     const realWaterlines = cluster
       .filter((entry) => !entry.source)
-      .sort((a, b) => b.z - a.z)
+      .sort((a, b) => (uphillOrdered ? a.z - b.z : b.z - a.z))
     const projectedFills = cluster
       .filter((entry) => entry.source)
       .sort((a, b) => a.z - b.z)
@@ -2828,7 +2830,12 @@ export function generateFinishSurfaceWaterline(
   clusters.sort((a, b) => {
     const aProjectedOnly = a.every((entry) => Boolean(entry.source))
     const bProjectedOnly = b.every((entry) => Boolean(entry.source))
-    return Number(aProjectedOnly) - Number(bProjectedOnly)
+    const projectedDiff = Number(aProjectedOnly) - Number(bProjectedOnly)
+    if (projectedDiff !== 0) return projectedDiff
+    if (uphillOrdered) {
+      return (a[0]?.z ?? 0) - (b[0]?.z ?? 0)
+    }
+    return 0
   })
 
   // Every ring of every level in one union: about a third of the operation on

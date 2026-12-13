@@ -23,6 +23,7 @@
 
 import {
   BASE_PROJECT_VERSION,
+  SURFACE_DIRECTION_PROJECT_VERSION,
   circleProfile,
   defaultGrid,
   defaultStock,
@@ -449,6 +450,45 @@ test('a migrated file is stamped with the current version, so the reset happens 
   const saved = JSON.parse(JSON.stringify(first.project)) as ProjectFormatInput
   const again = decodeProjectFormat(saved)
   assert(again.edgeEntryStrategiesReset === 0, `a re-load must not reset again, got ${again.edgeEntryStrategiesReset}`)
+})
+
+// ── Format 3.7: pre-S6 Parallel finish_surface cutDirection migration ────────
+
+function finishSurfaceFile(
+  version: '3.0' | '3.3' | '3.6' | '3.7',
+  fields: Partial<Operation>,
+): ProjectFormatInput {
+  const project = legacyProjectWithRecursiveOp()
+  project.tools = [{ ...defaultTool('mm', 1), id: 't1', type: 'ball_endmill', diameter: 6, maxCutDepth: 20 }]
+  project.operations = [{ ...recursiveOperation(), id: 'finish-op', kind: 'finish_surface', pass: 'finish', pocketPattern: 'parallel' }]
+  const base = normalizeProject(project)
+  const stored = base.operations[0]
+  assert(stored !== undefined, 'expected the finish operation to survive the first normalize')
+  return { ...base, version, operations: [{ ...stored, ...fields }] }
+}
+
+test('pre-3.7 parallel finish_surface ops with conventional cutDirection migrate to either', () => {
+  for (const version of ['3.0', '3.3', '3.6'] as const) {
+    const decoded = decodeProjectFormat(finishSurfaceFile(version, { pocketPattern: 'parallel', cutDirection: 'conventional' }))
+    const op = decoded.project.operations.find((entry) => entry.id === 'finish-op')
+    assert(op !== undefined, 'expected finish op')
+    assert(op.cutDirection === 'either', `${version} parallel must migrate to either, got ${op.cutDirection}`)
+  }
+})
+
+test('pre-3.7 waterline finish_surface ops preserve conventional cutDirection', () => {
+  const decoded = decodeProjectFormat(finishSurfaceFile('3.3', { pocketPattern: 'waterline', cutDirection: 'conventional' }))
+  const op = decoded.project.operations.find((entry) => entry.id === 'finish-op')
+  assert(op !== undefined, 'expected finish op')
+  assert(op.cutDirection === 'conventional', `waterline must keep conventional, got ${op.cutDirection}`)
+})
+
+test('format 3.7 preserves explicit conventional cutDirection on parallel finish_surface', () => {
+  const decoded = decodeProjectFormat(finishSurfaceFile('3.7', { pocketPattern: 'parallel', cutDirection: 'conventional' }))
+  const op = decoded.project.operations.find((entry) => entry.id === 'finish-op')
+  assert(op !== undefined, 'expected finish op')
+  assert(op.cutDirection === 'conventional', `3.7 parallel must keep explicit conventional, got ${op.cutDirection}`)
+  assert(decoded.project.version === SURFACE_DIRECTION_PROJECT_VERSION, `expected ${SURFACE_DIRECTION_PROJECT_VERSION}, got ${decoded.project.version}`)
 })
 
 console.log(`\noperationMigration.test.ts: ${passed} passed, ${failed} failed`)

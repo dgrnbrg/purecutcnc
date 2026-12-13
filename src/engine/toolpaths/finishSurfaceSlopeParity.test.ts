@@ -107,6 +107,12 @@ import type { Project } from '../../types/project'
 // chords (`|dz| <= 0.01"`) drops 0.0043" -> 0.0034" (worst overall 0.0066" is
 // unchanged on a single short vertical stepdown move). Every other row is
 // byte-identical.
+// [S6] Automatic bottom-to-top Z ordering for ball_endmill / tapered_ball_endmill
+// Waterline (`6081 -> 6083` moves on `issue-401-cone-finish.camj` ops `op0925` &
+// `op0927`, keeping `snapClosedContourEntryToAnchor` enabled); all `flat_endmill`
+// Waterline rows (`3d-imported-block-test3.camj`, `model-in-pocket.camj`) remain
+// byte-identical. Parallel parity runs with the S6 pre-3.7 -> 'either' migration
+// (remaining byte-identical across all 5 Parallel rows without any test override).
 const baseline: Record<string, {moves: number; motion: string; gcode: string}> = {
   "3d-imported-block-test3.camj/op6792424/parallel": {
     "moves": 3984,
@@ -134,9 +140,9 @@ const baseline: Record<string, {moves: number; motion: string; gcode: string}> =
     "gcode": "302210ad61af8a79a426946a5756243bd1a21c48e33389634806df6a3a56977e"
   },
   "issue-401-cone-finish.camj/op0925/waterline": {
-    "moves": 6081,
-    "motion": "a8618a3f3b222afeeb152eda156ce4ccde075ca33172ee916453b178a6e5ba27",
-    "gcode": "a1dd721a05322e491a6aa0342cc1b3d1429521accf15ae1c6c51491f888ab27d"
+    "moves": 6083,
+    "motion": "b54feeabf1dc0d81fcfc8396d459fb20697e9cf1de766667586569e2583e8ef7",
+    "gcode": "ba81acdbe7c3ad71ee5af8bbeeabbf5554ada03e69808268f1576646bbe1b2dd"
   },
   "issue-401-cone-finish.camj/op0927/parallel": {
     "moves": 28615,
@@ -144,9 +150,9 @@ const baseline: Record<string, {moves: number; motion: string; gcode: string}> =
     "gcode": "3e7a4e07c27803633e021fcdbc755c548585bbb676f74762ab90e493f4751310"
   },
   "issue-401-cone-finish.camj/op0927/waterline": {
-    "moves": 6081,
-    "motion": "b4e0cc3177c452b1e4f3259da63efa67a88d5f5f5cad907eae9b622f7647cc1f",
-    "gcode": "291a75d8d4cc6dc02aa5e6d4e8d53ff03d1ba1627354b57b21ce99e93a6dfd32"
+    "moves": 6083,
+    "motion": "9d153118d6013274b81af09d95e0e3f65557d073a9c63a4930ca4b89f302a125",
+    "gcode": "51bc815fc5515d14d7e96f6c8318bbd3e61fb7d1a56e2d64b9e6583492603549"
   },
   "model-in-pocket.camj/op6792442/parallel": {
     "moves": 802,
@@ -232,8 +238,20 @@ for (const name of ['3d-imported-block-test3.camj', 'issue-401-cone-finish.camj'
     }
     const project = normalizeProject(rawProject)
     const candidates = project.operations.filter(o => o.kind === 'finish_surface' || o.kind === 'finish_surface_cleanup')
-    for (const original of candidates) for (const pocketPattern of ['parallel', 'waterline'] as const) {
-      const operation = { ...original, kind: 'finish_surface' as const, pocketPattern }
+    for (const original of candidates) {
+      if (original.kind === 'finish_surface' && original.pocketPattern === 'parallel') {
+        assert.equal(original.cutDirection, 'either', `${name}/${original.id} pre-S6 parallel op must migrate to cutDirection='either'`)
+      }
+      for (const pocketPattern of ['parallel', 'waterline'] as const) {
+        const isNativeFinish = original.kind === 'finish_surface' && original.pocketPattern === pocketPattern
+        const operation = isNativeFinish
+          ? original
+          : {
+              ...original,
+              kind: 'finish_surface' as const,
+              pocketPattern,
+              cutDirection: pocketPattern === 'parallel' ? 'either' as const : 'conventional' as const,
+            }
       const result = generateFinishSurfaceToolpath(project, operation)
       const expected = baseline[`${name}/${original.id}/${pocketPattern}`]
       assert.equal(result.moves.length, expected.moves)
@@ -246,6 +264,7 @@ for (const name of ['3d-imported-block-test3.camj', 'issue-401-cone-finish.camj'
       assert.equal(sha(post.gcode), expected.gcode)
       const cleared = generateFinishSurfaceToolpath(project, { ...operation, finishSlopeMin: undefined, finishSlopeMax: undefined })
       assert.equal(sha(JSON.stringify(preS3Result(cleared))), expected.motion)
+      }
     }
   })
 }

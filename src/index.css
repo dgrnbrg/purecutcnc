@@ -23,6 +23,7 @@
 @import './styles/tablet.css';
 @import './components/cam/CAMPanel.css';
 @import './components/cam/BallWearProfileCard.css';
+@import './components/cam/FinishDirectionFields.css';
 @import './components/viewport3d/ToolpathInspectionHud.css';
 
 :root {
