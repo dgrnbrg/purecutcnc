@@ -30,10 +30,7 @@ import {
 import { simplifyClosedRing } from './arcReconstruction'
 import { getMeshSliceIndex, sliceMeshAtZDetailed } from './meshSlicing'
 import { differenceClipperPaths, offsetClipperPaths, unionClipperPaths, unionClipperPathsEvenOdd } from './modelProtection'
-import { rasterOutlinePaths } from './rasterOutline'
 import { significantSilhouettePaths } from './silhouette'
-
-type Vec3 = { x: number; y: number; z: number }
 
 export interface ModelSection {
   paths: ClipperPath[]
@@ -200,6 +197,13 @@ const MIN_UNDERCUT_CLIPPER_UNITS = 4
 /** Most raster cells one slab may use; past it the cells grow to fit. */
 const MAX_UNDERCUT_RASTER_CELLS = 16_000_000
 
+/** Active 64x64 tile summary recorded on {@link UndercutRasterScratch}. */
+export interface UndercutTileStats {
+  totalTiles: number
+  activeTiles: number
+  skippedTiles: number
+}
+
 /**
  * The two rasters a slab marks, reused by the slabs of one keep-out plan: a
  * slab of a large model rasterises up to {@link MAX_UNDERCUT_RASTER_CELLS}
@@ -208,20 +212,71 @@ const MAX_UNDERCUT_RASTER_CELLS = 16_000_000
  * held for the life of the worker.
  */
 export interface UndercutRasterScratch {
-  buffers: { marked: Uint8Array; covered: Uint8Array } | null
+  buffers: {
+    marked: Uint8Array
+    covered: Uint8Array
+    rowFirst?: Int32Array
+    rowLast?: Int32Array
+    activeTiles?: Uint32Array
+  } | null
+  tileStats?: UndercutTileStats
 }
 
-/** Two zeroed rasters of `cells` cells from `scratch`, grown when too small. */
-function rasterBuffers(scratch: UndercutRasterScratch, cells: number): { marked: Uint8Array; covered: Uint8Array } {
+const SLAB_CLIP_STRIDE = 3
+const slabClipA = new Float64Array(8 * SLAB_CLIP_STRIDE)
+const slabClipB = new Float64Array(8 * SLAB_CLIP_STRIDE)
+
+/** Two zeroed rasters + row/tile metadata from `scratch`, grown when too small. */
+function rasterBuffers(
+  scratch: UndercutRasterScratch,
+  cells: number,
+  rows: number,
+  cols: number,
+  tileWords: number,
+): {
+  marked: Uint8Array
+  covered: Uint8Array
+  rowFirst: Int32Array
+  rowLast: Int32Array
+  activeTiles: Uint32Array
+} {
   const held = scratch.buffers
   if (!held || held.marked.length < cells) {
-    const buffers = { marked: new Uint8Array(cells), covered: new Uint8Array(cells) }
-    scratch.buffers = buffers
-    return buffers
+    const rowFirst = new Int32Array(rows)
+    const rowLast = new Int32Array(rows)
+    const activeTiles = new Uint32Array(tileWords)
+    rowFirst.fill(cols, 0, rows)
+    rowLast.fill(-1, 0, rows)
+    const created = {
+      marked: new Uint8Array(cells),
+      covered: new Uint8Array(cells),
+      rowFirst,
+      rowLast,
+      activeTiles,
+    }
+    scratch.buffers = created
+    return created
   }
   held.marked.fill(0, 0, cells)
   held.covered.fill(0, 0, cells)
-  return held
+  const rowFirst = held.rowFirst && held.rowFirst.length >= rows ? held.rowFirst : new Int32Array(rows)
+  const rowLast = held.rowLast && held.rowLast.length >= rows ? held.rowLast : new Int32Array(rows)
+  const activeTiles = held.activeTiles && held.activeTiles.length >= tileWords
+    ? held.activeTiles
+    : new Uint32Array(tileWords)
+  held.rowFirst = rowFirst
+  held.rowLast = rowLast
+  held.activeTiles = activeTiles
+  activeTiles.fill(0, 0, tileWords)
+  rowFirst.fill(cols, 0, rows)
+  rowLast.fill(-1, 0, rows)
+  return {
+    marked: held.marked,
+    covered: held.covered,
+    rowFirst,
+    rowLast,
+    activeTiles,
+  }
 }
 
 const modelPlanBounds = new WeakMap<STLTransformedData, { minX: number; minY: number; maxX: number; maxY: number }>()
@@ -298,32 +353,98 @@ export function modelSlabUndercutPaths(
   const rows = Math.ceil(spanY / cell) + 3
   const scale = DEFAULT_CLIPPER_SCALE
 
+  const tileCols = (cols + 63) >> 6
+  const tileRows = (rows + 63) >> 6
+  const tileWords = (tileCols * tileRows + 31) >>> 5
+
   // The keep-out's cells (centre inside, non-zero), skipped only while a cell
   // is small enough to lie within `margin` of it.
-  const { marked, covered: coveredBuffer } = rasterBuffers(scratch, cols * rows)
+  const { marked, covered: coveredBuffer, rowFirst, rowLast, activeTiles } = rasterBuffers(
+    scratch,
+    cols * rows,
+    rows,
+    cols,
+    tileWords,
+  )
   const covered = cell * Math.SQRT1_2 < margin
     ? rasterCellCentres(keepOut, originX, originY, cell, cols, rows, coveredBuffer)
     : null
-  // The first and last marked column of each row, so the scan below reads only
-  // the span a row uses rather than every cell of a raster that may hold 16 million.
-  const rowFirst = new Int32Array(rows).fill(cols)
-  const rowLast = new Int32Array(rows).fill(-1)
   let any = false
   for (const triangle of index.triangles) {
     if (triangle.maxZ <= low || triangle.minZ >= high) continue
-    let polygon = [triangle.p0, triangle.p1, triangle.p2]
-    if (triangle.minZ < low) polygon = clipPolygonAtZ(polygon, low, true)
-    if (triangle.maxZ > high) polygon = clipPolygonAtZ(polygon, high, false)
-    if (polygon.length < 3) continue
-    if (markConvexPolygon(polygon, originX, originY, cell, cols, rows, marked, covered, rowFirst, rowLast)) any = true
+    let buf = slabClipA
+    let other = slabClipB
+    const { p0, p1, p2 } = triangle
+    buf[0] = p0.x
+    buf[1] = p0.y
+    buf[2] = p0.z
+    buf[3] = p1.x
+    buf[4] = p1.y
+    buf[5] = p1.z
+    buf[6] = p2.x
+    buf[7] = p2.y
+    buf[8] = p2.z
+    let count = 3
+    if (triangle.minZ < low) {
+      count = clipPolygonAtZFlat(buf, count, other, low, true)
+      const tmp = buf
+      buf = other
+      other = tmp
+    }
+    if (count >= 3 && triangle.maxZ > high) {
+      count = clipPolygonAtZFlat(buf, count, other, high, false)
+      const tmp = buf
+      buf = other
+      other = tmp
+    }
+    if (count < 3) continue
+    if (markConvexPolygonFlat(
+      buf,
+      count,
+      originX,
+      originY,
+      cell,
+      cols,
+      rows,
+      marked,
+      covered,
+      rowFirst,
+      rowLast,
+      activeTiles,
+      tileCols,
+    )) {
+      any = true
+    }
   }
-  if (!any) return []
+  const totalTiles = tileCols * tileRows
+  if (!any) {
+    scratch.tileStats = { totalTiles, activeTiles: 0, skippedTiles: totalTiles }
+    return []
+  }
+
+  let activeTileCount = 0
+  for (let w = 0; w < tileWords; w += 1) {
+    let word = activeTiles[w]
+    while (word !== 0) {
+      word &= word - 1
+      activeTileCount += 1
+    }
+  }
+  scratch.tileStats = {
+    totalTiles,
+    activeTiles: activeTileCount,
+    skippedTiles: totalTiles - activeTileCount,
+  }
 
   // The outline of the marked cells, traced along their edges (the same
   // region as a union of one rectangle per cell, without the polygon sweep),
+  // using the 64x64 active-tile bitset + rowFirst/rowLast to skip empty blocks,
   // then the staircase of cell edges straightened within half the margin: the
   // growth below keeps the result outside the true shadow all the same.
-  const outline = rasterOutlinePaths({ marked, cols, rows, rowFirst, rowLast }, { originX, originY, cell, scale })
+  const outline = rasterOutlineActiveTilePaths(
+    { marked, cols, rows, rowFirst, rowLast, activeTiles, tileCols, tileRows },
+    { originX, originY, cell, scale },
+  )
   const shadow = smoothRings(outline, margin / 2)
   const outside = keepOut.length > 0 ? differenceClipperPaths(shadow, offsetClipperPaths(keepOut, margin)) : shadow
   if (outside.length === 0) return []
@@ -375,18 +496,141 @@ function rasterCellCentres(
   return inside
 }
 
+export interface ActiveTileMarkedRaster {
+  marked: Uint8Array
+  cols: number
+  rows: number
+  rowFirst: Int32Array
+  rowLast: Int32Array
+  activeTiles: Uint32Array
+  tileCols: number
+  tileRows: number
+}
+
+const OUTLINE_EAST = 0
+const OUTLINE_NORTH = 1
+const OUTLINE_WEST = 2
+const OUTLINE_SOUTH = 3
+
 /**
- * Mark every cell a convex `polygon` touches, but those `covered` holds.
- * Whether any cell was marked.
+ * Byte-identical to `rasterOutlinePaths`, skipping empty 64x64 tiles via
+ * `activeTiles` alongside `rowFirst`/`rowLast`.
  */
-function markConvexPolygon(
-  polygon: Vec3[], originX: number, originY: number, cell: number, cols: number, rows: number,
-  marked: Uint8Array, covered: Uint8Array | null, rowFirst: Int32Array, rowLast: Int32Array,
+export function rasterOutlineActiveTilePaths(
+  raster: ActiveTileMarkedRaster,
+  frame: { originX: number; originY: number; cell: number; scale: number },
+): ClipperPath[] {
+  const { marked, cols, rows, rowFirst, rowLast, activeTiles, tileCols, tileRows } = raster
+  const { originX, originY, cell, scale } = frame
+  const isMarked = (row: number, col: number): boolean =>
+    row >= 0 && row < rows && col >= 0 && col < cols && marked[row * cols + col] !== 0
+
+  const leaving = (x: number, y: number, incoming: number): number => {
+    const upperRight = isMarked(y, x)
+    const upperLeft = isMarked(y, x - 1)
+    const lowerRight = isMarked(y - 1, x)
+    const lowerLeft = isMarked(y - 1, x - 1)
+    const east = upperRight && !lowerRight
+    const north = upperLeft && !upperRight
+    const west = lowerLeft && !upperLeft
+    const south = lowerRight && !lowerLeft
+    if ((east && west) || (north && south)) return (incoming + 1) % 4
+    if (east) return OUTLINE_EAST
+    if (north) return OUTLINE_NORTH
+    if (west) return OUTLINE_WEST
+    return OUTLINE_SOUTH
+  }
+
+  const tracedEast = new Set<number>()
+  const paths: ClipperPath[] = []
+
+  const traceRing = (startX: number, startY: number): ClipperPath => {
+    const ring: ClipperPath = []
+    let x = startX
+    let y = startY
+    let direction = OUTLINE_EAST
+    do {
+      if (direction === OUTLINE_EAST) tracedEast.add(y * cols + x)
+      if (direction === OUTLINE_EAST) x += 1
+      else if (direction === OUTLINE_NORTH) y += 1
+      else if (direction === OUTLINE_WEST) x -= 1
+      else y -= 1
+      const next = leaving(x, y, direction)
+      if (next !== direction) {
+        const vertical = direction === OUTLINE_NORTH || direction === OUTLINE_SOUTH ? direction : next
+        const horizontal = direction === OUTLINE_EAST || direction === OUTLINE_WEST ? direction : next
+        const gridX = (originX + x * cell) * scale
+        const gridY = (originY + y * cell) * scale
+        ring.push({
+          X: vertical === OUTLINE_NORTH ? Math.ceil(gridX) : Math.floor(gridX),
+          Y: horizontal === OUTLINE_EAST ? Math.floor(gridY) : Math.ceil(gridY),
+        })
+      }
+      direction = next
+    } while (x !== startX || y !== startY || direction !== OUTLINE_EAST)
+    return ring
+  }
+
+  for (let tileRow = 0; tileRow < tileRows; tileRow += 1) {
+    const tileRowBase = tileRow * tileCols
+    let tileRowHasActive = false
+    for (let tc = 0; tc < tileCols; tc += 1) {
+      const bitIdx = tileRowBase + tc
+      if ((activeTiles[bitIdx >>> 5] & (1 << (bitIdx & 31))) !== 0) {
+        tileRowHasActive = true
+        break
+      }
+    }
+    if (!tileRowHasActive) continue
+    const rowStart = tileRow << 6
+    const rowEnd = Math.min(rows - 1, rowStart + 63)
+    for (let row = rowStart; row <= rowEnd; row += 1) {
+      const rf = rowFirst[row]
+      const rl = rowLast[row]
+      if (rf > rl) continue
+      const firstTileCol = rf >> 6
+      const lastTileCol = rl >> 6
+      for (let tileCol = firstTileCol; tileCol <= lastTileCol; tileCol += 1) {
+        const bitIdx = tileRowBase + tileCol
+        if ((activeTiles[bitIdx >>> 5] & (1 << (bitIdx & 31))) === 0) continue
+        const colStart = Math.max(rf, tileCol << 6)
+        const colEnd = Math.min(rl, (tileCol << 6) + 63)
+        for (let col = colStart; col <= colEnd; col += 1) {
+          if (!isMarked(row, col) || isMarked(row - 1, col) || tracedEast.has(row * cols + col)) continue
+          paths.push(traceRing(col, row))
+        }
+      }
+    }
+  }
+  return paths
+}
+
+/**
+ * Mark every cell a convex flat `Float64Array(24)` polygon touches, skipping
+ * cells already held in `covered`, and updating `rowFirst`, `rowLast`, and the
+ * `64x64` `activeTiles` bitset. Returns whether any cell was marked.
+ */
+export function markConvexPolygonFlat(
+  buf: Float64Array,
+  count: number,
+  originX: number,
+  originY: number,
+  cell: number,
+  cols: number,
+  rows: number,
+  marked: Uint8Array,
+  covered: Uint8Array | null,
+  rowFirst: Int32Array,
+  rowLast: Int32Array,
+  activeTiles: Uint32Array,
+  tileCols: number,
 ): boolean {
-  let minY = Infinity, maxY = -Infinity
-  for (const point of polygon) {
-    if (point.y < minY) minY = point.y
-    if (point.y > maxY) maxY = point.y
+  let minY = Infinity
+  let maxY = -Infinity
+  for (let i = 0; i < count; i += 1) {
+    const y = buf[i * SLAB_CLIP_STRIDE + 1]
+    if (y < minY) minY = y
+    if (y > maxY) maxY = y
   }
   const firstRow = Math.max(0, Math.floor((minY - originY) / cell))
   const lastRow = Math.min(rows - 1, Math.floor((maxY - originY) / cell))
@@ -394,21 +638,27 @@ function markConvexPolygon(
   for (let row = firstRow; row <= lastRow; row += 1) {
     const y0 = Math.max(minY, originY + row * cell)
     const y1 = Math.min(maxY, originY + (row + 1) * cell)
-    let minX = Infinity, maxX = -Infinity
-    for (let i = 0; i < polygon.length; i += 1) {
-      const a = polygon[i]
-      const b = polygon[(i + 1) % polygon.length]
-      if (a.y >= y0 && a.y <= y1) {
-        if (a.x < minX) minX = a.x
-        if (a.x > maxX) maxX = a.x
+    let minX = Infinity
+    let maxX = -Infinity
+    for (let i = 0; i < count; i += 1) {
+      const nextIdx = i + 1 < count ? i + 1 : 0
+      const ai = i * SLAB_CLIP_STRIDE
+      const bi = nextIdx * SLAB_CLIP_STRIDE
+      const ax = buf[ai]
+      const ay = buf[ai + 1]
+      const bx = buf[bi]
+      const by = buf[bi + 1]
+      if (ay >= y0 && ay <= y1) {
+        if (ax < minX) minX = ax
+        if (ax > maxX) maxX = ax
       }
-      if ((a.y - y0) * (b.y - y0) < 0) {
-        const x = a.x + (b.x - a.x) * (y0 - a.y) / (b.y - a.y)
+      if ((ay - y0) * (by - y0) < 0) {
+        const x = ax + (bx - ax) * (y0 - ay) / (by - ay)
         if (x < minX) minX = x
         if (x > maxX) maxX = x
       }
-      if ((a.y - y1) * (b.y - y1) < 0) {
-        const x = a.x + (b.x - a.x) * (y1 - a.y) / (b.y - a.y)
+      if ((ay - y1) * (by - y1) < 0) {
+        const x = ax + (bx - ax) * (y1 - ay) / (by - ay)
         if (x < minX) minX = x
         if (x > maxX) maxX = x
       }
@@ -416,12 +666,16 @@ function markConvexPolygon(
     if (!(maxX >= minX)) continue
     const firstCol = Math.max(0, Math.floor((minX - originX) / cell))
     const lastCol = Math.min(cols - 1, Math.floor((maxX - originX) / cell))
+    const tileRowOffset = (row >> 6) * tileCols
+    const rowBase = row * cols
     for (let col = firstCol; col <= lastCol; col += 1) {
-      const at = row * cols + col
+      const at = rowBase + col
       if (covered && covered[at]) continue
       marked[at] = 1
       if (col < rowFirst[row]) rowFirst[row] = col
       if (col > rowLast[row]) rowLast[row] = col
+      const bitIdx = tileRowOffset + (col >> 6)
+      activeTiles[bitIdx >>> 5] |= 1 << (bitIdx & 31)
       any = true
     }
   }
@@ -484,21 +738,40 @@ export function modelMayHaveUndercut(model: STLTransformedData, floorZ: number):
   return mayHaveUndercut
 }
 
-/** `polygon` cut by the plane `z = level`, keeping the part above it (`above`) or below it. */
-function clipPolygonAtZ(polygon: Vec3[], level: number, above: boolean): Vec3[] {
-  const out: Vec3[] = []
-  const inside = (point: Vec3): boolean => (above ? point.z >= level : point.z <= level)
-  for (let i = 0; i < polygon.length; i += 1) {
-    const current = polygon[i]
-    const next = polygon[(i + 1) % polygon.length]
-    const currentIn = inside(current)
-    if (currentIn) out.push(current)
-    if (currentIn !== inside(next)) {
-      const t = (level - current.z) / (next.z - current.z)
-      out.push({ x: current.x + (next.x - current.x) * t, y: current.y + (next.y - current.y) * t, z: level })
+/** Flat `Float64Array(24)` Sutherland-Hodgman Z-slab clipper (`above` or below `level`). */
+function clipPolygonAtZFlat(
+  src: Float64Array,
+  count: number,
+  dst: Float64Array,
+  level: number,
+  above: boolean,
+): number {
+  let outCount = 0
+  for (let i = 0; i < count; i += 1) {
+    const nextIdx = i + 1 < count ? i + 1 : 0
+    const ci = i * SLAB_CLIP_STRIDE
+    const ni = nextIdx * SLAB_CLIP_STRIDE
+    const cz = src[ci + 2]
+    const nz = src[ni + 2]
+    const currentIn = above ? cz >= level : cz <= level
+    if (currentIn) {
+      const oi = outCount * SLAB_CLIP_STRIDE
+      dst[oi] = src[ci]
+      dst[oi + 1] = src[ci + 1]
+      dst[oi + 2] = cz
+      outCount += 1
+    }
+    const nextIn = above ? nz >= level : nz <= level
+    if (currentIn !== nextIn) {
+      const t = (level - cz) / (nz - cz)
+      const oi = outCount * SLAB_CLIP_STRIDE
+      dst[oi] = src[ci] + (src[ni] - src[ci]) * t
+      dst[oi + 1] = src[ci + 1] + (src[ni + 1] - src[ci + 1]) * t
+      dst[oi + 2] = level
+      outCount += 1
     }
   }
-  return out
+  return outCount
 }
 
 /**

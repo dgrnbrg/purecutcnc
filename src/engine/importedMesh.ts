@@ -25,6 +25,7 @@ import {
   normalizeModelOrientation,
   rotatePointByModelOrientation,
 } from './importedModelTransform'
+import { clearWorkerGeometryCache } from './toolpaths/workerGeometryCache'
 
 /** Formats the synchronous parsers read. STEP is tessellated by `src/import/stepImportClient.ts` instead. */
 export type ImportedModelFormat = 'stl' | 'obj'
@@ -115,6 +116,7 @@ export function clearImportedModelCaches(): void {
     }
   }
   persistedGeometryChunksCache.clear()
+  clearWorkerGeometryCache()
 }
 
 function decodeBase64Data(data: string): ArrayBuffer | null {
