@@ -35,7 +35,7 @@ import {
   toClipperPath,
 } from './geometry'
 import { buildExactCutterSupport, type ExactCutterSupport } from './exactCutterSupport'
-import { sliceMeshAtZ } from './meshSlicing'
+import { sliceMeshAtLevelsBatch, sliceMeshAtZ } from './meshSlicing'
 import { getCachedModelSliceIndex } from './modelSection'
 import { simplifyClosedRing } from './arcReconstruction'
 import { restoreCurveChords, serializeCurveChords, type SerializedCurveChord } from './curveChordEvidence'
@@ -743,8 +743,28 @@ export function createWaterlineSliceKernelInstance(
   setup: WaterlineSliceWorkerSetup,
 ): ComputeKernelInstance<WaterlineSliceWorkerJob, WaterlineSliceWorkerResult> {
   const sliceIndex = getCachedModelSliceIndex({ positions: setup.positions, index: setup.index })
+  const clampSliceZ = (z: number): number => (
+    z >= setup.modelTopZ - setup.sliceSampleEpsilon
+      ? Math.max(setup.effectiveBottom + setup.sliceSampleEpsilon, setup.modelTopZ - setup.sliceSampleEpsilon)
+      : Math.min(
+          setup.modelTopZ - setup.sliceSampleEpsilon,
+          Math.max(setup.effectiveBottom + setup.sliceSampleEpsilon, z + setup.sliceSampleEpsilon),
+        )
+  )
   return {
     run(jobs) {
+      if (jobs.length > 1) {
+        const clampedZs: number[] = []
+        for (let i = 0; i < jobs.length; i += 1) {
+          const z = jobs[i].payload.z
+          if (z <= setup.modelTopZ + setup.sliceSampleEpsilon) {
+            clampedZs.push(clampSliceZ(z))
+          }
+        }
+        if (clampedZs.length > 0) {
+          sliceMeshAtLevelsBatch(sliceIndex, clampedZs)
+        }
+      }
       return jobs.map((job) => {
         const z = job.payload.z
         if (z > setup.modelTopZ + setup.sliceSampleEpsilon) {
@@ -753,12 +773,7 @@ export function createWaterlineSliceKernelInstance(
             payload: { z, clampedZ: z, meshPaths: [], sliceVerts: 0 },
           }
         }
-        const clampedZ = z >= setup.modelTopZ - setup.sliceSampleEpsilon
-          ? Math.max(setup.effectiveBottom + setup.sliceSampleEpsilon, setup.modelTopZ - setup.sliceSampleEpsilon)
-          : Math.min(
-              setup.modelTopZ - setup.sliceSampleEpsilon,
-              Math.max(setup.effectiveBottom + setup.sliceSampleEpsilon, z + setup.sliceSampleEpsilon),
-            )
+        const clampedZ = clampSliceZ(z)
         const polygons = sliceMeshAtZ(sliceIndex, clampedZ)
         if (polygons.length === 0) {
           return {
@@ -2924,15 +2939,19 @@ function runFinishSurfaceWaterlinePipeline(
   const meshTopZ = modelTopZ
 
   const preSlicedMeshByKey = new Map<string, ClipperPath[]>()
+  const clampWaterlineSliceZ = (z: number): number | null => {
+    if (z > meshTopZ + sliceSampleEpsilon) return null
+    return z >= meshTopZ - sliceSampleEpsilon
+      ? Math.max(effectiveBottom + sliceSampleEpsilon, meshTopZ - sliceSampleEpsilon)
+      : Math.min(meshTopZ - sliceSampleEpsilon, Math.max(effectiveBottom + sliceSampleEpsilon, z + sliceSampleEpsilon))
+  }
   const sliceMeshOnlyAtZ = (z: number): ClipperPath[] => {
     if (sliceBudget.exceeded) return []
     const key = waterlineZKey(z)
     const preSliced = preSlicedMeshByKey.get(key)
     if (preSliced !== undefined) return preSliced
-    if (z > meshTopZ + sliceSampleEpsilon) return []
-    const clampedZ = z >= meshTopZ - sliceSampleEpsilon
-      ? Math.max(effectiveBottom + sliceSampleEpsilon, meshTopZ - sliceSampleEpsilon)
-      : Math.min(meshTopZ - sliceSampleEpsilon, Math.max(effectiveBottom + sliceSampleEpsilon, z + sliceSampleEpsilon))
+    const clampedZ = clampWaterlineSliceZ(z)
+    if (clampedZ === null) return []
     const polygons = sliceMeshAtZ(sliceIndex, clampedZ)
     return polygons.length === 0
       ? []
@@ -3512,6 +3531,28 @@ function runFinishSurfaceWaterlinePipeline(
       return continueAfterCoarseLevels()
     }
     return runSliceBatchAsync()
+  }
+
+  const serialCoarseZs = uniqueDescendingZLevels(effectiveStepLevels)
+  const serialClampedZs: number[] = []
+  for (let i = 0; i < serialCoarseZs.length; i += 1) {
+    const clamped = clampWaterlineSliceZ(serialCoarseZs[i])
+    if (clamped !== null) serialClampedZs.push(clamped)
+  }
+  if (taperedBallCoarseConfig) {
+    const tb = taperedBallCoarseConfig
+    const dzEnv = Math.max(
+      (tb.topZ - tb.bottomZ) / 48,
+      Math.min(tb.profile.tipRadius * 0.5, tb.stepoverDistance),
+    )
+    const envZs = buildEnvelopeSliceZs(serialCoarseZs, tb.bottomZ, tb.topZ, dzEnv)
+    for (let i = 0; i < envZs.length; i += 1) {
+      const clamped = clampWaterlineSliceZ(envZs[i])
+      if (clamped !== null) serialClampedZs.push(clamped)
+    }
+  }
+  if (serialClampedZs.length > 0) {
+    sliceMeshAtLevelsBatch(sliceIndex, serialClampedZs)
   }
 
   coarseLevelBuild = buildWaterlineLevels(effectiveStepLevels, sliceAtZ, toolOffset, sliceBudget, taperedBallCoarseConfig)

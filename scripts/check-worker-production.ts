@@ -115,7 +115,27 @@ async function main(): Promise<void> {
     wasmChunks.length === 1,
     `expected 1, found ${wasmChunks.length}`,
   )
-  if (workerChunks.length !== 1 || angleChunks.length !== 1 || subChunks.length !== 1 || simSubChunks.length !== 1 || wasmChunks.length !== 1) {
+  const meshSimdChunks = assets.filter((name) => /^mesh_kernel_simd128-.*\.wasm$/.test(name))
+  check(
+    `the build emits exactly one mesh_kernel_simd128 WASM chunk (${meshSimdChunks.join(', ') || 'none'})`,
+    meshSimdChunks.length === 1,
+    `expected 1, found ${meshSimdChunks.length}`,
+  )
+  const meshRelaxedChunks = assets.filter((name) => /^mesh_kernel_relaxed-.*\.wasm$/.test(name))
+  check(
+    `the build emits exactly one mesh_kernel_relaxed WASM chunk (${meshRelaxedChunks.join(', ') || 'none'})`,
+    meshRelaxedChunks.length === 1,
+    `expected 1, found ${meshRelaxedChunks.length}`,
+  )
+  if (
+    workerChunks.length !== 1
+    || angleChunks.length !== 1
+    || subChunks.length !== 1
+    || simSubChunks.length !== 1
+    || wasmChunks.length !== 1
+    || meshSimdChunks.length !== 1
+    || meshRelaxedChunks.length !== 1
+  ) {
     console.log(`\n${passed} passed, ${failed} failed`)
     process.exit(1)
   }
@@ -537,6 +557,41 @@ async function main(): Promise<void> {
         && wasmProbe.instantiated,
       JSON.stringify(wasmProbe),
     )
+
+    for (const [label, wasmFile] of [
+      ['mesh_kernel_simd128.wasm', meshSimdChunks[0]],
+      ['mesh_kernel_relaxed.wasm', meshRelaxedChunks[0]],
+    ] as const) {
+      const meshWasmProbe = await page.evaluate(async (fileName: string) => {
+        const url = new URL(`./assets/${fileName}`, location.href)
+        const response = await fetch(url)
+        const contentType = response.headers.get('content-type') ?? ''
+        const bytes = new Uint8Array(await response.arrayBuffer())
+        const valid = WebAssembly.validate(bytes)
+        let instantiated = false
+        if (valid) {
+          const compiled = await WebAssembly.instantiate(bytes, {})
+          instantiated = typeof compiled.instance.exports.wasm_slice_mesh_batch === 'function'
+            && typeof compiled.instance.exports.wasm_support_query_batch === 'function'
+        }
+        return {
+          status: response.status,
+          contentType,
+          byteLength: bytes.byteLength,
+          valid,
+          instantiated,
+        }
+      }, wasmFile)
+
+      check(
+        `${label} loads under nested path with 200 application/wasm (${meshWasmProbe.byteLength} bytes)`,
+        meshWasmProbe.status === 200
+          && meshWasmProbe.contentType.includes('application/wasm')
+          && meshWasmProbe.valid
+          && meshWasmProbe.instantiated,
+        JSON.stringify(meshWasmProbe),
+      )
+    }
 
     check(
       'no nested worker request failed or returned 4xx/5xx under the nested path',
