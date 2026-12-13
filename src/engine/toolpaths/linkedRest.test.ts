@@ -15,6 +15,7 @@
  */
 
 import assert from 'node:assert/strict'
+import { bowlTraySurfaceOffset } from '../../bowlTrayGeometry'
 import { newProject, defaultTool, polygonProfile, rectProfile } from '../../types/project'
 import type { Operation, Project, SketchFeature } from '../../types/project'
 import { projectWithFeatures } from '../../test/projectFixtures'
@@ -246,6 +247,106 @@ assert(cutsIntoBranch(generate(trochoidal, fine)), 'trochoidal root coverage lea
     assert(
       oracleGrid - actualGrid <= GRID + 1e-12,
       `tuple ${i} (${type}): closed-form ${actualGrid} diverged from oracle ${oracleGrid} by > 1 GRID`,
+    )
+  }
+
+  // Boundary v_bit angles (1..179 deg), bowl_tray, and tapered_ball_endmill against 60-step cutterSurfaceZ / bowlTraySurfaceOffset bisection.
+  const vBitBoundaryAngles = [1, 179]
+  for (const angle of vBitBoundaryAngles) {
+    const vTool = normalizeToolForProject({
+      ...defaultTool('mm', 1),
+      id: `vbit-${angle}`,
+      name: `V-Bit ${angle}`,
+      type: 'v_bit',
+      diameter: 10,
+      vBitAngle: angle,
+    }, project)
+    for (const dz of [-GRID * 0.05, 0, 0.25, 1.5, 5.0]) {
+      const tipZ = 1.0
+      const actual = profileRadius(vTool, tipZ, tipZ + dz)
+      const oracle = oracleBisect60(vTool, tipZ, tipZ + dz)
+      const actualGrid = Math.floor(actual / GRID) * GRID
+      const oracleGrid = Math.floor(oracle / GRID) * GRID
+      assert(actualGrid <= oracleGrid + 1e-12, `v_bit ${angle}deg dz=${dz}: ${actualGrid} > ${oracleGrid}`)
+      assert(oracleGrid - actualGrid <= GRID + 1e-12, `v_bit ${angle}deg dz=${dz}: ${actualGrid} vs ${oracleGrid}`)
+    }
+  }
+
+  const bowlTool = normalizeToolForProject({
+    ...defaultTool('mm', 1),
+    id: 'bowl-tray-oracle',
+    name: 'Bowl Tray',
+    type: 'bowl_tray',
+    diameter: 20,
+    cornerRadius: 3,
+    cuttingLength: 10,
+  }, project)
+  assert(bowlTool.bowlTray)
+  for (const dz of [0, 0.1, 1.5, 3.0, 5.0]) {
+    const tipZ = 2.0
+    const z = tipZ + dz
+    const actual = profileRadius(bowlTool, tipZ, z)
+    const outer = tipZ + bowlTraySurfaceOffset(bowlTool.bowlTray, bowlTool.radius)
+    let oracle = 0
+    if (outer <= z + GRID / 10) oracle = bowlTool.radius
+    else {
+      let lo = 0
+      let hi = bowlTool.radius
+      for (let iter = 0; iter < 60; iter += 1) {
+        const mid = (lo + hi) * 0.5
+        if (tipZ + bowlTraySurfaceOffset(bowlTool.bowlTray, mid) <= z) lo = mid
+        else hi = mid
+      }
+      oracle = lo
+    }
+    const actualGrid = Math.floor(actual / GRID) * GRID
+    const oracleGrid = Math.floor(oracle / GRID) * GRID
+    assert(actualGrid <= oracleGrid + 1e-12, `bowl_tray dz=${dz}: ${actualGrid} > ${oracleGrid}`)
+    assert(oracleGrid - actualGrid <= GRID + 1e-12, `bowl_tray dz=${dz}: ${actualGrid} vs ${oracleGrid}`)
+  }
+
+  const taperedTool = normalizeToolForProject({
+    ...defaultTool('mm', 1),
+    id: 'tapered-ball-oracle',
+    name: 'Tapered Ball',
+    type: 'tapered_ball_endmill',
+    diameter: 6,
+    tipRadius: 0.5,
+    taperAngle: 10,
+    cuttingLength: 8,
+  }, project)
+  assert(taperedTool.taperedBall)
+  for (const dz of [-GRID * 0.05, 0, 0.1, 1.0, 3.0, 8.0, 10.0]) {
+    const tipZ = 2.0
+    const z = tipZ + dz
+    const actual = profileRadius(taperedTool, tipZ, z)
+    const heightAt = (r: number) => cutterSurfaceZ(
+      taperedTool.type, taperedTool.radius, tipZ, r, taperedTool.vBitAngle, taperedTool.taperedBall ?? undefined,
+    )
+    const outer = heightAt(taperedTool.radius)
+    assert(outer !== null)
+    let oracle = 0
+    if (tipZ > z + GRID / 10) oracle = 0
+    else if (outer <= z + GRID / 10) oracle = taperedTool.radius
+    else {
+      let lo = 0
+      let hi = taperedTool.radius
+      for (let iter = 0; iter < 60; iter += 1) {
+        const mid = (lo + hi) * 0.5
+        if ((heightAt(mid) ?? Infinity) <= z) lo = mid
+        else hi = mid
+      }
+      oracle = lo
+    }
+    const actualGrid = Math.floor(actual / GRID) * GRID
+    const oracleGrid = Math.floor(oracle / GRID) * GRID
+    assert(
+      actualGrid <= oracleGrid + 1e-12,
+      `tapered_ball_endmill dz=${dz}: ${actualGrid} over-estimated oracle ${oracleGrid}`,
+    )
+    assert(
+      oracleGrid - actualGrid <= GRID + 1e-12,
+      `tapered_ball_endmill dz=${dz}: ${actualGrid} diverged from oracle ${oracleGrid} by > 1 GRID`,
     )
   }
 }

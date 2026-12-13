@@ -18,7 +18,7 @@ import ClipperLib from 'clipper-lib'
 import type { Operation, Point, Project } from '../../types/project'
 import { findOperationTool } from '../../toolPolicy'
 import { bowlTrayReach } from '../../bowlTrayGeometry'
-import { effectiveToolTipRadius } from '../../taperedBallGeometry'
+import { effectiveToolTipRadius, taperedBallReach } from '../../taperedBallGeometry'
 import { cutterSurfaceZ } from '../simulation/tools'
 import { isRestSource, linkedRestSettings } from '../operations/operationChains'
 import type { SurfaceRestInput } from './finishSurface'
@@ -55,6 +55,11 @@ export function profileRadius(tool: NormalizedTool, tipZ: number, z: number): nu
   if (tipZ > z + GRID / 10) return 0
   const dz = Math.max(0, z - tipZ)
   if (tool.bowlTray) return bowlTrayReach(tool.bowlTray, dz)
+  if (tool.taperedBall) {
+    return dz >= tool.taperedBall.cuttingLength - GRID / 10
+      ? tool.taperedBall.outerRadius
+      : taperedBallReach(tool.taperedBall, dz)
+  }
   const r = tool.radius
   if (tool.type === 'flat_endmill' || tool.type === 'drill') {
     return r
@@ -67,7 +72,8 @@ export function profileRadius(tool: NormalizedTool, tipZ: number, z: number): nu
     const slope = Math.tan((includedAngle * Math.PI) / 360)
     return slope <= 1e-9 ? r : Math.min(r, dz * slope)
   }
-  const heightAt = (radius: number) => cutterSurfaceZ(tool.type, r, tipZ, radius, tool.vBitAngle)
+  const heightAt = (radius: number) =>
+    cutterSurfaceZ(tool.type, r, tipZ, radius, tool.vBitAngle, tool.taperedBall ?? undefined)
   const outer = heightAt(r)
   if (outer === null) return 0
   if (outer <= z + GRID / 10) return r
