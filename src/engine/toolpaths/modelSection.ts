@@ -33,6 +33,13 @@ import {
   buildWorkerGeometryCacheKey,
   getOrBuildCachedArtifact,
 } from './workerGeometryCache'
+import {
+  CLIPPER_WASM_END_TYPE,
+  CLIPPER_WASM_JOIN_TYPE,
+  differencePathsWasm,
+  offsetPolygons,
+} from '../clipperWasm'
+import { serializeCurveChords } from './curveChordEvidence'
 import { differenceClipperPaths, offsetClipperPaths, unionClipperPaths, unionClipperPathsEvenOdd } from './modelProtection'
 import { significantSilhouettePaths } from './silhouette'
 
@@ -405,16 +412,40 @@ export interface SlabUndercutShadow {
   margin: number
 }
 
+function modelSectionOffset(paths: ClipperPath[], delta: number): ClipperPath[] {
+  if (paths.length === 0) return []
+  if (Math.abs(delta) <= 1e-9) return paths
+  if (serializeCurveChords(paths).length > 0) return offsetClipperPaths(paths, delta)
+  return offsetPolygons(
+    paths,
+    Math.round(delta * DEFAULT_CLIPPER_SCALE),
+    CLIPPER_WASM_JOIN_TYPE.Miter,
+    CLIPPER_WASM_END_TYPE.ClosedPolygon,
+    2,
+    0.25,
+  )
+}
+
+function modelSectionDifference(subject: ClipperPath[], clip: ClipperPath[]): ClipperPath[] {
+  if (subject.length === 0 || clip.length === 0) return subject
+  if (serializeCurveChords(subject).length > 0 || serializeCurveChords(clip).length > 0) {
+    return differenceClipperPaths(subject, clip)
+  }
+  return differencePathsWasm(subject, clip)
+}
+
 export function finishModelSlabUndercutFromShadow(
   shadow: ClipperPath[],
   keepOut: ClipperPath[],
   margin: number,
 ): ClipperPath[] {
   if (shadow.length === 0) return []
-  const outside = keepOut.length > 0 ? differenceClipperPaths(shadow, offsetClipperPaths(keepOut, margin)) : shadow
+  const outside = keepOut.length > 0
+    ? modelSectionDifference(shadow, modelSectionOffset(keepOut, margin))
+    : shadow
   if (outside.length === 0) return []
-  const opened = offsetClipperPaths(outside, -margin / 2)
-  return opened.length > 0 ? offsetClipperPaths(opened, margin * 1.5) : []
+  const opened = modelSectionOffset(outside, -margin / 2)
+  return opened.length > 0 ? modelSectionOffset(opened, margin * 1.5) : []
 }
 
 export function modelSlabUndercutShadowPaths(

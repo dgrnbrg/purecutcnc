@@ -35,6 +35,8 @@ import {
   type UndercutRasterScratch,
 } from './modelSection'
 import { differenceClipperPaths, pointInClipperPaths } from './modelProtection'
+import { markCurveChord, serializeCurveChords } from './curveChordEvidence'
+import { setClipperWasmForcedOffForTest } from '../clipperWasm'
 import { DEFAULT_CLIPPER_SCALE } from './geometry'
 import type { ClipperPath } from './types'
 import type { ToolpathWarning } from './warningCodes'
@@ -365,6 +367,43 @@ function testShadowKeepOutFilteringAndInPlaceMutation(): void {
   assert(pointInClipperPaths(after.paths, { x: 11, y: 1 }), 'in-place mutated mesh covers shifted (11, 1)')
 }
 
+function testFinishSlabUndercutWasmParityAndCurveChords(): void {
+  console.log('Testing finishModelSlabUndercutFromShadow Seam 4 WASM parity & curve-chord fallback...')
+  const makePolygonCircle = (cx: number, cy: number, r: number, n: number): ClipperPath => {
+    const out: ClipperPath = []
+    for (let i = 0; i < n; i += 1) {
+      const a = (i / n) * Math.PI * 2
+      out.push({
+        X: Math.round((cx + Math.cos(a) * r) * DEFAULT_CLIPPER_SCALE),
+        Y: Math.round((cy + Math.sin(a) * r) * DEFAULT_CLIPPER_SCALE),
+      })
+    }
+    return out
+  }
+  const shadow = [makePolygonCircle(0, 0, 10, 96)]
+  const keepOut = [makePolygonCircle(-2, 0, 6, 96)]
+
+  setClipperWasmForcedOffForTest(false)
+  const wasmOut = finishModelSlabUndercutFromShadow(shadow, keepOut, 0.02)
+  setClipperWasmForcedOffForTest(true)
+  const jsOut = finishModelSlabUndercutFromShadow(shadow, keepOut, 0.02)
+  setClipperWasmForcedOffForTest(false)
+
+  assert(wasmOut.length > 0 && jsOut.length > 0, 'undercut crescent is non-empty')
+  const symDiff = areaOf(differenceClipperPaths(wasmOut, jsOut)) + areaOf(differenceClipperPaths(jsOut, wasmOut))
+  assert(symDiff < 1e-3, `WASM vs JS undercut finish symDiff=${symDiff} exceeds 1e-3`)
+
+  // Curve-chord evidence on shadow must survive via curve-chord fallback
+  const curvedShadow = [makePolygonCircle(0, 0, 10, 32)]
+  markCurveChord(curvedShadow[0][0], curvedShadow[0][1], { x: 0, y: 0 })
+  const curvedOut = finishModelSlabUndercutFromShadow(curvedShadow, keepOut, 0.02)
+  assert(curvedOut.length > 0, 'curved shadow undercut finish is non-empty')
+  assert(
+    serializeCurveChords(curvedOut).length > 0,
+    'curve-chord evidence must be preserved through finishModelSlabUndercutFromShadow',
+  )
+}
+
 testLipBetweenLevels()
 testUndercutCheck()
 testNoUndercutAddsNothing()
@@ -375,4 +414,5 @@ testInchNoUndercutAddsNothing()
 testInchOverhangKeepOutAreaParity()
 testLargeInchRasterCapNoPhantomRingsAndCoversOverhang()
 testShadowKeepOutFilteringAndInPlaceMutation()
+testFinishSlabUndercutWasmParityAndCurveChords()
 console.log('modelSection tests passed')
