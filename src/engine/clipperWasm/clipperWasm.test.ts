@@ -629,6 +629,128 @@ function makeReliefContour(vertexCount: number, radius: number): ClipperPath {
   return pts
 }
 
+function testAdversarialRegressions(): void {
+  // 1. Depth-4 PolyTree nesting (outer -> hole -> island -> hole -> island)
+  const outerA = makeRect(0, 0, 400_000, 400_000, true)
+  const holeB = makeRect(40_000, 40_000, 360_000, 360_000, false)
+  const islandC = makeRect(80_000, 80_000, 320_000, 320_000, true)
+  const holeD = makeRect(120_000, 120_000, 280_000, 280_000, false)
+  const islandE = makeRect(160_000, 160_000, 240_000, 240_000, true)
+  setClipperWasmForcedOffForTest(false)
+  const treeWasm = booleanOpPolyTree([outerA, holeB, islandC, holeD, islandE], [], CLIPPER_WASM_CLIP_TYPE.Union)
+  setClipperWasmForcedOffForTest(true)
+  const treeJs = booleanOpPolyTree([outerA, holeB, islandC, holeD, islandE], [], CLIPPER_WASM_CLIP_TYPE.Union)
+  setClipperWasmForcedOffForTest(false)
+  assert.equal(treeWasm.length, 3, 'Depth-4 PolyTree must yield 3 outer regions (A, C, E)')
+  assert.equal(treeWasm.length, treeJs.length)
+  for (const reg of treeWasm) {
+    assert.ok(signedAreaGrid2(reg.outer) > 0, 'PolyTree outer must be CCW')
+    for (const isl of reg.islands) {
+      assert.ok(signedAreaGrid2(isl) < 0, 'PolyTree hole must be CW')
+    }
+  }
+
+  // 2. Regression: depth-3 nested island-in-hole with mixed outer/island join types
+  //    (outerJoinType !== islandJoinType must not wipe out nested islands via global Difference)
+  setClipperWasmForcedOffForTest(false)
+  const mixedWasm = runLevelInsetTreeWasm({
+    silhouette: [outerA, holeB, islandC, holeD],
+    keepOut: [],
+    decimationMarginScaled: 0,
+    initialInsetScaled: 5_000,
+    stepoverScaled: 5_000,
+    maxRings: 3,
+    outerJoinType: CLIPPER_WASM_JOIN_TYPE.Miter,
+    islandJoinType: CLIPPER_WASM_JOIN_TYPE.Round,
+  })
+  setClipperWasmForcedOffForTest(true)
+  const mixedJs = runLevelInsetTreeWasm({
+    silhouette: [outerA, holeB, islandC, holeD],
+    keepOut: [],
+    decimationMarginScaled: 0,
+    initialInsetScaled: 5_000,
+    stepoverScaled: 5_000,
+    maxRings: 3,
+    outerJoinType: CLIPPER_WASM_JOIN_TYPE.Miter,
+    islandJoinType: CLIPPER_WASM_JOIN_TYPE.Round,
+  })
+  setClipperWasmForcedOffForTest(false)
+  assert.equal(mixedWasm.length, mixedJs.length, 'Mixed-join depth-3 level inset ring count must match JS')
+  assert.equal(
+    mixedWasm[0]?.length,
+    mixedJs[0]?.length,
+    `Mixed-join depth-3 ring 0 must preserve nested island (${mixedWasm[0]?.length} vs ${mixedJs[0]?.length})`,
+  )
+
+  // 3. Regression: PolySlice.area2 int64_t overflow on large coordinates (both i32 <= 2e9 and i64 > 2e9)
+  //    [-1.25e9, 1.25e9]^2 has 2 * area = 1.25e19 > INT64_MAX (9.22e18), wrapping negative in int64_t!
+  const largeSqI32 = makeRect(-1_250_000_000, -1_250_000_000, 1_250_000_000, 1_250_000_000, true)
+  const largeHoleI32 = makeRect(-250_000_000, -250_000_000, 250_000_000, 250_000_000, true)
+  setClipperWasmForcedOffForTest(false)
+  const largeTreeWasm = booleanOpPolyTree([largeSqI32], [largeHoleI32], CLIPPER_WASM_CLIP_TYPE.Difference)
+  setClipperWasmForcedOffForTest(true)
+  const largeTreeJs = booleanOpPolyTree([largeSqI32], [largeHoleI32], CLIPPER_WASM_CLIP_TYPE.Difference)
+  setClipperWasmForcedOffForTest(false)
+  assert.equal(
+    largeTreeWasm.length,
+    largeTreeJs.length,
+    `booleanOpPolyTree on [-1.25e9, 1.25e9]^2 must not misclassify outer as hole due to int64 area2 overflow (${largeTreeWasm.length} vs ${largeTreeJs.length})`,
+  )
+
+  setClipperWasmForcedOffForTest(false)
+  const largeOffWasm = offsetPolygons([largeSqI32], -100_000, CLIPPER_WASM_JOIN_TYPE.Miter)
+  setClipperWasmForcedOffForTest(true)
+  const largeOffJs = offsetPolygons([largeSqI32], -100_000, CLIPPER_WASM_JOIN_TYPE.Miter)
+  setClipperWasmForcedOffForTest(false)
+  assert.equal(
+    largeOffWasm.length,
+    largeOffJs.length,
+    `offsetPolygons(-100k) on [-1.25e9, 1.25e9]^2 must not invert/collapse due to int64 area2 overflow (${largeOffWasm.length} vs ${largeOffJs.length})`,
+  )
+
+  const hugeSqI64 = makeRect(-1_000_000_000_000, -1_000_000_000_000, 1_000_000_000_000, 1_000_000_000_000, true)
+  setClipperWasmForcedOffForTest(false)
+  const hugeOffWasm = offsetPolygons([hugeSqI64], -100_000, CLIPPER_WASM_JOIN_TYPE.Miter)
+  setClipperWasmForcedOffForTest(true)
+  const hugeOffJs = offsetPolygons([hugeSqI64], -100_000, CLIPPER_WASM_JOIN_TYPE.Miter)
+  setClipperWasmForcedOffForTest(false)
+  assert.equal(
+    hugeOffWasm.length,
+    hugeOffJs.length,
+    `i64 offsetPolygons(-100k) on [-1e12, 1e12]^2 must not collapse due to int64 area2 overflow (${hugeOffWasm.length} vs ${hugeOffJs.length})`,
+  )
+
+  // 4. Open-stroke etOpenRound stress: 550 overlapping strokes + T-junctions + 180-deg hairpins + 0-length segments
+  const strokes: ClipperPath[] = []
+  for (let i = 0; i < 550; i += 1) {
+    const y = (i % 25) * 5_000
+    const x = Math.floor(i / 25) * 8_000
+    strokes.push([
+      { X: x, Y: y },
+      { X: x + 20_000, Y: y + 3_000 },
+      { X: x + 20_000, Y: y + 3_000 },
+      { X: x + 35_000, Y: y },
+    ])
+  }
+  strokes.push([{ X: 50_000, Y: 50_000 }, { X: 50_000, Y: 50_000 }])
+  strokes.push([{ X: 0, Y: 100_000 }, { X: 100_000, Y: 100_000 }])
+  strokes.push([{ X: 50_000, Y: 100_000 }, { X: 50_000, Y: 150_000 }])
+  strokes.push([{ X: 0, Y: 200_000 }, { X: 50_000, Y: 200_000 }, { X: 0, Y: 200_000 }])
+  const sweptWasm = runSweptUnionWasm([{ radiusScaled: 4_000, paths: strokes }], 5.0)
+  setClipperWasmForcedOffForTest(true)
+  const sweptJs = runSweptUnionWasm([{ radiusScaled: 4_000, paths: strokes }], 5.0)
+  setClipperWasmForcedOffForTest(false)
+  assertGeometricEquivalence('550-stroke sweptUnion', sweptWasm, sweptJs, 10.0, 0.05)
+
+  // 5. 20,000-vertex relief polygon arena stress check
+  const relief20k = [makeReliefContour(20_000, 500_000)]
+  const clipBox = [makeRect(-400_000, -400_000, 400_000, 400_000)]
+  const rDiff = booleanOp(relief20k, clipBox, CLIPPER_WASM_CLIP_TYPE.Difference)
+  assert.ok(rDiff.length >= 1 && rDiff[0].length > 100)
+  const stats = getClipperWasmMemoryStats()
+  assert.ok(stats !== null && stats.arenaUsed === 0)
+}
+
 function testPerfGate(): void {
   const subjectContour = makeReliefContour(2_000, 500_000)
   const tinyBox = makeRect(0, 0, 100_000, 100_000)
@@ -686,6 +808,7 @@ async function main(): Promise<void> {
   testChainedPipelines()
   testArenaReset10000Calls()
   await testCorruptedWasmFallback()
+  testAdversarialRegressions()
   testPerfGate()
   console.log('src/engine/clipperWasm/clipperWasm.test.ts: all assertions passed')
 }

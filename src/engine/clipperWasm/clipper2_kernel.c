@@ -102,8 +102,8 @@ static inline void arena_restore(uint32_t mark) {
 
 static void *arena_alloc_bytes(uint32_t bytes) {
   arena_ensure_init();
-  uint32_t aligned = (bytes + 7u) & ~7u;
-  if (aligned == 0) aligned = 8u;
+  uint32_t aligned = (bytes + 15u) & ~15u;
+  if (aligned == 0) aligned = 16u;
   uint32_t next = g_arena_ptr + aligned;
   if (next < g_arena_ptr) return (void *)0;
   uint32_t cur_bytes = (uint32_t)__builtin_wasm_memory_size(0) * 65536u;
@@ -331,7 +331,7 @@ typedef struct {
 typedef struct {
   int32_t start;
   int32_t len;
-  int64_t area2; /* 2 * signed area */
+  i128_t area2; /* 2 * signed area (128-bit to avoid int64 overflow above ~3e9 coords) */
   int64_t min_x, min_y, max_x, max_y;
 } PolySlice;
 
@@ -373,14 +373,14 @@ static void polylist_ensure_polys(PolyList *pl, int32_t extra) {
   pl->poly_cap = next_cap;
 }
 
-static int64_t compute_area2(const Point64 *pts, int32_t n) {
+static i128_t compute_area2(const Point64 *pts, int32_t n) {
   if (n < 3) return 0;
   i128_t sum = 0;
   for (int32_t i = 0; i < n; i++) {
     int32_t j = (i + 1 == n) ? 0 : i + 1;
     sum += cross_i128(pts[i].x, pts[i].y, pts[j].x, pts[j].y);
   }
-  return (int64_t)sum;
+  return sum;
 }
 
 static void polylist_push_poly(PolyList *pl, const Point64 *pts, int32_t n) {
@@ -525,7 +525,7 @@ static int32_t *polylist_pack_i32_at_mark(const PolyList *pl, uint32_t dest_mark
     }
   }
   uint32_t bytes = (uint32_t)total_i32 * 4u;
-  uint32_t aligned = (bytes + 7u) & ~7u;
+  uint32_t aligned = (bytes + 15u) & ~15u;
   void *dest = (void *)(uintptr_t)dest_mark;
   memmove(dest, tmp, bytes);
   arena_restore(dest_mark + aligned);
@@ -1778,7 +1778,7 @@ static void vatti_execute(VattiCtx *c, PolyList *out) {
 
     int32_t n = clean_closed_ring(raw, cnt, cleaned);
     if (n < 3) continue;
-    int64_t area2 = compute_area2(cleaned, n);
+    i128_t area2 = compute_area2(cleaned, n);
     if (area2 == 0) continue;
     if (c->reverse_solution) {
       for (int32_t i = 0; i < n / 2; i++) {
@@ -2226,14 +2226,16 @@ static void offset_polylist(
     /* Remove the outermost enclosing box (matching box bounds / largest area) */
     polylist_init(out, tmp_out.pt_count + 8, tmp_out.poly_count + 4);
     int32_t box_idx = -1;
-    int64_t best_area = -1;
+    u128_t best_area = 0;
+    int has_best = 0;
     for (int32_t i = 0; i < tmp_out.poly_count; i++) {
       const PolySlice *s = &tmp_out.polys[i];
       if (s->min_x <= minx - 10 && s->max_x >= maxx + 10 && s->min_y <= miny - 10 && s->max_y >= maxy + 10) {
-        int64_t a = s->area2 < 0 ? -s->area2 : s->area2;
-        if (a > best_area) {
+        u128_t a = abs_i128(s->area2);
+        if (!has_best || a > best_area) {
           best_area = a;
           box_idx = i;
+          has_best = 1;
         }
       }
     }
@@ -2297,8 +2299,8 @@ static int32_t poly_inside_poly(const PolyList *pl, int32_t inner_idx, int32_t o
   /* All vertices lie on boundary; test edge midpoint */
   for (int32_t k = 0; k < si->len; k++) {
     int32_t kn = (k + 1 == si->len) ? 0 : k + 1;
-    int64_t mx = (pi[k].x + pi[kn].x) / 2;
-    int64_t my = (pi[k].y + pi[kn].y) / 2;
+    int64_t mx = (pi[k].x / 2) + (pi[kn].x / 2) + ((pi[k].x & 1) & (pi[kn].x & 1));
+    int64_t my = (pi[k].y / 2) + (pi[kn].y / 2) + ((pi[k].y & 1) & (pi[kn].y & 1));
     int32_t pip = point_in_polygon(mx, my, po, so->len);
     if (pip > 0) return 1;
     if (pip == 0) return 0;
@@ -2306,39 +2308,26 @@ static int32_t poly_inside_poly(const PolyList *pl, int32_t inner_idx, int32_t o
   return 0;
 }
 
-/* Pack PolyList into flat PolyTree regions:
-   [regionCount, for each outer: islandCount, outerLen, x0, y0, ..., island0Len, ...] */
-static int32_t *pack_polytree_regions_i32_at_mark(const PolyList *pl, uint32_t dest_mark) {
+static void compute_polytree_parents(const PolyList *pl, int32_t *parent) {
   int32_t n = pl->poly_count;
-  if (n == 0) {
-    int32_t *res = (int32_t *)(uintptr_t)dest_mark;
-    res[0] = 0;
-    arena_restore(dest_mark + 8u);
-    return res;
-  }
-
-  /* Sort indices by |area2| ascending */
+  if (n <= 0) return;
   int32_t *order = (int32_t *)arena_alloc_bytes((uint32_t)n * 4u);
-  int32_t *parent = (int32_t *)arena_alloc_bytes((uint32_t)n * 4u);
   for (int32_t i = 0; i < n; i++) {
     order[i] = i;
     parent[i] = -1;
   }
   for (int32_t i = 1; i < n; i++) {
     int32_t key = order[i];
-    int64_t ka = pl->polys[key].area2;
-    if (ka < 0) ka = -ka;
+    u128_t ka = abs_i128(pl->polys[key].area2);
     int32_t j = i - 1;
     while (j >= 0) {
-      int64_t ja = pl->polys[order[j]].area2;
-      if (ja < 0) ja = -ja;
+      u128_t ja = abs_i128(pl->polys[order[j]].area2);
       if (ja <= ka) break;
       order[j + 1] = order[j];
       j--;
     }
     order[j + 1] = key;
   }
-
   for (int32_t oi = 0; oi < n; oi++) {
     int32_t child = order[oi];
     int child_is_hole = (pl->polys[child].area2 < 0);
@@ -2352,6 +2341,21 @@ static int32_t *pack_polytree_regions_i32_at_mark(const PolyList *pl, uint32_t d
       }
     }
   }
+}
+
+/* Pack PolyList into flat PolyTree regions:
+   [regionCount, for each outer: islandCount, outerLen, x0, y0, ..., island0Len, ...] */
+static int32_t *pack_polytree_regions_i32_at_mark(const PolyList *pl, uint32_t dest_mark) {
+  int32_t n = pl->poly_count;
+  if (n == 0) {
+    int32_t *res = (int32_t *)(uintptr_t)dest_mark;
+    res[0] = 0;
+    arena_restore(dest_mark + 16u);
+    return res;
+  }
+
+  int32_t *parent = (int32_t *)arena_alloc_bytes((uint32_t)n * 4u);
+  compute_polytree_parents(pl, parent);
 
   /* Count outers and compute output size */
   int32_t region_count = 0;
@@ -2395,7 +2399,7 @@ static int32_t *pack_polytree_regions_i32_at_mark(const PolyList *pl, uint32_t d
   }
 
   uint32_t bytes = (uint32_t)total_i32 * 4u;
-  uint32_t aligned = (bytes + 7u) & ~7u;
+  uint32_t aligned = (bytes + 15u) & ~15u;
   void *dest = (void *)(uintptr_t)dest_mark;
   memmove(dest, tmp, bytes);
   arena_restore(dest_mark + aligned);
@@ -2699,7 +2703,10 @@ int32_t wasm_split_rest_regions_i32(int32_t rest_ptr, double clearance_scaled, d
   return (int32_t)(uintptr_t)res;
 }
 
-/* Helper: build inset regions from PolyList (outers area2 > 0, holes area2 < 0) */
+/* Helper: build inset regions from PolyList (outers area2 > 0, holes area2 < 0).
+   When outer_join != island_join, extracts PolyTree regions (outer + its direct
+   child holes only) and offsets/differences each region independently so a
+   parent hole's expansion never covers a nested island at depth 3+. */
 static void build_inset_step(
   const PolyList *current,
   double delta_scaled,
@@ -2718,32 +2725,63 @@ static void build_inset_step(
     return;
   }
 
-  PolyList outers, holes;
-  polylist_init(&outers, current->pt_count + 8, current->poly_count + 2);
-  polylist_init(&holes, current->pt_count + 8, current->poly_count + 2);
-  for (int32_t i = 0; i < current->poly_count; i++) {
-    const PolySlice *s = &current->polys[i];
-    if (s->area2 >= 0) {
-      polylist_push_poly(&outers, current->pts + s->start, s->len);
-    } else {
-      /* Reverse hole to CCW so positive offset expands it */
-      Point64 *rev = (Point64 *)arena_alloc_bytes((uint32_t)s->len * (uint32_t)sizeof(Point64));
-      for (int32_t k = 0; k < s->len; k++) rev[k] = current->pts[s->start + s->len - 1 - k];
-      polylist_push_poly(&holes, rev, s->len);
-    }
-  }
-  PolyList inset_outers, exp_holes;
-  offset_polylist(&outers, outer_join, END_CLOSED_POLYGON, -delta_scaled, 2.0, arc_tol, &inset_outers);
-  if (inset_outers.poly_count == 0) {
+  int32_t n = current->poly_count;
+  if (n == 0) {
     polylist_init(next_out, 8, 2);
     return;
   }
-  if (holes.poly_count == 0) {
-    *next_out = inset_outers;
-    return;
+
+  int32_t *parent = (int32_t *)arena_alloc_bytes((uint32_t)n * 4u);
+  compute_polytree_parents(current, parent);
+
+  polylist_init(next_out, current->pt_count + 16, current->poly_count + 4);
+
+  for (int32_t i = 0; i < n; i++) {
+    if (current->polys[i].area2 <= 0) continue;
+
+    PolyList reg_outer, reg_holes;
+    polylist_init(&reg_outer, current->polys[i].len + 4, 2);
+    polylist_push_poly(&reg_outer, current->pts + current->polys[i].start, current->polys[i].len);
+
+    PolyList inset_outer;
+    offset_polylist(&reg_outer, outer_join, END_CLOSED_POLYGON, -delta_scaled, 2.0, arc_tol, &inset_outer);
+    if (inset_outer.poly_count == 0) continue;
+
+    int32_t direct_hole_count = 0;
+    int32_t direct_hole_pts = 0;
+    for (int32_t h = 0; h < n; h++) {
+      if (parent[h] == i && current->polys[h].area2 < 0) {
+        direct_hole_count++;
+        direct_hole_pts += current->polys[h].len;
+      }
+    }
+
+    if (direct_hole_count == 0) {
+      for (int32_t k = 0; k < inset_outer.poly_count; k++) {
+        polylist_push_poly(next_out, inset_outer.pts + inset_outer.polys[k].start, inset_outer.polys[k].len);
+      }
+      continue;
+    }
+
+    polylist_init(&reg_holes, direct_hole_pts + 4, direct_hole_count + 2);
+    for (int32_t h = 0; h < n; h++) {
+      if (parent[h] == i && current->polys[h].area2 < 0) {
+        const PolySlice *sh = &current->polys[h];
+        Point64 *rev = (Point64 *)arena_alloc_bytes((uint32_t)sh->len * (uint32_t)sizeof(Point64));
+        for (int32_t k = 0; k < sh->len; k++) {
+          rev[k] = current->pts[sh->start + sh->len - 1 - k];
+        }
+        polylist_push_poly(&reg_holes, rev, sh->len);
+      }
+    }
+
+    PolyList exp_holes, reg_diff;
+    offset_polylist(&reg_holes, island_join, END_CLOSED_POLYGON, delta_scaled, 2.0, arc_tol, &exp_holes);
+    clip_polylists(CLIP_DIFFERENCE, FILL_NON_ZERO, FILL_NON_ZERO, 0, &inset_outer, &exp_holes, &reg_diff);
+    for (int32_t k = 0; k < reg_diff.poly_count; k++) {
+      polylist_push_poly(next_out, reg_diff.pts + reg_diff.polys[k].start, reg_diff.polys[k].len);
+    }
   }
-  offset_polylist(&holes, island_join, END_CLOSED_POLYGON, delta_scaled, 2.0, arc_tol, &exp_holes);
-  clip_polylists(CLIP_DIFFERENCE, FILL_NON_ZERO, FILL_NON_ZERO, 0, &inset_outers, &exp_holes, next_out);
 }
 
 /* 4. Iterative inward inset ring loop returning packed ring PolyTrees:
@@ -2842,28 +2880,31 @@ int32_t wasm_inset_ring_loop_i32(
 
     /* Compact out_buf + saved next_pl down to mark so memory doesn't grow across rings */
     uint32_t out_bytes = (uint32_t)out_len * 4u;
-    uint32_t out_aligned = (out_bytes + 7u) & ~7u;
+    uint32_t out_aligned = (out_bytes + 15u) & ~15u;
     int32_t *compact_out = (int32_t *)(uintptr_t)mark;
     memmove(compact_out, out_buf, out_bytes);
     out_buf = compact_out;
+    out_cap = (int32_t)(out_aligned / 4u);
 
     uint32_t pts_bytes = (uint32_t)n_pts * (uint32_t)sizeof(Point64);
+    uint32_t pts_aligned = (pts_bytes + 15u) & ~15u;
     uint32_t polys_bytes = (uint32_t)n_polys * (uint32_t)sizeof(PolySlice);
+    uint32_t polys_aligned = (polys_bytes + 15u) & ~15u;
     cur.pts = (Point64 *)(uintptr_t)(mark + out_aligned);
     memmove(cur.pts, saved_pts, pts_bytes);
     cur.pt_count = n_pts;
     cur.pt_cap = n_pts;
-    cur.polys = (PolySlice *)(uintptr_t)(mark + out_aligned + ((pts_bytes + 7u) & ~7u));
+    cur.polys = (PolySlice *)(uintptr_t)(mark + out_aligned + pts_aligned);
     memmove(cur.polys, saved_polys, polys_bytes);
     cur.poly_count = n_polys;
     cur.poly_cap = n_polys;
 
-    arena_restore(mark + out_aligned + ((pts_bytes + 7u) & ~7u) + ((polys_bytes + 7u) & ~7u));
+    arena_restore(mark + out_aligned + pts_aligned + polys_aligned);
   }
 
   out_buf[0] = ring_count;
   uint32_t final_bytes = (uint32_t)out_len * 4u;
-  uint32_t final_aligned = (final_bytes + 7u) & ~7u;
+  uint32_t final_aligned = (final_bytes + 15u) & ~15u;
   arena_restore(mark + final_aligned);
   return (int32_t)(uintptr_t)out_buf;
 }
@@ -2892,7 +2933,7 @@ int32_t wasm_level_inset_tree_i32(
   } else if (keep_out.poly_count > 0) {
     clip_polylists(CLIP_DIFFERENCE, FILL_NON_ZERO, FILL_NON_ZERO, 0, &sil, &keep_out, &clearable);
   } else {
-    clearable = sil;
+    clip_polylists(CLIP_UNION, FILL_NON_ZERO, FILL_NON_ZERO, 0, &sil, (const PolyList *)0, &clearable);
   }
 
   int32_t *packed_base = polylist_pack_i32_at_mark(&clearable, mark);
