@@ -49,6 +49,8 @@ const BASE_PATH = '/deep/nested/app'
  * that nothing *else* fails to load.
  */
 const EXPECTED_ABSENT = ['version.json']
+/** External optional analytics script (`src/utils/analytics.ts`); may be blocked in offline/sandboxed runs. */
+const OPTIONAL_EXTERNAL_URLS = new Set(['https://gc.zgo.at/count.js'])
 
 const TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -95,7 +97,13 @@ async function main(): Promise<void> {
     angleChunks.length === 1,
     `expected 1, found ${angleChunks.length}`,
   )
-  if (workerChunks.length !== 1 || angleChunks.length !== 1) {
+  const subChunks = assets.filter((name) => /^computeSub\.worker-.*\.js$/.test(name))
+  check(
+    `the build emits exactly one compute sub-worker chunk (${subChunks.join(', ') || 'none'})`,
+    subChunks.length === 1,
+    `expected 1, found ${subChunks.length}`,
+  )
+  if (workerChunks.length !== 1 || angleChunks.length !== 1 || subChunks.length !== 1) {
     console.log(`\n${passed} passed, ${failed} failed`)
     process.exit(1)
   }
@@ -127,7 +135,9 @@ async function main(): Promise<void> {
     const consoleErrors: string[] = []
     const failedRequests: string[] = []
     const workerUrls: string[] = []
-    const expected = (url: string): boolean => EXPECTED_ABSENT.some((name) => url.endsWith(name))
+    const expected = (url: string): boolean => (
+      EXPECTED_ABSENT.some((name) => url.endsWith(name)) || OPTIONAL_EXTERNAL_URLS.has(url)
+    )
     page.on('console', (message) => {
       if (message.type() !== 'error') return
       // A resource-load failure names the file in `location`, not in the
@@ -255,6 +265,131 @@ async function main(): Promise<void> {
       `the production angle worker chunk starts and answers on its coordinator port (${angleHandshake.detail})`,
       angleHandshake.ok,
       angleHandshake.detail,
+    )
+
+    // The compute sub-worker: ready handshake + echo install + batch round-trip.
+    const subHandshake = await page.evaluate(async (workerFile: string) => {
+      return await new Promise<{ ok: boolean; detail: string }>((settle) => {
+        let worker: Worker
+        try {
+          worker = new Worker(new URL(`./assets/${workerFile}`, location.href), { type: 'module' })
+        } catch (error) {
+          settle({ ok: false, detail: `construction threw: ${String(error)}` })
+          return
+        }
+        const timer = setTimeout(() => {
+          worker.terminate()
+          settle({ ok: false, detail: 'no reply within 20s' })
+        }, 20_000)
+        let protoVersion = 0
+        worker.onerror = (event) => {
+          clearTimeout(timer)
+          worker.terminate()
+          settle({ ok: false, detail: `worker error: ${(event as ErrorEvent).message ?? 'unknown'}` })
+        }
+        worker.onmessage = (event: MessageEvent<unknown>) => {
+          const reply = event.data as {
+            kind?: string
+            protocolVersion?: number
+            results?: Array<{ jobIndex?: number; payload?: unknown }>
+            phase?: string
+            message?: string
+          }
+          if (!reply || typeof reply.kind !== 'string') return
+          if (reply.kind === 'ready') {
+            protoVersion = Number(reply.protocolVersion ?? 0)
+            worker.postMessage({
+              kind: 'install',
+              kernelId: 'compute-pool:echo',
+              protocolVersion: protoVersion,
+              epoch: 1,
+              setup: null,
+            })
+            return
+          }
+          if (reply.kind === 'installed') {
+            worker.postMessage({
+              kind: 'batch',
+              epoch: 1,
+              batchId: 1,
+              jobs: [{ jobIndex: 0, payload: 'ping' }],
+            })
+            return
+          }
+          if (reply.kind === 'result') {
+            clearTimeout(timer)
+            worker.postMessage({ kind: 'dispose' })
+            worker.terminate()
+            const first = reply.results?.[0]
+            if (first && first.jobIndex === 0 && first.payload === 'ping') {
+              settle({ ok: true, detail: `protocol v${String(protoVersion)}` })
+            } else {
+              settle({ ok: false, detail: `unexpected result: ${JSON.stringify(reply).slice(0, 160)}` })
+            }
+            return
+          }
+          if (reply.kind === 'error') {
+            clearTimeout(timer)
+            worker.terminate()
+            settle({ ok: false, detail: `error (${String(reply.phase)}): ${String(reply.message).slice(0, 120)}` })
+          }
+        }
+      })
+    }, subChunks[0])
+
+    check(
+      `the production compute sub-worker chunk starts and completes install/batch (${subHandshake.detail})`,
+      subHandshake.ok,
+      subHandshake.detail,
+    )
+
+    // Nested spawn from inside `toolpath.worker-*.js` under `/deep/nested/app/`:
+    // verifies `new URL('./computeSub.worker.ts', import.meta.url)` resolves cleanly
+    // from the hashed worker chunk directory with zero 404s.
+    const nestedProbe = await page.evaluate(async (workerFile: string) => {
+      return await new Promise<{ ok: boolean; detail: string }>((settle) => {
+        let worker: Worker
+        try {
+          worker = new Worker(new URL(`./assets/${workerFile}`, location.href), { type: 'module' })
+        } catch (error) {
+          settle({ ok: false, detail: `construction threw: ${String(error)}` })
+          return
+        }
+        const timer = setTimeout(() => {
+          worker.terminate()
+          settle({ ok: false, detail: 'nested sub-worker probe timed out within 20s' })
+        }, 20_000)
+        worker.onerror = (event) => {
+          clearTimeout(timer)
+          worker.terminate()
+          settle({ ok: false, detail: `worker error: ${(event as ErrorEvent).message ?? 'unknown'}` })
+        }
+        worker.onmessage = (event: MessageEvent<unknown>) => {
+          const msg = event.data as { kind?: string; ok?: boolean; detail?: string }
+          if (!msg || typeof msg.kind !== 'string') return
+          if (msg.kind === 'ready') {
+            worker.postMessage({ kind: 'probeNestedWorker' })
+            return
+          }
+          if (msg.kind === 'nestedWorkerProbe') {
+            clearTimeout(timer)
+            worker.terminate()
+            settle({ ok: Boolean(msg.ok), detail: String(msg.detail ?? '') })
+          }
+        }
+      })
+    }, workerChunks[0])
+
+    check(
+      `toolpath.worker spawns nested computeSub.worker under nested path (${nestedProbe.detail})`,
+      nestedProbe.ok,
+      nestedProbe.detail,
+    )
+
+    check(
+      'no nested worker request failed or returned 4xx/5xx under the nested path',
+      failedRequests.length === 0 && consoleErrors.length === 0,
+      [...failedRequests, ...consoleErrors].join(' | '),
     )
   } finally {
     await browser.close()
