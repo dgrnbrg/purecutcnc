@@ -164,7 +164,7 @@ function rasterTriangles(
   rasterTrianglesWindow(heights, grid, positions, stride, index, 0, grid.rows - 1)
 }
 
-function collectModelTargetMeshes(
+export function collectModelTargetMeshes(
   module: ManifoldToplevel,
   project: Project,
   setup?: Pick<MachiningSetup, 'orientation' | 'kind'>,
@@ -268,11 +268,16 @@ export function rasterModelTargetHeights(
 export interface ModelTargetTiledOptions {
   readonly stripCount?: number
   readonly workerSource?: ComputeWorkerSource<unknown, unknown, unknown> | null
+  readonly gpuTargetRasterizer?: (
+    grid: SimulationGrid,
+    meshes: readonly ModelTargetMeshBuffer[],
+  ) => Promise<Float32Array | null>
 }
 
 /**
  * Strip-windowed parallel counterpart of {@link rasterModelTargetHeights}
- * driven through `ComputePool` (`MODEL_TARGET_STRIP_KERNEL`).
+ * driven through `ComputePool` (`MODEL_TARGET_STRIP_KERNEL`), or an optional
+ * GPU target rasterizer with transparent CPU/worker fallback.
  */
 export async function rasterModelTargetHeightsTiled(
   module: ManifoldToplevel,
@@ -283,6 +288,10 @@ export async function rasterModelTargetHeightsTiled(
 ): Promise<Float32Array | null> {
   const meshes = collectModelTargetMeshes(module, project, setup)
   if (!meshes) return null
+  if (options.gpuTargetRasterizer) {
+    const gpuHeights = await options.gpuTargetRasterizer(grid, meshes)
+    if (gpuHeights) return gpuHeights
+  }
   return rasterModelTargetMeshesTiledAsync(grid, meshes, options)
 }
 

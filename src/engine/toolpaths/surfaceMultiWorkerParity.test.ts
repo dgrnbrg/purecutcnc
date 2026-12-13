@@ -749,6 +749,136 @@ function makeRoundedSeededRoughAndCleanupProject(): { project: Project; cleanupI
   }
 }
 
+function makeRoughUndercutAndNeighbourProject(): {
+  project: Project
+  targetUndercutOpId: string
+  neighbourUndercutOpId: string
+} {
+  const appendBox = (
+    verts: number[],
+    idxs: number[],
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+    z0: number,
+    z1: number,
+  ): void => {
+    const off = verts.length / 3
+    const corners = [
+      [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+      [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+    ]
+    for (const c of corners) verts.push(c[0], c[1], c[2])
+    const faces = [
+      [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+      [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5],
+      [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7],
+    ]
+    for (const f of faces) idxs.push(off + f[0], off + f[1], off + f[2])
+  }
+
+  // Model 1: pedestal with overhanging lip between stepdown levels (stem 10..14, cap 8..16 at Z=4.2..5.8)
+  const v1: number[] = []
+  const i1: number[] = []
+  appendBox(v1, i1, 10, 10, 14, 14, 0, 4.2)
+  appendBox(v1, i1, 8, 8, 16, 16, 4.2, 5.8)
+  const pos1 = new Float32Array(v1)
+  const idx1 = new Uint32Array(i1)
+
+  // Model 2: adjacent non-undercut target block (22..28, 10..16, Z=0..6) next to overhanging Model 1
+  const v2: number[] = []
+  const i2: number[] = []
+  appendBox(v2, i2, 22, 10, 28, 16, 0, 6)
+  const pos2 = new Float32Array(v2)
+  const idx2 = new Uint32Array(i2)
+
+  const base = newProject('undercut-neighbour-parity', 'mm')
+  const tool: Tool = {
+    ...defaultTool('mm', 1),
+    id: 't1',
+    name: 'Flat 3',
+    type: 'flat_endmill',
+    diameter: 3,
+    maxCutDepth: 20,
+  }
+  base.stock = { ...base.stock, profile: rectProfile(0, 0, 40, 26), thickness: 6 }
+  base.tools = [tool]
+
+  const m1: SketchFeature = {
+    id: 'm-overhang',
+    name: 'Overhang Pedestal',
+    kind: 'stl',
+    folderId: null,
+    sketch: { profile: rectProfile(8, 8, 8, 8), origin: { x: 0, y: 0 }, orientationAngle: 0, dimensions: [], constraints: [] },
+    operation: 'model',
+    z_top: 5.8,
+    z_bottom: 0,
+    visible: true,
+    locked: false,
+    stl: {
+      format: 'stl',
+      scale: 1,
+      axisSwap: 'none',
+      meshAssetId: 'mesh-overhang',
+      silhouettePaths: [[{ x: 8, y: 8 }, { x: 16, y: 8 }, { x: 16, y: 16 }, { x: 8, y: 16 }]],
+    },
+  }
+  const m2: SketchFeature = {
+    id: 'm-block',
+    name: 'Adjacent Block',
+    kind: 'stl',
+    folderId: null,
+    sketch: { profile: rectProfile(22, 10, 6, 6), origin: { x: 0, y: 0 }, orientationAngle: 0, dimensions: [], constraints: [] },
+    operation: 'model',
+    z_top: 6,
+    z_bottom: 0,
+    visible: true,
+    locked: false,
+    stl: {
+      format: 'stl',
+      scale: 1,
+      axisSwap: 'none',
+      meshAssetId: 'mesh-block',
+      silhouettePaths: [[{ x: 22, y: 10 }, { x: 28, y: 10 }, { x: 28, y: 16 }, { x: 22, y: 16 }]],
+    },
+  }
+
+  const withFeat = projectWithFeatures(
+    {
+      ...base,
+      modelAssets: {
+        'mesh-overhang': serializeImportedMesh({ positions: pos1, index: idx1, bounds: computeMeshBounds(pos1) }, 'stl'),
+        'mesh-block': serializeImportedMesh({ positions: pos2, index: idx2, bounds: computeMeshBounds(pos2) }, 'stl'),
+      },
+    },
+    [m1, m2],
+  )
+  const opTargetUndercut: Operation = {
+    ...defaultOperationForTarget(withFeat, 'rough_surface', 'rough', { source: 'features', featureIds: ['m-overhang'] }, 0),
+    id: 'op-rough-overhang',
+    toolRef: 't1',
+    stepdown: 2.0,
+    stepover: 0.45,
+    stockToLeaveRadial: 0.2,
+    stockToLeaveAxial: 0.1,
+  }
+  const opNeighbourUndercut: Operation = {
+    ...defaultOperationForTarget(withFeat, 'rough_surface', 'rough', { source: 'features', featureIds: ['m-block'] }, 0),
+    id: 'op-rough-neighbour',
+    toolRef: 't1',
+    stepdown: 2.0,
+    stepover: 0.45,
+    stockToLeaveRadial: 0.2,
+    stockToLeaveAxial: 0.1,
+  }
+  return {
+    project: normalizeProject({ ...withFeat, operations: [opTargetUndercut, opNeighbourUndercut] }),
+    targetUndercutOpId: 'op-rough-overhang',
+    neighbourUndercutOpId: 'op-rough-neighbour',
+  }
+}
+
 async function assertFullParity(
   label: string,
   project: Project,
@@ -884,6 +1014,10 @@ async function main(): Promise<void> {
 
     const roughTroch = makeRoughTrochoidalProject()
     await assertFullParity('rough_surface/trochoidal', roughTroch.project, roughTroch.operationId, nodePool.provider, reversePool, { checkEngagement: true })
+
+    const roughUndercut = makeRoughUndercutAndNeighbourProject()
+    await assertFullParity('rough_surface/undercut pedestal (Phase 2 keepOut)', roughUndercut.project, roughUndercut.targetUndercutOpId, nodePool.provider, reversePool)
+    await assertFullParity('rough_surface/neighbour undercut (Phase 2 neighbourKeepOut)', roughUndercut.project, roughUndercut.neighbourUndercutOpId, nodePool.provider, reversePool)
 
     // 6. 3-tool Linked Rest (2.5D & 3D)
     const linked2d = makeThreeToolLinked2dProject()

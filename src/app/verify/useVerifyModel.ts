@@ -27,6 +27,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getActiveMachineDefinition } from '../../engine/gcode/definitions'
+import type { GpuVerifyContext } from '../../engine/simulation/gpuVerify'
 import type { ToolpathResult } from '../../engine/toolpaths/types'
 import { activeSetup } from '../../store/helpers/activeFace'
 import type { Operation, Project } from '../../types/project'
@@ -72,6 +73,7 @@ interface UseVerifyModelArgs {
   selectedOperationId: string | null
   detailCells: number
   requestToolpath: (operationId: string, purpose: 'simulation', signal?: AbortSignal) => Promise<ToolpathResult | null>
+  getGpuVerifyContext?: () => GpuVerifyContext | null
 }
 
 function scopedOperations(project: Project, setup: ReturnType<typeof activeSetup>): Operation[] {
@@ -82,7 +84,7 @@ function scopedOperations(project: Project, setup: ReturnType<typeof activeSetup
   }
 }
 
-export function useVerifyModel({ project, selectedOperationId, detailCells, requestToolpath }: UseVerifyModelArgs): VerifyModel {
+export function useVerifyModel({ project, selectedOperationId, detailCells, requestToolpath, getGpuVerifyContext }: UseVerifyModelArgs): VerifyModel {
   const [active, setActiveState] = useState(false)
   const [comparison, setComparison] = useState<VerifyComparison>('modelInternal')
   const [tolerance, setTolerance] = useState<number | null>(null)
@@ -102,8 +104,8 @@ export function useVerifyModel({ project, selectedOperationId, detailCells, requ
   const profileStockComparison = comparison === 'internalExported' && usesProfileStockComparison(project, setup, covered)
 
   // The latest inputs for `run`, so the callback stays stable across renders.
-  const latest = useRef({ request, setup, covered, requestToolpath })
-  latest.current = { request, setup, covered, requestToolpath }
+  const latest = useRef({ request, setup, covered, requestToolpath, getGpuVerifyContext })
+  latest.current = { request, setup, covered, requestToolpath, getGpuVerifyContext }
 
   const cancel = useCallback(() => {
     controllerRef.current?.abort()
@@ -116,7 +118,7 @@ export function useVerifyModel({ project, selectedOperationId, detailCells, requ
     controllerRef.current?.abort()
     const controller = new AbortController()
     controllerRef.current = controller
-    const { request: ran, setup: ranSetup, covered, requestToolpath: acquire } = latest.current
+    const { request: ran, setup: ranSetup, covered, requestToolpath: acquire, getGpuVerifyContext: readGpu } = latest.current
     setStatus('running')
     setProgress({ done: 0, total: covered.length + 1 })
     void (async () => {
@@ -136,6 +138,7 @@ export function useVerifyModel({ project, selectedOperationId, detailCells, requ
         }, {
           signal: controller.signal,
           onProgress: (done, total) => { if (!controller.signal.aborted) setProgress({ done, total }) },
+          gpuVerifyContext: readGpu?.() ?? null,
         })
         if (finished === null || controller.signal.aborted) return
         setResult(finished)

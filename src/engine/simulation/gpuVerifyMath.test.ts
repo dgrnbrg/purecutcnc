@@ -115,6 +115,32 @@ const cellGrid = {
   const hybrid = collectSubCellVerifyTriangles(cellGrid, [mesh])
   assert.equal(hybrid.noCentreTriangles.length, 0, 'broad triangle covering cell centers should stay on GPU raster pass')
   assert.equal(hybrid.narrowCentreTriangles.length, 0)
+  assert.equal(hybrid.zMin, 5.0)
+  assert.equal(hybrid.zMax, 5.0)
+}
+
+// 4. Stride > 3 (Manifold numProp >= 4) indexed buffer + single-pass zMin/zMax bounds.
+{
+  const mesh: ModelTargetMeshBuffer = {
+    stride: 5,
+    positions: new Float32Array([
+      // x, y, z, propA, propB
+      0.2, 0.2, 2.0, 99, 88,
+      3.8, 0.2, 7.5, 77, 66,
+      2.0, 3.8, 4.0, 55, 44,
+      1.10, 1.05, 11.25, 1, 2,
+      1.12, 1.05, 11.25, 3, 4,
+      1.12, 1.95, 11.25, 5, 6,
+    ]),
+    index: new Uint32Array([0, 1, 2, 3, 4, 5]),
+  }
+  const hybrid = collectSubCellVerifyTriangles(cellGrid, [mesh])
+  assert.equal(hybrid.noCentreTriangles.length, 1)
+  assert.equal(hybrid.zMin, 2.0)
+  assert.equal(hybrid.zMax, 11.25)
+  const updates = evaluateSubCellHybridUpdates(cellGrid, [mesh], hybrid)
+  const cell11 = updates.find((u) => u.col === 1 && u.row === 1)
+  assert.ok(cell11 !== undefined && Math.abs(cell11.z - 11.25) <= 1e-6)
 }
 
 console.log('gpuVerifyMath.test.ts: PASS')
