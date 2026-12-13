@@ -1783,6 +1783,22 @@ export function smoothToolTipZAt(
  * to final size, silently, while waterline and constant scallop both honoured
  * it. At a leave of zero the arithmetic below is what it always was.
  */
+let gougeBatchCap = 0
+let gougeBatchXs = new Float64Array(0)
+let gougeBatchYs = new Float64Array(0)
+let gougeBatchMappeds = new Float64Array(0)
+let gougeBatchShankHits = new Uint8Array(0)
+
+function ensureGougeBatchScratch(count: number): void {
+  if (count <= gougeBatchCap) return
+  const nextCap = Math.max(count, gougeBatchCap * 2, 256)
+  gougeBatchCap = nextCap
+  gougeBatchXs = new Float64Array(nextCap)
+  gougeBatchYs = new Float64Array(nextCap)
+  gougeBatchMappeds = new Float64Array(nextCap)
+  gougeBatchShankHits = new Uint8Array(nextCap)
+}
+
 function applyGougeProtection(
   scanPoints: Array<{ x: number; y: number; z: number; rotX: number }>,
   heightMap: HeightMap,
@@ -1801,8 +1817,45 @@ function applyGougeProtection(
   //   - Flat endmill:          sp.z >= cellZ                       (cylinder clearance)
   //   - V-bit (cone θ):        sp.z >= cellZ - d / tan(θ/2)
   //   - Other:                 fall back to flat (conservative — never gouges)
+  const n = scanPoints.length
   const shankTracker = onShankClearance && tool.taperedBall ? { hit: false } : undefined
-  for (let pi = 0; pi < scanPoints.length; pi++) {
+  if (support !== null && typeof support.tipZBatch === 'function' && n >= 8) {
+    ensureGougeBatchScratch(n)
+    const xs = gougeBatchXs
+    const ys = gougeBatchYs
+    const mappeds = gougeBatchMappeds
+    const shankTrackerHits = gougeBatchShankHits
+    for (let pi = 0; pi < n; pi += 1) {
+      const sp = scanPoints[pi]
+      if (shankTracker) shankTracker.hit = false
+      const mapped = smoothToolTipZAt(sp.x, sp.y, heightMap, tool, shankTracker)
+      xs[pi] = sp.x
+      ys[pi] = sp.y
+      mappeds[pi] = mapped
+      if (shankTracker) shankTrackerHits[pi] = shankTracker.hit ? 1 : 0
+    }
+    const batchRes = support.tipZBatch(xs.subarray(0, n), ys.subarray(0, n), mappeds.subarray(0, n))
+    for (let pi = 0; pi < n; pi += 1) {
+      const sp = scanPoints[pi]
+      const mapped = mappeds[pi]
+      const constrained = batchRes.tipZs[pi]
+      const safeZ = constrained > sp.z ? constrained : sp.z
+      if (
+        onShankClearance
+        && (batchRes.shankHits[pi] !== 0 || (shankTracker !== undefined && shankTrackerHits[pi] !== 0 && constrained === mapped))
+      ) {
+        onShankClearance()
+      }
+      // The leave lifts the cutter-location surface as a whole, so every point
+      // rises by exactly it — matching `liftFragment`'s `surfaceZ + axialLeave`
+      // in finishSurfaceConstantScallop.ts. At a leave of zero this is the
+      // original assignment unchanged.
+      sp.z = safeZ + axialLeave
+    }
+    return
+  }
+
+  for (let pi = 0; pi < n; pi++) {
     const sp = scanPoints[pi]
     if (shankTracker) shankTracker.hit = false
     const mapped = smoothToolTipZAt(sp.x, sp.y, heightMap, tool, shankTracker)

@@ -108,6 +108,27 @@ static inline double k_hypot3(double a, double b, double c) {
   return m * k_sqrt(x * x + y * y + z * z);
 }
 
+static inline double k_hypot2_fast(double a, double b) {
+  double ax = k_fabs(a);
+  double ay = k_fabs(b);
+  double maxv = ax > ay ? ax : ay;
+  if ((maxv > 1e-100 && maxv < 1e100) || maxv == 0.0) {
+    return k_sqrt(a * a + b * b);
+  }
+  return k_hypot2(a, b);
+}
+
+static inline double k_hypot3_fast(double a, double b, double c) {
+  double ax = k_fabs(a);
+  double ay = k_fabs(b);
+  double az = k_fabs(c);
+  double maxv = k_max(ax, k_max(ay, az));
+  if ((maxv > 1e-100 && maxv < 1e100) || maxv == 0.0) {
+    return k_sqrt(a * a + b * b + c * c);
+  }
+  return k_hypot3(a, b, c);
+}
+
 static inline int32_t k_isfinite(double x) {
   return (x == x) && (x != K_D_POS_INF) && (x != K_D_NEG_INF);
 }
@@ -858,7 +879,7 @@ static double ball_edge_contact(
   double radius, double radius_sq
 ) {
   double ex = qx - px, ey = qy - py, ez = qz - pz;
-  double length = k_hypot2(ex, ey);
+  double length = k_hypot2_fast(ex, ey);
   if (length < 1e-12) return K_D_NEG_INF;
   double tx = ex / length, ty = ey / length;
   double fx = x - px, fy = y - py;
@@ -881,24 +902,29 @@ static double ball_contact_d(
   double bx, double by, double bz,
   double cx, double cy, double cz,
   double x, double y,
-  double radius, double radius_sq
+  double radius, double radius_sq,
+  double min_best
 ) {
-  double best = K_D_NEG_INF;
+  double best = min_best;
   double vx[3] = { ax, bx, cx };
   double vy[3] = { ay, by, cy };
   double vz[3] = { az, bz, cz };
   for (int i = 0; i < 3; i++) {
-    double dx = vx[i] - x, dy = vy[i] - y;
-    double d_sq = dx * dx + dy * dy;
-    if (d_sq <= radius_sq) {
-      double z = vz[i] - radius + k_sqrt(radius_sq - d_sq);
-      if (z > best) best = z;
+    if (vz[i] > best) {
+      double dx = vx[i] - x, dy = vy[i] - y;
+      double d_sq = dx * dx + dy * dy;
+      if (d_sq <= radius_sq) {
+        double z = vz[i] - radius + k_sqrt(radius_sq - d_sq);
+        if (z > best) best = z;
+      }
     }
   }
   for (int i = 0; i < 3; i++) {
     int j = (i + 1) % 3;
-    double ez = ball_edge_contact(vx[i], vy[i], vz[i], vx[j], vy[j], vz[j], x, y, radius, radius_sq);
-    if (ez > best) best = ez;
+    if (vz[i] > best || vz[j] > best) {
+      double ez = ball_edge_contact(vx[i], vy[i], vz[i], vx[j], vy[j], vz[j], x, y, radius, radius_sq);
+      if (ez > best) best = ez;
+    }
   }
 
   double ux = bx - ax, uy = by - ay, uz = bz - az;
@@ -906,7 +932,7 @@ static double ball_contact_d(
   double nx = uy * wz - uz * wy;
   double ny = uz * wx - ux * wz;
   double nz = ux * wy - uy * wx;
-  double length = k_hypot3(nx, ny, nz);
+  double length = k_hypot3_fast(nx, ny, nz);
   if (length > 1e-18) {
     nx /= length; ny /= length; nz /= length;
     if (nz < 0.0) { nx = -nx; ny = -ny; nz = -nz; }
@@ -956,20 +982,25 @@ static double flat_contact_d(
   double bx, double by, double bz,
   double cx, double cy, double cz,
   double x, double y,
-  double radius, double radius_sq
+  double radius, double radius_sq,
+  double min_best
 ) {
-  double best = K_D_NEG_INF;
+  double best = min_best;
   double vx[3] = { ax, bx, cx };
   double vy[3] = { ay, by, cy };
   double vz[3] = { az, bz, cz };
   for (int i = 0; i < 3; i++) {
-    double dx = vx[i] - x, dy = vy[i] - y;
-    if (dx * dx + dy * dy <= radius_sq) {
-      if (vz[i] > best) best = vz[i];
+    if (vz[i] > best) {
+      double dx = vx[i] - x, dy = vy[i] - y;
+      if (dx * dx + dy * dy <= radius_sq) {
+        best = vz[i];
+      }
     }
     int j = (i + 1) % 3;
-    double ez = flat_edge_crossing_top(vx[i], vy[i], vz[i], vx[j], vy[j], vz[j], x, y, radius_sq);
-    if (ez > best) best = ez;
+    if (vz[i] > best || vz[j] > best) {
+      double ez = flat_edge_crossing_top(vx[i], vy[i], vz[i], vx[j], vy[j], vz[j], x, y, radius_sq);
+      if (ez > best) best = ez;
+    }
   }
   double ux = bx - ax, uy = by - ay, uz = bz - az;
   double wx = cx - ax, wy = cy - ay, wz = cz - az;
@@ -978,7 +1009,7 @@ static double flat_contact_d(
   double nz = ux * wy - uy * wx;
   if (k_fabs(nz) > 1e-18) {
     double gx = -nx / nz, gy = -ny / nz;
-    double g = k_hypot2(gx, gy);
+    double g = k_hypot2_fast(gx, gy);
     double px = g > 1e-12 ? x + radius * gx / g : x;
     double py = g > 1e-12 ? y + radius * gy / g : y;
     if (inside_triangle_d(ax, ay, bx, by, cx, cy, px, py)) {
@@ -996,7 +1027,7 @@ static double vbit_edge_contact(
   double radius_sq, double inv_slope
 ) {
   double ex = qx - px, ey = qy - py, ez = qz - pz;
-  double length = k_hypot2(ex, ey);
+  double length = k_hypot2_fast(ex, ey);
   if (length < 1e-12) return K_D_NEG_INF;
   double tx = ex / length, ty = ey / length;
   double fx = x - px, fy = y - py;
@@ -1032,29 +1063,34 @@ static double vbit_contact_d(
   double bx, double by, double bz,
   double cx, double cy, double cz,
   double x, double y,
-  double radius, double radius_sq, double inv_slope
+  double radius, double radius_sq, double inv_slope,
+  double min_best
 ) {
-  double best = K_D_NEG_INF;
+  double best = min_best;
   double vx[3] = { ax, bx, cx };
   double vy[3] = { ay, by, cy };
   double vz[3] = { az, bz, cz };
   for (int i = 0; i < 3; i++) {
-    double dx = vx[i] - x, dy = vy[i] - y;
-    double d_sq = dx * dx + dy * dy;
-    if (d_sq <= radius_sq) {
-      double z = vz[i] - inv_slope * k_sqrt(d_sq);
-      if (z > best) best = z;
+    if (vz[i] > best) {
+      double dx = vx[i] - x, dy = vy[i] - y;
+      double d_sq = dx * dx + dy * dy;
+      if (d_sq <= radius_sq) {
+        double z = vz[i] - inv_slope * k_sqrt(d_sq);
+        if (z > best) best = z;
+      }
     }
     int j = (i + 1) % 3;
-    double ez = vbit_edge_contact(vx[i], vy[i], vz[i], vx[j], vy[j], vz[j], x, y, radius_sq, inv_slope);
-    if (ez > best) best = ez;
+    if (vz[i] > best || vz[j] > best) {
+      double ez = vbit_edge_contact(vx[i], vy[i], vz[i], vx[j], vy[j], vz[j], x, y, radius_sq, inv_slope);
+      if (ez > best) best = ez;
+    }
   }
   double ux = bx - ax, uy = by - ay, uz = bz - az;
   double wx = cx - ax, wy = cy - ay, wz = cz - az;
   double nx = uy * wz - uz * wy;
   double ny = uz * wx - ux * wz;
   double nz = ux * wy - uy * wx;
-  double length = k_hypot3(nx, ny, nz);
+  double length = k_hypot3_fast(nx, ny, nz);
   if (length > 1e-18) {
     nx /= length; ny /= length; nz /= length;
     if (nz < 0.0) { nx = -nx; ny = -ny; nz = -nz; }
@@ -1064,7 +1100,7 @@ static double vbit_contact_d(
         double apex_z = az + gx * (x - ax) + gy * (y - ay);
         if (apex_z > best) best = apex_z;
       }
-      double g = k_hypot2(gx, gy);
+      double g = k_hypot2_fast(gx, gy);
       if (g > inv_slope) {
         double px = x + radius * (gx / g);
         double py = y + radius * (gy / g);
@@ -1104,7 +1140,7 @@ static double tapered_ball_edge_contact(
   const TaperedBallParams *p
 ) {
   double ex = qx - px, ey = qy - py, ez = qz - pz;
-  double length = k_hypot2(ex, ey);
+  double length = k_hypot2_fast(ex, ey);
   if (length < 1e-12) return K_D_NEG_INF;
   double tx = ex / length, ty = ey / length;
   double fx = x - px, fy = y - py;
@@ -1186,13 +1222,13 @@ static double tapered_ball_contact_d(
   double nx = uy * wz - uz * wy;
   double ny = uz * wx - ux * wz;
   double nz = ux * wy - uy * wx;
-  double length = k_hypot3(nx, ny, nz);
+  double length = k_hypot3_fast(nx, ny, nz);
   if (length > 1e-18) {
     nx /= length; ny /= length; nz /= length;
     if (nz < 0.0) { nx = -nx; ny = -ny; nz = -nz; }
     if (nz > 1e-12) {
       double gx = -nx / nz, gy = -ny / nz;
-      double g = k_hypot2(gx, gy);
+      double g = k_hypot2_fast(gx, gy);
       if (g <= p->cot_beta + 1e-9) {
         double px = x - p->tip_radius * nx;
         double py = y - p->tip_radius * ny;
@@ -1217,7 +1253,8 @@ static double tapered_ball_contact_d(
   if (p->flute_top_radius < p->outer_radius - 1e-12) {
     double shank_z = flat_contact_d(
       ax, ay, az, bx, by, bz, cx, cy, cz,
-      x, y, p->outer_radius, p->outer_radius * p->outer_radius
+      x, y, p->outer_radius, p->outer_radius * p->outer_radius,
+      K_D_NEG_INF
     ) - p->cutting_length;
     if (shank_z > flute_best + 1e-9) {
       *out_shank_hit = 1;
@@ -1283,134 +1320,156 @@ static double query_single_point(
   v128_t vr_sq = wasm_f32x4_splat((float)radius_sq);
   v128_t vr_sq_slack = wasm_f32x4_splat(fr_sq);
   v128_t vinv_slope = wasm_f32x4_splat((float)vbit_inv_slope);
-  v128_t vtb_tip_r = wasm_f32x4_splat((float)tb->tip_radius);
-  v128_t vtb_tip_r_sq = wasm_f32x4_splat((float)(tb->tip_radius * tb->tip_radius));
-  v128_t vtb_tan_r = wasm_f32x4_splat((float)tb->tan_radius);
-  v128_t vtb_cot_beta = wasm_f32x4_splat((float)tb->cot_beta);
-  v128_t vtb_apex_off = wasm_f32x4_splat((float)tb->apex_offset);
-  v128_t vtb_cut_len = wasm_f32x4_splat((float)tb->cutting_length);
+  v128_t vtb_tip_r = vzero;
+  v128_t vtb_tip_r_sq = vzero;
+  v128_t vtb_tan_r = vzero;
+  v128_t vtb_cot_beta = vzero;
+  v128_t vtb_apex_off = vzero;
+  v128_t vtb_cut_len = vzero;
+  if (tool_type == TOOL_TAPERED_BALL) {
+    vtb_tip_r = wasm_f32x4_splat((float)tb->tip_radius);
+    vtb_tip_r_sq = wasm_f32x4_splat((float)(tb->tip_radius * tb->tip_radius));
+    vtb_tan_r = wasm_f32x4_splat((float)tb->tan_radius);
+    vtb_cot_beta = wasm_f32x4_splat((float)tb->cot_beta);
+    vtb_apex_off = wasm_f32x4_splat((float)tb->apex_offset);
+    vtb_cut_len = wasm_f32x4_splat((float)tb->cutting_length);
+  }
 
-  for (int32_t r = r0; r <= r1; r++) {
-    double bY0 = minY + (double)r * bucket;
-    double bDy = bY0 > y ? bY0 - y : (y > bY0 + bucket ? y - (bY0 + bucket) : 0.0);
-    double bDySq = bDy * bDy;
-    if (bDySq > radius_sq) continue;
+  float best_f32 = (float)best;
+  float z_slack = 1e-4f * (1.0f + k_fabsf(best_f32));
+  float best_lo = k_isfinite(best) ? (best_f32 - z_slack) : (float)best;
+  v128_t vbest_lo = wasm_f32x4_splat(best_lo);
 
-    for (int32_t col = c0; col <= c1; col++) {
-      int32_t cell = r * cols + col;
-      int32_t blk_start = h->bucket_block_start[cell];
-      int32_t blk_end = h->bucket_block_start[cell + 1];
-      if (blk_start >= blk_end) continue;
+  int32_t cc = (int32_t)k_floor((x - minX) / bucket);
+  int32_t rc = (int32_t)k_floor((y - minY) / bucket);
+  int32_t has_center = (cc >= c0 && cc <= c1 && rc >= r0 && rc <= r1) ? 1 : 0;
 
-      double bX0 = minX + (double)col * bucket;
-      double bDx = bX0 > x ? bX0 - x : (x > bX0 + bucket ? x - (bX0 + bucket) : 0.0);
-      double bDSq = bDx * bDx + bDySq;
-      if (bDSq > radius_sq) continue;
+  for (int32_t pass = 0; pass < 2; pass++) {
+    int32_t rs = pass == 0 ? (has_center ? rc : 0) : r0;
+    int32_t re = pass == 0 ? (has_center ? rc : -1) : r1;
+    int32_t cs = pass == 0 ? (has_center ? cc : 0) : c0;
+    int32_t ce = pass == 0 ? (has_center ? cc : -1) : c1;
+    for (int32_t r = rs; r <= re; r++) {
+      double bY0 = minY + (double)r * bucket;
+      double bDy = bY0 > y ? bY0 - y : (y > bY0 + bucket ? y - (bY0 + bucket) : 0.0);
+      double bDySq = bDy * bDy;
+      if (bDySq > radius_sq) continue;
 
-      double top_tri_max_z = (double)h->bucket_top_z[cell];
-      if (top_tri_max_z <= best) continue;
+      for (int32_t col = cs; col <= ce; col++) {
+        if (pass == 1 && has_center && r == rc && col == cc) continue;
+        int32_t cell = r * cols + col;
+        double top_tri_max_z = (double)h->bucket_top_z[cell];
+        if (top_tri_max_z <= best) continue;
 
-      if (bDSq > 0.0) {
-        double bucket_bound;
-        if (tool_type == TOOL_BALL) {
-          bucket_bound = top_tri_max_z - radius + k_sqrt(radius_sq - bDSq);
-        } else if (tool_type == TOOL_TAPERED_BALL) {
-          double bd = k_sqrt(bDSq);
-          bucket_bound = bd <= tb->flute_top_radius
-            ? top_tri_max_z - tb_surface_offset(tb, bd)
-            : top_tri_max_z - tb->cutting_length;
-        } else if (tool_type == TOOL_VBIT) {
-          bucket_bound = top_tri_max_z - vbit_inv_slope * k_sqrt(bDSq);
-        } else {
-          bucket_bound = top_tri_max_z;
-        }
-        if (bucket_bound <= best) continue;
-      }
+        int32_t blk_start = h->bucket_block_start[cell];
+        int32_t blk_end = h->bucket_block_start[cell + 1];
+        if (blk_start >= blk_end) continue;
 
-      float best_f32 = (float)best;
-      float z_slack = 1e-4f * (1.0f + k_fabsf(best_f32));
-      float best_lo = k_isfinite(best) ? (best_f32 - z_slack) : (float)best;
-      v128_t vbest_lo = wasm_f32x4_splat(best_lo);
+        double bX0 = minX + (double)col * bucket;
+        double bDx = bX0 > x ? bX0 - x : (x > bX0 + bucket ? x - (bX0 + bucket) : 0.0);
+        double bDSq = bDx * bDx + bDySq;
+        if (bDSq > radius_sq) continue;
 
-      for (int32_t b = blk_start; b < blk_end; b++) {
-        const TriBlock4 *blk = &h->blocks[b];
-        if (blk->tri_max_z[0] <= best_lo) break;
-
-        v128_t vtmax = wasm_v128_load(blk->tri_max_z);
-        v128_t vminx = wasm_v128_load(blk->min_x);
-        v128_t vminy = wasm_v128_load(blk->min_y);
-        v128_t vmaxx = wasm_v128_load(blk->max_x);
-        v128_t vmaxy = wasm_v128_load(blk->max_y);
-
-        v128_t dx_raw = simd_f32x4_max(
-          simd_f32x4_max(wasm_f32x4_sub(vminx, vqx), wasm_f32x4_sub(vqx, vmaxx)),
-          vzero
-        );
-        v128_t dy_raw = simd_f32x4_max(
-          simd_f32x4_max(wasm_f32x4_sub(vminy, vqy), wasm_f32x4_sub(vqy, vmaxy)),
-          vzero
-        );
-        v128_t dx = simd_f32x4_max(wasm_f32x4_sub(dx_raw, vxy_slack), vzero);
-        v128_t dy = simd_f32x4_max(wasm_f32x4_sub(dy_raw, vxy_slack), vzero);
-        v128_t d_sq = simd_f32x4_madd(dx, dx, wasm_f32x4_mul(dy, dy));
-
-        v128_t vbound;
-        if (tool_type == TOOL_BALL) {
-          v128_t rem = simd_f32x4_max(wasm_f32x4_sub(vr_sq, d_sq), vzero);
-          vbound = wasm_f32x4_add(wasm_f32x4_sub(vtmax, vr), wasm_f32x4_sqrt(rem));
-        } else if (tool_type == TOOL_VBIT) {
-          v128_t d = wasm_f32x4_sqrt(d_sq);
-          vbound = simd_f32x4_nmadd(vinv_slope, d, vtmax);
-        } else if (tool_type == TOOL_TAPERED_BALL) {
-          v128_t d = wasm_f32x4_sqrt(d_sq);
-          v128_t sphere_rem = simd_f32x4_max(simd_f32x4_nmadd(d, d, vtb_tip_r_sq), vzero);
-          v128_t sphere_off = wasm_f32x4_sub(vtb_tip_r, wasm_f32x4_sqrt(sphere_rem));
-          v128_t cone_off = simd_f32x4_min(vtb_cut_len, simd_f32x4_madd(vtb_cot_beta, d, vtb_apex_off));
-          v128_t is_sphere = wasm_f32x4_le(d, vtb_tan_r);
-          v128_t off = simd_laneselect(sphere_off, cone_off, is_sphere);
-          vbound = wasm_f32x4_sub(vtmax, off);
-        } else {
-          vbound = vtmax;
-        }
-
-        v128_t vmask = wasm_v128_and(
-          wasm_f32x4_le(d_sq, vr_sq_slack),
-          wasm_v128_and(wasm_f32x4_gt(vtmax, vbest_lo), wasm_f32x4_gt(vbound, vbest_lo))
-        );
-        int32_t mask = wasm_i32x4_bitmask(vmask);
-        if (mask == 0) continue;
-
-        for (int lane = 0; lane < 4; lane++) {
-          if ((mask & (1 << lane)) == 0) continue;
-          int32_t tid = blk->tri_id[lane];
-          if (tid >= 0) {
-            if (h->seen[tid] == qid) continue;
-            h->seen[tid] = qid;
-          }
-
-          double tax = (double)blk->ax[lane], tay = (double)blk->ay[lane], taz = (double)blk->az[lane];
-          double tbx = (double)blk->bx[lane], tby = (double)blk->by[lane], tbz = (double)blk->bz[lane];
-          double tcx = (double)blk->cx[lane], tcy = (double)blk->cy[lane], tcz = (double)blk->cz[lane];
-
-          double z = K_D_NEG_INF;
-          int32_t shank_hit = 0;
+        if (bDSq > 0.0) {
+          double bucket_bound;
           if (tool_type == TOOL_BALL) {
-            z = ball_contact_d(tax, tay, taz, tbx, tby, tbz, tcx, tcy, tcz, x, y, radius, radius_sq);
+            bucket_bound = top_tri_max_z - radius + k_sqrt(radius_sq - bDSq);
           } else if (tool_type == TOOL_TAPERED_BALL) {
-            z = tapered_ball_contact_d(tax, tay, taz, tbx, tby, tbz, tcx, tcy, tcz, x, y, tb, &shank_hit);
+            double bd = k_sqrt(bDSq);
+            bucket_bound = bd <= tb->flute_top_radius
+              ? top_tri_max_z - tb_surface_offset(tb, bd)
+              : top_tri_max_z - tb->cutting_length;
           } else if (tool_type == TOOL_VBIT) {
-            z = vbit_contact_d(tax, tay, taz, tbx, tby, tbz, tcx, tcy, tcz, x, y, radius, radius_sq, vbit_inv_slope);
+            bucket_bound = top_tri_max_z - vbit_inv_slope * k_sqrt(bDSq);
           } else {
-            z = flat_contact_d(tax, tay, taz, tbx, tby, tbz, tcx, tcy, tcz, x, y, radius, radius_sq);
+            bucket_bound = top_tri_max_z;
+          }
+          if (bucket_bound <= best) continue;
+        }
+
+        for (int32_t b = blk_start; b < blk_end; b++) {
+          const TriBlock4 *blk = &h->blocks[b];
+          if (blk->tri_max_z[0] <= best_lo) break;
+
+          v128_t vtmax = wasm_v128_load(blk->tri_max_z);
+          v128_t vminx = wasm_v128_load(blk->min_x);
+          v128_t vminy = wasm_v128_load(blk->min_y);
+          v128_t vmaxx = wasm_v128_load(blk->max_x);
+          v128_t vmaxy = wasm_v128_load(blk->max_y);
+
+          v128_t dx_raw = simd_f32x4_max(
+            simd_f32x4_max(wasm_f32x4_sub(vminx, vqx), wasm_f32x4_sub(vqx, vmaxx)),
+            vzero
+          );
+          v128_t dy_raw = simd_f32x4_max(
+            simd_f32x4_max(wasm_f32x4_sub(vminy, vqy), wasm_f32x4_sub(vqy, vmaxy)),
+            vzero
+          );
+          v128_t dx = simd_f32x4_max(wasm_f32x4_sub(dx_raw, vxy_slack), vzero);
+          v128_t dy = simd_f32x4_max(wasm_f32x4_sub(dy_raw, vxy_slack), vzero);
+          v128_t d_sq = simd_f32x4_madd(dx, dx, wasm_f32x4_mul(dy, dy));
+
+          v128_t pre_mask = wasm_v128_and(wasm_f32x4_le(d_sq, vr_sq_slack), wasm_f32x4_gt(vtmax, vbest_lo));
+          int32_t pre_bits = wasm_i32x4_bitmask(pre_mask);
+          if (pre_bits == 0) continue;
+
+          int32_t mask;
+          if (tool_type == TOOL_FLAT) {
+            mask = pre_bits;
+          } else {
+            v128_t vbound;
+            if (tool_type == TOOL_BALL) {
+              v128_t rem = simd_f32x4_max(wasm_f32x4_sub(vr_sq, d_sq), vzero);
+              vbound = wasm_f32x4_add(wasm_f32x4_sub(vtmax, vr), wasm_f32x4_sqrt(rem));
+            } else if (tool_type == TOOL_VBIT) {
+              v128_t d = wasm_f32x4_sqrt(d_sq);
+              vbound = simd_f32x4_nmadd(vinv_slope, d, vtmax);
+            } else {
+              v128_t d = wasm_f32x4_sqrt(d_sq);
+              v128_t sphere_rem = simd_f32x4_max(simd_f32x4_nmadd(d, d, vtb_tip_r_sq), vzero);
+              v128_t sphere_off = wasm_f32x4_sub(vtb_tip_r, wasm_f32x4_sqrt(sphere_rem));
+              v128_t cone_off = simd_f32x4_min(vtb_cut_len, simd_f32x4_madd(vtb_cot_beta, d, vtb_apex_off));
+              v128_t is_sphere = wasm_f32x4_le(d, vtb_tan_r);
+              v128_t off = simd_laneselect(sphere_off, cone_off, is_sphere);
+              vbound = wasm_f32x4_sub(vtmax, off);
+            }
+            v128_t vmask = wasm_v128_and(pre_mask, wasm_f32x4_gt(vbound, vbest_lo));
+            mask = wasm_i32x4_bitmask(vmask);
+            if (mask == 0) continue;
           }
 
-          if (z > best) {
-            best = z;
-            if (tool_type == TOOL_TAPERED_BALL) *out_shank_hit = shank_hit;
-            best_f32 = (float)best;
-            z_slack = 1e-4f * (1.0f + k_fabsf(best_f32));
-            best_lo = k_isfinite(best) ? (best_f32 - z_slack) : (float)best;
-            vbest_lo = wasm_f32x4_splat(best_lo);
+          for (int lane = 0; lane < 4; lane++) {
+            if ((mask & (1 << lane)) == 0) continue;
+            int32_t tid = blk->tri_id[lane];
+            if (tid >= 0) {
+              if (h->seen[tid] == qid) continue;
+              h->seen[tid] = qid;
+            }
+
+            double tax = (double)blk->ax[lane], tay = (double)blk->ay[lane], taz = (double)blk->az[lane];
+            double tbx = (double)blk->bx[lane], tby = (double)blk->by[lane], tbz = (double)blk->bz[lane];
+            double tcx = (double)blk->cx[lane], tcy = (double)blk->cy[lane], tcz = (double)blk->cz[lane];
+
+            double z = K_D_NEG_INF;
+            int32_t shank_hit = 0;
+            if (tool_type == TOOL_BALL) {
+              z = ball_contact_d(tax, tay, taz, tbx, tby, tbz, tcx, tcy, tcz, x, y, radius, radius_sq, best);
+            } else if (tool_type == TOOL_TAPERED_BALL) {
+              z = tapered_ball_contact_d(tax, tay, taz, tbx, tby, tbz, tcx, tcy, tcz, x, y, tb, &shank_hit);
+            } else if (tool_type == TOOL_VBIT) {
+              z = vbit_contact_d(tax, tay, taz, tbx, tby, tbz, tcx, tcy, tcz, x, y, radius, radius_sq, vbit_inv_slope, best);
+            } else {
+              z = flat_contact_d(tax, tay, taz, tbx, tby, tbz, tcx, tcy, tcz, x, y, radius, radius_sq, best);
+            }
+
+            if (z > best) {
+              best = z;
+              if (tool_type == TOOL_TAPERED_BALL) *out_shank_hit = shank_hit;
+              best_f32 = (float)best;
+              z_slack = 1e-4f * (1.0f + k_fabsf(best_f32));
+              best_lo = k_isfinite(best) ? (best_f32 - z_slack) : (float)best;
+              vbest_lo = wasm_f32x4_splat(best_lo);
+            }
           }
         }
       }

@@ -248,22 +248,32 @@ export function createStepdownSliceKernelInstance(
   return {
     run(jobs) {
       if (jobs.length > 1) {
-        for (let m = 0; m < setup.models.length; m += 1) {
-          const spec = setup.models[m]
-          const index = getCachedModelSliceIndex({ positions: spec.positions, index: spec.index })
-          const sampleEpsilon = Math.max(Math.abs(index.maxZ - index.minZ) * 1e-6, 1e-6)
-          const sampleZs: number[] = []
-          for (let j = 0; j < jobs.length; j += 1) {
-            const z = setup.protectionLevels[jobs[j].payload.levelIndex]
-            if (z <= index.maxZ - sampleEpsilon && z >= index.minZ - sampleEpsilon) {
-              sampleZs.push(Math.min(
-                index.maxZ - sampleEpsilon,
-                Math.max(index.minZ + sampleEpsilon, z + sampleEpsilon),
-              ))
-            }
+        let hasSectionPhase = false
+        for (let j = 0; j < jobs.length; j += 1) {
+          if (jobs[j].payload.phase !== 'undercuts') {
+            hasSectionPhase = true
+            break
           }
-          if (sampleZs.length > 0) {
-            sliceMeshAtLevelsBatch(index, sampleZs)
+        }
+        if (hasSectionPhase) {
+          for (let m = 0; m < modelStates.length; m += 1) {
+            const { geometry, meshHash } = modelStates[m]
+            const index = geometry.sliceIndex ?? getCachedModelSliceIndex(geometry, meshHash)
+            const sampleEpsilon = Math.max(Math.abs(index.maxZ - index.minZ) * 1e-6, 1e-6)
+            const sampleZs: number[] = []
+            for (let j = 0; j < jobs.length; j += 1) {
+              if (jobs[j].payload.phase === 'undercuts') continue
+              const z = setup.protectionLevels[jobs[j].payload.levelIndex]
+              if (z <= index.maxZ - sampleEpsilon && z >= index.minZ - sampleEpsilon) {
+                sampleZs.push(Math.min(
+                  index.maxZ - sampleEpsilon,
+                  Math.max(index.minZ + sampleEpsilon, z + sampleEpsilon),
+                ))
+              }
+            }
+            if (sampleZs.length > 0) {
+              sliceMeshAtLevelsBatch(index, sampleZs)
+            }
           }
         }
       }

@@ -42,8 +42,8 @@ import {
   getMeshSimdTier,
   getSoaMeshHandleBytes,
   isSoaMeshHandleValid,
-  queryExactCutterSupportBatchWasm,
-  queryExactCutterSupportOneWasm,
+  queryExactCutterSupportBatchIntoWasm,
+  queryExactCutterSupportOneIntoWasm,
   uploadSoaMeshHandle,
   type ExactSupportBatchResult,
   type ExactSupportToolSpec,
@@ -386,6 +386,13 @@ function buildExactCutterSupportUncached(
       return best
     }
 
+    const oneOut = { tipZ: 0, shankHit: false }
+    let batchScratchCap = 0
+    let batchActiveIndices = new Int32Array(0)
+    let batchActiveXs = new Float64Array(0)
+    let batchActiveYs = new Float64Array(0)
+    let batchActiveAtLeasts = new Float64Array(0)
+
     const support: ExactCutterSupport = {
       lastTipHitShank(): boolean {
         return lastQueryShankHit
@@ -408,12 +415,9 @@ function buildExactCutterSupportUncached(
       tipZAt(x: number, y: number, atLeast: number): number {
         lastQueryShankHit = false
         if (Number.isFinite(atLeast) && !near(x, y)) return atLeast
-        if (isSoaMeshHandleValid(wasmHandle)) {
-          const res = queryExactCutterSupportOneWasm(wasmHandle!, x, y, atLeast, wasmToolSpec)
-          if (res !== null) {
-            if (taperedBall) lastQueryShankHit = res.shankHit
-            return res.tipZ
-          }
+        if (wasmHandle !== null && queryExactCutterSupportOneIntoWasm(wasmHandle, x, y, atLeast, wasmToolSpec, oneOut)) {
+          if (taperedBall) lastQueryShankHit = oneOut.shankHit
+          return oneOut.tipZ
         }
         return evalFallbackSingle(x, y, atLeast)
       },
@@ -421,10 +425,15 @@ function buildExactCutterSupportUncached(
         const count = xs.length
         const tipZs = new Float64Array(count)
         const shankHits = new Uint8Array(count)
-        const activeIndices: number[] = []
-        const activeXs: number[] = []
-        const activeYs: number[] = []
-        const activeAtLeasts: number[] = []
+        if (count === 0) return { tipZs, shankHits }
+        if (count > batchScratchCap) {
+          batchScratchCap = Math.max(count, batchScratchCap * 2, 256)
+          batchActiveIndices = new Int32Array(batchScratchCap)
+          batchActiveXs = new Float64Array(batchScratchCap)
+          batchActiveYs = new Float64Array(batchScratchCap)
+          batchActiveAtLeasts = new Float64Array(batchScratchCap)
+        }
+        let activeCount = 0
         for (let i = 0; i < count; i += 1) {
           const x = xs[i]
           const y = ys[i]
@@ -432,34 +441,39 @@ function buildExactCutterSupportUncached(
           if (Number.isFinite(al) && !near(x, y)) {
             tipZs[i] = al
           } else {
-            activeIndices.push(i)
-            activeXs.push(x)
-            activeYs.push(y)
-            activeAtLeasts.push(al)
+            batchActiveIndices[activeCount] = i
+            batchActiveXs[activeCount] = x
+            batchActiveYs[activeCount] = y
+            batchActiveAtLeasts[activeCount] = al
+            activeCount += 1
           }
         }
-        if (activeIndices.length > 0) {
-          if (isSoaMeshHandleValid(wasmHandle)) {
-            const batchRes = queryExactCutterSupportBatchWasm(
-              wasmHandle!,
-              activeXs,
-              activeYs,
-              activeAtLeasts,
+        if (activeCount > 0) {
+          if (wasmHandle !== null) {
+            const allActive = activeCount === count
+            const useDirectF64 = allActive
+              && xs instanceof Float64Array
+              && ys instanceof Float64Array
+              && atLeasts instanceof Float64Array
+            const ok = queryExactCutterSupportBatchIntoWasm(
+              wasmHandle,
+              useDirectF64 ? xs : batchActiveXs,
+              useDirectF64 ? ys : batchActiveYs,
+              useDirectF64 ? atLeasts : batchActiveAtLeasts,
+              activeCount,
               wasmToolSpec,
+              tipZs,
+              shankHits,
+              allActive ? null : batchActiveIndices,
             )
-            if (batchRes !== null) {
-              for (let k = 0; k < activeIndices.length; k += 1) {
-                const idx = activeIndices[k]
-                tipZs[idx] = batchRes.tipZs[k]
-                shankHits[idx] = batchRes.shankHits[k]
-              }
+            if (ok) {
               return { tipZs, shankHits }
             }
           }
-          for (let k = 0; k < activeIndices.length; k += 1) {
-            const idx = activeIndices[k]
+          for (let k = 0; k < activeCount; k += 1) {
+            const idx = batchActiveIndices[k]
             lastQueryShankHit = false
-            tipZs[idx] = evalFallbackSingle(activeXs[k], activeYs[k], activeAtLeasts[k])
+            tipZs[idx] = evalFallbackSingle(batchActiveXs[k], batchActiveYs[k], batchActiveAtLeasts[k])
             shankHits[idx] = lastQueryShankHit ? 1 : 0
           }
         }

@@ -293,3 +293,52 @@ test('#685 Waterline slice vertex budget refusal matches identically across all 
   setMeshSimdTierForTest(null)
   clearWorkerGeometryCache()
 })
+
+test('Parallel scanline tipZBatch preserves tapered-ball shank clearance warnings and moves across all 3 tiers', () => {
+  const mesa = makeFrustumMesh(10, 10, 4.2, 4.0, 0, 8)
+  const floorPositions = new Float32Array([
+    0, 0, 0,
+    20, 0, 0,
+    20, 20, 0,
+    0, 20, 0,
+  ])
+  const positions = new Float32Array(mesa.positions.length + floorPositions.length)
+  positions.set(mesa.positions, 0)
+  positions.set(floorPositions, mesa.positions.length)
+  const fBase = mesa.positions.length / 3
+  const index = new Uint32Array(mesa.index.length + 6)
+  index.set(mesa.index, 0)
+  index.set([fBase, fBase + 1, fBase + 2, fBase, fBase + 2, fBase + 3], mesa.index.length)
+  const steepWallMesh = { positions, index }
+  const { project, operation } = makeModelProject(
+    steepWallMesh,
+    {
+      kind: 'finish_surface',
+      pocketPattern: 'parallel',
+      pocketAngle: 0,
+      stepover: 0.4,
+      stepdown: 1.0,
+    },
+    {
+      type: 'tapered_ball_endmill',
+      diameter: 4,
+      tipRadius: 0.5,
+      taperAngle: 10,
+      cuttingLength: 1.5,
+    },
+  )
+  const outputs = TIERS.map((tier) => {
+    setMeshSimdTierForTest(tier)
+    clearWorkerGeometryCache()
+    return computeOperationToolpath(project, operation)
+  })
+  assert.ok(outputs[0]!.result.moves.length > 20, 'parallel tapered ball must emit cut moves')
+  assert.ok(
+    outputs[0]!.result.warnings.some((w) => w.code === 'taperedBallShankClearance'),
+    'steep 8mm wall with 1.5mm cuttingLength must trigger taperedBallShankClearance warning',
+  )
+  assertMovesEqual(outputs[1], outputs[0], 'parallel tapered-ball simd128 vs ts')
+  assertMovesEqual(outputs[2], outputs[0], 'parallel tapered-ball relaxed vs ts')
+  setMeshSimdTierForTest(null)
+  clearWorkerGeometryCache()
+})
