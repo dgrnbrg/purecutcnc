@@ -89,6 +89,7 @@ const ALL_CODES = [
   'restOnlyEdgeRoute', 'restOnlyPocket', 'restNoValidOutsideTargets',
   'clampCrossedOne', 'clampCrossedMany', 'clampTravelLimitExceeded', 'clampBlockedCut',
   'finishNeedsModel', 'finishNotMesh', 'finishNoDepthInPocket',
+  'taperedBallShankClearance',
   'waterlineRefinementCoarsened', 'waterlineRefinementTruncated',
   'surfaceHeightMapReduced', 'surfaceSilhouetteDegenerate', 'constantScallopResolutionTooCoarse', 'constantScallopEmpty',
   'cleanupStockToLeaveOffsets', 'cleanupNoContours',

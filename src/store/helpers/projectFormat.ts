@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { invalidCutterProfileField } from '../../pointRoundoverGeometry'
+import { invalidToolCutterProfileField } from '../../taperedBallGeometry'
 import {
   circleProfile,
   defaultClampClearanceXY,
@@ -25,7 +25,7 @@ import {
   defaultTopSetup,
   getStockBounds,
   IDENTITY_MATRIX,
-  BASE_PROJECT_VERSION, BOWL_TRAY_PROJECT_VERSION, LATEST_PROJECT_VERSION, TOOL_TYPES, cloneTextLayout,
+  BASE_PROJECT_VERSION, BOWL_TRAY_PROJECT_VERSION, POINT_ROUNDOVER_PROJECT_VERSION, TAPERED_BALL_PROJECT_VERSION, TOOL_TYPES, cloneTextLayout,
   normalizeRoundStock,
 } from '../../types/project'
 import type {
@@ -584,7 +584,7 @@ export function decodeProjectFormat(
     if (!isRecord(tool) || (tool.type !== undefined && !TOOL_TYPES.includes(tool.type))) {
       throw new Error('Invalid cutting tool type in row ' + (index + 1) + '.')
     }
-    const field = invalidCutterProfileField(tool)
+    const field = invalidToolCutterProfileField(tool)
     if (field) throw new Error('Invalid cutting profile field ' + field + ' in tool row ' + (index + 1) + '.')
   }
   const sourceVersion = typeof input.version === 'string' ? input.version : null
@@ -609,10 +609,11 @@ export function decodeProjectFormat(
   const savedOperations = input.operations
   const owners = new Map(savedOperations.map((operation) => [operation.id, operation]))
   const operations = savedOperations.map((operation) => {
-    const { linkedPassToolRef, bowlTrayToolState, pointRoundoverToolState, numberedToolState, flatBottomVCarveEnabled, flatBottomVCarve, ...rest } = operation as typeof operation & {
+    const { linkedPassToolRef, bowlTrayToolState, pointRoundoverToolState, taperedBallToolState, numberedToolState, flatBottomVCarveEnabled, flatBottomVCarve, ...rest } = operation as typeof operation & {
       linkedPassToolRef?: unknown
       bowlTrayToolState?: unknown
       pointRoundoverToolState?: unknown
+      taperedBallToolState?: unknown
       flatBottomVCarveEnabled?: unknown
       numberedToolState?: unknown
     }
@@ -636,12 +637,17 @@ export function decodeProjectFormat(
         ...(flatBottomVCarve.excludedWallIds !== undefined ? { excludedWallIds: flatBottomVCarve.excludedWallIds } : {}),
       },
     } : rest
-    if (bowlTrayToolState !== undefined || pointRoundoverToolState !== undefined) {
-      const type = pointRoundoverToolState === undefined ? 'bowl_tray' : 'point_roundover'
-      const state = type === 'bowl_tray' ? bowlTrayToolState : pointRoundoverToolState
+    if (bowlTrayToolState !== undefined || pointRoundoverToolState !== undefined || taperedBallToolState !== undefined) {
+      const type = taperedBallToolState !== undefined
+        ? 'tapered_ball_endmill'
+        : pointRoundoverToolState !== undefined ? 'point_roundover' : 'bowl_tray'
+      const state = type === 'tapered_ball_endmill'
+        ? taperedBallToolState
+        : type === 'point_roundover' ? pointRoundoverToolState : bowlTrayToolState
       if (!isRecord(state) || typeof state.enabled !== 'boolean' || typeof state.toolRef !== 'string'
         || !input.tools.some((tool) => tool.type === type && tool.id === state.toolRef)) {
-        const label = type === 'bowl_tray' ? 'bowl / tray' : 'point-cutting roundover'
+        const label = type === 'tapered_ball_endmill' ? 'tapered ball'
+          : type === 'bowl_tray' ? 'bowl / tray' : 'point-cutting roundover'
         throw new Error(`Invalid saved operation settings for the ${label} cutter.`)
       }
       return { ...restored, toolRef: state.toolRef, enabled: state.enabled }
@@ -822,8 +828,9 @@ export function normalizeProject(input: ProjectFormatInput, migrationInfo?: Proj
 
   const authoritativeProject: Project = {
     ...input,
-    version: input.tools.some((tool) => tool.type === 'point_roundover') ? LATEST_PROJECT_VERSION
-      : input.tools.some((tool) => tool.type === 'bowl_tray') ? BOWL_TRAY_PROJECT_VERSION : BASE_PROJECT_VERSION,
+    version: input.tools.some((tool) => tool.type === 'tapered_ball_endmill') ? TAPERED_BALL_PROJECT_VERSION
+      : input.tools.some((tool) => tool.type === 'point_roundover') ? POINT_ROUNDOVER_PROJECT_VERSION
+        : input.tools.some((tool) => tool.type === 'bowl_tray') ? BOWL_TRAY_PROJECT_VERSION : BASE_PROJECT_VERSION,
     // A placeholder only: the type the project actually gets is resolved just
     // below from the normalized machine snapshot, and nothing between the two
     // points reads `meta.projectType` (issue #1028).

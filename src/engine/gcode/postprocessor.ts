@@ -234,7 +234,7 @@ export function runPostProcessor(input: PostProcessorInput): PostProcessorResult
     const { operation, toolpath } = row
     const profileWarning = cutterProfileToolError(input.project, operation)
     if (profileWarning) warnings.push(profileWarning)
-    else if (row.tool.type === 'point_roundover') {
+    else if (row.tool.type === 'point_roundover' || row.tool.type === 'tapered_ball_endmill') {
       warnings.push(...toolpath.warnings.filter((warning) => warningSeverity(warning.code) === 'error'))
     } else if (row.tool.type === 'bowl_tray') {
       profileAdvisories.push(...(operation.kind === 'follow_line'
