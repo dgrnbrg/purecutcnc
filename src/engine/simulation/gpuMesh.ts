@@ -33,6 +33,8 @@ import {
   canUseGpuSimulation,
   createGpuPlaybackDriver,
   createGpuReplaySession,
+  disposeCachedGpuReplayResources,
+  getCachedGpuReplayProgramCount,
   type GpuReplayResourceCounts,
   type GpuReplaySession,
 } from './gpuReplay'
@@ -54,7 +56,9 @@ export {
   createGpuPlaybackDriver,
   createGpuReplaySession,
   createGpuVerifySession,
+  disposeCachedGpuReplayResources,
   disposeCachedGpuVerifyResources,
+  getCachedGpuReplayProgramCount,
   getCachedGpuVerifyResourceCounts,
   rasterModelTargetHeightsGpuAsync,
   runGpuModelVerifyAsync,
@@ -337,13 +341,21 @@ export interface GpuBoundStockTextures {
   dispose(): void
 }
 
-function makeNearestExternalTexture(glTex: WebGLTexture, name: string): THREE.ExternalTexture {
+export function makeNearestExternalTexture(glTex: WebGLTexture, name: string): THREE.ExternalTexture {
   const tex = new THREE.ExternalTexture(glTex)
   tex.minFilter = THREE.NearestFilter
   tex.magFilter = THREE.NearestFilter
   tex.generateMipmaps = false
   tex.name = name
   return tex
+}
+
+export function disposeGpuBoundStockTextures(textures: GpuBoundStockTextures | null | undefined): void {
+  if (!textures) return
+  textures.heightTexture.dispose()
+  textures.outlineTexture?.dispose()
+  textures.winnerTexture?.dispose()
+  textures.moveTableTexture?.dispose()
 }
 
 function setUniformOnObject(root: THREE.Object3D, key: string, value: unknown): void {
@@ -359,7 +371,7 @@ function setUniformOnObject(root: THREE.Object3D, key: string, value: unknown): 
 export interface BindableStockScene {
   readonly surface: THREE.Object3D
   readonly boundary: THREE.Object3D
-  readonly heightfieldTexture: THREE.DataTexture
+  readonly heightfieldTexture: THREE.Texture
   readonly outline: OutlineCorners | null
   readonly winners: WinnerShading | null
 }

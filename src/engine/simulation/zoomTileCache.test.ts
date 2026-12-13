@@ -31,6 +31,10 @@ import type { SimulationGrid } from './types'
 import { WINNER_CUT_GLSL, WINNER_NO_CUT } from './winnerShader'
 import { moveToolUniform } from './winnerShading'
 import {
+  disposeCachedGpuReplayResources,
+  getCachedGpuReplayProgramCount,
+} from './gpuProgramCache'
+import {
   createZoomTileCache,
   createZoomTileGeometry,
   DEFAULT_ZOOM_TILE_CACHE_CAPACITY,
@@ -704,6 +708,175 @@ assert(denseMatchRate >= 0.999, `Expected >= 99.9% of 0.05 mm points within 1e-4
   } as unknown as THREE.WebGLRenderer
   const fallbackCache = createZoomTileCache(fakeRenderer, fullGrid, new THREE.Color('#d2b48c'))
   assert(fallbackCache === null, 'Expected null fallback when WebGL2 R32F is unavailable')
+}
+
+// ---------------------------------------------------------------------------
+// 7. Mock WebGL2 Program & Depth-Format Caching, Dispose, & Context Loss
+// ---------------------------------------------------------------------------
+{
+  class MockWebGL2RenderingContext {}
+  const g = globalThis as unknown as { WebGL2RenderingContext?: unknown }
+  const prevWebgl2 = g.WebGL2RenderingContext
+  g.WebGL2RenderingContext = MockWebGL2RenderingContext
+  try {
+    let contextLost = false
+    let nextId = 1
+    const livePrograms = new Set<object>()
+    const lostListeners: Array<() => void> = []
+    const counters = {
+      compileShader: 0,
+      linkProgram: 0,
+      checkFramebufferStatus: 0,
+      renderbufferStorage: 0,
+      framebufferRenderbuffer: 0,
+    }
+    const canvas = {
+      addEventListener(type: string, cb: () => void) {
+        if (type === 'webglcontextlost') lostListeners.push(cb)
+      },
+      dispatchLost() {
+        contextLost = true
+        const cbs = lostListeners.splice(0, lostListeners.length)
+        for (const cb of cbs) cb()
+      },
+    }
+
+    const gl = new MockWebGL2RenderingContext() as unknown as Record<string, unknown>
+    Object.assign(gl, {
+      VERTEX_SHADER: 0x8b31,
+      FRAGMENT_SHADER: 0x8b30,
+      COMPILE_STATUS: 0x8b81,
+      LINK_STATUS: 0x8b82,
+      MAX_TEXTURE_SIZE: 0x0d33,
+      TEXTURE_2D: 0x0de1,
+      TEXTURE0: 0x84c0,
+      TEXTURE_MIN_FILTER: 0x2801,
+      TEXTURE_MAG_FILTER: 0x2800,
+      TEXTURE_WRAP_S: 0x2802,
+      TEXTURE_WRAP_T: 0x2803,
+      NEAREST: 0x2600,
+      CLAMP_TO_EDGE: 0x812f,
+      UNPACK_FLIP_Y_WEBGL: 0x9240,
+      R32F: 0x822e,
+      R32UI: 0x8236,
+      RGBA32F: 0x8814,
+      RGBA: 0x1908,
+      FLOAT: 0x1406,
+      FRAMEBUFFER: 0x8d40,
+      RENDERBUFFER: 0x8d41,
+      ARRAY_BUFFER: 0x8892,
+      STATIC_DRAW: 0x88e4,
+      DYNAMIC_DRAW: 0x88e8,
+      DEPTH_COMPONENT32F: 0x8cac,
+      DEPTH_COMPONENT24: 0x81a6,
+      COLOR_ATTACHMENT0: 0x8ce0,
+      COLOR_ATTACHMENT1: 0x8ce1,
+      DEPTH_ATTACHMENT: 0x8d00,
+      FRAMEBUFFER_COMPLETE: 0x8cd5,
+      canvas,
+      isContextLost: () => contextLost,
+      getExtension: (name: string) => (name === 'EXT_color_buffer_float' ? {} : null),
+      getParameter: (pname: number) => (pname === 0x0d33 ? 4096 : null),
+      createShader: () => ({ id: nextId++ }),
+      shaderSource() {},
+      compileShader() { counters.compileShader += 1 },
+      getShaderParameter: () => true,
+      deleteShader() {},
+      createProgram() {
+        const p = { id: nextId++ }
+        livePrograms.add(p)
+        return p
+      },
+      attachShader() {},
+      detachShader() {},
+      linkProgram() { counters.linkProgram += 1 },
+      getProgramParameter: () => true,
+      isProgram: (p: object) => livePrograms.has(p),
+      deleteProgram(p: object) { livePrograms.delete(p) },
+      getUniformLocation: (_p: object, name: string) => ({ name }),
+      getAttribLocation: () => 0,
+      createFramebuffer: () => ({ id: nextId++ }),
+      bindFramebuffer() {},
+      framebufferTexture2D() {},
+      framebufferRenderbuffer() { counters.framebufferRenderbuffer += 1 },
+      drawBuffers() {},
+      checkFramebufferStatus() {
+        counters.checkFramebufferStatus += 1
+        return 0x8cd5
+      },
+      deleteFramebuffer() {},
+      createRenderbuffer: () => ({ id: nextId++ }),
+      bindRenderbuffer() {},
+      renderbufferStorage() { counters.renderbufferStorage += 1 },
+      deleteRenderbuffer() {},
+      createBuffer: () => ({ id: nextId++ }),
+      bindBuffer() {},
+      bufferData() {},
+      deleteBuffer() {},
+      createVertexArray: () => ({ id: nextId++ }),
+      bindVertexArray() {},
+      enableVertexAttribArray() {},
+      vertexAttribPointer() {},
+      vertexAttribDivisor() {},
+      deleteVertexArray() {},
+      createTexture: () => ({ id: nextId++ }),
+      activeTexture() {},
+      bindTexture() {},
+      texParameteri() {},
+      pixelStorei() {},
+      texImage2D() {},
+      texStorage2D() {},
+      deleteTexture() {},
+    })
+
+    const webgl2 = gl as unknown as WebGL2RenderingContext
+    const mockRenderer = {
+      getContext: () => webgl2,
+      resetState() {},
+    } as unknown as THREE.WebGLRenderer
+
+    const cache1 = createZoomTileCache(mockRenderer, fullGrid, new THREE.Color('#d2b48c'))
+    assert(cache1 !== null, 'Expected createZoomTileCache to succeed with mock WebGL2 context')
+    assert(counters.compileShader === 4, `Cold build should compile 4 shaders, got ${counters.compileShader}`)
+    assert(counters.linkProgram === 2, `Cold build should link 2 programs, got ${counters.linkProgram}`)
+    assert(counters.checkFramebufferStatus === 1, `Cold build should probe FBO once, got ${counters.checkFramebufferStatus}`)
+    assert(counters.renderbufferStorage === 1, 'Cold build should allocate sharedDepthRbo storage')
+    assert(counters.framebufferRenderbuffer === 1, 'Cold build should attach sharedDepthRbo to fbo')
+    assert(getCachedGpuReplayProgramCount(webgl2) === 2, 'Should cache stamp + seed programs')
+
+    cache1!.dispose()
+    assert(getCachedGpuReplayProgramCount(webgl2) === 2, 'cache.dispose() must preserve cached programs')
+    assert(livePrograms.size === 2, 'cache.dispose() must not delete cached GL programs')
+
+    // Second build on same context reuses cached programs & depth format while still attaching RBO
+    const cache2 = createZoomTileCache(mockRenderer, fullGrid, new THREE.Color('#d2b48c'))
+    assert(cache2 !== null, 'Expected warm createZoomTileCache to succeed')
+    assert(counters.compileShader === 4, 'Warm build must not recompile shaders')
+    assert(counters.linkProgram === 2, 'Warm build must not relink programs')
+    assert(counters.checkFramebufferStatus === 1, 'Warm build must skip redundant checkFramebufferStatus')
+    assert(counters.renderbufferStorage === 2, 'Warm build must still size sharedDepthRbo')
+    assert(counters.framebufferRenderbuffer === 2, 'Warm build must still attach sharedDepthRbo to fbo')
+    cache2!.dispose()
+
+    // Context loss invalidates cached programs & depth format; restore recompiles & re-probes
+    canvas.dispatchLost()
+    assert(getCachedGpuReplayProgramCount(webgl2) === 0, 'webglcontextlost must clear cached programs')
+    assert(livePrograms.size === 0, 'webglcontextlost must delete cached programs')
+
+    contextLost = false
+    const cache3 = createZoomTileCache(mockRenderer, fullGrid, new THREE.Color('#d2b48c'))
+    assert(cache3 !== null, 'Expected createZoomTileCache to rebuild cleanly after context restore')
+    assert(counters.compileShader === 8, 'Restored context should recompile 4 shaders')
+    assert(counters.linkProgram === 4, 'Restored context should relink 2 programs')
+    assert(counters.checkFramebufferStatus === 2, 'Restored context should re-probe depth format')
+    assert(getCachedGpuReplayProgramCount(webgl2) === 2, 'Restored context should cache both programs again')
+    cache3!.dispose()
+    disposeCachedGpuReplayResources(webgl2)
+    assert(getCachedGpuReplayProgramCount(webgl2) === 0, 'disposeCachedGpuReplayResources should clear cache')
+  } finally {
+    if (prevWebgl2 === undefined) delete g.WebGL2RenderingContext
+    else g.WebGL2RenderingContext = prevWebgl2
+  }
 }
 
 console.log('zoomTileCache.test.ts: all assertions passed')
