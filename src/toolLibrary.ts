@@ -93,6 +93,8 @@ function parseToolLibraryEntry(value: unknown, index: number): ToolLibraryEntry 
       : null
   const maxCutDepth =
     isFiniteNumber(value.maxCutDepth) && value.maxCutDepth >= 0 ? value.maxCutDepth : 0
+  const defaultChipLoad =
+    isFiniteNumber(value.defaultChipLoad) && value.defaultChipLoad > 0 ? value.defaultChipLoad : undefined
 
   if (
     diameter === null
@@ -129,6 +131,7 @@ function parseToolLibraryEntry(value: unknown, index: number): ToolLibraryEntry 
     defaultStepdown,
     defaultStepover,
     maxCutDepth,
+    ...(defaultChipLoad !== undefined ? { defaultChipLoad } : {}),
     ...(isToolNumber(value.number) ? { number: value.number } : {}),
     ...(Array.isArray(value.presets) ? { presets: value.presets as ToolPreset[] } : {}),
   }
@@ -175,13 +178,14 @@ export class ToolLibraryFileError extends Error {
 function toolLibraryEntry(tool: Omit<Tool, 'id'>, key: string): ToolLibraryEntry {
   const {
     name, units, type, diameter, vBitAngle, flutes, material, defaultRpm, defaultFeed,
-    defaultPlungeFeed, defaultStepdown, defaultStepover, maxCutDepth,
+    defaultPlungeFeed, defaultStepdown, defaultStepover, maxCutDepth, defaultChipLoad,
     pierceHeight, cutHeight, pierceDelay, qtplasmacMaterialNumber, number, presets,
     cornerRadius, tipRadius, taperAngle, cuttingLength,
   } = tool
   return {
     key, name, units, type, diameter, vBitAngle, flutes, material, defaultRpm, defaultFeed,
     defaultPlungeFeed, defaultStepdown, defaultStepover, maxCutDepth,
+    ...(type !== 'plasma' && defaultChipLoad !== undefined ? { defaultChipLoad } : {}),
     ...(type === 'bowl_tray' ? { cornerRadius } : {}),
     ...(type === 'tapered_ball_endmill' ? { tipRadius, taperAngle } : {}),
     ...(type === 'bowl_tray' || type === 'point_roundover' || type === 'tapered_ball_endmill' ? { cuttingLength } : {}),

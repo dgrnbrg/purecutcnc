@@ -95,6 +95,7 @@ export interface BallContactAnalysisInput {
   readonly moveStepoverRatio?: Uint8Array
   readonly stepoverRatioAtMove?: (move: ToolpathMove) => number | undefined
   readonly moveChipLoadRatio?: Uint8Array
+  readonly chipLoadMaxBoostScale?: number
   readonly moveRemainingStockRatio?: Uint8Array
 }
 
@@ -106,7 +107,7 @@ const UNDERSIZED_LOW_CURVATURE_SHARE = 0.85
 const CLIMB_DIRECTION_SIN_THRESHOLD = 0.05
 const DOWNHILL_SLOPE_EPS = 1e-6
 
-type BallContactRefreshContext = Omit<BallContactAnalysisInput, 'moves' | 'moveRemainingStockRatio'>
+type BallContactRefreshContext = Omit<BallContactAnalysisInput, 'moves' | 'moveRemainingStockRatio' | 'moveChipLoadRatio'>
 const ballContactRefreshContextMap = new WeakMap<BallContactTelemetry, BallContactRefreshContext>()
 
 interface MaxZBlockPyramid {
@@ -540,9 +541,32 @@ export function analyzeBallContact(input: BallContactAnalysisInput): BallContact
     ? tool.cuttingLength
     : undefined
 
+  const chipLoadMaxScale = input.chipLoadMaxBoostScale !== undefined
+    && Number.isFinite(input.chipLoadMaxBoostScale)
+    && input.chipLoadMaxBoostScale > 0
+    ? input.chipLoadMaxBoostScale
+    : 2.5
+  const computedChipLoadRatio = !input.moveChipLoadRatio && input.chipLoadMaxBoostScale !== undefined
+    ? (() => {
+        const out = new Uint8Array(moves.length)
+        for (let i = 0; i < moves.length; i += 1) {
+          const move = moves[i]
+          if (move.kind !== 'cut' && move.kind !== 'lead_in' && move.kind !== 'lead_out') {
+            out[i] = RAPID_CONTACT_SENTINEL
+          } else {
+            const scale = move.feedScale ?? 1
+            const ratio = Math.min(1, Math.max(0, scale / chipLoadMaxScale))
+            out[i] = Math.min(254, Math.max(0, Math.round(ratio * 254)))
+          }
+        }
+        return out
+      })()
+    : null
+  const resolvedMoveChipLoadRatio = input.moveChipLoadRatio ?? computedChipLoadRatio ?? undefined
+
   const heightMap = resolveHeightMap(input)
   if (!heightMap) {
-    return {
+    const emptyTelemetry: BallContactTelemetry = {
       latitudeBins: bins,
       taperFlankDistance: 0,
       totalCutDistance: 0,
@@ -554,9 +578,23 @@ export function analyzeBallContact(input: BallContactAnalysisInput): BallContact
       advisories: [],
       moveContactAngles,
       ...(input.moveStepoverRatio ? { moveStepoverRatio: input.moveStepoverRatio } : {}),
-      ...(input.moveChipLoadRatio ? { moveChipLoadRatio: input.moveChipLoadRatio } : {}),
+      ...(resolvedMoveChipLoadRatio ? { moveChipLoadRatio: resolvedMoveChipLoadRatio } : {}),
       ...(input.moveRemainingStockRatio ? { moveRemainingStockRatio: input.moveRemainingStockRatio } : {}),
     }
+    const {
+      moves: _moves,
+      moveRemainingStockRatio: _moveRemainingStockRatio,
+      moveChipLoadRatio: _moveChipLoadRatio,
+      ...restContext
+    } = input
+    const refreshContext: BallContactRefreshContext = {
+      ...restContext,
+      ...(input.moveChipLoadRatio !== undefined && restContext.chipLoadMaxBoostScale === undefined
+        ? { chipLoadMaxBoostScale: 2.5 }
+        : {}),
+    }
+    ballContactRefreshContextMap.set(emptyTelemetry, refreshContext)
+    return emptyTelemetry
   }
 
   const pyramid = buildMaxZPyramid(heightMap)
@@ -844,10 +882,21 @@ export function analyzeBallContact(input: BallContactAnalysisInput): BallContact
     advisories,
     moveContactAngles,
     ...(moveStepoverRatio ? { moveStepoverRatio } : {}),
-    ...(input.moveChipLoadRatio ? { moveChipLoadRatio: input.moveChipLoadRatio } : {}),
+    ...(resolvedMoveChipLoadRatio ? { moveChipLoadRatio: resolvedMoveChipLoadRatio } : {}),
     ...(moveRemainingStockRatio ? { moveRemainingStockRatio } : {}),
   }
-  const { moves: _moves, moveRemainingStockRatio: _moveRemainingStockRatio, ...refreshContext } = input
+  const {
+    moves: _moves,
+    moveRemainingStockRatio: _moveRemainingStockRatio,
+    moveChipLoadRatio: _moveChipLoadRatio,
+    ...restContext
+  } = input
+  const refreshContext: BallContactRefreshContext = {
+    ...restContext,
+    ...(input.moveChipLoadRatio !== undefined && restContext.chipLoadMaxBoostScale === undefined
+      ? { chipLoadMaxBoostScale: 2.5 }
+      : {}),
+  }
   ballContactRefreshContextMap.set(telemetry, refreshContext)
   return telemetry
 }

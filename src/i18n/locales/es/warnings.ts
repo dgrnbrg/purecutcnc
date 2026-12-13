@@ -239,6 +239,8 @@ export const warningsEs: Record<keyof typeof warningsEn, string> = {
   'warnings.finishBitFitUnreachedConcaveDetail': '{areaMm2} mm² de detalle cóncavo cerrado superan el radio de esta punta (requiere radio de punta ≤ {recommendedMaxTipRadius} {units}). Usa + Añadir restos con una fresa más pequeña.',
   'warnings.finishBitFitDeadTipRubbing': 'El {deadTipPercent}% del corte roza en la punta de velocidad casi nula (< 12°). Considera una pasada plana superficial, mayor inclinación o una fresa esférica mayor.',
   'warnings.finishBitFitUndersizedPrimaryBall': 'Más del 85% de esta superficie es amplia y suave para una fresa de detalle única de {tipDiameter} {units}. Usa una fresa esférica principal mayor y + Añadir restos.',
+  'warnings.finishChipLoadInvalid': 'La carga de viruta objetivo, los filos de la herramienta y las RPM deben ser números positivos para adaptar el avance por carga de viruta. No se generó trayectoria.',
+  'warnings.chipLoadBoostNeedsMaxFeed': 'El aumento de avance por adelgazamiento de viruta está activado, pero no hay un avance de corte máx. en la máquina ni un límite en la operación; el avance se limitó al 100 % del avance base.',
   'warnings.pocketNoFloorRegion': 'No hay región de piso paralela mecanizable para la banda {topZ} -> {bottomZ}.',
   'warnings.pocketNoFloorSegments': 'No hay segmentos de piso paralelos mecanizables para la banda {topZ} -> {bottomZ}.',
   'warnings.pocketWallCornerCleanupFallback': 'No se pudo limpiar de forma segura una esquina redondeada de la pared del vaciado; se mantuvo la trayectoria de pared afilada para ese anillo.',

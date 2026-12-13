@@ -36,6 +36,7 @@ import { OperationCuts } from './OperationCuts'
 import { SurfaceSlopeFields } from './SurfaceSlopeFields'
 import { FinishAdaptiveStyleField } from './FinishAdaptiveStyleField'
 import { FinishCutDirectionField, FinishParallelUphillSplitField } from './FinishDirectionFields'
+import { FinishFeedControls } from './FinishFeedControls'
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { DragEvent, ReactNode } from 'react'
 import { useI18n } from '../../i18n/i18nContext'
@@ -62,6 +63,7 @@ import type {
   DrillType,
   EntryStrategy,
   FlatBottomVCarveSettings,
+  Operation,
   OperationKind,
   OperationPass,
   PocketPattern,
@@ -550,7 +552,8 @@ export function CAMPanel({
   const uncutOperations = uncutOperationCount(machine, project.operations)
   // The export action is named after what the project's machine exports:
   // G-code, or a ShopBot part file (issue #953).
-  const exportLabels = exportDialectLabels(getActiveMachineDefinition(project))
+  const activeMachineDefinition = getActiveMachineDefinition(project)
+  const exportLabels = exportDialectLabels(activeMachineDefinition)
   const setupSections = camSetupSections(project)
   // One eye for the whole list (issue #1102, proposal 17): it hides while any
   // toolpath is drawn and shows once every one is hidden.
@@ -1341,6 +1344,14 @@ export function CAMPanel({
                   ...(waterlineSpacing > 0 ? {
                     waterlineMicroStepover: waterlineSpacing,
                   } : {}),
+                  ...(operation.kind === 'finish_surface' && toolInProjectUnits.defaultChipLoad !== undefined && toolInProjectUnits.defaultChipLoad > 0 ? {
+                    targetChipLoad: toolInProjectUnits.defaultChipLoad,
+                    ...(operation.finishFeedMode === 'chip_load' && toolInProjectUnits.flutes > 0 && toolInProjectUnits.defaultRpm > 0
+                      ? { feed: toolInProjectUnits.defaultChipLoad * toolInProjectUnits.flutes * toolInProjectUnits.defaultRpm }
+                      : {}),
+                  } : operation.kind === 'finish_surface' && operation.finishFeedMode === 'chip_load' && toolInProjectUnits.flutes > 0 && toolInProjectUnits.defaultRpm > 0 ? {
+                    targetChipLoad: toolInProjectUnits.defaultFeed / (toolInProjectUnits.flutes * toolInProjectUnits.defaultRpm),
+                  } : {}),
                 } : {}),
               })
             }}
@@ -1900,7 +1911,19 @@ export function CAMPanel({
             value={operation.feed}
             units={project.meta.units}
             min={0.0001}
-            onCommit={(value) => updateOperation(operation.id, { feed: value })}
+            onCommit={(value) => {
+              const patch: Partial<Operation> = { feed: value }
+              if (
+                operation.kind === 'finish_surface'
+                && operation.finishFeedMode === 'chip_load'
+                && selectedOperationTool
+                && selectedOperationTool.flutes > 0
+                && operation.rpm > 0
+              ) {
+                patch.targetChipLoad = value / (selectedOperationTool.flutes * operation.rpm)
+              }
+              updateOperation(operation.id, patch)
+            }}
           />
           <OperationParameterReference kind="feed" />
         </label>
@@ -1951,13 +1974,36 @@ export function CAMPanel({
           />
         </label>
       ),
+      finishFeedControls: () => (
+        <FinishFeedControls
+          operation={operation}
+          tool={selectedOperationTool}
+          units={project.meta.units}
+          machineMaxFeedMmPerMin={activeMachineDefinition?.feedSpeed.maxFeedRate}
+          onPatch={(patch) => updateOperation(operation.id, patch)}
+        />
+      ),
       rpm: () => (
         <label className="properties-field">
           <span>{camT('cam.operation.rpm')}</span>
           <DraftNumberInput
             value={operation.rpm}
             min={1}
-            onCommit={(value) => updateOperation(operation.id, { rpm: Math.round(value) })}
+            onCommit={(value) => {
+              const nextRpm = Math.round(value)
+              const patch: Partial<Operation> = { rpm: nextRpm }
+              if (
+                operation.kind === 'finish_surface'
+                && operation.finishFeedMode === 'chip_load'
+                && operation.targetChipLoad !== undefined
+                && operation.targetChipLoad > 0
+                && selectedOperationTool
+                && selectedOperationTool.flutes > 0
+              ) {
+                patch.feed = operation.targetChipLoad * selectedOperationTool.flutes * nextRpm
+              }
+              updateOperation(operation.id, patch)
+            }}
           />
           <OperationParameterReference kind="rpm" />
         </label>
@@ -2204,7 +2250,22 @@ export function CAMPanel({
                           operation={operation}
                           tool={selectedOperationTool}
                           units={project.meta.units}
-                          onApply={(patch) => updateOperation(operation.id, patch)}
+                          onApply={(patch) => {
+                            const nextPatch: Partial<Operation> = { ...patch }
+                            if (
+                              operation.kind === 'finish_surface'
+                              && operation.finishFeedMode === 'chip_load'
+                              && selectedOperationTool
+                              && selectedOperationTool.flutes > 0
+                            ) {
+                              const nextRpm = nextPatch.rpm ?? operation.rpm
+                              const nextFeed = nextPatch.feed ?? operation.feed
+                              if (nextRpm > 0 && nextFeed > 0) {
+                                nextPatch.targetChipLoad = nextFeed / (selectedOperationTool.flutes * nextRpm)
+                              }
+                            }
+                            updateOperation(operation.id, nextPatch)
+                          }}
                         />
                       )}
                     </Fragment>
@@ -2428,7 +2489,22 @@ export function CAMPanel({
                           value={selectedTool.flutes}
                           min={1}
                           max={12}
-                          onCommit={(value) => updateTool(selectedTool.id, { flutes: Math.round(value) })}
+                          onCommit={(value) => {
+                            const nextFlutes = Math.round(value)
+                            updateTool(selectedTool.id, { flutes: nextFlutes })
+                            for (const op of project.operations) {
+                              if (
+                                op.toolRef === selectedTool.id
+                                && op.kind === 'finish_surface'
+                                && op.finishFeedMode === 'chip_load'
+                                && op.targetChipLoad !== undefined
+                                && op.targetChipLoad > 0
+                                && op.rpm > 0
+                              ) {
+                                updateOperation(op.id, { feed: op.targetChipLoad * nextFlutes * op.rpm })
+                              }
+                            }
+                          }}
                         />
                       </label>
                       <label className="properties-field">
@@ -2493,6 +2569,65 @@ export function CAMPanel({
                           min={0.01}
                           max={1}
                           onCommit={(value) => updateTool(selectedTool.id, { defaultStepover: value })}
+                        />
+                      </label>
+                      <label
+                        className="properties-field"
+                        title={camT('cam.tool.defaultChipLoadTooltip')}
+                      >
+                        <span>{camT('cam.tool.defaultChipLoad', { units: toolUnitsLabel(selectedTool.units) })}</span>
+                        <input
+                          key={`${selectedTool.id}-chip-load-${selectedTool.defaultChipLoad ?? ''}`}
+                          type="text"
+                          inputMode="decimal"
+                          defaultValue={
+                            selectedTool.defaultChipLoad !== undefined
+                            && Number.isFinite(selectedTool.defaultChipLoad)
+                            && selectedTool.defaultChipLoad > 0
+                              ? formatLength(selectedTool.defaultChipLoad, selectedTool.units, {
+                                  maximumFractionDigits: selectedTool.units === 'inch' ? 5 : 4,
+                                })
+                              : ''
+                          }
+                          placeholder={camT('cam.tool.defaultChipLoadPlaceholder')}
+                          spellCheck={false}
+                          onBlur={(event) => {
+                            const trimmed = event.currentTarget.value.trim()
+                            if (trimmed === '') {
+                              if (selectedTool.defaultChipLoad !== undefined) {
+                                updateTool(selectedTool.id, { defaultChipLoad: undefined })
+                              }
+                              return
+                            }
+                            const next = parseLengthInput(trimmed, selectedTool.units)
+                            if (next === null || !Number.isFinite(next) || next <= 0) {
+                              event.currentTarget.value =
+                                selectedTool.defaultChipLoad !== undefined
+                                  ? formatLength(selectedTool.defaultChipLoad, selectedTool.units, {
+                                      maximumFractionDigits: selectedTool.units === 'inch' ? 5 : 4,
+                                    })
+                                  : ''
+                              return
+                            }
+                            if (next !== selectedTool.defaultChipLoad) {
+                              updateTool(selectedTool.id, { defaultChipLoad: next })
+                            }
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter') {
+                              event.currentTarget.blur()
+                              return
+                            }
+                            if (event.key === 'Escape') {
+                              event.currentTarget.value =
+                                selectedTool.defaultChipLoad !== undefined
+                                  ? formatLength(selectedTool.defaultChipLoad, selectedTool.units, {
+                                      maximumFractionDigits: selectedTool.units === 'inch' ? 5 : 4,
+                                    })
+                                  : ''
+                              event.currentTarget.blur()
+                            }
+                          }}
                         />
                       </label>
                       </>}
