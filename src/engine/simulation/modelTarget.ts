@@ -42,6 +42,12 @@ import { barSeedsModel } from '../../store/helpers/projectType'
 import { resolvedProjectFeatures } from '../../store/helpers/resolveFeatures'
 import { barMaxRadius, isBarStock } from '../../types/barStock'
 import { bezierPoint, type MachiningSetup, type Point, type Project, type SetupFace, type SketchProfile } from '../../types/project'
+import type { ComputeWorkerSource } from '../computePool/pool'
+import {
+  rasterModelTargetMeshesTiledAsync,
+  rasterTrianglesWindow,
+  type ModelTargetMeshBuffer,
+} from './tiledReplay'
 import type { SimulationGrid } from './types'
 
 /** A flat setup's view of the project: the turn the simulation runs on. */
@@ -155,37 +161,52 @@ function rasterTriangles(
   stride: number,
   index: ArrayLike<number>,
 ): void {
-  const { originX, originY, cellSize, cols, rows } = grid
-  for (let t = 0; t + 2 < index.length; t += 3) {
-    const a = index[t] * stride
-    const b = index[t + 1] * stride
-    const c = index[t + 2] * stride
-    const x0 = positions[a], y0 = positions[a + 1], z0 = positions[a + 2]
-    const x1 = positions[b], y1 = positions[b + 1], z1 = positions[b + 2]
-    const x2 = positions[c], y2 = positions[c + 1], z2 = positions[c + 2]
-    const area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
-    // A vertical facet covers no cell centre; its neighbours carry the height.
-    if (Math.abs(area) <= 1e-12) continue
-    const inv = 1 / area
-    const eps = 1e-9
-    const colStart = Math.max(0, Math.ceil((Math.min(x0, x1, x2) - originX) / cellSize - 0.5))
-    const colEnd = Math.min(cols - 1, Math.floor((Math.max(x0, x1, x2) - originX) / cellSize - 0.5))
-    const rowStart = Math.max(0, Math.ceil((Math.min(y0, y1, y2) - originY) / cellSize - 0.5))
-    const rowEnd = Math.min(rows - 1, Math.floor((Math.max(y0, y1, y2) - originY) / cellSize - 0.5))
-    for (let row = rowStart; row <= rowEnd; row += 1) {
-      const py = originY + (row + 0.5) * cellSize
-      for (let col = colStart; col <= colEnd; col += 1) {
-        const px = originX + (col + 0.5) * cellSize
-        const w0 = ((x1 - px) * (y2 - py) - (x2 - px) * (y1 - py)) * inv
-        const w1 = ((x2 - px) * (y0 - py) - (x0 - px) * (y2 - py)) * inv
-        const w2 = 1 - w0 - w1
-        if (w0 < -eps || w1 < -eps || w2 < -eps) continue
-        const z = w0 * z0 + w1 * z1 + w2 * z2
-        const cell = row * cols + col
-        if (z > heights[cell]) heights[cell] = z
-      }
+  rasterTrianglesWindow(heights, grid, positions, stride, index, 0, grid.rows - 1)
+}
+
+function collectModelTargetMeshes(
+  module: ManifoldToplevel,
+  project: Project,
+  setup?: Pick<MachiningSetup, 'orientation' | 'kind'>,
+): ModelTargetMeshBuffer[] | null {
+  const view = modelSetupView(project, setup)
+  const modelProject = withoutUnreachableSubtracts(view.localProject, view.face)
+  const meshes: ModelTargetMeshBuffer[] = []
+  let rastered = false
+
+  const barModel = barSeedsModel(modelProject) && isBarStock(modelProject.stock)
+  let solid: ManifoldSolid | null = buildCombinedModelSolid(module, modelProject, { includeHidden: true })
+  if (!solid && barModel && isBarStock(modelProject.stock)) solid = barStockSolid(module, modelProject.stock)
+  if (solid) {
+    try {
+      const mesh = solid.getMesh()
+      meshes.push({
+        positions: Float32Array.from(mesh.vertProperties),
+        stride: mesh.numProp,
+        index: Uint32Array.from(mesh.triVerts),
+      })
+      rastered = true
+    } finally {
+      solid.delete()
     }
   }
+
+  if (!barModel) {
+    const features = modelFeatures(resolvedProjectFeatures(modelProject))
+    for (const feature of features) {
+      if (feature.kind !== 'stl' || feature.operation !== 'model') continue
+      const data = loadSTLTransformedGeometry(feature, modelProject)
+      if (!data) continue
+      meshes.push({
+        positions: Float32Array.from(data.positions),
+        stride: 3,
+        index: Uint32Array.from(data.index),
+      })
+      rastered = true
+    }
+  }
+
+  return rastered ? meshes : null
 }
 
 /**
@@ -244,6 +265,27 @@ export function rasterModelTargetHeights(
   return heights
 }
 
+export interface ModelTargetTiledOptions {
+  readonly stripCount?: number
+  readonly workerSource?: ComputeWorkerSource<unknown, unknown, unknown> | null
+}
+
+/**
+ * Strip-windowed parallel counterpart of {@link rasterModelTargetHeights}
+ * driven through `ComputePool` (`MODEL_TARGET_STRIP_KERNEL`).
+ */
+export async function rasterModelTargetHeightsTiled(
+  module: ManifoldToplevel,
+  grid: SimulationGrid,
+  project: Project,
+  setup?: Pick<MachiningSetup, 'orientation' | 'kind'>,
+  options: ModelTargetTiledOptions = {},
+): Promise<Float32Array | null> {
+  const meshes = collectModelTargetMeshes(module, project, setup)
+  if (!meshes) return null
+  return rasterModelTargetMeshesTiledAsync(grid, meshes, options)
+}
+
 /**
  * {@link rasterModelTargetHeights} with the Manifold module loaded first, so
  * it can run in a worker or a test without a viewport having loaded it.
@@ -255,4 +297,18 @@ export async function buildModelTargetHeights(
 ): Promise<Float32Array | null> {
   const module = await getManifoldModule()
   return rasterModelTargetHeights(module, grid, project, setup)
+}
+
+/**
+ * Parallel strip-windowed {@link buildModelTargetHeights} preserving exact
+ * polygon-to-cell clipping across strips.
+ */
+export async function buildModelTargetHeightfield(
+  grid: SimulationGrid,
+  project: Project,
+  setup?: Pick<MachiningSetup, 'orientation' | 'kind'>,
+  options: ModelTargetTiledOptions = {},
+): Promise<Float32Array | null> {
+  const module = await getManifoldModule()
+  return rasterModelTargetHeightsTiled(module, grid, project, setup, options)
 }

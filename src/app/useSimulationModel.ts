@@ -19,7 +19,15 @@ import type { ToolpathWarning } from '../engine/toolpaths/warningCodes'
 import { findOperationTool } from '../toolPolicy'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { SimulationPlaybackInput, SimulationSetupView } from '../components/simulation/SimulationViewport'
-import type { FlatRoundBarDescriptor, SimulationGrid, SimulationResult } from '../engine/simulation'
+import type { FlatRoundBarDescriptor, SimulationGrid, SimulationReplayItem, SimulationResult } from '../engine/simulation'
+import type { ComputeWorkerSource } from '../engine/computePool/protocol'
+import {
+  createSimulationWorkerSource,
+  disposeSimulationPools,
+  setDefaultSimulationWorkerSource,
+  tiledSimulateReplayItemsAsync,
+  type SimulationWorkerLike,
+} from '../engine/simulation/tiledReplay'
 import type { ToolpathResult } from '../engine/toolpaths'
 import { normalizeToolForProject } from '../engine/toolpaths/geometry'
 import { resolveOperationCutFeed } from '../engine/toolpaths/chipLoadFeed'
@@ -27,6 +35,7 @@ import type { Clamp, Operation, Project, Stock } from '../types/project'
 import { isSquareStock } from '../types/barStock'
 import { activeSetup } from '../store/helpers/activeFace'
 import {
+  buildPriorReplayItems,
   computeSimulationResultAsync,
   priorReplayResult,
   simulationBuildOptions,
@@ -72,6 +81,52 @@ function lazyOnce<T>(compute: () => T): () => T {
     }
     return cached.value
   }
+}
+
+function createSimulationBrowserWorkerSource(): ComputeWorkerSource<unknown, unknown, unknown> | null {
+  if (typeof Worker !== 'function') return null
+  const availableParallelism = typeof navigator !== 'undefined' && typeof navigator.hardwareConcurrency === 'number'
+    ? navigator.hardwareConcurrency
+    : undefined
+  return createSimulationWorkerSource(
+    () => new Worker(
+      new URL('../engine/simulation/simulationSub.worker.ts', import.meta.url),
+      { type: 'module' },
+    ) as unknown as SimulationWorkerLike,
+    availableParallelism,
+  )
+}
+
+function replayItemsForSimulationInput(input: SimulationResultInput): {
+  readonly localProject: Project
+  readonly items: SimulationReplayItem[]
+  readonly options: ReturnType<typeof simulationBuildOptions>
+} {
+  const localProject = input.setupInput?.project ?? input.project
+  const localPaths = input.setupInput?.toolpaths ?? NO_PATHS
+  const options = simulationBuildOptions(input.setupInput, input.simulationDetailCells)
+  const ops = input.simulationMode === 'selected'
+    ? (input.selectedInSetup ? [input.selectedInSetup] : [])
+    : visibleReplayOperations(localProject, input.setupInput?.operations ?? [])
+  const items: SimulationReplayItem[] = []
+  for (const op of ops) {
+    const toolpath = input.simulationMode === 'visible' && input.paths === null ? null : localPaths.get(op.id) ?? null
+    const toolRecord = toolpath ? findOperationTool(localProject, op) : null
+    if (!toolpath || !toolRecord) continue
+    const norm = normalizeToolForProject(toolRecord, localProject)
+    items.push({
+      operationId: op.id,
+      operationName: op.name,
+      toolRef: toolRecord.id,
+      toolType: toolRecord.type,
+      toolRadius: norm.radius,
+      vBitAngle: norm.vBitAngle,
+      ...(norm.bowlTray ? { bowlTray: norm.bowlTray } : {}),
+      ...(norm.taperedBall ? { taperedBall: norm.taperedBall } : {}),
+      toolpath,
+    })
+  }
+  return { localProject, items, options }
 }
 
 /**
@@ -355,9 +410,34 @@ export function useSimulationModel({
    * never install a result the current selection no longer describes.
    */
   const requestedBuildInput = useRef<SimulationResultInput | null>(simulationBuildInput)
+  const requestEpochRef = useRef(0)
+  const workerSourceRef = useRef<ComputeWorkerSource<unknown, unknown, unknown> | null>(null)
+  const setupInputRef = useRef(setupInput)
+  const canonicalPathsRef = useRef(canonicalPaths)
+  const projectRef = useRef(project)
+  const simulationSetupRef = useRef(simulationSetup)
+  const setupScopedOperationsRef = useRef(setupScopedOperations)
   useLayoutEffect(() => {
     requestedBuildInput.current = simulationBuildInput
-  }, [simulationBuildInput])
+    setupInputRef.current = setupInput
+    canonicalPathsRef.current = canonicalPaths
+    projectRef.current = project
+    simulationSetupRef.current = simulationSetup
+    setupScopedOperationsRef.current = setupScopedOperations
+  }, [simulationBuildInput, setupInput, canonicalPaths, project, simulationSetup, setupScopedOperations])
+
+  useEffect(() => {
+    const source = createSimulationBrowserWorkerSource()
+    workerSourceRef.current = source
+    setDefaultSimulationWorkerSource(source)
+    return () => {
+      void disposeSimulationPools(workerSourceRef.current)
+      if (workerSourceRef.current === source) {
+        workerSourceRef.current = null
+      }
+      setDefaultSimulationWorkerSource(null)
+    }
+  }, [])
 
   useEffect(() => {
     if (simulationBuildInput === null) return
@@ -368,28 +448,120 @@ export function useSimulationModel({
     if (shownKey !== null && replayCache.peek(shownKey) !== null) return
     const requestKey = shownKey
     const controller = new AbortController()
+    const buildEpoch = ++requestEpochRef.current
     let cancelled = false
-    void computeSimulationResultAsync(simulationBuildInput, { signal: controller.signal })
-      .then((result) => {
-        if (cancelled || result === null) return
-        setSimulationBuild((previous) => applySimulationBuild(
-          previous,
-          requestedBuildInput.current,
-          simulationBuildInput,
-          result,
-        ))
-        // Kept only while this is still the request: a completion the panel has
-        // moved past describes inputs nobody is looking at, and remembering it
-        // would also drop another document's entries (see `remember`).
-        if (requestKey !== null && requestedBuildInput.current === simulationBuildInput) {
-          replayCache.remember(requestKey, result)
+
+    const commitResult = (result: SimulationResult | null): void => {
+      if (cancelled || result === null || buildEpoch !== requestEpochRef.current) return
+      setSimulationBuild((previous) => applySimulationBuild(
+        previous,
+        requestedBuildInput.current,
+        simulationBuildInput,
+        result,
+      ))
+      // Kept only while this is still the request: a completion the panel has
+      // moved past describes inputs nobody is looking at, and remembering it
+      // would also drop another document's entries (see `remember`).
+      if (requestKey !== null && requestedBuildInput.current === simulationBuildInput) {
+        replayCache.remember(requestKey, result)
+      }
+    }
+
+    const workerSource = workerSourceRef.current
+    const packed = workerSource !== null ? replayItemsForSimulationInput(simulationBuildInput) : null
+    if (workerSource !== null && packed !== null && packed.items.length > 0) {
+      void (async () => {
+        await new Promise<void>((resolve) => { setTimeout(resolve, 0) })
+        if (cancelled || controller.signal.aborted || buildEpoch !== requestEpochRef.current) return
+        try {
+          const tiled = await tiledSimulateReplayItemsAsync(
+            packed.localProject,
+            packed.items,
+            packed.options,
+            { workerSource, signal: controller.signal },
+          )
+          if (tiled !== null) {
+            commitResult(tiled)
+            return
+          }
+        } catch {
+          // Degrade cleanly to synchronous chunked fallback.
         }
-      })
+        if (cancelled || controller.signal.aborted || buildEpoch !== requestEpochRef.current) return
+        const fallback = await computeSimulationResultAsync(simulationBuildInput, { signal: controller.signal })
+        commitResult(fallback)
+      })()
+    } else {
+      void computeSimulationResultAsync(simulationBuildInput, { signal: controller.signal })
+        .then(commitResult)
+    }
+
     return () => {
       cancelled = true
       controller.abort()
     }
   }, [replayCache, shownKey, simulationBuild, simulationBuildInput])
+
+  // Background pre-warm of playback's prior-operation base grid via the tiled
+  // worker pool (primitive deps only, cancelled on operation/detail changes).
+  const selectedInSetupId = selectedInSetup?.id ?? ''
+  const hasSetupAndPaths = setupInput !== null && paths !== null
+  useEffect(() => {
+    const workerSource = workerSourceRef.current
+    const currentSetupInput = setupInputRef.current
+    if (
+      centerTab !== 'simulation'
+      || simulationMode !== 'selected'
+      || !hasSetupAndPaths
+      || selectedInSetupId.length === 0
+      || workerSource === null
+      || currentSetupInput === null
+    ) {
+      return
+    }
+    const scopedOps = setupScopedOperationsRef.current
+    const selectedIndex = scopedOps.findIndex((op) => op.id === selectedInSetupId)
+    if (selectedIndex <= 0) return
+    const currentProject = projectRef.current
+    const priorOps = scopedOps.slice(0, selectedIndex)
+    const priorItems = buildPriorReplayItems(
+      currentSetupInput.project,
+      currentSetupInput.operations,
+      currentSetupInput.toolpaths,
+      selectedInSetupId,
+    )
+    if (priorItems.length === 0) return
+
+    const baseKey: SimulationReplayKey = {
+      project: currentProject,
+      setup: simulationSetupRef.current,
+      detailCells: simulationDetailCells,
+      items: simulationReplayEntries(visibleReplayOperations(currentProject, priorOps), canonicalPathsRef.current),
+    }
+    if (replayCache.peek(baseKey) !== null) return
+
+    const controller = new AbortController()
+    let cancelled = false
+    const options = simulationBuildOptions(currentSetupInput, simulationDetailCells)
+    void tiledSimulateReplayItemsAsync(
+      currentSetupInput.project,
+      priorItems,
+      options,
+      { workerSource, signal: controller.signal },
+    ).then((result) => {
+      if (cancelled || controller.signal.aborted || result === null) return
+      if (requestedBuildInput.current?.project !== currentProject) return
+      if (replayCache.peek(baseKey) === null) {
+        replayCache.remember(baseKey, result)
+      }
+    }).catch(() => {
+      // Lazy synchronous fallback remains available via getBaseGrid().
+    })
+    return () => {
+      cancelled = true
+      controller.abort()
+    }
+  }, [centerTab, simulationMode, simulationDetailCells, selectedInSetupId, requiredKey, hasSetupAndPaths, replayCache])
 
   const simulationResult = simulationResultForInput(simulationBuild, simulationBuildInput) ?? cachedResult
 

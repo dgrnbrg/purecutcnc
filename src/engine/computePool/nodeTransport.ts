@@ -191,6 +191,7 @@ class NodeComputeWorkerPort<TSetup, TJob, TResult> implements ComputeWorkerPort<
   private readonly bufferedReplies: ComputeWorkerReply<TResult>[] = []
   private bufferedFailure: Error | null = null
   private terminated = false
+  private pendingRefs = 0
 
   constructor(kernelModuleUrls: readonly string[]) {
     this.worker = new Worker(NODE_WORKER_BOOTSTRAP, {
@@ -201,6 +202,7 @@ class NodeComputeWorkerPort<TSetup, TJob, TResult> implements ComputeWorkerPort<
         kernelModuleUrls,
       },
     })
+    this.worker.unref()
     this.worker.on('message', (data: unknown) => {
       if (isComputeWorkerReply(data)) {
         this.deliver(data as ComputeWorkerReply<TResult>)
@@ -216,6 +218,12 @@ class NodeComputeWorkerPort<TSetup, TJob, TResult> implements ComputeWorkerPort<
   }
 
   private deliver(reply: ComputeWorkerReply<TResult>): void {
+    if (reply.kind === 'installed' || reply.kind === 'result' || reply.kind === 'error') {
+      this.pendingRefs = Math.max(0, this.pendingRefs - 1)
+      if (this.pendingRefs === 0) this.worker.unref()
+    } else if (reply.kind === 'ready') {
+      if (this.pendingRefs === 0) this.worker.unref()
+    }
     if (this.replyHandler === null) this.bufferedReplies.push(reply)
     else this.replyHandler(reply)
   }
@@ -223,12 +231,30 @@ class NodeComputeWorkerPort<TSetup, TJob, TResult> implements ComputeWorkerPort<
   private fail(error: Error): void {
     if (this.terminated) return
     this.terminated = true
+    this.pendingRefs = 0
+    this.worker.unref()
     if (this.failureHandler === null) this.bufferedFailure = error
     else this.failureHandler(error)
   }
 
   post(message: ComputeWorkerRequest<TSetup, TJob>, transfer: readonly ArrayBuffer[]): void {
     if (this.terminated) throw new Error('compute pool node worker is terminated')
+    if (message.kind === 'install' || message.kind === 'batch') {
+      if (this.pendingRefs === 0) this.worker.ref()
+      this.pendingRefs += 1
+      try {
+        this.worker.postMessage(message, transfer as ArrayBuffer[])
+      } catch (error) {
+        this.pendingRefs = Math.max(0, this.pendingRefs - 1)
+        if (this.pendingRefs === 0) this.worker.unref()
+        throw error
+      }
+      return
+    }
+    if (message.kind === 'releaseContext' || message.kind === 'dispose') {
+      this.pendingRefs = 0
+      this.worker.unref()
+    }
     this.worker.postMessage(message, transfer as ArrayBuffer[])
   }
 
@@ -251,6 +277,8 @@ class NodeComputeWorkerPort<TSetup, TJob, TResult> implements ComputeWorkerPort<
   async terminate(): Promise<void> {
     if (this.terminated) return
     this.terminated = true
+    this.pendingRefs = 0
+    this.worker.unref()
     await this.worker.terminate()
   }
 }
