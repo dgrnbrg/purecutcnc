@@ -63,7 +63,17 @@ import { resolveRegionDomainCentre } from './regionDomain'
 import { buildRegionMask } from './regions'
 import type { ClipperPath, NormalizedTool, ToolpathMove, ToolpathPoint } from './types'
 import { appendAll } from './appendAll'
-import { finishScallopSpacing, finishScallopWaterlineStepdown } from './scallopHeight'
+import {
+  DEFAULT_WATERLINE_STEEP_SLOPE_DEGREES,
+  finishScallopSpacing,
+  finishScallopWaterlineStepdown,
+  hasConfiguredFinishScallopHeight,
+} from './scallopHeight'
+import {
+  adaptiveScallopSpacing,
+  buildSurfaceCurvatureField,
+  directionalCurvatureAndCosSlope,
+} from './surfaceCurvatureField'
 import {
   effectiveToolTipRadius,
   taperedBallGeometry,
@@ -665,6 +675,167 @@ function uniqueDescendingZLevels(zLevels: number[]): number[] {
     unique.set(waterlineZKey(z), z)
   }
   return [...unique.values()].sort((a, b) => b - a)
+}
+
+/**
+ * Curvature- and slope-aware adaptive Waterline Z-march (Contract 01 §2):
+ *   `dz = clamp(s_3D(h_target, r_tip, kappa_v) * sin(theta_band), dz_min, dz_max)`
+ * marching between preserved anchor Z levels (`topZ`, `modelTopZ`, every
+ * horizontal plateau/floor in `criticalFloorZs`, and `bottomZ`).
+ */
+export function buildAdaptiveWaterlineZLevels(
+  stepLevels: readonly number[],
+  criticalFloorZs: ReadonlySet<number>,
+  effectiveBottom: number,
+  modelTopZ: number,
+  heightMap: HeightMap,
+  tipRadius: number,
+  hTarget: number,
+  sFlat: number,
+  steepSlopeDegrees: number,
+  waterlineLengthEpsilon: number,
+): number[] {
+  if (stepLevels.length <= 1) return [...stepLevels]
+  let topZ = Number.NEGATIVE_INFINITY
+  let bottomZ = Number.POSITIVE_INFINITY
+  for (const z of stepLevels) {
+    if (z > topZ) topZ = z
+    if (z < bottomZ) bottomZ = z
+  }
+  if (!Number.isFinite(topZ) || !Number.isFinite(bottomZ) || topZ <= bottomZ + waterlineLengthEpsilon) {
+    return [...stepLevels]
+  }
+
+  const sMin = Math.max(2 * heightMap.cellSize, 0.06 * tipRadius)
+  const sMax = Math.min(0.90 * tipRadius, 3.0 * sFlat)
+  const steepAngleRad = Math.max(15 * Math.PI / 180, Math.min(89 * Math.PI / 180, steepSlopeDegrees * Math.PI / 180))
+  const sinSteep = Math.sin(steepAngleRad)
+  const tanSteep = Math.tan(steepAngleRad)
+  const dzMin = Math.max(waterlineLengthEpsilon, sMin * sinSteep)
+  const dzMax = Math.max(dzMin, sMax)
+  const fallbackDz = Math.min(dzMax, Math.max(dzMin, sFlat * sinSteep))
+
+  const curvatureField = buildSurfaceCurvatureField(heightMap, tipRadius)
+  const { width, height, data } = heightMap
+  const { gradX, gradY } = curvatureField
+  const cellCount = width * height
+  const steepZMin = new Float32Array(cellCount)
+  const steepZMax = new Float32Array(cellCount)
+  const steepDz = new Float32Array(cellCount)
+  const boundsSpec = { sFlat, sMin, sMax }
+  let steepCount = 0
+
+  for (let row = 0; row < height; row += 1) {
+    const rowOff = row * width
+    for (let col = 0; col < width; col += 1) {
+      const i = rowOff + col
+      const zc = data[i]
+      if (!Number.isFinite(zc) || Math.abs(zc) >= 1e30) continue
+      const gx = gradX[i]
+      const gy = gradY[i]
+      const g = Math.hypot(gx, gy)
+      if (g < tanSteep) continue
+      const sinTheta = g / Math.sqrt(1 + g * g)
+      const { kappaPerp } = directionalCurvatureAndCosSlope(curvatureField, i, gx, gy)
+      const s3D = adaptiveScallopSpacing(hTarget, tipRadius, 1.0, kappaPerp, boundsSpec)
+      const dzCell = Math.min(dzMax, Math.max(dzMin, s3D * sinTheta))
+
+      let zLo = zc
+      let zHi = zc
+      if (col > 0) {
+        const zn = data[i - 1]
+        if (Number.isFinite(zn) && Math.abs(zn) < 1e30) {
+          const mid = 0.5 * (zc + zn)
+          if (mid < zLo) zLo = mid
+          if (mid > zHi) zHi = mid
+        }
+      }
+      if (col + 1 < width) {
+        const zn = data[i + 1]
+        if (Number.isFinite(zn) && Math.abs(zn) < 1e30) {
+          const mid = 0.5 * (zc + zn)
+          if (mid < zLo) zLo = mid
+          if (mid > zHi) zHi = mid
+        }
+      }
+      if (row > 0) {
+        const zn = data[i - width]
+        if (Number.isFinite(zn) && Math.abs(zn) < 1e30) {
+          const mid = 0.5 * (zc + zn)
+          if (mid < zLo) zLo = mid
+          if (mid > zHi) zHi = mid
+        }
+      }
+      if (row + 1 < height) {
+        const zn = data[i + width]
+        if (Number.isFinite(zn) && Math.abs(zn) < 1e30) {
+          const mid = 0.5 * (zc + zn)
+          if (mid < zLo) zLo = mid
+          if (mid > zHi) zHi = mid
+        }
+      }
+
+      steepZMin[steepCount] = zLo
+      steepZMax[steepCount] = zHi
+      steepDz[steepCount] = dzCell
+      steepCount += 1
+    }
+  }
+
+  const bandDzs = new Float32Array(Math.max(1, steepCount))
+  const bandDzAt = (zTop: number, windowDz: number): number => {
+    if (steepCount === 0) return fallbackDz
+    const zBot = zTop - Math.max(waterlineLengthEpsilon, windowDz)
+    let count = 0
+    for (let k = 0; k < steepCount; k += 1) {
+      if (steepZMax[k] >= zBot && steepZMin[k] <= zTop) {
+        bandDzs[count] = steepDz[k]
+        count += 1
+      }
+    }
+    if (count === 0) return fallbackDz
+    const slice = bandDzs.subarray(0, count)
+    slice.sort()
+    const index = count < 20 ? 0 : Math.floor(0.05 * (count - 1))
+    return slice[index]
+  }
+
+  const rawAnchors: number[] = [topZ, bottomZ]
+  if (modelTopZ >= bottomZ - 1e-9 && modelTopZ <= topZ + 1e-9) {
+    rawAnchors.push(modelTopZ)
+  }
+  for (const floorZ of criticalFloorZs) {
+    if (floorZ >= Math.max(effectiveBottom, bottomZ) - 1e-9 && floorZ <= topZ + 1e-9) {
+      rawAnchors.push(floorZ)
+    }
+  }
+  const anchors = uniqueDescendingZLevels(rawAnchors)
+  const marched: number[] = [anchors[0]]
+
+  for (let a = 0; a + 1 < anchors.length; a += 1) {
+    const anchorHigh = anchors[a]
+    const anchorLow = anchors[a + 1]
+    let z = anchorHigh
+    while (z > anchorLow + waterlineLengthEpsilon && marched.length < WATERLINE_PROJECTED_MAX_TOTAL_RINGS) {
+      const span = z - anchorLow
+      const probe = Math.min(span, Math.max(fallbackDz, sMax))
+      const dz1 = bandDzAt(z, probe)
+      const dz2 = bandDzAt(z - 0.5 * dz1, Math.min(0.5 * dz1, span))
+      const dz = Math.min(dzMax, Math.max(dzMin, Math.min(dz1, dz2)))
+      if (span <= dz * (1 + 1e-6)) {
+        break
+      }
+      if (span < 1.5 * dz) {
+        marched.push(z - 0.5 * span)
+        break
+      }
+      z -= dz
+      marched.push(z)
+    }
+    marched.push(anchorLow)
+  }
+
+  return uniqueDescendingZLevels(marched)
 }
 
 interface TaperedBallEnvelopeConfig {
@@ -2240,6 +2411,38 @@ export function generateFinishSurfaceWaterline(
       : subtractMask
   }
 
+  const adaptiveZMarchActive = hasConfiguredFinishScallopHeight(operation)
+    && scallopSpacing !== null
+    && operation.finishScallopHeight !== undefined
+    && operation.finishScallopHeight > 0
+  const heightMapBbox = computeXYBounds(stlData.positions)
+  const requestedCellSize = Math.min(tipRadius / 3, stepoverDistance * 0.5)
+  let precomputedCellSize: number | null = null
+  let precomputedHeightMap: HeightMap | null = null
+  let effectiveStepLevels = stepLevels
+  if (adaptiveZMarchActive && stepLevels.length > 1) {
+    precomputedCellSize = chooseHeightMapCellSize(heightMapBbox, requestedCellSize, warnings)
+    precomputedHeightMap = getCachedHeightMap(
+      stlData as FinishSurfaceParallelCacheHost,
+      stlData.positions,
+      stlData.index,
+      heightMapBbox,
+      precomputedCellSize,
+    )
+    effectiveStepLevels = buildAdaptiveWaterlineZLevels(
+      stepLevels,
+      criticalFloorZs,
+      effectiveBottom,
+      modelTopZ,
+      precomputedHeightMap,
+      tipRadius,
+      operation.finishScallopHeight!,
+      scallopSpacing,
+      operation.finishSlopeMin ?? DEFAULT_WATERLINE_STEEP_SLOPE_DEGREES,
+      waterlineLengthEpsilon,
+    )
+  }
+
   let shankClearanceHit = false
   const taperedBallEnvelopeTopZ = Math.max(
     modelTopZ,
@@ -2256,11 +2459,11 @@ export function generateFinishSurfaceWaterline(
         onShankClearance: () => { shankClearanceHit = true },
       }
     : undefined
-  const coarseLevelBuild = buildWaterlineLevels(stepLevels, sliceAtZ, toolOffset, sliceBudget, taperedBallCoarseConfig)
+  const coarseLevelBuild = buildWaterlineLevels(effectiveStepLevels, sliceAtZ, toolOffset, sliceBudget, taperedBallCoarseConfig)
   const projectedSliceAtZ = intersectingAdds.length > 0 ? sliceMeshOnlyAtZ : sliceAtZ
   const projectedInputBuild = intersectingAdds.length > 0
     ? buildWaterlineLevels(
-        stepLevels,
+        effectiveStepLevels,
         projectedSliceAtZ,
         toolOffset,
         sliceBudget,
@@ -2274,10 +2477,8 @@ export function generateFinishSurfaceWaterline(
   // Build (or reuse) the mesh heightmap for intersecting-add plunge/split
   // safety later in this function. Cell size mirrors the parallel-finish
   // choice so a project that runs both strategies pays the build cost once.
-  const heightMapBbox = computeXYBounds(stlData.positions)
-  const requestedCellSize = Math.min(tipRadius / 3, stepoverDistance * 0.5)
-  const heightMapCellSize = chooseHeightMapCellSize(heightMapBbox, requestedCellSize, warnings)
-  const baseHeightMap = getCachedHeightMap(
+  const heightMapCellSize = precomputedCellSize ?? chooseHeightMapCellSize(heightMapBbox, requestedCellSize, warnings)
+  const baseHeightMap = precomputedHeightMap ?? getCachedHeightMap(
     stlData as FinishSurfaceParallelCacheHost,
     stlData.positions,
     stlData.index,

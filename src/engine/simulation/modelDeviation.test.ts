@@ -488,7 +488,7 @@ function testSplitToleranceAndScallops(): void {
 
   const ball = { toolType: 'ball_endmill' as const, toolRadius: 0.125 }
   const finish = { kind: 'finish_surface' as const, stepover: 0.5, finishScallopHeight: undefined }
-  assert(Math.abs(expectedScallopHeight({ ...finish, finishScallopHeight: 0.04 }, ball) - 0.04) < 1e-12, 'a configured scallop height is expected')
+  assert(Math.abs(expectedScallopHeight({ ...finish, finishScallopHeight: 0.04 }, ball) - 0.04 * 1.1) < 1e-12, 'a configured scallop height includes the +10% mesh margin')
   const implied = 0.125 - Math.sqrt(0.125 * 0.125 - 0.125 * 0.125 / 4)
   assert(Math.abs(expectedScallopHeight(finish, ball) - implied) < 1e-9, 'a ball stepover implies its cusp')
   assert(expectedScallopHeight({ ...finish, kind: 'pocket' }, ball) === 0, 'a pocket expects no scallop')
@@ -760,6 +760,116 @@ function testSlopedSurfacePassLeavesNoPhantomLeftover(): void {
   }
 }
 
+function testAdaptiveConcaveBowlPassesAndMissingConvexInfillFails(): void {
+  console.log('Testing curvature-widened concave R_eff bowl passes Verify while missing convex infill fails unintendedLeftover...')
+  const cols = 120
+  const rows = 24
+  const cellSize = 0.25
+  const ballR = 3
+  const hTarget = 0.10
+  const op = { kind: 'finish_surface' as const, stepover: 0.15, finishScallopHeight: hTarget }
+  const itemTemplate = {
+    operationId: 'adaptive-finish',
+    operationName: 'adaptive-finish',
+    toolRef: null,
+    toolType: 'ball_endmill' as const,
+    toolRadius: ballR,
+    vBitAngle: null,
+  }
+  const allowance = expectedScallopHeight(op, itemTemplate)
+  assert(Math.abs(allowance - hTarget * 1.1) < 1e-12, 'expectedScallopHeight grants +10% mesh margin')
+
+  // 1) Concave trough along Y: R_bowl = 6 mm => R_eff = 1/(1/3 - 1/6) = 6 mm = 2*r_tip.
+  //    Center the trough at cell 60's centre (15.125) so a ridge lands squarely on a cell centre.
+  //    Curvature-widened contact spacing near ~2.24 mm produces a ~0.105 mm cusp (> hTarget, <= 1.10 * hTarget).
+  const bowlR = 6
+  const bowlZ0 = 4
+  const bowlXCenter = 15.125
+  const bowlTarget = new Float32Array(cols * rows)
+  for (let row = 0; row < rows; row += 1) {
+    for (let col = 0; col < cols; col += 1) {
+      const dx = Math.min(4.5, Math.abs((col + 0.5) * cellSize - bowlXCenter))
+      bowlTarget[row * cols + col] = bowlZ0 + bowlR - Math.sqrt(bowlR * bowlR - dx * dx)
+    }
+  }
+  const bowlMoves: ToolpathMove[] = []
+  const contactStep = 2.24
+  for (let k = -2; k <= 2; k += 1) {
+    const xContact = bowlXCenter + (k + 0.5) * contactStep
+    const dxContact = xContact - bowlXCenter
+    const xCenter = bowlXCenter + dxContact * (bowlR - ballR) / bowlR
+    const tipZ = bowlZ0 + bowlR - Math.sqrt((bowlR - ballR) ** 2 - dxContact * dxContact * ((bowlR - ballR) / bowlR) ** 2) - ballR
+    bowlMoves.push({
+      kind: 'cut',
+      from: { x: xCenter, y: 0.25, z: tipZ },
+      to: { x: xCenter, y: 5.75, z: tipZ },
+    })
+  }
+  const bowlGrid: SimulationGrid = {
+    originX: 0, originY: 0, cellSize, cols, rows, stockBottomZ: 0, stockTopZ: 12,
+    topZ: new Float32Array(cols * rows).fill(12),
+  }
+  const bowlItem: SimulationReplayItem = {
+    ...itemTemplate,
+    toolpath: { operationId: 'adaptive-finish', moves: bowlMoves, warnings: [], bounds: null },
+  }
+  replayItemsWithRemovalAttribution(bowlGrid, [bowlItem])
+  const bowlAllowances = zeroAllowances(cols * rows)
+  bowlAllowances.axial.fill(allowance)
+  const bowlClass = classifyModelDeviation(bowlGrid, bowlTarget, bowlAllowances, { lateral: cellSize, vertical: 0.002 })
+  let maxBowlCusp = 0
+  for (let row = 6; row < 18; row += 1) {
+    for (let col = 52; col < 68; col += 1) {
+      const idx = row * cols + col
+      maxBowlCusp = Math.max(maxBowlCusp, bowlClass.deviation[idx])
+      assert(
+        bowlClass.cellClasses[idx] === MODEL_DEVIATION_OK || bowlClass.cellClasses[idx] === MODEL_DEVIATION_INTENDED_LEFTOVER,
+        `widened concave R_eff bowl cell (${col},${row}) expected ok/intended, got ${MODEL_DEVIATION_CLASSES[bowlClass.cellClasses[idx]]} (dev=${bowlClass.deviation[idx].toFixed(4)})`,
+      )
+    }
+  }
+  assert(maxBowlCusp > hTarget && maxBowlCusp <= allowance, `concave cusp ${maxBowlCusp.toFixed(4)} exercises the +10% margin above ${hTarget}`)
+
+  // 2) Convex ridge along Y: R_ridge = 3 mm. Missing convex infill (wide scaffold passes at +/-1.92 mm around crest)
+  //    leaves ~0.38 mm cusp >> 1.10 * hTarget, so Verify flags unintendedLeftover.
+  const ridgeR = 3
+  const ridgeTop = 8
+  const ridgeTarget = new Float32Array(cols * rows)
+  for (let row = 0; row < rows; row += 1) {
+    for (let col = 0; col < cols; col += 1) {
+      const dx = Math.min(2.4, Math.abs((col + 0.5) * cellSize - 15))
+      ridgeTarget[row * cols + col] = ridgeTop - (ridgeR - Math.sqrt(ridgeR * ridgeR - dx * dx))
+    }
+  }
+  const ridgeMoves: ToolpathMove[] = []
+  for (const xCenter of [15 - 1.92, 15 + 1.92]) {
+    const dxCenter = xCenter - 15
+    const tipZ = ridgeTop - ridgeR + Math.sqrt((ridgeR + ballR) ** 2 - dxCenter * dxCenter) - ballR
+    ridgeMoves.push({
+      kind: 'cut',
+      from: { x: xCenter, y: 0.25, z: tipZ },
+      to: { x: xCenter, y: 5.75, z: tipZ },
+    })
+  }
+  const ridgeGrid: SimulationGrid = {
+    originX: 0, originY: 0, cellSize, cols, rows, stockBottomZ: 0, stockTopZ: 12,
+    topZ: new Float32Array(cols * rows).fill(12),
+  }
+  const ridgeItem: SimulationReplayItem = {
+    ...itemTemplate,
+    toolpath: { operationId: 'adaptive-finish', moves: ridgeMoves, warnings: [], bounds: null },
+  }
+  replayItemsWithRemovalAttribution(ridgeGrid, [ridgeItem])
+  const ridgeAllowances = zeroAllowances(cols * rows)
+  ridgeAllowances.axial.fill(allowance)
+  const ridgeClass = classifyModelDeviation(ridgeGrid, ridgeTarget, ridgeAllowances, { lateral: cellSize, vertical: 0.002 })
+  const crestIdx = 12 * cols + 60
+  assert(
+    ridgeClass.cellClasses[crestIdx] === MODEL_DEVIATION_UNINTENDED_LEFTOVER,
+    `missing convex infill at ridge crest must fail as unintendedLeftover, got ${MODEL_DEVIATION_CLASSES[ridgeClass.cellClasses[crestIdx]]} (dev=${ridgeClass.deviation[crestIdx].toFixed(4)})`,
+  )
+}
+
 async function main(): Promise<void> {
   testSyntheticClasses()
   testSyntheticWalls()
@@ -770,6 +880,7 @@ async function main(): Promise<void> {
   testWallGougeDepth()
   testNearbyRegionsGroup()
   testSlopedSurfacePassLeavesNoPhantomLeftover()
+  testAdaptiveConcaveBowlPassesAndMissingConvexInfillFails()
   testUncutSkinAllowance()
   testChordError()
   testTabsAreIntended()

@@ -48,8 +48,9 @@ import {
   type HeightMap,
 } from './finishSurfaceParallel'
 import { retractToSafe, transitionToCutEntry } from './pocket'
-import { finishScallopSpacing } from './scallopHeight'
+import { finishScallopSpacing, hasConfiguredFinishScallopHeight } from './scallopHeight'
 import { effectiveToolTipRadius } from '../../taperedBallGeometry'
+import { adaptiveScallopSpacing, buildSurfaceCurvatureField } from './surfaceCurvatureField'
 import type { RetainedMaterialCheck } from './retainedMaterial'
 import type { FinishModelSurface } from './finishModelSurface'
 import { refineSurfacePathAtCliffs } from './surfacePathCliffs'
@@ -684,12 +685,46 @@ export function generateFinishSurfaceConstantScallop(
     return { moves: [], stepLevels: new Set() }
   }
   const grid = buildCutterLocationGrid(heightMap, domain, tool, Math.max(0, operation.stockToLeaveAxial))
-  const field = grid ? buildGeodesicDistanceField(grid) : null
+  const scallopSpacing = finishScallopSpacing(operation, tool)
+  const adaptiveScallopActive = hasConfiguredFinishScallopHeight(operation) && scallopSpacing !== null
+  let field = null
+  let contourSpacing = spacing
+  if (grid) {
+    if (adaptiveScallopActive && operation.finishScallopHeight !== undefined) {
+      const curvatureField = buildSurfaceCurvatureField(heightMap, tipRadius)
+      const sFlat = spacing
+      const sMin = Math.max(2 * cellSize, 0.06 * tipRadius)
+      const sMax = Math.min(0.90 * tipRadius, 3.0 * sFlat)
+      const localSpacing = new Float64Array(grid.valid.length)
+      const boundsSpec = { sFlat, sMin, sMax }
+      for (let i = 0; i < grid.valid.length; i += 1) {
+        if (grid.valid[i] === 0) {
+          localSpacing[i] = sFlat
+          continue
+        }
+        const kappa = curvatureField.kappa1[i]
+        const sSurface = adaptiveScallopSpacing(operation.finishScallopHeight, tipRadius, 1.0, kappa, boundsSpec)
+        // `grid.cutterLocationZ` is the offset surface traced by the cutter
+        // tip (`r_tip` inward on concave features), so converting surface
+        // arc-length `sSurface` to cutter-location distance scales concave
+        // spacing by `1 + r_tip * kappa` (clamped to `[sMin, sMax]`).
+        const offsetScale = kappa < 0 ? Math.max(0.25, 1 + tipRadius * kappa) : 1
+        localSpacing[i] = Math.min(sMax, Math.max(sMin, sSurface * offsetScale))
+      }
+      field = buildGeodesicDistanceField(grid, { localSpacing, queueMode: 'dial' })
+      contourSpacing = 1
+    } else {
+      field = buildGeodesicDistanceField(grid)
+    }
+  }
   if (!field) {
     warnings.push({ code: 'constantScallopEmpty' })
     return { moves: [], stepLevels: new Set() }
   }
-  const contours = planContours(domain, extractConstantDistanceContours(field, spacing))
+  const contours = planContours(
+    domain,
+    extractConstantDistanceContours(field, contourSpacing, adaptiveScallopActive ? { fillMedialGaps: true } : undefined),
+  )
   let shankClearanceHit = false
   const result = emitContours(
     contours, domain, heightMap, tool, operation, safeZ, spacing, minCutZAtPoint, hasMachinableSurface, retainedCheck,

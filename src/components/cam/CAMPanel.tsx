@@ -34,6 +34,7 @@ import { SetupPropertiesDialog } from './SetupPropertiesDialog'
 import { SetupOperationControls } from './SetupOperationControls'
 import { OperationCuts } from './OperationCuts'
 import { SurfaceSlopeFields } from './SurfaceSlopeFields'
+import { FinishAdaptiveStyleField } from './FinishAdaptiveStyleField'
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { DragEvent, ReactNode } from 'react'
 import { useI18n } from '../../i18n/i18nContext'
@@ -1527,6 +1528,12 @@ export function CAMPanel({
             </span>
           ) : null}
         </>
+      ),
+      finishParallelAdaptiveStyle: () => (
+        <FinishAdaptiveStyleField
+          operation={operation}
+          onPatch={(patch) => updateOperation(operation.id, patch)}
+        />
       ),
       stepover: () => (
         <>
