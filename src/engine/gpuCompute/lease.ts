@@ -331,6 +331,9 @@ export class DisposableGpuScope {
       try {
         gl.bindFramebuffer?.(gl.FRAMEBUFFER, null)
         gl.bindBuffer?.(gl.ARRAY_BUFFER, null)
+        if (typeof gl.ELEMENT_ARRAY_BUFFER === 'number') {
+          gl.bindBuffer?.(gl.ELEMENT_ARRAY_BUFFER, null)
+        }
         gl.bindVertexArray?.(null)
         gl.bindTexture?.(gl.TEXTURE_2D, null)
       } catch {
@@ -616,20 +619,14 @@ export function probeWebgl2GpuCapabilities(
   }
 }
 
-/**
- * Acquire an exclusive synchronous `OffscreenCanvas` WebGL2 compute lease,
- * invoke `fn`, and unconditionally release all tracked GPU objects and call
- * `WEBGL_lose_context.loseContext()` in `finally`.
- *
- * Returns `null` cleanly (never throws) when `OffscreenCanvas` or WebGL2 is
- * unavailable, capabilities are insufficient, a software rasterizer is
- * rejected, or another GPU lease is already active. Errors thrown by `fn`
- * propagate after deterministic `finally` cleanup.
- */
-export function withWebgl2GpuLease<T>(
-  options: Webgl2LeaseOptions,
-  fn: (lease: Webgl2Lease) => T,
-): T | null {
+export interface Webgl2GpuBatchScope {
+  readonly active: boolean
+  readonly lease: Webgl2Lease | null
+  getOrCreateProgram(key: string, create: (lease: Webgl2Lease) => WebGLProgram): WebGLProgram | null
+  runWithLease<T>(options: Webgl2LeaseOptions, fn: (lease: Webgl2Lease) => T): T | null
+}
+
+function acquireWebgl2Lease(options: Webgl2LeaseOptions): Webgl2Lease | null {
   if (isGpuComputeDisabled() || activeLeaseLock) {
     telemetry.unavailableRejects += 1
     return null
@@ -694,12 +691,149 @@ export function withWebgl2GpuLease<T>(
       }
     },
   }
+  return lease
+}
 
+/**
+ * Acquire an exclusive synchronous `OffscreenCanvas` WebGL2 compute lease,
+ * invoke `fn`, and unconditionally release all tracked GPU objects and call
+ * `WEBGL_lose_context.loseContext()` in `finally`.
+ *
+ * Returns `null` cleanly (never throws) when `OffscreenCanvas` or WebGL2 is
+ * unavailable, capabilities are insufficient, a software rasterizer is
+ * rejected, or another GPU lease is already active. Errors thrown by `fn`
+ * propagate after deterministic `finally` cleanup.
+ */
+export function withWebgl2GpuLease<T>(
+  options: Webgl2LeaseOptions,
+  fn: (lease: Webgl2Lease) => T,
+): T | null {
+  const lease = acquireWebgl2Lease(options)
+  if (lease === null) return null
   try {
     return fn(lease)
   } finally {
     lease.release()
   }
+}
+
+/**
+ * Execute `fn` within an RAII batch scope that holds at most ONE exclusive
+ * `OffscreenCanvas` WebGL2 lease across a sequence of compute calls (e.g.
+ * HeightMap + Argmax or multi-slab), caching compiled `WebGLProgram`s on that
+ * single lease and unconditionally releasing all tracked GPU objects plus
+ * `WEBGL_lose_context.loseContext()` on exit (`finally`).
+ */
+export function withWebgl2GpuBatchScope<T>(fn: (batch: Webgl2GpuBatchScope) => T): T
+export function withWebgl2GpuBatchScope<T>(
+  options: Webgl2LeaseOptions,
+  fn: (batch: Webgl2GpuBatchScope) => T,
+): T
+export function withWebgl2GpuBatchScope<T>(
+  optionsOrFn: Webgl2LeaseOptions | ((batch: Webgl2GpuBatchScope) => T),
+  maybeFn?: (batch: Webgl2GpuBatchScope) => T,
+): T {
+  const baseOptions: Webgl2LeaseOptions = typeof optionsOrFn === 'function' ? {} : optionsOrFn
+  const fn = typeof optionsOrFn === 'function' ? optionsOrFn : maybeFn!
+
+  const state: { lease: Webgl2Lease | null; disposed: boolean } = {
+    lease: null,
+    disposed: false,
+  }
+  const programCache = new Map<string, WebGLProgram>()
+
+  const batch: Webgl2GpuBatchScope = {
+    get active() {
+      return !state.disposed
+    },
+    get lease() {
+      return state.lease
+    },
+    getOrCreateProgram(key: string, create: (lease: Webgl2Lease) => WebGLProgram): WebGLProgram | null {
+      if (state.disposed || state.lease === null) return null
+      const cached = programCache.get(key)
+      if (cached !== undefined) return cached
+      const created = create(state.lease)
+      programCache.set(key, created)
+      return created
+    },
+    runWithLease<R>(kernelOptions: Webgl2LeaseOptions, kernelFn: (lease: Webgl2Lease) => R): R | null {
+      if (state.disposed) {
+        telemetry.unavailableRejects += 1
+        return null
+      }
+      if (state.lease === null) {
+        const merged: Webgl2LeaseOptions = {
+          width: kernelOptions.width ?? baseOptions.width,
+          height: kernelOptions.height ?? baseOptions.height,
+          minTextureSize: kernelOptions.minTextureSize ?? baseOptions.minTextureSize,
+          forceSoftwareGpu: kernelOptions.forceSoftwareGpu ?? baseOptions.forceSoftwareGpu,
+          requireBlendMinMax: kernelOptions.requireBlendMinMax ?? baseOptions.requireBlendMinMax,
+          createCanvas: kernelOptions.createCanvas ?? baseOptions.createCanvas,
+        }
+        state.lease = acquireWebgl2Lease(merged)
+        if (state.lease === null) return null
+      } else {
+        if (isGpuComputeDisabled()) {
+          telemetry.unavailableRejects += 1
+          return null
+        }
+        if (
+          state.lease.capabilities.isSoftware
+          && !isGpuComputeForceSoftwareEnabled(kernelOptions.forceSoftwareGpu ?? baseOptions.forceSoftwareGpu)
+        ) {
+          telemetry.softwareRejects += 1
+          return null
+        }
+        const requireBlend = (kernelOptions.requireBlendMinMax ?? baseOptions.requireBlendMinMax) !== false
+        if (requireBlend && !state.lease.capabilities.hasBlendMinMax) {
+          telemetry.unavailableRejects += 1
+          return null
+        }
+        const minTex = kernelOptions.minTextureSize ?? baseOptions.minTextureSize ?? DEFAULT_MIN_WEBGL2_TEXTURE_SIZE
+        if (state.lease.capabilities.maxTextureSize < minTex) {
+          telemetry.unavailableRejects += 1
+          return null
+        }
+      }
+      return kernelFn(state.lease)
+    },
+  }
+
+  try {
+    return fn(batch)
+  } finally {
+    state.disposed = true
+    programCache.clear()
+    if (state.lease !== null) {
+      const leaseToRelease = state.lease
+      state.lease = null
+      leaseToRelease.release()
+    }
+  }
+}
+
+/**
+ * Run `fn` using `batchScope` if provided (reusing its context with a per-call
+ * `DisposableGpuScope` that deletes temporary objects without losing context),
+ * otherwise acquire and release an ephemeral single-call `Webgl2Lease`.
+ */
+export function runWithWebgl2Scope<T>(
+  batchScope: Webgl2GpuBatchScope | undefined,
+  options: Webgl2LeaseOptions,
+  fn: (lease: Webgl2Lease, callScope: DisposableGpuScope, batch: Webgl2GpuBatchScope | null) => T,
+): T | null {
+  if (batchScope !== undefined) {
+    return batchScope.runWithLease(options, (lease) => {
+      const callScope = new DisposableGpuScope()
+      try {
+        return fn(lease, callScope, batchScope)
+      } finally {
+        callScope.disposeAll(lease.gl, false)
+      }
+    })
+  }
+  return withWebgl2GpuLease(options, (lease) => fn(lease, lease.scope, null))
 }
 
 function getGpuProvider(explicit?: GpuProviderLike): GpuProviderLike | null {
