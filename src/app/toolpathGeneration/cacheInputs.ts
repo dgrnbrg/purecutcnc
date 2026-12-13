@@ -51,6 +51,7 @@ import {
   rotaryPrecedingRoughs,
   type RotaryRoughDependency,
 } from '../../engine/toolpaths/rotaryOperation'
+import { precedingSurfaceStockOperations } from '../../engine/toolpaths/surfaceStockMap'
 import type { Clamp, Operation, Project, SetupOrientation, Stock, Tab, Tool } from '../../types/project'
 import {
   aroundFrameForOperation,
@@ -110,6 +111,12 @@ export interface ToolpathCacheInputs {
    * invalidate on unrelated operation edits.
    */
   rotaryPrecedingRoughs: readonly RotaryRoughDependency[]
+  /**
+   * Preceding same-setup/same-target `rough_surface` and `surface_clean`
+   * operations whose toolpaths feed a linked `finish_surface` rest pass's
+   * in-process stock height map. Empty for every other operation.
+   */
+  surfacePrecedingOps: readonly Operation[]
   /**
    * The material standing on the Around sheet for a Follow line's neighbour
    * keep-out (issue #1112 rt6-e correction 1).
@@ -224,6 +231,21 @@ function sameOrientation(a: (SetupOrientation & { kind?: 'around' }) | null, b: 
  * submission time; empty for every other operation.
  */
 const NO_AROUND_MATERIALS: readonly AroundMaterialBand[] = []
+const NO_SURFACE_PRECEDING_OPS: readonly Operation[] = []
+
+function surfacePrecedingOpInputs(project: Project, operation: Operation): readonly Operation[] {
+  if (operation.kind !== 'finish_surface' || !operation.chainLink) return NO_SURFACE_PRECEDING_OPS
+  return precedingSurfaceStockOperations(project, operation)
+}
+
+function sameSurfacePrecedingOps(before: readonly Operation[], after: readonly Operation[]): boolean {
+  if (before === after) return true
+  if (before.length !== after.length) return false
+  return before.every((entry, index) => {
+    const other = after[index]
+    return other !== undefined && entry.id === other.id && operationComputationEquals(entry, other)
+  })
+}
 
 function aroundMaterialInputs(project: Project, operation: Operation): readonly AroundMaterialBand[] {
   if (operation.kind !== 'follow_line') return NO_AROUND_MATERIALS
@@ -250,6 +272,7 @@ export function captureCacheInputs(project: Project, operation: Operation): Tool
     machinedElsewhere: subtractsMachinedElsewhere(project, operation),
     setupOrientation: operationSetupOrientation(project, operation),
     rotaryPrecedingRoughs: rotaryPrecedingRoughs(project, operation),
+    surfacePrecedingOps: surfacePrecedingOpInputs(project, operation),
     aroundMaterials: aroundMaterialInputs(project, operation),
   }
 }
@@ -351,6 +374,10 @@ export function cacheInputsValid(
       || inputs.project.modelAssets !== project.modelAssets
       || inputs.project.meta.units !== project.meta.units
       || inputs.project.meta.maxSpoilboardCutDepth !== project.meta.maxSpoilboardCutDepth) return false
+    if (operation.kind === 'finish_surface'
+      && !sameSurfacePrecedingOps(inputs.surfacePrecedingOps, surfacePrecedingOpInputs(project, operation))) {
+      return false
+    }
   }
 
   // Tools are narrowed to the operation's own tool (issue #518, S5): every

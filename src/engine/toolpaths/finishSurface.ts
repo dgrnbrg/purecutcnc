@@ -21,18 +21,20 @@
  * - finishSurfaceConstantScallop.ts
  */
 
+import ClipperLib from 'clipper-lib'
 import { findOperationTool } from '../../toolPolicy'
 import { effectiveToolTipRadius } from '../../taperedBallGeometry'
 import { isBarStock } from '../../types/barStock'
-import { surfaceSlopeRange } from './finishSurfaceSlope'
-import type { Operation, Point, Project } from '../../types/project'
+import { buildSurfaceSlopeDomain, intersectSurfaceSlopeDomain, surfaceSlopeRange } from './finishSurfaceSlope'
+import { polygonProfile, type Operation, type Point, type Project, type SketchFeature } from '../../types/project'
 import type { ToolpathWarning } from './warningCodes'
-import type { PocketToolpathResult, ToolpathBounds } from './types'
-import { getOperationSafeZ, normalizeToolForProject } from './geometry'
+import type { ClipperPath, NormalizedTool, PocketToolpathResult, ToolpathBounds, ToolpathMove } from './types'
+import { fromClipperPath, getOperationSafeZ, normalizeToolForProject } from './geometry'
 import { generateStepLevels, retractToSafe, updateBounds } from './pocket'
 import { resolveFinishModelSurface } from './finishModelSurface'
-import { unionClipperPaths } from './modelProtection'
-import { splitFeatureTargets } from './regions'
+import { buildProtectedFootprintPaths, differenceClipperPaths, unionClipperPaths } from './modelProtection'
+import { buildRegionMask, splitFeatureTargets } from './regions'
+import { resolveRegionDomainCentre } from './regionDomain'
 import {
   buildExpandedTabFootprints,
   offsetClipperPaths,
@@ -42,20 +44,40 @@ import {
   tabTopZAtPoint,
 } from './modelProtection'
 import {
+  chooseHeightMapCellSize,
+  computeXYBounds,
   generateFinishSurfaceParallel,
+  getCachedHeightMap,
   modelSilhouettePathsForFinishSurface,
+  queryHeightMapTopZ,
+  safeToolTipZAt,
+  type FinishSurfaceParallelCacheHost,
 } from './finishSurfaceParallel'
 import { generateFinishSurfaceWaterline } from './finishSurfaceWaterline'
 import { generateFinishSurfaceConstantScallop } from './finishSurfaceConstantScallop'
 import { buildRetainedMaterial, buildRetainedMaterialCheck, containingAddFeatures } from './retainedMaterial'
+import { buildExactCutterSupport } from './exactCutterSupport'
 import { effectivePocketPattern } from './pocketPatterns'
 import {
   finishScallopHeightIsValid,
+  finishScallopSpacing,
   finishScallopWaterlineStepdown,
   hasConfiguredFinishScallopHeight,
 } from './scallopHeight'
+import { appendAll } from './appendAll'
+import { buildSurfaceInProcessStockMap, type SurfaceStockSourcePass } from './surfaceStockMap'
+import { planSurfaceRest3d } from './surfaceRest3d'
+import { generateSurfaceRest3dPeelMoves } from './surfaceRest3dPeel'
 
 export { maxContourGap } from './finishSurfaceWaterline'
+
+export interface SurfaceRestInput {
+  readonly priorPasses: readonly SurfaceStockSourcePass[]
+  readonly previousPass: {
+    readonly operation: Operation
+    readonly tool: NormalizedTool
+  }
+}
 
 const FLOOR_Z_TOLERANCE = 1e-6
 
@@ -161,9 +183,74 @@ function mergeFlatAreasDescending(areaByZ: Map<number, number>): Array<{ z: numb
  */
 const UNMACHINABLE_SURFACE_EPSILON = 1e-6
 
+function restRegionFeaturesFromPaths(
+  paths: ClipperPath[],
+  project: Project,
+): SketchFeature[] {
+  const outers: ClipperPath[] = []
+  const holes: ClipperPath[] = []
+  for (const path of paths) {
+    if (path.length < 3) continue
+    const area = ClipperLib.Clipper.Area(path)
+    if (area > 0) outers.push(path)
+    else if (area < 0) holes.push(path)
+  }
+
+  const features: SketchFeature[] = []
+  let index = 0
+  const pushFeature = (pts: Point[], mode: 'include' | 'exclude'): void => {
+    index += 1
+    features.push({
+      id: `__surface_rest_region_${index}`,
+      name: `Surface Rest Region ${index}`,
+      kind: 'polygon',
+      folderId: null,
+      operation: 'region',
+      regionMaskMode: mode,
+      z_top: project.stock.thickness,
+      z_bottom: 0,
+      visible: true,
+      locked: false,
+      sketch: {
+        profile: polygonProfile(pts),
+        origin: { x: 0, y: 0 },
+        orientationAngle: 0,
+        dimensions: [],
+        constraints: [],
+      },
+    })
+  }
+
+  const pointInClipper = ClipperLib.Clipper as unknown as {
+    PointInPolygon(pt: { X: number; Y: number }, path: ClipperPath): number
+  }
+  const assignedHole = new Uint8Array(holes.length)
+  for (const outer of outers) {
+    const outerPts = fromClipperPath(outer)
+    if (outerPts.length < 3) continue
+    pushFeature(outerPts, 'include')
+    for (let h = 0; h < holes.length; h += 1) {
+      if (assignedHole[h]) continue
+      const hole = holes[h]
+      if (pointInClipper.PointInPolygon(hole[0], outer) > 0) {
+        assignedHole[h] = 1
+        const holePts = fromClipperPath(hole)
+        if (holePts.length >= 3) pushFeature(holePts, 'exclude')
+      }
+    }
+  }
+  for (let h = 0; h < holes.length; h += 1) {
+    if (assignedHole[h]) continue
+    const holePts = fromClipperPath(holes[h])
+    if (holePts.length >= 3) pushFeature(holePts, 'exclude')
+  }
+  return features
+}
+
 export function generateFinishSurfaceToolpath(
   project: Project,
   operation: Operation,
+  surfaceRest?: SurfaceRestInput,
 ): PocketToolpathResult {
   if (surfaceSlopeRange(operation) === 'invalid') {
     return { operationId: operation.id, moves: [], warnings: [{ code: 'finishSlopeInvalid' }], bounds: null, stepLevels: [] }
@@ -242,7 +329,7 @@ export function generateFinishSurfaceToolpath(
   const waterlineStepdown = isWaterline
     ? finishScallopWaterlineStepdown(operation, tool) ?? operation.stepdown
     : operation.stepdown
-  if (!isConstantScallop && (!(waterlineStepdown > 0) || !Number.isFinite(waterlineStepdown))) {
+  if ((isWaterline || (!isConstantScallop && !surfaceRest)) && (!(waterlineStepdown > 0) || !Number.isFinite(waterlineStepdown))) {
     return {
       operationId: operation.id,
       moves: [],
@@ -449,11 +536,254 @@ export function generateFinishSurfaceToolpath(
   )
   const retainedCheck = retainedMaterial ? buildRetainedMaterialCheck(retainedMaterial, tool, axialLeave) : null
 
+  let peelMoves: ToolpathMove[] = []
+  let peelStepLevels = new Set<number>()
+  let effectiveRegionFeatures = regionFeatures
+  let restDomainPaths: ClipperPath[] | null = null
+  let generatedRestRegions: PocketToolpathResult['generatedRestRegions']
+
+  if (surfaceRest) {
+    const modelBbox = computeXYBounds(transformedPos)
+    const tipRadius = effectiveToolTipRadius(tool)
+    const stepoverRatio = operation.stepover ?? 0.5
+    const spacing = Math.max(
+      finishScallopSpacing(operation, tool) ?? stepoverRatio * (2 * tipRadius),
+      1e-3,
+    )
+    const requestedCellSize = isConstantScallop
+      ? Math.max(1e-6, Math.min(tipRadius / 5, spacing))
+      : Math.max(1e-6, Math.min(tipRadius / 3, spacing * 0.5))
+    const cellSize = chooseHeightMapCellSize(modelBbox, requestedCellSize, [])
+    const heightMap = getCachedHeightMap(
+      surface.mesh as FinishSurfaceParallelCacheHost,
+      transformedPos,
+      index,
+      modelBbox,
+      cellSize,
+    )
+
+    const regionMask = buildRegionMask(regionFeatures)
+    const centreInset = tool.radius + Math.max(0, operation.stockToLeaveRadial ?? 0)
+    let machinableDomain = resolveRegionDomainCentre(modelSilhouettePaths, regionMask, centreInset)
+    const slopeWarnings: ToolpathWarning[] = []
+    const slopeDomain = buildSurfaceSlopeDomain(
+      operation,
+      heightMap,
+      (x, y) => safeToolTipZAt(x, y, heightMap, tool),
+      slopeWarnings,
+    )
+    if (slopeDomain !== null) {
+      if (slopeDomain.length === 0) {
+        appendAll(warnings, slopeWarnings)
+        return {
+          operationId: operation.id,
+          moves: [],
+          warnings,
+          bounds: null,
+          stepLevels: [],
+          generatedRestRegions: [],
+        }
+      }
+      machinableDomain = intersectSurfaceSlopeDomain(machinableDomain, slopeDomain)
+    }
+    const protectedPaths = buildProtectedFootprintPaths(project, {
+      targetFeatureIds: new Set(target.featureIds),
+      featureExpansion: centreInset,
+      clampExpansion: tool.radius,
+      includeTabs: false,
+      machiningEnvelopePaths: modelSilhouettePaths,
+    })
+    machinableDomain = differenceClipperPaths(machinableDomain, protectedPaths)
+    if (machinableDomain.length === 0) {
+      return {
+        operationId: operation.id,
+        moves: [],
+        warnings,
+        bounds: null,
+        stepLevels: [],
+        generatedRestRegions: [],
+      }
+    }
+
+    const initialStockZ = !isBarStock(project.stock) && project.stock.thickness > 0
+      ? project.stock.thickness
+      : modelTopZ
+    const stockMap = buildSurfaceInProcessStockMap({
+      heightMap,
+      initialStockZ,
+      passes: surfaceRest.priorPasses,
+      stockFloorZ: Number.isFinite(stockFloor) ? stockFloor : Number.NEGATIVE_INFINITY,
+    })
+    const support = buildExactCutterSupport(surface.mesh, heightMap, tool)
+<<<<<<< HEAD
+    const hmWidth = heightMap.width
+    const hmHeight = heightMap.height
+    const hmOriginX = heightMap.originX
+    const hmOriginY = heightMap.originY
+    const hmCellSize = heightMap.cellSize
+    const cellSurfaceZCache = new Float64Array(hmWidth * hmHeight)
+    cellSurfaceZCache.fill(Number.NaN)
+
+    const cachedCellSurfaceZ = (col: number, row: number): number => {
+      const idx = row * hmWidth + col
+      const cached = cellSurfaceZCache[idx]
+      if (!Number.isNaN(cached)) return cached
+      const cx = hmOriginX + (col + 0.5) * hmCellSize
+      const cy = hmOriginY + (row + 0.5) * hmCellSize
+      if (queryHeightMapTopZ(heightMap, cx, cy) === null) {
+        cellSurfaceZCache[idx] = Number.NEGATIVE_INFINITY
+        return Number.NEGATIVE_INFINITY
+      }
+      const mapped = safeToolTipZAt(cx, cy, heightMap, tool)
+      const val = support ? support.tipZAt(cx, cy, mapped) : mapped
+      cellSurfaceZCache[idx] = val
+      return val
+    }
+
+    const cachedSurfaceZAt = (x: number, y: number): number => {
+      if (hmWidth <= 0 || hmHeight <= 0) return Number.NEGATIVE_INFINITY
+      const gx = (x - hmOriginX) / hmCellSize - 0.5
+      const gy = (y - hmOriginY) / hmCellSize - 0.5
+      const nearestCol = Math.round(gx)
+      const nearestRow = Math.round(gy)
+      if (
+        nearestCol >= 0 && nearestCol < hmWidth
+        && nearestRow >= 0 && nearestRow < hmHeight
+        && Math.abs(gx - nearestCol) < 1e-6
+        && Math.abs(gy - nearestRow) < 1e-6
+      ) {
+        return cachedCellSurfaceZ(nearestCol, nearestRow)
+      }
+      const c0 = Math.max(0, Math.min(hmWidth - 1, Math.floor(gx)))
+      const r0 = Math.max(0, Math.min(hmHeight - 1, Math.floor(gy)))
+      const c1 = Math.min(hmWidth - 1, c0 + 1)
+      const r1 = Math.min(hmHeight - 1, r0 + 1)
+      const tx = Math.max(0, Math.min(1, gx - c0))
+      const ty = Math.max(0, Math.min(1, gy - r0))
+
+      const z00 = cachedCellSurfaceZ(c0, r0)
+      const z10 = cachedCellSurfaceZ(c1, r0)
+      const z01 = cachedCellSurfaceZ(c0, r1)
+      const z11 = cachedCellSurfaceZ(c1, r1)
+
+      let wSum = 0
+      let sum = 0
+      const w00 = (1 - tx) * (1 - ty)
+      const w10 = tx * (1 - ty)
+      const w01 = (1 - tx) * ty
+      const w11 = tx * ty
+      if (w00 > 1e-12 && Number.isFinite(z00)) { sum += w00 * z00; wSum += w00 }
+      if (w10 > 1e-12 && Number.isFinite(z10)) { sum += w10 * z10; wSum += w10 }
+      if (w01 > 1e-12 && Number.isFinite(z01)) { sum += w01 * z01; wSum += w01 }
+      if (w11 > 1e-12 && Number.isFinite(z11)) { sum += w11 * z11; wSum += w11 }
+      return wSum > 1e-12 ? sum / wSum : Number.NEGATIVE_INFINITY
+    }
+    const minCutZWithRetained = (point: Point): number => {
+      const floor = minCutZAtPoint(point)
+      return retainedCheck ? Math.max(floor, retainedCheck.requiredTipZ(point.x, point.y)) : floor
+    }
+    const finalCutZAt = (x: number, y: number): number => {
+      const surfaceZ = cachedSurfaceZAt(x, y)
+      if (!Number.isFinite(surfaceZ)) return Number.NEGATIVE_INFINITY
+      const lifted = surfaceZ + axialLeave
+      if (!hasMachinableSurface({ x, y }, lifted)) return Number.NEGATIVE_INFINITY
+      return Math.max(lifted, minCutZWithRetained({ x, y }))
+    }
+
+    const restPlan = planSurfaceRest3d({
+      heightMap,
+      stockMap,
+      detailTool: tool,
+      prevToolTipRadius: effectiveToolTipRadius(surfaceRest.previousPass.tool),
+      operation,
+      units: project.meta.units,
+      machinableDomain,
+      finalCutZAt,
+      prevOperation: surfaceRest.previousPass.operation,
+      prevTool: surfaceRest.previousPass.tool,
+      minCutZAtPoint: minCutZWithRetained,
+    })
+    if (restPlan.restRegions.length === 0) {
+      return {
+        operationId: operation.id,
+        moves: [],
+        warnings,
+        bounds: null,
+        stepLevels: [],
+        generatedRestRegions: [],
+      }
+    }
+
+    if (restPlan.peelPassCount > 1) {
+      const peel = generateSurfaceRest3dPeelMoves({
+        stockMap,
+        finalCutZ: finalCutZAt,
+        tool,
+        operation,
+        units: project.meta.units,
+        effectiveMaxStepdown: restPlan.peelPlan?.effectiveMaxStepdown,
+        spacing,
+        regions: restPlan.restRegions,
+        safeZ,
+        angleDeg: operation.pocketAngle ?? 0,
+        minCutZAtPoint: minCutZWithRetained,
+        maxResidualDepth: restPlan.maxResidualDepth,
+        includeFinalPass: false,
+      })
+      peelMoves = peel.moves
+      peelStepLevels = peel.stepLevels
+      if (support && peelMoves.length > 0) {
+        let lastX = Number.NaN
+        let lastY = Number.NaN
+        let lastMinZ = Number.NEGATIVE_INFINITY
+        const exactLiftedZ = (pt: Point, currentZ: number): number => {
+          if (pt.x !== lastX || pt.y !== lastY) {
+            const surfaceZ = support.tipZAt(pt.x, pt.y, currentZ - axialLeave)
+            lastMinZ = Number.isFinite(surfaceZ)
+              ? Math.max(surfaceZ + axialLeave, minCutZWithRetained(pt))
+              : Number.NEGATIVE_INFINITY
+            lastX = pt.x
+            lastY = pt.y
+          }
+          return Math.max(currentZ, lastMinZ)
+        }
+        for (const m of peelMoves) {
+          if (m.kind === 'rapid') continue
+          if (m.kind === 'plunge') {
+            const z1 = exactLiftedZ(m.to, m.to.z)
+            if (z1 > m.to.z) {
+              m.to.z = z1
+              peelStepLevels.add(z1)
+            }
+            continue
+          }
+          const z0 = exactLiftedZ(m.from, m.from.z)
+          const z1 = exactLiftedZ(m.to, m.to.z)
+          if (z0 > m.from.z) {
+            m.from.z = z0
+            peelStepLevels.add(z0)
+          }
+          if (z1 > m.to.z) {
+            m.to.z = z1
+            peelStepLevels.add(z1)
+          }
+        }
+      }
+    }
+
+    generatedRestRegions = [{ z: effectiveBottom, loops: restPlan.restRegions }]
+    const syntheticRegions = restRegionFeaturesFromPaths(restPlan.restClipperPaths, project)
+    if (syntheticRegions.length > 0) {
+      effectiveRegionFeatures = syntheticRegions
+    }
+    restDomainPaths = restPlan.restClipperPaths
+  }
+
   const strategyResult = isWaterline
     ? generateFinishSurfaceWaterline(
       project,
       operation,
-      regionFeatures,
+      effectiveRegionFeatures,
       tool,
       stepLevels,
       surface,
@@ -467,13 +797,14 @@ export function generateFinishSurfaceToolpath(
       horizontalFloorZs,
       retainedCheck,
       stockFloor,
+      restDomainPaths,
     )
     : isConstantScallop
       ? generateFinishSurfaceConstantScallop(
         project,
         operation,
         modelFeatures,
-        regionFeatures,
+        effectiveRegionFeatures,
         tool,
         surface,
         safeZ,
@@ -481,12 +812,13 @@ export function generateFinishSurfaceToolpath(
         hasMachinableSurface,
         warnings,
         retainedCheck,
+        restDomainPaths,
       )
       : generateFinishSurfaceParallel(
         project,
         operation,
         modelFeatures,
-        regionFeatures,
+        effectiveRegionFeatures,
         tool,
         surface,
         safeZ,
@@ -494,9 +826,14 @@ export function generateFinishSurfaceToolpath(
         hasMachinableSurface,
         warnings,
         retainedCheck,
+        restDomainPaths,
       )
 
-  const finalMoves = strategyResult.moves
+  const finalMoves: ToolpathMove[] = []
+  if (peelMoves.length > 0) {
+    appendAll(finalMoves, peelMoves)
+  }
+  appendAll(finalMoves, strategyResult.moves)
   const lastMove = finalMoves[finalMoves.length - 1]
   if (lastMove && lastMove.to.z !== safeZ) {
     retractToSafe(finalMoves, lastMove.to, safeZ)
@@ -508,11 +845,17 @@ export function generateFinishSurfaceToolpath(
     bounds = updateBounds(bounds, move.to)
   }
 
+  const combinedStepLevels = new Set<number>(strategyResult.stepLevels)
+  for (const z of peelStepLevels) {
+    combinedStepLevels.add(z)
+  }
+
   return {
     operationId: operation.id,
     moves: finalMoves,
     warnings,
     bounds,
-    stepLevels: [...strategyResult.stepLevels].sort((a, b) => b - a),
+    stepLevels: [...combinedStepLevels].sort((a, b) => b - a),
+    ...(generatedRestRegions !== undefined ? { generatedRestRegions } : {}),
   }
 }

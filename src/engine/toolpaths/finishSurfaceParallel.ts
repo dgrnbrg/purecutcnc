@@ -23,7 +23,7 @@ import { retractToSafe, transitionToCutEntry } from './pocket'
 import { buildRegionMask } from './regions'
 import { resolveRegionDomainCentre } from './regionDomain'
 import { significantSilhouettePaths } from './silhouette'
-import { appendClampBlockedWarnings, buildProtectedFootprintPaths, clampsBlockingArea, clipperPathsToTupleContours, differenceClipperPaths, unionClipperPaths } from './modelProtection'
+import { appendClampBlockedWarnings, buildProtectedFootprintPaths, clampsBlockingArea, clipperPathsToTupleContours, differenceClipperPaths, intersectClipperPaths, unionClipperPaths } from './modelProtection'
 import { appendAll } from './appendAll'
 import { finishScallopSpacing } from './scallopHeight'
 import type { RetainedMaterialCheck } from './retainedMaterial'
@@ -989,6 +989,43 @@ export function getCachedHeightMap(
   return heightMap
 }
 
+interface TaperedBlockMaxPyramid {
+  readonly cols: number
+  readonly rows: number
+  readonly blockMax: Float32Array
+}
+
+const taperedBlockPyramidCache = new WeakMap<HeightMap, TaperedBlockMaxPyramid>()
+
+function getTaperedBlockPyramid(heightMap: HeightMap): TaperedBlockMaxPyramid {
+  const cached = taperedBlockPyramidCache.get(heightMap)
+  if (cached) return cached
+  const { width, height, data } = heightMap
+  const cols = (width + 3) >> 2
+  const rows = (height + 3) >> 2
+  const blockMax = new Float32Array(cols * rows)
+  for (let by = 0; by < rows; by += 1) {
+    const r0 = by << 2
+    const r1 = Math.min(height, r0 + 4)
+    for (let bx = 0; bx < cols; bx += 1) {
+      const c0 = bx << 2
+      const c1 = Math.min(width, c0 + 4)
+      let maxVal = Number.NEGATIVE_INFINITY
+      for (let r = r0; r < r1; r += 1) {
+        const rowOff = r * width
+        for (let c = c0; c < c1; c += 1) {
+          const z = data[rowOff + c]
+          if (Number.isFinite(z) && z > maxVal) maxVal = z
+        }
+      }
+      blockMax[by * cols + bx] = maxVal
+    }
+  }
+  const built = { cols, rows, blockMax }
+  taperedBlockPyramidCache.set(heightMap, built)
+  return built
+}
+
 function taperedBallSafeToolTipZAt(
   x: number,
   y: number,
@@ -1013,6 +1050,96 @@ function taperedBallSafeToolTipZAt(
   let bestShankZ = Number.NEGATIVE_INFINITY
   let safeZ = Number.NEGATIVE_INFINITY
   const checkShank = profile.fluteTopRadius < profile.outerRadius - 1e-12
+
+  if (pad === 0) {
+    const { width, height, originX, originY, cellSize, data } = heightMap
+    if (col >= 0 && col < width && row >= 0 && row < height) {
+      const centerZ = data[row * width + col]
+      if (Number.isFinite(centerZ)) {
+        const cx = originX + (col + 0.5) * cellSize
+        const cy = originY + (row + 0.5) * cellSize
+        const d = Math.hypot(cx - x, cy - y)
+        if (d <= toolRadius) {
+          if (d <= profile.fluteTopRadius) {
+            const z = centerZ - taperedBallSurfaceOffset(profile, d)
+            bestFluteZ = z
+            safeZ = z
+          } else if (checkShank) {
+            const z = centerZ - profile.cuttingLength
+            bestShankZ = z
+            safeZ = z
+          }
+        }
+      }
+    }
+
+    const pyramid = getTaperedBlockPyramid(heightMap)
+    const minBx = minC >> 2
+    const maxBx = maxC >> 2
+    const minBy = minR >> 2
+    const maxBy = maxR >> 2
+
+    for (let by = minBy; by <= maxBy; by += 1) {
+      const rStart = Math.max(minR, by << 2)
+      const rEnd = Math.min(maxR, (by << 2) + 3)
+      const bMinY = originY + (rStart + 0.5) * cellSize
+      const bMaxY = originY + (rEnd + 0.5) * cellSize
+      const dyBlock = y < bMinY ? bMinY - y : y > bMaxY ? y - bMaxY : 0
+      const dyBlockSq = dyBlock * dyBlock
+      if (dyBlockSq > radiusSq) continue
+
+      for (let bx = minBx; bx <= maxBx; bx += 1) {
+        const blockMax = pyramid.blockMax[by * pyramid.cols + bx]
+        if (!(blockMax > safeZ)) continue
+
+        const cStart = Math.max(minC, bx << 2)
+        const cEnd = Math.min(maxC, (bx << 2) + 3)
+        const bMinX = originX + (cStart + 0.5) * cellSize
+        const bMaxX = originX + (cEnd + 0.5) * cellSize
+        const dxBlock = x < bMinX ? bMinX - x : x > bMaxX ? x - bMaxX : 0
+        const dMinSq = dxBlock * dxBlock + dyBlockSq
+        if (dMinSq > radiusSq) continue
+
+        if (dMinSq > 0) {
+          const dMin = Math.sqrt(dMinSq)
+          const minOffset = dMin <= profile.fluteTopRadius
+            ? taperedBallSurfaceOffset(profile, dMin)
+            : checkShank ? profile.cuttingLength : Number.POSITIVE_INFINITY
+          if (!(blockMax - minOffset > safeZ)) continue
+        }
+
+        for (let nr = rStart; nr <= rEnd; nr += 1) {
+          const cy = originY + (nr + 0.5) * cellSize
+          const dy = cy - y
+          const dySq = dy * dy
+          if (dySq > radiusSq) continue
+          const rowOff = nr * width
+          for (let nc = cStart; nc <= cEnd; nc += 1) {
+            const cellZ = data[rowOff + nc]
+            if (!Number.isFinite(cellZ) || !(cellZ > safeZ)) continue
+            const cx = originX + (nc + 0.5) * cellSize
+            const dx = cx - x
+            const dSq = dx * dx + dySq
+            if (dSq > radiusSq) continue
+            const d = Math.sqrt(dSq)
+            if (d <= profile.fluteTopRadius) {
+              const z = cellZ - taperedBallSurfaceOffset(profile, d)
+              if (z > bestFluteZ) bestFluteZ = z
+              if (z > safeZ) safeZ = z
+            } else if (checkShank) {
+              const z = cellZ - profile.cuttingLength
+              if (z > bestShankZ) bestShankZ = z
+              if (z > safeZ) safeZ = z
+            }
+          }
+        }
+      }
+    }
+    if (shankTracker && bestShankZ > bestFluteZ + 1e-9) {
+      shankTracker.hit = true
+    }
+    return safeZ
+  }
 
   for (let nr = minR; nr <= maxR; nr += 1) {
     const cy = heightMap.originY + (nr + 0.5) * heightMap.cellSize
@@ -1633,6 +1760,7 @@ export function generateFinishSurfaceParallel(
   hasMachinableSurface: (point: Point, liftedSurfaceZ: number) => boolean,
   warnings: ToolpathWarning[],
   retainedCheck: RetainedMaterialCheck | null = null,
+  restDomainPaths: ClipperPath[] | null = null,
 ): { moves: ToolpathMove[]; stepLevels: Set<number> } {
   const stepoverRatio = operation.stepover ?? 0.5
   const tipRadius = effectiveToolTipRadius(tool)
@@ -1653,10 +1781,12 @@ export function generateFinishSurfaceParallel(
   const { positions: transformedPos, index } = surface.mesh
   const sliceIndexHost = surface.mesh as FinishSurfaceParallelCacheHost
   const modelBbox = computeXYBounds(transformedPos)
-  const regionMask = buildRegionMask(regionFeatures)
-  const regionBounds = regionMask && !regionMask.baseIncludesSubject
-    ? computeRegionFeatureBounds(regionFeatures)
-    : null
+  const regionMask = restDomainPaths ? null : buildRegionMask(regionFeatures)
+  const regionBounds = restDomainPaths
+    ? null
+    : regionMask && !regionMask.baseIncludesSubject
+      ? computeRegionFeatureBounds(regionFeatures)
+      : null
   const heightMapBbox = regionBounds
     ? clampExpandedBoundsToModel(regionBounds, modelBbox, tool.radius)
     : modelBbox
@@ -1695,8 +1825,9 @@ export function generateFinishSurfaceParallel(
   )
   // Allow the link to extend up to a couple of stepovers — slightly more than
   // the natural Y jump between adjacent scanlines so segments with small X
-  // misalignment still link. The kinematic check above is the real guard.
-  const linkMaxDistance = stepoverDistance * 2
+  // misalignment still link. For 3D rest passes with curved pocket boundaries,
+  // allow up to 4x stepover so angled pocket walls keep down via liftedLink.
+  const linkMaxDistance = restDomainPaths ? stepoverDistance * 4 : stepoverDistance * 2
 
   /**
    * The Z this strategy gives a scan point at (x, y), every clamp included:
@@ -1777,6 +1908,161 @@ export function generateFinishSurfaceParallel(
     // longer drives an even/odd zigzag flip — phase 5 of the link-optimization
     // plan replaces that with closer-endpoint pickup per segment.
     void startScanIndex
+
+    if (restDomainPaths) {
+      const collectedRuns: ToolpathPoint[][] = []
+      for (
+        let rotY = rotMinY + stepoverDistance / 2;
+        rotY < rotMaxY;
+        rotY += stepoverDistance
+      ) {
+        const intervals = scanlineIntervalsForContours(rotatedContours, rotY)
+        for (const [x1, x2] of intervals) {
+          const segment = buildTopSurfaceSegment(x1, x2, rotY, cosPos, sinPos, heightMap, topSurfaceSampleDistance)
+          if (segment.length < 2) continue
+          for (const floorSegment of splitSurfaceSegmentOnFloorChange(segment, minCutZAtPoint)) {
+            applyGougeProtection(floorSegment, heightMap, tool, axialLeave, support, () => {
+              shankClearanceHit = true
+            })
+            for (const machinable of splitSegmentAtUnmachinableSurface(floorSegment, hasMachinableSurface)) {
+              const clampedPoints = refineSurfacePathAtCliffs(
+                clampSurfaceSegmentToMinZ(machinable, minCutZAtPoint),
+                scanPointZ,
+                heightMapCellSize,
+                false,
+                parallelCliffOracle,
+              )
+              const runs = retainedCheck === null
+                ? [clampedPoints]
+                : retainedCheck
+                  .splitPolyline(clampedPoints, false, (point) => point.z, (x, y, z) => ({ x, y, z }))
+                  .map((run) => run.points)
+              for (const cutPoints3D of runs) {
+                if (cutPoints3D.length >= 2) {
+                  for (const sp of cutPoints3D) outStepLevels.add(sp.z)
+                  collectedRuns.push(cutPoints3D)
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (collectedRuns.length > 0) {
+        const gridCell = Math.max(linkMaxDistance, stepoverDistance * 4, 1e-4)
+        const endpointGrid = new Map<string, Array<{ idx: number; reverse: boolean }>>()
+        const addEndpoint = (x: number, y: number, idx: number, reverse: boolean): void => {
+          const key = `${Math.floor(x / gridCell)}:${Math.floor(y / gridCell)}`
+          let bucket = endpointGrid.get(key)
+          if (!bucket) {
+            bucket = []
+            endpointGrid.set(key, bucket)
+          }
+          bucket.push({ idx, reverse })
+        }
+        for (let i = 0; i < collectedRuns.length; i += 1) {
+          const run = collectedRuns[i]
+          addEndpoint(run[0].x, run[0].y, i, false)
+          addEndpoint(run[run.length - 1].x, run[run.length - 1].y, i, true)
+        }
+
+        const used = new Uint8Array(collectedRuns.length)
+        let remainingCount = collectedRuns.length
+        const maxLinkDistSq = linkMaxDistance * linkMaxDistance
+
+        while (remainingCount > 0) {
+          let chosenIdx = -1
+          let chosenReverse = false
+          let preLifted: ToolpathPoint[] | null = null
+
+          if (pos !== null && pos.z < safeZ) {
+            const gx = Math.floor(pos.x / gridCell)
+            const gy = Math.floor(pos.y / gridCell)
+            const candidates: Array<{ idx: number; reverse: boolean; distSq: number }> = []
+            for (let dy = -1; dy <= 1; dy += 1) {
+              for (let dx = -1; dx <= 1; dx += 1) {
+                const bucket = endpointGrid.get(`${gx + dx}:${gy + dy}`)
+                if (!bucket) continue
+                for (const ep of bucket) {
+                  if (used[ep.idx]) continue
+                  const run = collectedRuns[ep.idx]
+                  const pt = ep.reverse ? run[run.length - 1] : run[0]
+                  const d2 = (pt.x - pos.x) ** 2 + (pt.y - pos.y) ** 2
+                  if (d2 <= maxLinkDistSq) {
+                    candidates.push({ idx: ep.idx, reverse: ep.reverse, distSq: d2 })
+                  }
+                }
+              }
+            }
+            candidates.sort((a, b) => a.distSq - b.distSq)
+            for (const cand of candidates) {
+              const run = collectedRuns[cand.idx]
+              const entry = cand.reverse ? run[run.length - 1] : run[0]
+              if (retainedCheck !== null && !retainedCheck.segmentIsClear(pos, entry)) continue
+              const lifted = liftedLink(pos, entry)
+              if (lifted) {
+                chosenIdx = cand.idx
+                chosenReverse = cand.reverse
+                preLifted = lifted
+                break
+              }
+              if (safeLinkCheck(pos, entry)) {
+                chosenIdx = cand.idx
+                chosenReverse = cand.reverse
+                break
+              }
+            }
+          }
+
+          if (chosenIdx < 0) {
+            let bestDistSq = Number.POSITIVE_INFINITY
+            for (let i = 0; i < collectedRuns.length; i += 1) {
+              if (used[i]) continue
+              const run = collectedRuns[i]
+              const startP = run[0]
+              const endP = run[run.length - 1]
+              const dStart = pos ? (startP.x - pos.x) ** 2 + (startP.y - pos.y) ** 2 : 0
+              const dEnd = pos ? (endP.x - pos.x) ** 2 + (endP.y - pos.y) ** 2 : 0
+              const local = Math.min(dStart, dEnd)
+              if (local < bestDistSq) {
+                bestDistSq = local
+                chosenIdx = i
+                chosenReverse = dEnd < dStart
+              }
+            }
+          }
+
+          used[chosenIdx] = 1
+          remainingCount -= 1
+          const rawRun = collectedRuns[chosenIdx]
+          const cutPoints3D = chosenReverse ? [...rawRun].reverse() : rawRun
+          const entryPoint = cutPoints3D[0]
+
+          if (preLifted) {
+            appendAll(moves, liftedLinkMoves(preLifted))
+            pos = preLifted[preLifted.length - 1]
+          } else if (pos && pos.z < safeZ) {
+            const lifted = liftedLink(pos, entryPoint)
+            if (lifted) {
+              appendAll(moves, liftedLinkMoves(lifted))
+              pos = lifted[lifted.length - 1]
+            }
+          }
+
+          if (pos && pos.z < safeZ && (
+            (slopeDomain !== null && !safeLinkCheck(pos, entryPoint))
+            || (retainedCheck !== null && !retainedCheck.segmentIsClear(pos, entryPoint))
+          )) {
+            pos = retractToSafe(moves, pos, safeZ)
+          }
+          pos = transitionToCutEntry(moves, pos, entryPoint, safeZ, linkMaxDistance, safeLinkCheck)
+          appendAll(moves, toOpenCutMoves3D(cutPoints3D))
+          pos = cutPoints3D[cutPoints3D.length - 1]
+        }
+      }
+
+      return pos
+    }
 
     for (
       let rotY = rotMinY + stepoverDistance / 2;
@@ -1919,9 +2205,11 @@ export function generateFinishSurfaceParallel(
   // extends radius beyond), so use the centre-domain resolver: both
   // polarities dilate by centreInset.
   const centreInset = tool.radius + Math.max(0, operation.stockToLeaveRadial ?? 0)
-  const coverageContours = regionMask
-    ? clipperPathsToTupleContours(resolveRegionDomainCentre(baseCoveragePaths, regionMask, centreInset))
-    : baseContours
+  const coverageContours = restDomainPaths
+    ? clipperPathsToTupleContours(intersectClipperPaths(baseCoveragePaths, restDomainPaths))
+    : regionMask
+      ? clipperPathsToTupleContours(resolveRegionDomainCentre(baseCoveragePaths, regionMask, centreInset))
+      : baseContours
   const slopeContours = slopeDomain === null ? coverageContours
     : clipperPathsToTupleContours(intersectSurfaceSlopeDomain(coverageContoursToClipperPaths(coverageContours), slopeDomain))
   if (slopeDomain !== null && slopeContours.length === 0) {

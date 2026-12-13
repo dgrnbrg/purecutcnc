@@ -481,7 +481,7 @@ function computeTopDownToolpath(
   } else if (operation.kind === 'rough_surface') {
     result = applyClampWarnings(project, optimizeAndCapture(applyTabWarnings(project, operation, generateRoughSurfaceToolpath(project, operation))), operation)
   } else if (operation.kind === 'finish_surface') {
-    const warned = applyTabWarnings(project, operation, generateFinishSurfaceToolpath(project, operation))
+    const warned = applyTabWarnings(project, operation, generateFinishSurfaceToolpath(project, operation, restDomain?.surfaceRest))
     result = applyClampWarnings(project, optimizeAndCapture(applyTabsToEdgeRoute(project, operation, warned)), operation)
   } else if (operation.kind === 'finish_surface_cleanup') {
     const warned = applyTabWarnings(project, operation, generateFinishSurfaceCleanupToolpath(project, operation))

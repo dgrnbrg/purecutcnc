@@ -27,6 +27,7 @@ import {
   clampsBlockingArea,
   clipperPathsToTupleContours,
   differenceClipperPaths,
+  intersectClipperPaths,
   unionClipperPaths,
 } from './modelProtection'
 import {
@@ -606,13 +607,16 @@ function resolveDomain(
   tool: NormalizedTool,
   heightMap: HeightMap,
   warnings: ToolpathWarning[],
+  restDomainPaths: ClipperPath[] | null = null,
 ): ClipperPath[] {
   const silhouette = modelFeatures.length === 1
     ? modelSilhouettePathsForFinishSurface(modelFeatures[0])
     : unionClipperPaths(modelFeatures.flatMap((feature) => modelSilhouettePathsForFinishSurface(feature)))
-  const regionMask = buildRegionMask(regionFeatures)
+  const regionMask = restDomainPaths ? null : buildRegionMask(regionFeatures)
   const centreInset = tool.radius + Math.max(0, operation.stockToLeaveRadial ?? 0)
-  let domain = resolveRegionDomainCentre(silhouette, regionMask, centreInset)
+  let domain = restDomainPaths
+    ? intersectClipperPaths(silhouette, restDomainPaths)
+    : resolveRegionDomainCentre(silhouette, regionMask, centreInset)
   const slope = buildSurfaceSlopeDomain(
     operation,
     heightMap,
@@ -649,6 +653,7 @@ export function generateFinishSurfaceConstantScallop(
   hasMachinableSurface: (point: Point, liftedSurfaceZ: number) => boolean,
   warnings: ToolpathWarning[],
   retainedCheck: RetainedMaterialCheck | null = null,
+  restDomainPaths: ClipperPath[] | null = null,
 ): { moves: ToolpathMove[]; stepLevels: Set<number> } {
   const stepoverRatio = operation.stepover ?? 0.5
   const tipRadius = effectiveToolTipRadius(tool)
@@ -671,7 +676,7 @@ export function generateFinishSurfaceConstantScallop(
     return { moves: [], stepLevels: new Set() }
   }
   const heightMap = getCachedHeightMap(cacheHost, transformedPos, index, bounds, cellSize)
-  const domain = resolveDomain(project, operation, modelFeatures, regionFeatures, tool, heightMap, warnings)
+  const domain = resolveDomain(project, operation, modelFeatures, regionFeatures, tool, heightMap, warnings, restDomainPaths)
   if (domain.length === 0) {
     if (!warnings.some((warning) => warning.code === 'finishSlopeEmpty')) {
       warnings.push({ code: 'constantScallopEmpty' })

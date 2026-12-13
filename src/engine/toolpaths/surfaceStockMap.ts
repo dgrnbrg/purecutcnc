@@ -1,0 +1,456 @@
+/**
+ * Copyright 2026 Franja (Frank) Povazanj
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+import { bowlTraySurfaceOffset } from '../../bowlTrayGeometry'
+import { pointRoundoverSurfaceOffset } from '../../pointRoundoverGeometry'
+import { resolveFeatureInstances } from '../../store/helpers/resolveFeatures'
+import { taperedBallSurfaceOffset } from '../../taperedBallGeometry'
+import { getFeatureGeometryBounds } from '../../text'
+import type { Operation, Project } from '../../types/project'
+import { operationChainPrefix } from '../operations/operationChains'
+import { setupForOperation } from '../setupOrientation'
+import type { HeightMap } from './finishSurfaceParallel'
+import { splitFeatureTargets } from './regions'
+import type { NormalizedTool, ToolpathMove } from './types'
+
+/**
+ * 2.5D/3D in-process stock height field aligned with the finish surface height map.
+ *
+ * Tracks the remaining material top Z after stock top initialization and any
+ * preceding surface-clearing or surface-finishing passes using each cutter's
+ * swept lower envelope.
+ */
+export interface SurfaceInProcessStockMap {
+  readonly width: number
+  readonly height: number
+  readonly minX: number
+  readonly minY: number
+  readonly cellSize: number
+  readonly stockZ: Float32Array
+  sampleStockZ(x: number, y: number): number
+}
+
+export interface SurfaceStockSourcePass {
+  readonly tool: NormalizedTool
+  readonly moves: readonly ToolpathMove[]
+}
+
+export interface CreateSurfaceStockMapOptions {
+  readonly width: number
+  readonly height: number
+  readonly minX: number
+  readonly minY: number
+  readonly cellSize: number
+  readonly initialStockZ: number
+}
+
+export interface BuildSurfaceStockMapOptions {
+  readonly heightMap: HeightMap
+  readonly initialStockZ: number
+  readonly passes: readonly SurfaceStockSourcePass[]
+  readonly stockFloorZ?: number
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value))
+}
+
+function cellRange(min: number, max: number, origin: number, cellSize: number, count: number): [number, number] {
+  const start = clamp(Math.floor((min - origin) / cellSize), 0, count - 1)
+  const end = clamp(Math.floor((max - origin) / cellSize), 0, count - 1)
+  return [Math.min(start, end), Math.max(start, end)]
+}
+
+function vBitInverseSlope(vBitAngle: number | null): number {
+  const includedAngle = Math.max(1, Math.min(179, vBitAngle ?? 60))
+  const halfAngleRadians = (includedAngle * Math.PI) / 360
+  const slope = Math.tan(halfAngleRadians)
+  return slope > 1e-9 ? 1 / slope : 0
+}
+
+function isMaterialRemovingMove(move: ToolpathMove): boolean {
+  return move.kind === 'cut' || move.kind === 'plunge' || move.kind === 'lead_in' || move.kind === 'lead_out'
+}
+
+export function createSurfaceStockMap(options: CreateSurfaceStockMapOptions): SurfaceInProcessStockMap {
+  const width = Math.max(1, Math.floor(options.width))
+  const height = Math.max(1, Math.floor(options.height))
+  const minX = options.minX
+  const minY = options.minY
+  const cellSize = options.cellSize
+  const stockZ = new Float32Array(width * height)
+  stockZ.fill(options.initialStockZ)
+
+  const sampleStockZ = (x: number, y: number): number => {
+    const gx = clamp((x - minX) / cellSize - 0.5, 0, width - 1)
+    const gy = clamp((y - minY) / cellSize - 0.5, 0, height - 1)
+    const c0 = Math.floor(gx)
+    const r0 = Math.floor(gy)
+    const c1 = Math.min(width - 1, c0 + 1)
+    const r1 = Math.min(height - 1, r0 + 1)
+    const tx = gx - c0
+    const ty = gy - r0
+    const z00 = stockZ[r0 * width + c0]
+    const z10 = stockZ[r0 * width + c1]
+    const z01 = stockZ[r1 * width + c0]
+    const z11 = stockZ[r1 * width + c1]
+    return (z00 * (1 - tx) + z10 * tx) * (1 - ty) + (z01 * (1 - tx) + z11 * tx) * ty
+  }
+
+  return {
+    width,
+    height,
+    minX,
+    minY,
+    cellSize,
+    stockZ,
+    sampleStockZ,
+  }
+}
+
+export function applyToolpathToSurfaceStockMap(
+  map: SurfaceInProcessStockMap,
+  tool: NormalizedTool,
+  moves: readonly ToolpathMove[],
+  stockFloorZ = Number.NEGATIVE_INFINITY,
+): void {
+  const toolRadius = tool.radius
+  if (!(toolRadius > 0) || !Number.isFinite(toolRadius) || moves.length === 0) return
+
+  const { width, height, minX: originX, minY: originY, cellSize, stockZ } = map
+  const radiusWithTolerance = toolRadius + 1e-9
+  const radiusSqWithTolerance = radiusWithTolerance * radiusWithTolerance
+  const toolRadiusSq = toolRadius * toolRadius
+
+  const isBall = tool.type === 'ball_endmill'
+  const isVBit = tool.type === 'v_bit'
+  const isPointRoundover = tool.type === 'point_roundover'
+  const bowlTray = tool.bowlTray
+  const taperedBall = tool.type === 'tapered_ball_endmill' ? tool.taperedBall ?? undefined : undefined
+  const isTaperedBall = taperedBall !== undefined
+  const vBitInvSlope = isVBit ? vBitInverseSlope(tool.vBitAngle) : 0
+
+  const tbTipRadius = taperedBall?.tipRadius ?? 0
+  const tbTipRadiusSq = tbTipRadius * tbTipRadius
+  const tbTanRadiusSq = taperedBall ? taperedBall.tanRadius * taperedBall.tanRadius : 0
+  const tbCotBeta = taperedBall?.cotBeta ?? 0
+  const tbCotBetaSq = tbCotBeta * tbCotBeta
+  const tbCheckShank = taperedBall ? taperedBall.fluteTopRadius < taperedBall.outerRadius - 1e-12 : false
+
+  for (let moveIndex = 0; moveIndex < moves.length; moveIndex += 1) {
+    const move = moves[moveIndex]
+    if (!isMaterialRemovingMove(move)) continue
+
+    const minX = Math.min(move.from.x, move.to.x) - toolRadius
+    const maxX = Math.max(move.from.x, move.to.x) + toolRadius
+    const minY = Math.min(move.from.y, move.to.y) - toolRadius
+    const maxY = Math.max(move.from.y, move.to.y) + toolRadius
+    if (maxX < originX || minX > originX + width * cellSize || maxY < originY || minY > originY + height * cellSize) {
+      continue
+    }
+
+    const [colStart, colEnd] = cellRange(minX, maxX, originX, cellSize, width)
+    const [rowStart, rowEnd] = cellRange(minY, maxY, originY, cellSize, height)
+
+    const x0 = move.from.x
+    const y0 = move.from.y
+    const z0 = move.from.z
+    const segDx = move.to.x - x0
+    const segDy = move.to.y - y0
+    const segDz = move.to.z - z0
+    const segLengthSq = segDx * segDx + segDy * segDy
+    const xyStationary = segLengthSq <= 1e-12
+    const invSegLengthSq = xyStationary ? 0 : 1 / segLengthSq
+    const stationaryZ = Math.min(move.from.z, move.to.z)
+    const minMoveZRounded = Math.fround(Math.max(stockFloorZ, stationaryZ))
+
+    const isSloped = !xyStationary && !isPointRoundover && bowlTray === undefined && Math.abs(segDz) > 1e-12
+
+    if (isSloped) {
+      const segLength = Math.sqrt(segLengthSq)
+      const invSegLength = 1 / segLength
+      const slopeM = segDz * invSegLength
+      const ballOnePlusM2 = isBall ? 1 + slopeM * slopeM : 0
+      const ballSqrt1PlusM2 = isBall ? Math.sqrt(ballOnePlusM2) : 0
+      const ballSlopeFactor = isBall ? slopeM / ballSqrt1PlusM2 : 0
+      const ballSlopeFactorSq = ballSlopeFactor * ballSlopeFactor
+      const vBitSteep = isVBit && Math.abs(slopeM) >= vBitInvSlope
+      const vBitSlopeFactor = isVBit && !vBitSteep
+        ? slopeM / Math.sqrt(Math.max(1e-18, vBitInvSlope * vBitInvSlope - slopeM * slopeM))
+        : 0
+      const tbSteep = isTaperedBall && Math.abs(slopeM) >= tbCotBeta
+      const tbSphereSlopeFactor = isTaperedBall ? slopeM / Math.sqrt(1 + slopeM * slopeM) : 0
+      const tbConeSlopeFactor = isTaperedBall && !tbSteep
+        ? slopeM / Math.sqrt(Math.max(1e-18, tbCotBetaSq - slopeM * slopeM))
+        : 0
+
+      const stepU = cellSize * segDx * invSegLength
+      const stepC = cellSize * segDy * invSegLength
+      const firstRelX = originX + (colStart + 0.5) * cellSize - x0
+
+      for (let row = rowStart; row <= rowEnd; row += 1) {
+        const y = originY + (row + 0.5) * cellSize
+        const relY = y - y0
+        const uRow0 = (firstRelX * segDx + relY * segDy) * invSegLength
+        const cRow0 = (firstRelX * segDy - relY * segDx) * invSegLength
+        const rowBase = row * width
+
+        for (let col = colStart; col <= colEnd; col += 1) {
+          const idx = rowBase + col
+          const curTopZ = stockZ[idx]
+          if (minMoveZRounded >= curTopZ) continue
+
+          const k = col - colStart
+          const c = cRow0 + k * stepC
+          const cSq = c * c
+          if (cSq > radiusSqWithTolerance) continue
+
+          const u = uRow0 + k * stepU
+          let distanceSq: number
+          if (u < 0) {
+            distanceSq = u * u + cSq
+          } else if (u > segLength) {
+            const uEnd = u - segLength
+            distanceSq = uEnd * uEnd + cSq
+          } else {
+            distanceSq = cSq
+          }
+          if (distanceSq > radiusSqWithTolerance) continue
+
+          const rSecSq = Math.max(0, toolRadiusSq - cSq)
+          let cutZ: number
+
+          if (isBall) {
+            const atStart = segDz > 0
+              ? (u <= 0 || u * u <= ballSlopeFactorSq * rSecSq)
+              : (u <= 0 && (rSecSq <= 0 || u * u >= ballSlopeFactorSq * rSecSq))
+            if (atStart) {
+              const sweptDistSq = u <= 0 ? Math.min(toolRadiusSq, distanceSq) : Math.min(toolRadiusSq, u * u + cSq)
+              cutZ = z0 + toolRadius - Math.sqrt(Math.max(0, toolRadiusSq - sweptDistSq))
+            } else {
+              const uEnd = u - segLength
+              const atEnd = segDz > 0
+                ? (uEnd >= 0 && (rSecSq <= 0 || uEnd * uEnd >= ballSlopeFactorSq * rSecSq))
+                : (uEnd >= 0 || uEnd * uEnd <= ballSlopeFactorSq * rSecSq)
+              if (atEnd) {
+                const sweptDistSq = uEnd >= 0 ? Math.min(toolRadiusSq, distanceSq) : Math.min(toolRadiusSq, uEnd * uEnd + cSq)
+                cutZ = z0 + segDz + toolRadius - Math.sqrt(Math.max(0, toolRadiusSq - sweptDistSq))
+              } else {
+                const rSec = Math.sqrt(rSecSq)
+                cutZ = z0 + slopeM * u + toolRadius - rSec * ballSqrt1PlusM2
+              }
+            }
+          } else if (isVBit) {
+            const rSec = Math.sqrt(rSecSq)
+            const tLo = clamp((u - rSec) * invSegLength, 0, 1)
+            const tHi = clamp((u + rSec) * invSegLength, tLo, 1)
+            let tStar: number
+            if (vBitSteep) {
+              tStar = segDz > 0 ? tLo : tHi
+            } else {
+              const sStar = clamp(vBitSlopeFactor * Math.abs(c), -rSec, rSec)
+              tStar = clamp((u - sStar) * invSegLength, tLo, tHi)
+            }
+            const du = u - segLength * tStar
+            const sweptDistSq = Math.min(toolRadiusSq, du * du + cSq)
+            cutZ = z0 + segDz * tStar + Math.sqrt(sweptDistSq) * vBitInvSlope
+          } else if (isTaperedBall && taperedBall) {
+            const rSec = Math.sqrt(rSecSq)
+            const tLo = clamp((u - rSec) * invSegLength, 0, 1)
+            const tHi = clamp((u + rSec) * invSegLength, tLo, 1)
+            let tStar: number
+            if (tbSteep) {
+              tStar = segDz > 0 ? tLo : tHi
+            } else {
+              const sStarRaw = cSq * tbCotBetaSq <= tbTanRadiusSq * (tbCotBetaSq - slopeM * slopeM)
+                ? tbSphereSlopeFactor * Math.sqrt(Math.max(0, tbTipRadiusSq - cSq))
+                : tbConeSlopeFactor * Math.abs(c)
+              const sStar = clamp(sStarRaw, -rSec, rSec)
+              tStar = clamp((u - sStar) * invSegLength, tLo, tHi)
+            }
+            const evalAtT = (t: number): number => {
+              const du = u - segLength * t
+              const d = Math.min(toolRadius, Math.sqrt(du * du + cSq))
+              return z0 + segDz * t + taperedBallSurfaceOffset(taperedBall, d)
+            }
+            cutZ = evalAtT(tStar)
+            if (tbCheckShank) {
+              cutZ = Math.min(cutZ, evalAtT(tLo), evalAtT(tHi))
+            }
+          } else {
+            const rSec = Math.sqrt(rSecSq)
+            const tStar = clamp((segDz > 0 ? u - rSec : u + rSec) * invSegLength, 0, 1)
+            cutZ = z0 + segDz * tStar
+          }
+
+          const nextZ = Math.fround(Math.max(stockFloorZ, cutZ))
+          if (nextZ < curTopZ) {
+            stockZ[idx] = nextZ
+          }
+        }
+      }
+      continue
+    }
+
+    for (let row = rowStart; row <= rowEnd; row += 1) {
+      const y = originY + (row + 0.5) * cellSize
+      const relY = y - y0
+      const relYSegDy = relY * segDy
+      const rowBase = row * width
+
+      for (let col = colStart; col <= colEnd; col += 1) {
+        const idx = rowBase + col
+        const curTopZ = stockZ[idx]
+        if (minMoveZRounded >= curTopZ) continue
+
+        const x = originX + (col + 0.5) * cellSize
+        const relX = x - x0
+
+        let t = 0
+        if (!xyStationary) {
+          t = clamp((relX * segDx + relYSegDy) * invSegLengthSq, 0, 1)
+        }
+        const ddx = relX - segDx * t
+        const ddy = relY - segDy * t
+        const distanceSq = ddx * ddx + ddy * ddy
+        if (distanceSq > radiusSqWithTolerance) continue
+
+        const toolCenterZ = xyStationary ? stationaryZ : z0 + segDz * t
+        let cutZ: number
+        if (isBall) {
+          const clampedSq = Math.min(toolRadiusSq, distanceSq)
+          cutZ = toolCenterZ + toolRadius - Math.sqrt(Math.max(0, toolRadiusSq - clampedSq))
+        } else if (isVBit) {
+          cutZ = toolCenterZ + Math.sqrt(distanceSq) * vBitInvSlope
+        } else if (bowlTray) {
+          cutZ = toolCenterZ + bowlTraySurfaceOffset(bowlTray, Math.sqrt(distanceSq))
+        } else if (isTaperedBall && taperedBall) {
+          cutZ = toolCenterZ + taperedBallSurfaceOffset(taperedBall, Math.min(toolRadius, Math.sqrt(distanceSq)))
+        } else if (isPointRoundover) {
+          cutZ = toolCenterZ + pointRoundoverSurfaceOffset(toolRadius, Math.sqrt(distanceSq))
+        } else {
+          cutZ = toolCenterZ
+        }
+
+        const nextZ = Math.fround(Math.max(stockFloorZ, cutZ))
+        if (nextZ < curTopZ) {
+          stockZ[idx] = nextZ
+        }
+      }
+    }
+  }
+}
+
+export function buildSurfaceInProcessStockMap(options: BuildSurfaceStockMapOptions): SurfaceInProcessStockMap {
+  const { heightMap, initialStockZ, passes, stockFloorZ = Number.NEGATIVE_INFINITY } = options
+  const map = createSurfaceStockMap({
+    width: heightMap.width,
+    height: heightMap.height,
+    minX: heightMap.originX,
+    minY: heightMap.originY,
+    cellSize: heightMap.cellSize,
+    initialStockZ,
+  })
+  for (const pass of passes) {
+    applyToolpathToSurfaceStockMap(map, pass.tool, pass.moves, stockFloorZ)
+  }
+  return map
+}
+
+function boundsOverlap(
+  a: { minX: number; maxX: number; minY: number; maxY: number },
+  b: { minX: number; maxX: number; minY: number; maxY: number },
+): boolean {
+  return a.minX <= b.maxX + 1e-9 && a.maxX >= b.minX - 1e-9
+    && a.minY <= b.maxY + 1e-9 && a.maxY >= b.minY - 1e-9
+}
+
+function targetBoundsForOperation(project: Project, operation: Operation): { minX: number; maxX: number; minY: number; maxY: number } | null {
+  if (operation.target.source !== 'features') return null
+  const features = resolveFeatureInstances(project, operation.target.featureIds)
+  if (features.length === 0) return null
+  let minX = Infinity
+  let maxX = -Infinity
+  let minY = Infinity
+  let maxY = -Infinity
+  for (const feature of features) {
+    if (feature.operation === 'region') continue
+    const b = getFeatureGeometryBounds(feature)
+    if (b.minX < minX) minX = b.minX
+    if (b.maxX > maxX) maxX = b.maxX
+    if (b.minY < minY) minY = b.minY
+    if (b.maxY > maxY) maxY = b.maxY
+  }
+  return Number.isFinite(minX) ? { minX, maxX, minY, maxY } : null
+}
+
+/**
+ * Enabled unchained `rough_surface` and `surface_clean` operations that precede
+ * `operation` (or its chain root) in the same setup and target the same model/stock area.
+ */
+export function precedingSurfaceStockOperations(project: Project, operation: Operation): Operation[] {
+  const prefix = operation.chainLink ? operationChainPrefix(project.operations, operation) : []
+  const root = prefix?.[0] ?? operation
+  const cutoffIndex = project.operations.findIndex((candidate) => candidate.id === root.id)
+  if (cutoffIndex <= 0) return []
+
+  const setupId = setupForOperation(project, operation)?.id ?? operation.setupId ?? null
+  const rootFeatureIds = root.target.source === 'features' ? new Set(root.target.featureIds) : new Set<string>()
+  const rootModelIds = root.target.source === 'features'
+    ? new Set(
+        splitFeatureTargets(project, root.target.featureIds).machiningFeatures
+          .filter((f) => f.operation === 'model' && f.kind === 'stl')
+          .map((f) => f.id),
+      )
+    : new Set<string>()
+  const rootBounds = targetBoundsForOperation(project, root)
+
+  const preceding: Operation[] = []
+  for (let i = 0; i < cutoffIndex; i += 1) {
+    const candidate = project.operations[i]
+    if (!candidate.enabled || candidate.chainLink) continue
+    if (candidate.kind !== 'rough_surface' && candidate.kind !== 'surface_clean') continue
+    const candidateSetupId = setupForOperation(project, candidate)?.id ?? candidate.setupId ?? null
+    if (candidateSetupId !== setupId) continue
+
+    if (candidate.kind === 'surface_clean') {
+      if (candidate.target.source === 'stock') {
+        preceding.push(candidate)
+        continue
+      }
+      if (candidate.target.featureIds.some((id) => rootFeatureIds.has(id))) {
+        preceding.push(candidate)
+        continue
+      }
+      const candidateBounds = targetBoundsForOperation(project, candidate)
+      if (!rootBounds || !candidateBounds || boundsOverlap(rootBounds, candidateBounds)) {
+        preceding.push(candidate)
+      }
+      continue
+    }
+
+    if (candidate.target.source !== 'features') continue
+    if (rootModelIds.size > 0) {
+      if (candidate.target.featureIds.some((id) => rootModelIds.has(id))) {
+        preceding.push(candidate)
+      }
+    } else if (candidate.target.featureIds.some((id) => rootFeatureIds.has(id))) {
+      preceding.push(candidate)
+    }
+  }
+
+  return preceding
+}

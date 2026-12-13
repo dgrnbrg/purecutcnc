@@ -15,6 +15,7 @@
  */
 
 import { activeSetup } from '../../../store/helpers/activeFace'
+import { effectiveToolTipRadius } from '../../../taperedBallGeometry'
 import type { ToolLibraryEntry } from '../../../toolLibrary'
 import { defaultTool, getStockBounds, isRoundStock, type Operation, type OperationKind, type OperationPass, type OperationTarget, type Project, type SetupFace, type Tab, type ToolType } from '../../../types/project'
 import { barCentre, barMaxRadius, barPivotZ, isBarStock, isSquareStock } from '../../../types/barStock'
@@ -24,8 +25,10 @@ import { FLUTES_CANNED_KIND, THREAD_CANNED_KIND } from '../../../cannedShapes/ge
 import { getFeatureGeometryBounds } from '../../../text'
 import { loadSTLTransformedGeometry } from '../../csg'
 import { resolveDimensionRef } from '../../toolpaths/geometry'
+import { computeOperationToolpath } from '../../toolpaths/generateOperation'
 import { generateEdgeRestRegionDrafts } from '../../toolpaths/restRegions'
 import { resolveInsideEdgeRegions, resolvePocketRegions } from '../../toolpaths/resolver'
+import { warningSeverity } from '../../toolpaths/warningCodes'
 import { isConstruction, isRegion } from '../../../store/helpers/featureRoles'
 import { featuresOverlap } from '../../../store/helpers/clipping'
 import { cannedPatternCarveDepth, defaultOperationForTarget, isOperationTargetValid } from '../../../store/helpers/operationDefaults'
@@ -38,10 +41,12 @@ import { setupFace, setupFrame } from '../../setupOrientation'
 import { operationFace, judgeTargetFromFace, setupGenerationBlock, withoutUnreachableSubtracts } from '../../setupTargets'
 import { AUTO_TOOL_INTERIOR_FRACTION } from '../toolSelection'
 import {
+  CAM_PLAN_FINISH_REST_TOOL_FRACTION,
   camPlanToolPool,
   camPlanRoughStockToLeave,
   chooseDrillingTool,
   materiallySmallerCamPlanTools,
+  operationWithSuggestedTool,
   rankCamPlanTools,
   toolChoiceReason,
 } from './toolPlanning'
@@ -452,7 +457,7 @@ function addImportedModelSurfacePair(builder: PlanBuilder, candidate: ImportedMo
     undefined,
     constraints,
   )
-  addPlannedOperation(
+  const finish = addPlannedOperation(
     builder,
     'finish_surface',
     'finish',
@@ -462,6 +467,98 @@ function addImportedModelSurfacePair(builder: PlanBuilder, candidate: ImportedMo
     undefined,
     constraints,
   )
+  if (!finish || finish.hardError || !finish.operation.toolRef) return
+  const finishTool = planToolById(builder.tools, finish.operation.toolRef)
+  if (!finishTool) return
+  const finishTipRadius = effectiveToolTipRadius({
+    radius: finishTool.tool.diameter / 2,
+    tipRadius: finishTool.tool.tipRadius,
+    type: finishTool.tool.type,
+  })
+  const ranked = rankCamPlanTools(
+    builder.project,
+    'finish_surface',
+    finish.operation.target,
+    builder.tools,
+    constraints.requiredCutDepth,
+    builder.reusedToolIds,
+    constraints.maximumToolDiameter,
+  )
+  const smallerCandidates = ranked.tools.filter((candidateTool) => {
+    const tip = effectiveToolTipRadius({
+      radius: candidateTool.tool.diameter / 2,
+      tipRadius: candidateTool.tool.tipRadius,
+      type: candidateTool.tool.type,
+    })
+    return tip > 0 && tip <= finishTipRadius * CAM_PLAN_FINISH_REST_TOOL_FRACTION + 1e-9
+  })
+  if (smallerCandidates.length === 0) return
+
+  const setup = activeSetup(builder.project)
+  const previewContext: Project = {
+    ...builder.analysisProject,
+    setups: builder.analysisProject.setups.some(({ id }) => id === setup.id)
+      ? builder.analysisProject.setups
+      : [...builder.analysisProject.setups, setup],
+  }
+  const priorOps: Operation[] = [
+    ...(rough ? [{ ...rough.operation, id: rough.key, enabled: true }] : []),
+    { ...finish.operation, id: finish.key, enabled: true },
+  ]
+  for (const candidateTool of smallerCandidates) {
+    const restKey = `cam-plan-op:${builder.sequence + 1}`
+    const restBase = defaultOperationForTarget(
+      previewContext,
+      'finish_surface',
+      'finish',
+      finish.operation.target,
+      builder.project.operations.length + builder.operations.length,
+      { tool: candidateTool.tool, toolRef: candidateTool.id },
+    )
+    const restOperation: Operation = {
+      ...restBase,
+      id: restKey,
+      name: `${finish.operation.name} Rest`,
+      setupId: finish.operation.setupId,
+      target: finish.operation.target,
+      stockToLeaveAxial: 0,
+      stockToLeaveRadial: 0,
+      chainLink: { rootId: finish.key, role: 'rest' },
+    }
+    const result = computeOperationToolpath(
+      { ...previewContext, operations: [...previewContext.operations, ...priorOps, restOperation] },
+      restOperation,
+    )?.result
+    if (!result
+      || !result.generatedRestRegions?.length
+      || !result.moves.some((move) => move.kind === 'cut')
+      || result.collidingMoveIndices?.length
+      || result.warnings.some((warning) => warningSeverity(warning.code) === 'error')) {
+      continue
+    }
+    builder.sequence += 1
+    const wasReused = builder.reusedToolIds.has(candidateTool.id)
+    builder.reusedToolIds.add(candidateTool.id)
+    builder.operations.push({
+      key: restKey,
+      enabled: true,
+      operation: operationWithSuggestedTool(restOperation, candidateTool, new Set()),
+      targetLabel: finish.targetLabel,
+      rationale: `A smaller finish cutter can clean residual 3D surface areas that ${finish.operation.name} cannot reach.`,
+      toolReason: toolChoiceReason(candidateTool, 'finish_surface', ranked.maximumDiameter, wasReused, constraints.toolLimitSource),
+      toolOptions: smallerCandidates.map((candidateItem) => candidateItem.id),
+      maximumToolDiameter: ranked.maximumDiameter,
+      toolLimitSource: constraints.toolLimitSource,
+      requiredCutDepth: constraints.requiredCutDepth,
+      coveredFeatureIds: [...finish.coveredFeatureIds],
+      dependencies: [finish.key],
+      chain: { rootKey: finish.key, role: 'rest' },
+      hardError: null,
+      staleReason: null,
+      userOverrides: [],
+    })
+    break
+  }
 }
 
 /** An imported or canned 3D model: machined by a rotary pass on Around. */

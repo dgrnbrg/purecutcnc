@@ -2050,6 +2050,7 @@ export function generateFinishSurfaceWaterline(
   criticalFloorZs: Set<number> = new Set(),
   retainedCheck: RetainedMaterialCheck | null = null,
   stockFloor = -Infinity,
+  restDomainPaths: ClipperPath[] | null = null,
 ): { moves: ToolpathMove[]; stepLevels: Set<number> } {
   const radialLeave = Math.max(0, operation.stockToLeaveRadial)
   const tipRadius = effectiveToolTipRadius(tool)
@@ -2091,7 +2092,7 @@ export function generateFinishSurfaceWaterline(
   )
   const adaptiveRefinementEnabled = operation.waterlineAdaptiveRefinement ?? true
 
-  const regionMask = buildRegionMask(regionFeatures)
+  const regionMask = restDomainPaths ? null : buildRegionMask(regionFeatures)
   // Build the composite allowed area for pre-generation contour clipping.
   // The waterline rings are tool-centre paths (already offset by toolOffset
   // from the mesh surface), so both polarities dilate the region mask entries
@@ -2100,9 +2101,11 @@ export function generateFinishSurfaceWaterline(
   // itself and constrains the result to the model silhouette, so coverage
   // over-reach can never introduce a cut the unmasked operation would not
   // have made (see planning/REGION_FEATURE_SEMANTICS.md).
-  const compositeAllowedForRegion: ClipperPath[] | null = regionMask
-    ? resolveRegionDomainCentre(modelSilhouettePaths, regionMask, toolOffset)
-    : null
+  const compositeAllowedForRegion: ClipperPath[] | null = restDomainPaths
+    ? (modelSilhouettePaths.length > 0 ? intersectClipperPaths(modelSilhouettePaths, restDomainPaths) : restDomainPaths)
+    : regionMask
+      ? resolveRegionDomainCentre(modelSilhouettePaths, regionMask, toolOffset)
+      : null
   // Every target model, as one surface (issue #934).
   const stlData = surface.mesh
   const sliceIndex = getMeshSliceIndex(stlData as Parameters<typeof getMeshSliceIndex>[0])
