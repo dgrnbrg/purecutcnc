@@ -22,9 +22,11 @@ import { defaultOperationForTarget } from '../../store/helpers/operationDefaults
 import { buildSimulationSetupInput } from '../../app/simulationSetup'
 import { BUNDLED_DEFINITIONS } from '../gcode/definitions'
 import { runPostProcessor } from '../gcode/postprocessor'
+import { cutterSurfaceZ } from '../simulation/tools'
 import { computeOperationToolpath } from './generateOperation'
-import { normalizeToolForProject } from './geometry'
-import type { ToolpathResult } from './types'
+import { DEFAULT_CLIPPER_SCALE, normalizeToolForProject } from './geometry'
+import { dedupeSweepPaths, profileRadius } from './linkedRest'
+import type { ClipperPath, NormalizedTool, ToolpathResult } from './types'
 
 function shape(id: string, operation: SketchFeature['operation'], profile: SketchFeature['sketch']['profile'], top: number): SketchFeature {
   return {
@@ -180,4 +182,83 @@ const trochoidal = {
 }
 assert(generate(trochoidal, trochoidal.operations[0]).moves.length > 0)
 assert(cutsIntoBranch(generate(trochoidal, fine)), 'trochoidal root coverage leaves the narrow branch for the smaller cutter')
+
+// Exhaustive 5,000-tuple comparison of closed-form profileRadius against the 60-step bisection oracle of cutterSurfaceZ.
+{
+  const GRID = 1 / DEFAULT_CLIPPER_SCALE
+  function oracleBisect60(tool: NormalizedTool, tipZ: number, z: number): number {
+    if (tipZ > z + GRID / 10) return 0
+    if (tool.type === 'flat_endmill' || tool.type === 'drill') return tool.radius
+    const heightAt = (r: number) => cutterSurfaceZ(tool.type, tool.radius, tipZ, r, tool.vBitAngle)
+    const outer = heightAt(tool.radius)
+    if (outer === null) return 0
+    if (outer <= z) return tool.radius
+    let lo = 0
+    let hi = tool.radius
+    for (let iter = 0; iter < 60; iter += 1) {
+      const mid = (lo + hi) * 0.5
+      if ((heightAt(mid) ?? Infinity) <= z) lo = mid
+      else hi = mid
+    }
+    return lo
+  }
+
+  let seed = 987654321
+  const nextRand = (): number => {
+    seed = (seed * 1664525 + 1013904223) >>> 0
+    return seed / 4294967296
+  }
+  const types: Array<'flat_endmill' | 'drill' | 'ball_endmill' | 'v_bit'> = [
+    'flat_endmill', 'drill', 'ball_endmill', 'v_bit',
+  ]
+  for (let i = 0; i < 5000; i += 1) {
+    const type = types[i % types.length]
+    const radius = 0.25 + nextRand() * 12
+    const vBitAngle = type === 'v_bit' ? 15 + nextRand() * 135 : null
+    const tipZ = -5 + nextRand() * 10
+    // Cover below-tip, within GRID/10 above-z, partial immersion, and full-radius immersion.
+    const mode = i % 5
+    const dz = mode === 0
+      ? -GRID * 0.05 // tipZ > z within GRID / 10
+      : mode === 1
+        ? radius * 2.0 // deep immersion
+        : mode === 2
+          ? radius - GRID * 0.05 // near full radius
+          : nextRand() * radius * 1.5
+    const z = tipZ + dz
+    const tool: NormalizedTool = normalizeToolForProject({
+      ...defaultTool('mm', 1),
+      id: `oracle-${i}`,
+      name: `Oracle ${i}`,
+      type,
+      diameter: radius * 2,
+      vBitAngle,
+    }, project)
+    const actual = profileRadius(tool, tipZ, z)
+    assert(Number.isFinite(actual) && actual >= 0, `profileRadius must be finite & non-negative (${actual})`)
+    const actualGrid = Math.floor(actual / GRID) * GRID
+    const oracle = oracleBisect60(tool, tipZ, z)
+    const oracleGrid = Math.floor(oracle / GRID) * GRID
+    assert(
+      actualGrid <= oracleGrid + 1e-12,
+      `tuple ${i} (${type}): closed-form ${actualGrid} over-estimated oracle ${oracleGrid}`,
+    )
+    assert(
+      oracleGrid - actualGrid <= GRID + 1e-12,
+      `tuple ${i} (${type}): closed-form ${actualGrid} diverged from oracle ${oracleGrid} by > 1 GRID`,
+    )
+  }
+}
+
+// Explicit forced hash-collision test: two distinct paths forced into bucket 1 must BOTH survive.
+{
+  const pathA: ClipperPath = [{ X: 0, Y: 0 }, { X: 10000, Y: 0 }]
+  const pathB: ClipperPath = [{ X: 0, Y: 50000 }, { X: 10000, Y: 50000 }]
+  const pathADup: ClipperPath = [{ X: 0, Y: 0 }, { X: 10000, Y: 0 }]
+  const deduped = dedupeSweepPaths([pathA, pathB, pathADup], () => 1)
+  assert.equal(deduped.length, 2, 'forced hash collision must retain both distinct paths while dropping true duplicate')
+  assert.deepEqual(deduped[0], pathA)
+  assert.deepEqual(deduped[1], pathB)
+}
+
 console.log('Linked Rest Machining tests passed')

@@ -69,9 +69,498 @@ const DIAL_FINE_BITS = 6
 const DIAL_FINE_COUNT = 1 << DIAL_FINE_BITS
 const DIAL_FINE_MASK = DIAL_FINE_COUNT - 1
 
-interface Segment {
-  a: Point
-  b: Point
+/**
+ * Per-level flat typed segment storage for zero-GC marching-squares contour
+ * extraction. Endpoints carry 3-range integer lattice vertex IDs:
+ * - `[0, cellCount)`: horizontal edge `(row, col)` -> `row * width + col`
+ * - `[cellCount, 2 * cellCount)`: vertical edge `(row, col)` -> `cellCount + row * width + col`
+ * - `[2 * cellCount, 3 * cellCount)`: grid corner `(row, col)` -> `2 * cellCount + row * width + col`
+ */
+interface LevelSegmentBuffer {
+  count: number
+  va: Int32Array
+  vb: Int32Array
+  ax: Float64Array
+  ay: Float64Array
+  bx: Float64Array
+  by: Float64Array
+}
+
+function createLevelSegmentBuffer(initialCapacity = 64): LevelSegmentBuffer {
+  return {
+    count: 0,
+    va: new Int32Array(initialCapacity),
+    vb: new Int32Array(initialCapacity),
+    ax: new Float64Array(initialCapacity),
+    ay: new Float64Array(initialCapacity),
+    bx: new Float64Array(initialCapacity),
+    by: new Float64Array(initialCapacity),
+  }
+}
+
+function pushLevelSegment(
+  buf: LevelSegmentBuffer,
+  va: number,
+  ax: number,
+  ay: number,
+  vb: number,
+  bx: number,
+  by: number,
+): void {
+  const idx = buf.count
+  if (idx === buf.va.length) {
+    const nextCap = idx * 2
+    const nextVa = new Int32Array(nextCap)
+    nextVa.set(buf.va)
+    buf.va = nextVa
+    const nextVb = new Int32Array(nextCap)
+    nextVb.set(buf.vb)
+    buf.vb = nextVb
+    const nextAx = new Float64Array(nextCap)
+    nextAx.set(buf.ax)
+    buf.ax = nextAx
+    const nextAy = new Float64Array(nextCap)
+    nextAy.set(buf.ay)
+    buf.ay = nextAy
+    const nextBx = new Float64Array(nextCap)
+    nextBx.set(buf.bx)
+    buf.bx = nextBx
+    const nextBy = new Float64Array(nextCap)
+    nextBy.set(buf.by)
+    buf.by = nextBy
+  }
+  buf.va[idx] = va
+  buf.ax[idx] = ax
+  buf.ay[idx] = ay
+  buf.vb[idx] = vb
+  buf.bx[idx] = bx
+  buf.by[idx] = by
+  buf.count = idx + 1
+}
+
+interface ContourSortable {
+  contour: ConstantDistanceContour
+  minX: number
+  minY: number
+}
+
+function compareContourSortables(left: ContourSortable, right: ContourSortable): number {
+  const levelDiff = left.contour.level - right.contour.level
+  if (levelDiff !== 0) return levelDiff
+  const minYDiff = left.minY - right.minY
+  if (minYDiff !== 0) return minYDiff
+  const minXDiff = left.minX - right.minX
+  if (minXDiff !== 0) return minXDiff
+  const closedDiff = (left.contour.closed ? 0 : 1) - (right.contour.closed ? 0 : 1)
+  if (closedDiff !== 0) return closedDiff
+  return left.contour.points.length - right.contour.points.length
+}
+
+/** Scratch for single-edge crossing resolution without object allocation. */
+let crossVertexId = 0
+let crossX = 0
+let crossY = 0
+
+function resolveEdgeCrossing(
+  edge: number,
+  level: number,
+  col: number,
+  row: number,
+  width: number,
+  cellCount: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  v0: number,
+  v1: number,
+  v2: number,
+  v3: number,
+  cornerSnap: number,
+): void {
+  const cornerBase = 2 * cellCount
+  let ax = 0
+  let ay = 0
+  let bx = 0
+  let by = 0
+  let av = 0
+  let bv = 0
+  let aCorner = 0
+  let bCorner = 0
+  let interiorEdgeId = 0
+  let horizontal = true
+
+  switch (edge) {
+    case 0:
+      ax = x0
+      ay = y0
+      bx = x1
+      by = y0
+      av = v0
+      bv = v1
+      aCorner = cornerBase + row * width + col
+      bCorner = aCorner + 1
+      interiorEdgeId = row * width + col
+      horizontal = true
+      break
+    case 1:
+      ax = x1
+      ay = y0
+      bx = x1
+      by = y1
+      av = v1
+      bv = v2
+      aCorner = cornerBase + row * width + (col + 1)
+      bCorner = aCorner + width
+      interiorEdgeId = cellCount + row * width + (col + 1)
+      horizontal = false
+      break
+    case 2:
+      ax = x1
+      ay = y1
+      bx = x0
+      by = y1
+      av = v2
+      bv = v3
+      aCorner = cornerBase + (row + 1) * width + (col + 1)
+      bCorner = aCorner - 1
+      interiorEdgeId = (row + 1) * width + col
+      horizontal = true
+      break
+    case 3:
+      ax = x0
+      ay = y1
+      bx = x0
+      by = y0
+      av = v3
+      bv = v0
+      aCorner = cornerBase + (row + 1) * width + col
+      bCorner = aCorner - width
+      interiorEdgeId = cellCount + row * width + col
+      horizontal = false
+      break
+    default:
+      throw new Error(`invalid marching-squares edge ${edge}`)
+  }
+
+  const range = bv - av
+  const t = Math.abs(range) <= 1e-12 ? 0.5 : Math.max(0, Math.min(1, (level - av) / range))
+  const px = ax + (bx - ax) * t
+  const py = ay + (by - ay) * t
+  crossX = px
+  crossY = py
+  if (horizontal) {
+    if (Math.abs(px - ax) <= cornerSnap) crossVertexId = aCorner
+    else if (Math.abs(px - bx) <= cornerSnap) crossVertexId = bCorner
+    else crossVertexId = interiorEdgeId
+  } else {
+    if (Math.abs(py - ay) <= cornerSnap) crossVertexId = aCorner
+    else if (Math.abs(py - by) <= cornerSnap) crossVertexId = bCorner
+    else crossVertexId = interiorEdgeId
+  }
+}
+
+function appendCellSegments(
+  byLevel: Map<number, LevelSegmentBuffer>,
+  field: ConstantDistanceField,
+  col: number,
+  row: number,
+  spacing: number,
+  fillMedialGaps: boolean,
+  cornerSnap: number,
+): void {
+  const width = field.width
+  const cellCount = width * field.height
+  const topLeft = row * width + col
+  const i0 = topLeft
+  const i1 = topLeft + 1
+  const i2 = topLeft + width + 1
+  const i3 = topLeft + width
+  const valid = field.valid
+  if (valid[i0] === 0 || valid[i1] === 0 || valid[i2] === 0 || valid[i3] === 0) return
+
+  const distance = field.distance
+  const v0 = distance[i0]
+  const v1 = distance[i1]
+  const v2 = distance[i2]
+  const v3 = distance[i3]
+  if (!Number.isFinite(v0) || !Number.isFinite(v1) || !Number.isFinite(v2) || !Number.isFinite(v3)) return
+
+  const minimum = Math.min(v0, v1, v2, v3)
+  const maximum = Math.max(v0, v1, v2, v3)
+  const firstLevel = Math.max(1, Math.ceil(minimum / spacing))
+  const lastLevel = Math.floor(maximum / spacing)
+  const hasIntegerLevels = lastLevel >= firstLevel
+
+  // When a medial-axis remnant stalls between integer pass levels `k` and
+  // `k + 1` with half-width > 0.52 * spacing, opposite sides of level `k` sit
+  // > 1.04 * spacing apart. Emit a half-level (`k + 0.5`) closure inside only
+  // those cells whose uphill `peakAhead` never reaches `(k + 1) * spacing`.
+  let medialHalfKey: number | null = null
+  let medialHalfLevel = 0
+  if (fillMedialGaps && field.peakAhead) {
+    const k = Math.floor(minimum / spacing)
+    const lower = k * spacing
+    const upper = (k + 1) * spacing
+    const half = (k + 0.5) * spacing
+    if (minimum < half && maximum >= half) {
+      const peakAhead = field.peakAhead
+      const maxPeak = Math.max(peakAhead[i0], peakAhead[i1], peakAhead[i2], peakAhead[i3])
+      if (maxPeak > lower + 0.52 * spacing && maxPeak < upper) {
+        medialHalfKey = k * 2 + 1
+        medialHalfLevel = half
+      }
+    }
+  }
+
+  if (!hasIntegerLevels && medialHalfKey === null) return
+
+  const cellSize = field.cellSize
+  const x0 = field.originX + (col + 0.5) * cellSize
+  const y0 = field.originY + (row + 0.5) * cellSize
+  const x1 = x0 + cellSize
+  const y1 = y0 + cellSize
+  const cellAvg = (v0 + v1 + v2 + v3) / 4
+
+  const emitPair = (buf: LevelSegmentBuffer, level: number, edgeA: number, edgeB: number): void => {
+    resolveEdgeCrossing(edgeA, level, col, row, width, cellCount, x0, y0, x1, y1, v0, v1, v2, v3, cornerSnap)
+    const va = crossVertexId
+    const ax = crossX
+    const ay = crossY
+    resolveEdgeCrossing(edgeB, level, col, row, width, cellCount, x0, y0, x1, y1, v0, v1, v2, v3, cornerSnap)
+    pushLevelSegment(buf, va, ax, ay, crossVertexId, crossX, crossY)
+  }
+
+  const emitAtLevel = (levelKey: number, level: number): void => {
+    let mask = 0
+    if (v0 >= level) mask |= 1
+    if (v1 >= level) mask |= 2
+    if (v2 >= level) mask |= 4
+    if (v3 >= level) mask |= 8
+    if (mask === 0 || mask === 15) return
+    let buf = byLevel.get(levelKey)
+    if (!buf) {
+      buf = createLevelSegmentBuffer()
+      byLevel.set(levelKey, buf)
+    }
+    const centreHigh = cellAvg >= level
+    switch (mask) {
+      case 1: emitPair(buf, level, 3, 0); break
+      case 2: emitPair(buf, level, 0, 1); break
+      case 3: emitPair(buf, level, 3, 1); break
+      case 4: emitPair(buf, level, 1, 2); break
+      case 5:
+        if (centreHigh) {
+          emitPair(buf, level, 0, 1)
+          emitPair(buf, level, 2, 3)
+        } else {
+          emitPair(buf, level, 3, 0)
+          emitPair(buf, level, 1, 2)
+        }
+        break
+      case 6: emitPair(buf, level, 0, 2); break
+      case 7: emitPair(buf, level, 3, 2); break
+      case 8: emitPair(buf, level, 2, 3); break
+      case 9: emitPair(buf, level, 0, 2); break
+      case 10:
+        if (centreHigh) {
+          emitPair(buf, level, 3, 0)
+          emitPair(buf, level, 1, 2)
+        } else {
+          emitPair(buf, level, 0, 1)
+          emitPair(buf, level, 2, 3)
+        }
+        break
+      case 11: emitPair(buf, level, 1, 2); break
+      case 12: emitPair(buf, level, 1, 3); break
+      case 13: emitPair(buf, level, 0, 1); break
+      case 14: emitPair(buf, level, 3, 0); break
+    }
+  }
+
+  for (let levelIndex = firstLevel; levelIndex <= lastLevel; levelIndex += 1) {
+    emitAtLevel(fillMedialGaps ? levelIndex * 2 : levelIndex, levelIndex * spacing)
+  }
+  if (medialHalfKey !== null) {
+    emitAtLevel(medialHalfKey, medialHalfLevel)
+  }
+}
+
+interface ContourAdjacencyScratch {
+  vertDeg: Int32Array
+  vertSeg0: Int32Array
+  vertSeg1: Int32Array
+  overflow: Map<number, number[]>
+  used: Uint8Array
+}
+
+function addAdjacencyEndpoint(scratch: ContourAdjacencyScratch, vertexId: number, segmentIndex: number): void {
+  const deg = scratch.vertDeg[vertexId]
+  if (deg === 0) {
+    scratch.vertSeg0[vertexId] = segmentIndex
+  } else if (deg === 1) {
+    scratch.vertSeg1[vertexId] = segmentIndex
+  } else {
+    let extra = scratch.overflow.get(vertexId)
+    if (!extra) {
+      extra = []
+      scratch.overflow.set(vertexId, extra)
+    }
+    extra.push(segmentIndex)
+  }
+  scratch.vertDeg[vertexId] = deg + 1
+}
+
+function nextUnusedIncidentSegment(
+  scratch: ContourAdjacencyScratch,
+  vertexId: number,
+  used: Uint8Array,
+): number {
+  const deg = scratch.vertDeg[vertexId]
+  if (deg === 0) return -1
+  const s0 = scratch.vertSeg0[vertexId]
+  if (used[s0] === 0) return s0
+  if (deg === 1) return -1
+  const s1 = scratch.vertSeg1[vertexId]
+  if (used[s1] === 0) return s1
+  if (deg === 2) return -1
+  const extra = scratch.overflow.get(vertexId)
+  if (extra) {
+    for (let k = 0; k < extra.length; k += 1) {
+      const sk = extra[k]
+      if (used[sk] === 0) return sk
+    }
+  }
+  return -1
+}
+
+function walkSegmentsFlat(
+  buf: LevelSegmentBuffer,
+  scratch: ContourAdjacencyScratch,
+  startSegment: number,
+  startAtB: boolean,
+): { points: Point[]; closed: boolean; minX: number; minY: number } {
+  const { va, vb, ax, ay, bx, by } = buf
+  const used = scratch.used
+  const firstV = startAtB ? vb[startSegment] : va[startSegment]
+  const firstX = startAtB ? bx[startSegment] : ax[startSegment]
+  const firstY = startAtB ? by[startSegment] : ay[startSegment]
+  let nextV = startAtB ? va[startSegment] : vb[startSegment]
+  const nextX = startAtB ? ax[startSegment] : bx[startSegment]
+  const nextY = startAtB ? ay[startSegment] : by[startSegment]
+
+  const points: Point[] = [{ x: firstX, y: firstY }, { x: nextX, y: nextY }]
+  let minX = Math.min(firstX, nextX)
+  let minY = Math.min(firstY, nextY)
+  used[startSegment] = 1
+
+  while (true) {
+    const segmentIndex = nextUnusedIncidentSegment(scratch, nextV, used)
+    if (segmentIndex < 0) break
+    used[segmentIndex] = 1
+    const fromA = va[segmentIndex] === nextV
+    nextV = fromA ? vb[segmentIndex] : va[segmentIndex]
+    if (nextV === firstV) {
+      return { points, closed: true, minX, minY }
+    }
+    const px = fromA ? bx[segmentIndex] : ax[segmentIndex]
+    const py = fromA ? by[segmentIndex] : ay[segmentIndex]
+    if (px < minX) minX = px
+    if (py < minY) minY = py
+    points.push({ x: px, y: py })
+  }
+  return { points, closed: false, minX, minY }
+}
+
+function joinSegmentsFlat(
+  buf: LevelSegmentBuffer,
+  scratch: ContourAdjacencyScratch,
+  level: number,
+  out: ContourSortable[],
+): void {
+  const count = buf.count
+  if (count === 0) return
+  if (scratch.used.length < count) {
+    scratch.used = new Uint8Array(count)
+  } else {
+    scratch.used.fill(0, 0, count)
+  }
+  const { va, vb } = buf
+  for (let i = 0; i < count; i += 1) {
+    addAdjacencyEndpoint(scratch, va[i], i)
+    addAdjacencyEndpoint(scratch, vb[i], i)
+  }
+
+  const { vertDeg, used } = scratch
+  for (let pass = 0; pass < 2; pass += 1) {
+    for (let index = 0; index < count; index += 1) {
+      if (used[index] !== 0) continue
+      const aDegree = vertDeg[va[index]]
+      const bDegree = vertDeg[vb[index]]
+      const isOpenStart = aDegree === 1 || bDegree === 1
+      if ((pass === 0) !== isOpenStart) continue
+      const walked = walkSegmentsFlat(buf, scratch, index, bDegree === 1)
+      if (walked.points.length >= (walked.closed ? 3 : 2)) {
+        out.push({
+          contour: { level, points: walked.points, closed: walked.closed },
+          minX: walked.minX,
+          minY: walked.minY,
+        })
+      }
+    }
+  }
+
+  for (let i = 0; i < count; i += 1) {
+    vertDeg[va[i]] = 0
+    vertDeg[vb[i]] = 0
+  }
+  if (scratch.overflow.size > 0) scratch.overflow.clear()
+}
+
+export function extractConstantDistanceContours(
+  field: ConstantDistanceField,
+  spacing: number,
+  options?: { fillMedialGaps?: boolean },
+): ConstantDistanceContour[] {
+  if (!(spacing > 0) || !Number.isFinite(spacing)) return []
+  const fillMedialGaps = Boolean(options?.fillMedialGaps)
+  const tolerance = Math.max(field.cellSize * 1e-7, 1e-9)
+  const cornerSnap = Math.min(0.5 * tolerance, 0.25 * field.cellSize)
+  const byLevel = new Map<number, LevelSegmentBuffer>()
+  for (let row = 0; row + 1 < field.height; row += 1) {
+    for (let col = 0; col + 1 < field.width; col += 1) {
+      appendCellSegments(byLevel, field, col, row, spacing, fillMedialGaps, cornerSnap)
+    }
+  }
+  if (byLevel.size === 0) return []
+
+  const totalVertices = 3 * field.width * field.height
+  let maxSegs = 0
+  for (const buf of byLevel.values()) {
+    if (buf.count > maxSegs) maxSegs = buf.count
+  }
+  const scratch: ContourAdjacencyScratch = {
+    vertDeg: new Int32Array(totalVertices),
+    vertSeg0: new Int32Array(totalVertices),
+    vertSeg1: new Int32Array(totalVertices),
+    overflow: new Map<number, number[]>(),
+    used: new Uint8Array(maxSegs),
+  }
+
+  const levelKeys = Array.from(byLevel.keys()).sort((a, b) => a - b)
+  const sortable: ContourSortable[] = []
+  const levelStep = fillMedialGaps ? 0.5 * spacing : spacing
+  for (let i = 0; i < levelKeys.length; i += 1) {
+    const levelKey = levelKeys[i]
+    const buf = byLevel.get(levelKey)!
+    joinSegmentsFlat(buf, scratch, levelKey * levelStep, sortable)
+  }
+  sortable.sort(compareContourSortables)
+  const contours: ConstantDistanceContour[] = new Array(sortable.length)
+  for (let i = 0; i < sortable.length; i += 1) {
+    contours[i] = sortable[i].contour
+  }
+  return contours
 }
 
 const DIJKSTRA_NEIGHBORS: ReadonlyArray<readonly [number, number]> = [
@@ -152,7 +641,7 @@ class DistanceHeap implements PriorityDistanceQueue {
   private siftUp(start: number): void {
     let at = start
     while (at > 0) {
-      const parent = Math.floor((at - 1) / 2)
+      const parent = (at - 1) >> 1
       if (!this.before(this.nodes[at], this.nodes[parent])) break
       this.swap(at, parent)
       at = parent
@@ -505,228 +994,4 @@ export function buildGeodesicDistanceField(
     peakAhead[u] = best
   }
   return { ...grid, distance, peakAhead }
-}
-
-function interpolatePoint(
-  a: Point,
-  b: Point,
-  aValue: number,
-  bValue: number,
-  level: number,
-): Point {
-  const range = bValue - aValue
-  const t = Math.abs(range) <= 1e-12 ? 0.5 : Math.max(0, Math.min(1, (level - aValue) / range))
-  return { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }
-}
-
-function edgePoint(points: readonly Point[], values: readonly number[], edge: number, level: number): Point {
-  switch (edge) {
-    case 0: return interpolatePoint(points[0], points[1], values[0], values[1], level)
-    case 1: return interpolatePoint(points[1], points[2], values[1], values[2], level)
-    case 2: return interpolatePoint(points[2], points[3], values[2], values[3], level)
-    case 3: return interpolatePoint(points[3], points[0], values[3], values[0], level)
-    default: throw new Error(`invalid marching-squares edge ${edge}`)
-  }
-}
-
-function edgePairs(mask: number, centreHigh: boolean): ReadonlyArray<readonly [number, number]> {
-  switch (mask) {
-    case 1: return [[3, 0]]
-    case 2: return [[0, 1]]
-    case 3: return [[3, 1]]
-    case 4: return [[1, 2]]
-    case 5: return centreHigh ? [[0, 1], [2, 3]] : [[3, 0], [1, 2]]
-    case 6: return [[0, 2]]
-    case 7: return [[3, 2]]
-    case 8: return [[2, 3]]
-    case 9: return [[0, 2]]
-    case 10: return centreHigh ? [[3, 0], [1, 2]] : [[0, 1], [2, 3]]
-    case 11: return [[1, 2]]
-    case 12: return [[1, 3]]
-    case 13: return [[0, 1]]
-    case 14: return [[3, 0]]
-    default: return []
-  }
-}
-
-function appendCellSegments(
-  byLevel: Map<number, Segment[]>,
-  field: ConstantDistanceField,
-  col: number,
-  row: number,
-  spacing: number,
-  fillMedialGaps: boolean,
-): void {
-  const topLeft = row * field.width + col
-  const indices = [topLeft, topLeft + 1, topLeft + field.width + 1, topLeft + field.width]
-  if (indices.some((at) => field.valid[at] === 0 || !Number.isFinite(field.distance[at]))) return
-  const values = indices.map((at) => field.distance[at])
-  const minimum = Math.min(...values)
-  const maximum = Math.max(...values)
-  const firstLevel = Math.max(1, Math.ceil(minimum / spacing))
-  const lastLevel = Math.floor(maximum / spacing)
-  const hasIntegerLevels = lastLevel >= firstLevel
-
-  // When a medial-axis remnant stalls between integer pass levels `k` and
-  // `k + 1` with half-width > 0.52 * spacing, opposite sides of level `k` sit
-  // > 1.04 * spacing apart. Emit a half-level (`k + 0.5`) closure inside only
-  // those cells whose uphill `peakAhead` never reaches `(k + 1) * spacing`.
-  let medialHalfKey: number | null = null
-  let medialHalfLevel = 0
-  if (fillMedialGaps && field.peakAhead) {
-    const k = Math.floor(minimum / spacing)
-    const lower = k * spacing
-    const upper = (k + 1) * spacing
-    const half = (k + 0.5) * spacing
-    if (minimum < half && maximum >= half) {
-      let maxPeak = 0
-      for (const at of indices) {
-        const p = field.peakAhead[at]
-        if (p > maxPeak) maxPeak = p
-      }
-      if (maxPeak > lower + 0.52 * spacing && maxPeak < upper) {
-        medialHalfKey = k * 2 + 1
-        medialHalfLevel = half
-      }
-    }
-  }
-
-  if (!hasIntegerLevels && medialHalfKey === null) return
-  const x = field.originX + (col + 0.5) * field.cellSize
-  const y = field.originY + (row + 0.5) * field.cellSize
-  const points = [
-    { x, y },
-    { x: x + field.cellSize, y },
-    { x: x + field.cellSize, y: y + field.cellSize },
-    { x, y: y + field.cellSize },
-  ]
-  const emitAtLevel = (levelKey: number, level: number): void => {
-    let mask = 0
-    for (let corner = 0; corner < 4; corner += 1) {
-      if (values[corner] >= level) mask |= 1 << corner
-    }
-    const centreHigh = (values[0] + values[1] + values[2] + values[3]) / 4 >= level
-    const segments = byLevel.get(levelKey) ?? []
-    for (const [aEdge, bEdge] of edgePairs(mask, centreHigh)) {
-      segments.push({
-        a: edgePoint(points, values, aEdge, level),
-        b: edgePoint(points, values, bEdge, level),
-      })
-    }
-    if (segments.length > 0) byLevel.set(levelKey, segments)
-  }
-  for (let levelIndex = firstLevel; levelIndex <= lastLevel; levelIndex += 1) {
-    emitAtLevel(fillMedialGaps ? levelIndex * 2 : levelIndex, levelIndex * spacing)
-  }
-  if (medialHalfKey !== null) {
-    emitAtLevel(medialHalfKey, medialHalfLevel)
-  }
-}
-
-function pointKey(point: Point, tolerance: number): string {
-  return `${Math.round(point.x / tolerance)}:${Math.round(point.y / tolerance)}`
-}
-
-function buildAdjacency(segments: Segment[], tolerance: number): Map<string, number[]> {
-  const adjacency = new Map<string, number[]>()
-  const append = (point: Point, segmentIndex: number): void => {
-    const key = pointKey(point, tolerance)
-    const entries = adjacency.get(key) ?? []
-    entries.push(segmentIndex)
-    adjacency.set(key, entries)
-  }
-  segments.forEach((segment, index) => {
-    append(segment.a, index)
-    append(segment.b, index)
-  })
-  return adjacency
-}
-
-function walkSegments(
-  segments: Segment[],
-  adjacency: Map<string, number[]>,
-  used: Uint8Array,
-  startSegment: number,
-  startAtB: boolean,
-  tolerance: number,
-): { points: Point[]; closed: boolean } {
-  const first = startAtB ? segments[startSegment].b : segments[startSegment].a
-  let next = startAtB ? segments[startSegment].a : segments[startSegment].b
-  const points = [first, next]
-  used[startSegment] = 1
-  while (true) {
-    const candidates = adjacency.get(pointKey(next, tolerance)) ?? []
-    const segmentIndex = candidates.find((candidate) => used[candidate] === 0)
-    if (segmentIndex === undefined) break
-    used[segmentIndex] = 1
-    const segment = segments[segmentIndex]
-    next = pointKey(segment.a, tolerance) === pointKey(next, tolerance) ? segment.b : segment.a
-    if (pointKey(next, tolerance) === pointKey(first, tolerance)) {
-      return { points, closed: true }
-    }
-    points.push(next)
-  }
-  return { points, closed: false }
-}
-
-function joinSegments(segments: Segment[], tolerance: number): Array<{ points: Point[]; closed: boolean }> {
-  const adjacency = buildAdjacency(segments, tolerance)
-  const used = new Uint8Array(segments.length)
-  const contours: Array<{ points: Point[]; closed: boolean }> = []
-  for (let pass = 0; pass < 2; pass += 1) {
-    for (let index = 0; index < segments.length; index += 1) {
-      if (used[index] !== 0) continue
-      const aDegree = adjacency.get(pointKey(segments[index].a, tolerance))?.length ?? 0
-      const bDegree = adjacency.get(pointKey(segments[index].b, tolerance))?.length ?? 0
-      const isOpenStart = aDegree === 1 || bDegree === 1
-      if ((pass === 0) !== isOpenStart) continue
-      const contour = walkSegments(segments, adjacency, used, index, bDegree === 1, tolerance)
-      if (contour.points.length >= (contour.closed ? 3 : 2)) contours.push(contour)
-    }
-  }
-  return contours
-}
-
-function contourSortKey(contour: ConstantDistanceContour): readonly number[] {
-  let minX = Infinity
-  let minY = Infinity
-  for (const point of contour.points) {
-    minX = Math.min(minX, point.x)
-    minY = Math.min(minY, point.y)
-  }
-  return [contour.level, minY, minX, contour.closed ? 0 : 1]
-}
-
-function compareContours(left: ConstantDistanceContour, right: ConstantDistanceContour): number {
-  const leftKey = contourSortKey(left)
-  const rightKey = contourSortKey(right)
-  for (let index = 0; index < leftKey.length; index += 1) {
-    const difference = leftKey[index] - rightKey[index]
-    if (difference !== 0) return difference
-  }
-  return left.points.length - right.points.length
-}
-
-export function extractConstantDistanceContours(
-  field: ConstantDistanceField,
-  spacing: number,
-  options?: { fillMedialGaps?: boolean },
-): ConstantDistanceContour[] {
-  if (!(spacing > 0) || !Number.isFinite(spacing)) return []
-  const fillMedialGaps = Boolean(options?.fillMedialGaps)
-  const byLevel = new Map<number, Segment[]>()
-  for (let row = 0; row + 1 < field.height; row += 1) {
-    for (let col = 0; col + 1 < field.width; col += 1) {
-      appendCellSegments(byLevel, field, col, row, spacing, fillMedialGaps)
-    }
-  }
-  const contours: ConstantDistanceContour[] = []
-  const tolerance = Math.max(field.cellSize * 1e-7, 1e-9)
-  const levelStep = fillMedialGaps ? 0.5 * spacing : spacing
-  for (const [levelKey, segments] of [...byLevel.entries()].sort((a, b) => a[0] - b[0])) {
-    for (const contour of joinSegments(segments, tolerance)) {
-      contours.push({ level: levelKey * levelStep, ...contour })
-    }
-  }
-  return contours.sort(compareContours)
 }
