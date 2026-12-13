@@ -26,7 +26,16 @@ import { significantSilhouettePaths } from './silhouette'
 import { appendClampBlockedWarnings, buildProtectedFootprintPaths, clampsBlockingArea, clipperPathsToTupleContours, differenceClipperPaths, intersectClipperPaths, unionClipperPaths } from './modelProtection'
 import { appendAll } from './appendAll'
 import { finishScallopSpacing, hasConfiguredFinishScallopHeight } from './scallopHeight'
-import type { RetainedMaterialCheck } from './retainedMaterial'
+import type { RetainedMaterialBand, RetainedMaterialCheck } from './retainedMaterial'
+import type { ComputeJob, ComputeKernelInstance } from '../computePool/protocol'
+import {
+  SURFACE_KERNEL_IDS,
+  buildSurfaceFloorPredicates,
+  reconstructRetainedMaterialCheck,
+  runSurfaceKernelBatch,
+  type SurfaceComputePoolProvider,
+  type SurfaceFloorConstraintContext,
+} from './surfaceParallelKernels'
 import type { FinishModelSurface } from './finishModelSurface'
 import { buildHeightMapCliffOracle, refineSurfacePathAtCliffs } from './surfacePathCliffs'
 import {
@@ -52,6 +61,12 @@ import {
 } from './heightMapPyramid'
 import { buildExactCutterSupport, type ExactCutterSupport } from './exactCutterSupport'
 import { buildLiftedLink, liftedLinkMoves } from './liftedLink'
+import {
+  buildWorkerGeometryCacheKey,
+  getCachedArtifact,
+  getOrBuildCachedArtifact,
+} from './workerGeometryCache'
+import { exactMeshBufferFingerprint } from './modelSection'
 import { effectiveToolTipRadius, taperedBallSurfaceOffset, type TaperedBallProfile } from '../../taperedBallGeometry'
 import { convertLength } from '../../utils/units'
 import {
@@ -985,6 +1000,55 @@ export function buildHeightMap(
   }
 }
 
+const IDENTITY_HEIGHTMAP_MATRIX = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 } as const
+
+class CachedHeightMapView extends Map<string, HeightMap> {
+  private readonly workerKeys = new Map<string, string>()
+
+  registerWorkerKey(localKey: string, workerKey: string): void {
+    this.workerKeys.set(localKey, workerKey)
+  }
+
+  override get size(): number {
+    let count = 0
+    for (const workerKey of this.workerKeys.values()) {
+      if (getCachedArtifact<HeightMap>(workerKey) !== undefined) count += 1
+    }
+    return count
+  }
+
+  override has(key: string): boolean {
+    return this.get(key) !== undefined
+  }
+
+  override get(key: string): HeightMap | undefined {
+    const workerKey = this.workerKeys.get(key)
+    if (workerKey !== undefined) {
+      const cached = getCachedArtifact<HeightMap>(workerKey)
+      if (cached !== undefined) return cached
+    }
+    return super.get(key)
+  }
+
+  override *values(): MapIterator<HeightMap> {
+    for (const workerKey of this.workerKeys.values()) {
+      const cached = getCachedArtifact<HeightMap>(workerKey)
+      if (cached !== undefined) yield cached
+    }
+  }
+
+  override *entries(): MapIterator<[string, HeightMap]> {
+    for (const [localKey, workerKey] of this.workerKeys.entries()) {
+      const cached = getCachedArtifact<HeightMap>(workerKey)
+      if (cached !== undefined) yield [localKey, cached]
+    }
+  }
+
+  override [Symbol.iterator](): MapIterator<[string, HeightMap]> {
+    return this.entries()
+  }
+}
+
 function heightMapCacheKey(
   bbox: { minX: number; maxX: number; minY: number; maxY: number },
   cellSize: number,
@@ -998,6 +1062,15 @@ function heightMapCacheKey(
   ].map((value) => value.toFixed(6)).join('|')
 }
 
+function estimateHeightMapBytes(heightMap: HeightMap): number {
+  return (
+    64
+    + heightMap.data.byteLength
+    + (heightMap.wallCoverage?.byteLength ?? 0)
+    + (heightMap.modelOnly?.byteLength ?? 0)
+  )
+}
+
 export function getCachedHeightMap(
   host: FinishSurfaceParallelCacheHost,
   positions: Float32Array,
@@ -1005,15 +1078,40 @@ export function getCachedHeightMap(
   bbox: { minX: number; maxX: number; minY: number; maxY: number },
   cellSize: number,
 ): HeightMap {
-  const key = heightMapCacheKey(bbox, cellSize)
-  const cached = host.finishHeightMapCache?.get(key)
-  if (cached) return cached
-
-  const heightMap = buildHeightMap(positions, index, bbox, cellSize)
-  if (!host.finishHeightMapCache) {
-    host.finishHeightMapCache = new Map()
+  const localKey = heightMapCacheKey(bbox, cellSize)
+  const existingMap = host.finishHeightMapCache
+  if (existingMap && !(existingMap instanceof CachedHeightMapView)) {
+    const legacyCached = existingMap.get(localKey)
+    if (legacyCached) return legacyCached
   }
-  host.finishHeightMapCache.set(key, heightMap)
+
+  const meshHash = exactMeshBufferFingerprint(positions, index)
+  const workerKey = buildWorkerGeometryCacheKey({
+    kind: 'heightMap',
+    definitionId: 'mesh-heightmap',
+    meshHash,
+    transform: IDENTITY_HEIGHTMAP_MATRIX,
+    zTop: 0,
+    zBottom: 0,
+    query: { cellSize, bbox },
+  })
+  const heightMap = getOrBuildCachedArtifact(
+    workerKey,
+    () => buildHeightMap(positions, index, bbox, cellSize),
+    { estimateBytes: estimateHeightMapBytes },
+  )
+
+  if (!Object.isFrozen(host)) {
+    if (!host.finishHeightMapCache) {
+      const view = new CachedHeightMapView()
+      view.registerWorkerKey(localKey, workerKey)
+      host.finishHeightMapCache = view
+    } else if (host.finishHeightMapCache instanceof CachedHeightMapView) {
+      host.finishHeightMapCache.registerWorkerKey(localKey, workerKey)
+    } else {
+      host.finishHeightMapCache.set(localKey, heightMap)
+    }
+  }
   return heightMap
 }
 
@@ -1995,6 +2093,246 @@ function intersectSpanWithIntervals(
   return out
 }
 
+export interface ParallelScanlineSegmentPoint {
+  x: number
+  y: number
+  z: number
+  rotX: number
+}
+
+export interface ParallelScanlineWorkerSetup {
+  readonly heightMap: HeightMap
+  readonly positions: Float32Array
+  readonly index: Uint32Array
+  readonly tool: NormalizedTool
+  readonly axialLeave: number
+  readonly topSurfaceSampleDistance: number
+  readonly heightMapCellSize: number
+  readonly cosPos: number
+  readonly sinPos: number
+  readonly floor: SurfaceFloorConstraintContext
+  readonly retainedBands: readonly RetainedMaterialBand[] | null
+  readonly mode: 'full' | 'segment-protect'
+  readonly hasVisibleTabs: boolean
+  readonly maxTabTop: number
+  readonly hasMultipleSubtractSteps: boolean
+}
+
+export interface ParallelScanlineRowInput {
+  readonly rotY: number
+  readonly intervals: ReadonlyArray<readonly [number, number]>
+}
+
+export interface ParallelScanlineWorkerJob {
+  readonly rows: ReadonlyArray<ParallelScanlineRowInput>
+}
+
+export interface ParallelScanlineRowOutput {
+  readonly rotY: number
+  readonly runs: ToolpathPoint[][]
+  readonly runIntervalIndices: number[]
+  readonly floorSegments: ParallelScanlineSegmentPoint[][]
+  readonly stepLevels: number[]
+}
+
+export interface ParallelScanlineWorkerResult {
+  readonly rows: ParallelScanlineRowOutput[]
+  readonly shankClearanceHit: boolean
+}
+
+export interface ParallelSurfaceExecutionContext {
+  readonly surfaceBatchPool?: SurfaceComputePoolProvider
+  readonly floorContext: SurfaceFloorConstraintContext
+  readonly retainedBands: readonly RetainedMaterialBand[] | null
+}
+
+function buildParallelCliffCheckExtraFloor(
+  hasVisibleTabs: boolean,
+  maxTabTop: number,
+  hasMultipleSubtractSteps: boolean,
+  heightMapCellSize: number,
+  minCutZAtPoint: (point: Point) => number,
+): ((ax: number, ay: number, bx: number, by: number, limit: number) => boolean) | undefined {
+  if (!hasVisibleTabs && !hasMultipleSubtractSteps) return undefined
+  return (ax, ay, bx, by, limit) => {
+    if (!hasMultipleSubtractSteps && maxTabTop <= limit) return false
+    const len = Math.hypot(bx - ax, by - ay)
+    const steps = Math.max(2, Math.ceil(len / (heightMapCellSize * 0.5)))
+    for (let i = 1; i < steps; i += 1) {
+      const t = i / steps
+      if (minCutZAtPoint({ x: ax + (bx - ax) * t, y: ay + (by - ay) * t }) > limit) return true
+    }
+    return false
+  }
+}
+
+export function createParallelScanlineKernelInstance(
+  setup: ParallelScanlineWorkerSetup,
+): ComputeKernelInstance<ParallelScanlineWorkerJob, ParallelScanlineWorkerResult> {
+  const {
+    heightMap,
+    positions,
+    index,
+    tool,
+    axialLeave,
+    topSurfaceSampleDistance,
+    heightMapCellSize,
+    cosPos,
+    sinPos,
+    floor,
+    retainedBands,
+    mode,
+    hasVisibleTabs,
+    maxTabTop,
+    hasMultipleSubtractSteps,
+  } = setup
+  const floorPredicates = buildSurfaceFloorPredicates(floor)
+  const retainedCheck = reconstructRetainedMaterialCheck(retainedBands, tool, axialLeave)
+  const support = buildExactCutterSupport({ positions, index }, heightMap, tool)
+  const tipZAt = (x: number, y: number): number => {
+    const mapped = smoothToolTipZAt(x, y, heightMap, tool)
+    return support ? support.tipZAt(x, y, mapped) : mapped
+  }
+  const scanPointZ = (x: number, y: number): number => {
+    const lifted = Math.max(queryHeightMapTopZ(heightMap, x, y) ?? Number.NEGATIVE_INFINITY, tipZAt(x, y))
+    if (!Number.isFinite(lifted)) return lifted
+    return Math.max(lifted + axialLeave, floorPredicates.minCutZAtPoint({ x, y }))
+  }
+  const parallelCliffOracle = mode === 'full' && tool.type !== 'tapered_ball_endmill'
+    ? buildHeightMapCliffOracle({
+        heightMap,
+        tool,
+        axialLeave,
+        smooth: true,
+        includeRawTopZ: true,
+        support,
+        endpointsDominateTipZ: true,
+        checkExtraFloor: buildParallelCliffCheckExtraFloor(
+          hasVisibleTabs,
+          maxTabTop,
+          hasMultipleSubtractSteps,
+          heightMapCellSize,
+          floorPredicates.minCutZAtPoint,
+        ),
+      })
+    : undefined
+
+  return {
+    run(jobs) {
+      return jobs.map((job) => {
+        let shankClearanceHit = false
+        const onShank = (): void => {
+          shankClearanceHit = true
+        }
+        const rowsOut: ParallelScanlineRowOutput[] = []
+        for (let ri = 0; ri < job.payload.rows.length; ri += 1) {
+          const row = job.payload.rows[ri]
+          if (mode === 'full') {
+            const runs: ToolpathPoint[][] = []
+            const runIntervalIndices: number[] = []
+            const stepSet = new Set<number>()
+            for (let ii = 0; ii < row.intervals.length; ii += 1) {
+              const [x1, x2] = row.intervals[ii]
+              const segment = buildTopSurfaceSegment(
+                x1,
+                x2,
+                row.rotY,
+                cosPos,
+                sinPos,
+                heightMap,
+                topSurfaceSampleDistance,
+              )
+              if (segment.length < 2) continue
+              for (const floorSegment of splitSurfaceSegmentOnFloorChange(segment, floorPredicates.minCutZAtPoint)) {
+                applyGougeProtection(floorSegment, heightMap, tool, axialLeave, support, onShank)
+                for (const machinable of splitSegmentAtUnmachinableSurface(
+                  floorSegment,
+                  floorPredicates.hasMachinableSurface,
+                )) {
+                  const clampedPoints = refineSurfacePathAtCliffs(
+                    clampSurfaceSegmentToMinZ(machinable, floorPredicates.minCutZAtPoint),
+                    scanPointZ,
+                    heightMapCellSize,
+                    false,
+                    parallelCliffOracle,
+                  )
+                  const splitRuns = retainedCheck === null
+                    ? [clampedPoints]
+                    : retainedCheck
+                      .splitPolyline(clampedPoints, false, (point) => point.z, (x, y, z) => ({ x, y, z }))
+                      .map((run) => run.points)
+                  for (const cutPoints3D of splitRuns) {
+                    if (cutPoints3D.length >= 2) {
+                      for (const sp of cutPoints3D) stepSet.add(sp.z)
+                      runs.push(cutPoints3D)
+                      runIntervalIndices.push(ii)
+                    }
+                  }
+                }
+              }
+            }
+            rowsOut.push({
+              rotY: row.rotY,
+              runs,
+              runIntervalIndices,
+              floorSegments: [],
+              stepLevels: [...stepSet],
+            })
+          } else {
+            const floorSegments: ParallelScanlineSegmentPoint[][] = []
+            for (let ii = 0; ii < row.intervals.length; ii += 1) {
+              const [x1, x2] = row.intervals[ii]
+              const segment = buildTopSurfaceSegment(
+                x1,
+                x2,
+                row.rotY,
+                cosPos,
+                sinPos,
+                heightMap,
+                topSurfaceSampleDistance,
+              )
+              if (segment.length < 2) continue
+              for (const floorSegment of splitSurfaceSegmentOnFloorChange(
+                segment,
+                floorPredicates.minCutZAtPoint,
+              )) {
+                applyGougeProtection(floorSegment, heightMap, tool, axialLeave, support, onShank)
+                floorSegments.push(floorSegment)
+              }
+            }
+            rowsOut.push({
+              rotY: row.rotY,
+              runs: [],
+              runIntervalIndices: [],
+              floorSegments,
+              stepLevels: [],
+            })
+          }
+        }
+        return {
+          jobIndex: job.jobIndex,
+          payload: { rows: rowsOut, shankClearanceHit },
+        }
+      })
+    },
+  }
+}
+
+function batchParallelScanlineRowJobs(
+  rows: readonly ParallelScanlineRowInput[],
+): ComputeJob<ParallelScanlineWorkerJob>[] {
+  if (rows.length === 0) return []
+  const batchSize = Math.max(1, Math.ceil(rows.length / 24))
+  const jobs: ComputeJob<ParallelScanlineWorkerJob>[] = []
+  for (let start = 0; start < rows.length; start += batchSize) {
+    jobs.push({
+      jobIndex: jobs.length,
+      payload: { rows: rows.slice(start, start + batchSize) },
+    })
+  }
+  return jobs
+}
+
 export function generateFinishSurfaceParallel(
   project: Project,
   operation: Operation,
@@ -2010,6 +2348,91 @@ export function generateFinishSurfaceParallel(
   restDomainPaths: ClipperPath[] | null = null,
   precomputedCurvature?: SurfaceCurvatureField,
 ): FinishSurfaceParallelResult {
+  return runFinishSurfaceParallelPipeline(
+    project,
+    operation,
+    modelFeatures,
+    regionFeatures,
+    tool,
+    surface,
+    safeZ,
+    minCutZAtPoint,
+    hasMachinableSurface,
+    warnings,
+    retainedCheck,
+    restDomainPaths,
+    precomputedCurvature,
+    undefined,
+  ) as FinishSurfaceParallelResult
+}
+
+export async function generateFinishSurfaceParallelAsync(
+  project: Project,
+  operation: Operation,
+  modelFeatures: SketchFeature[],
+  regionFeatures: SketchFeature[],
+  tool: NormalizedTool,
+  surface: FinishModelSurface,
+  safeZ: number,
+  minCutZAtPoint: (point: Point) => number,
+  hasMachinableSurface: (point: Point, liftedSurfaceZ: number) => boolean,
+  warnings: ToolpathWarning[],
+  retainedCheck: RetainedMaterialCheck | null = null,
+  restDomainPaths: ClipperPath[] | null = null,
+  precomputedCurvature?: SurfaceCurvatureField,
+  parallelContext?: ParallelSurfaceExecutionContext,
+): Promise<FinishSurfaceParallelResult> {
+  if (!parallelContext?.surfaceBatchPool) {
+    return generateFinishSurfaceParallel(
+      project,
+      operation,
+      modelFeatures,
+      regionFeatures,
+      tool,
+      surface,
+      safeZ,
+      minCutZAtPoint,
+      hasMachinableSurface,
+      warnings,
+      retainedCheck,
+      restDomainPaths,
+      precomputedCurvature,
+    )
+  }
+  return await (runFinishSurfaceParallelPipeline(
+    project,
+    operation,
+    modelFeatures,
+    regionFeatures,
+    tool,
+    surface,
+    safeZ,
+    minCutZAtPoint,
+    hasMachinableSurface,
+    warnings,
+    retainedCheck,
+    restDomainPaths,
+    precomputedCurvature,
+    parallelContext,
+  ) as Promise<FinishSurfaceParallelResult>)
+}
+
+function runFinishSurfaceParallelPipeline(
+  project: Project,
+  operation: Operation,
+  modelFeatures: SketchFeature[],
+  regionFeatures: SketchFeature[],
+  tool: NormalizedTool,
+  surface: FinishModelSurface,
+  safeZ: number,
+  minCutZAtPoint: (point: Point) => number,
+  hasMachinableSurface: (point: Point, liftedSurfaceZ: number) => boolean,
+  warnings: ToolpathWarning[],
+  retainedCheck: RetainedMaterialCheck | null,
+  restDomainPaths: ClipperPath[] | null,
+  precomputedCurvature: SurfaceCurvatureField | undefined,
+  parallelContext: ParallelSurfaceExecutionContext | undefined,
+): FinishSurfaceParallelResult | Promise<FinishSurfaceParallelResult> {
   const stepoverRatio = operation.stepover ?? 0.5
   const tipRadius = effectiveToolTipRadius(tool)
   const configuredScallop = hasConfiguredFinishScallopHeight(operation)
@@ -2268,14 +2691,98 @@ export function generateFinishSurfaceParallel(
     return emitted.finalPosition
   }
 
-  function emitScanlines(
+  function foldSegmentProtectRows(
+    rowOutputs: readonly ParallelScanlineRowOutput[],
+    moves: ToolpathMove[],
+    outStepLevels: Set<number>,
+    pos: ToolpathPoint | null,
+  ): ToolpathPoint | null {
+    for (let ri = 0; ri < rowOutputs.length; ri += 1) {
+      const scanSegments = rowOutputs[ri].floorSegments.map((seg) => [...seg])
+      if (scanSegments.length === 0) continue
+
+      scanSegments.sort((a, b) => a[0].rotX - b[0].rotX)
+
+      const remainingSegments = [...scanSegments]
+      while (remainingSegments.length > 0) {
+        let bestIdx = 0
+        let bestReverse = false
+        let bestDist = Number.POSITIVE_INFINITY
+        for (let i = 0; i < remainingSegments.length; i += 1) {
+          const seg = remainingSegments[i]
+          const startP = seg[0]
+          const endP = seg[seg.length - 1]
+          const dStart = pos ? (startP.x - pos.x) ** 2 + (startP.y - pos.y) ** 2 : 0
+          const dEnd = pos ? (endP.x - pos.x) ** 2 + (endP.y - pos.y) ** 2 : 0
+          const local = Math.min(dStart, dEnd)
+          if (local < bestDist) {
+            bestDist = local
+            bestIdx = i
+            bestReverse = dEnd < dStart
+          }
+        }
+        const segment = remainingSegments.splice(bestIdx, 1)[0]
+        if (bestReverse) segment.reverse()
+
+        for (const machinable of splitSegmentAtUnmachinableSurface(segment, hasMachinableSurface)) {
+          const clampedPoints = refineSurfacePathAtCliffs(
+            clampSurfaceSegmentToMinZ(machinable, minCutZAtPoint),
+            scanPointZ,
+            heightMapCellSize,
+            false,
+            parallelCliffOracle,
+          )
+          const runs = retainedCheck === null
+            ? [clampedPoints]
+            : retainedCheck
+              .splitPolyline(clampedPoints, false, (point) => point.z, (x, y, z) => ({ x, y, z }))
+              .map((run) => run.points)
+
+          for (const cutPoints3D of runs) {
+            for (const sp of cutPoints3D) {
+              outStepLevels.add(sp.z)
+            }
+            const entryPoint = cutPoints3D[0]
+
+            if (pos && pos.z < safeZ) {
+              const lifted = liftedLink(pos, entryPoint)
+              if (lifted) {
+                appendAll(moves, liftedLinkMoves(lifted))
+                pos = lifted[lifted.length - 1]
+              }
+            }
+
+            if (pos && pos.z < safeZ && (
+              (slopeDomain !== null && !safeLinkCheck(pos, entryPoint))
+              || (retainedCheck !== null && !retainedCheck.segmentIsClear(pos, entryPoint))
+            )) {
+              pos = retractToSafe(moves, pos, safeZ)
+            }
+            pos = transitionToCutEntry(moves, pos, entryPoint, safeZ, linkMaxDistance, safeLinkCheck)
+            appendAll(moves, toOpenCutMoves3D(cutPoints3D))
+            pos = cutPoints3D[cutPoints3D.length - 1]
+          }
+        }
+      }
+    }
+
+    return pos
+  }
+
+  function planScanlineEmission(
     contours: CoverageContours,
     bbox: { minX: number; maxX: number; minY: number; maxY: number },
     startScanIndex: number,
-    moves: ToolpathMove[],
-    outStepLevels: Set<number>,
-    position: ToolpathPoint | null,
-  ): ToolpathPoint | null {
+  ): {
+    readonly mode: 'full' | 'segment-protect'
+    readonly rows: ParallelScanlineRowInput[]
+    readonly emitFromRowOutputs: (
+      rowOutputs: readonly ParallelScanlineRowOutput[],
+      moves: ToolpathMove[],
+      outStepLevels: Set<number>,
+      position: ToolpathPoint | null,
+    ) => ToolpathPoint | null
+  } {
     const corners = [
       { x: bbox.minX, y: bbox.minY },
       { x: bbox.maxX, y: bbox.minY },
@@ -2288,10 +2795,6 @@ export function generateFinishSurfaceParallel(
     const rotMinY = Math.min(...corners.map((c) => c.y))
     const rotMaxY = Math.max(...corners.map((c) => c.y))
     const rotatedContours = contours.map((contour) => contour.map(([x, y]) => rotatePoint({ x, y }, cosNeg, sinNeg)))
-    let pos = position
-    // startScanIndex is preserved on the signature for API stability but no
-    // longer drives an even/odd zigzag flip — phase 5 of the link-optimization
-    // plan replaces that with closer-endpoint pickup per segment.
     void startScanIndex
 
     if (adaptiveActive && curvatureField !== null) {
@@ -2364,8 +2867,6 @@ export function generateFinishSurfaceParallel(
 
       if (adaptiveStyle === 'local_infill') {
         adaptiveStripOriginY = rotMinY
-        const collectedRuns: ToolpathPoint[][] = []
-        const collectedScanlines: ParallelScanlineRun[] = []
         const edgePad = Math.min(sBase, sFlat) * 0.5
         const firstY = rotMinY + edgePad
         const lastYTarget = rotMaxY - edgePad
@@ -2382,26 +2883,17 @@ export function generateFinishSurfaceParallel(
           }
         }
 
-        // Emit full-width scaffold passes at s_base = min(s_max, 2.5 * s_flat).
+        const rows: ParallelScanlineRowInput[] = []
+        const rowSpacings: number[] = []
         for (let si = 0; si < scaffoldYs.length; si += 1) {
           const rotY = scaffoldYs[si]
           const intervals = scanlineIntervalsForContours(rotatedContours, rotY)
-          for (let ii = 0; ii < intervals.length; ii += 1) {
-            const [x1, x2] = intervals[ii]
-            const beforeCount = collectedRuns.length
-            processSurfaceSegmentToRuns(x1, x2, rotY, outStepLevels, collectedRuns)
-            if (collectedRuns.length > beforeCount) {
-              adaptiveStripRecords.push({ rotY, xStart: x1, xEnd: x2, spacing: sBase })
-              if (useDirectionPlanner) {
-                for (let k = beforeCount; k < collectedRuns.length; k += 1) {
-                  collectedScanlines.push({ rotY, points: collectedRuns[k] })
-                }
-              }
-            }
+          if (intervals.length > 0) {
+            rows.push({ rotY, intervals })
+            rowSpacings.push(sBase)
           }
         }
 
-        // Recursively bisect strips where h_pred(x) > 1.05 * h_target (depth <= 4).
         const minStripLength = 1.5 * tipRadius
         const feather = 0.5 * tipRadius
         const sampleStep = Math.max(heightMapCellSize * 0.75, Math.min(heightMapCellSize, 0.25 * tipRadius))
@@ -2442,7 +2934,6 @@ export function generateFinishSurfaceParallel(
           }
           if (rawSpans.length === 0) return
 
-          // Apply +-0.5 * r_tip feather and merge overlapping spans.
           const feathered: Array<[number, number]> = []
           for (let r = 0; r < rawSpans.length; r += 1) {
             const fStart = Math.max(xLo, rawSpans[r][0] - feather)
@@ -2460,18 +2951,9 @@ export function generateFinishSurfaceParallel(
             if (mEnd - mStart < minStripLength - 1e-6) continue
 
             const clippedIntervals = intersectSpanWithIntervals(mStart, mEnd, intervalsAtMid)
-            for (let ci = 0; ci < clippedIntervals.length; ci += 1) {
-              const [ix1, ix2] = clippedIntervals[ci]
-              const beforeCount = collectedRuns.length
-              processSurfaceSegmentToRuns(ix1, ix2, yMid, outStepLevels, collectedRuns)
-              if (collectedRuns.length > beforeCount) {
-                adaptiveStripRecords.push({ rotY: yMid, xStart: ix1, xEnd: ix2, spacing: sChild })
-                if (useDirectionPlanner) {
-                  for (let k = beforeCount; k < collectedRuns.length; k += 1) {
-                    collectedScanlines.push({ rotY: yMid, points: collectedRuns[k] })
-                  }
-                }
-              }
+            if (clippedIntervals.length > 0) {
+              rows.push({ rotY: yMid, intervals: clippedIntervals })
+              rowSpacings.push(sChild)
             }
 
             if (depth < 4 && sChild > effectiveSMin) {
@@ -2485,30 +2967,61 @@ export function generateFinishSurfaceParallel(
           bisectStrip(scaffoldYs[si], scaffoldYs[si + 1], rotMinX, rotMaxX, 1)
         }
 
-        if (useDirectionPlanner) {
-          return emitPlannedScanlines(collectedScanlines, Math.max(stepoverDistance, sMax), moves, outStepLevels, pos)
+        return {
+          mode: 'full',
+          rows,
+          emitFromRowOutputs(rowOutputs, moves, outStepLevels, pos) {
+            const collectedRuns: ToolpathPoint[][] = []
+            const collectedScanlines: ParallelScanlineRun[] = []
+            for (let ri = 0; ri < rowOutputs.length; ri += 1) {
+              const rowIn = rows[ri]
+              const rowOut = rowOutputs[ri]
+              const spacingForRow = rowSpacings[ri]
+              for (const z of rowOut.stepLevels) outStepLevels.add(z)
+              const hasRunsByInterval = new Uint8Array(rowIn.intervals.length)
+              for (let k = 0; k < rowOut.runs.length; k += 1) {
+                const points = rowOut.runs[k]
+                const ii = rowOut.runIntervalIndices[k]
+                hasRunsByInterval[ii] = 1
+                collectedRuns.push(points)
+                if (useDirectionPlanner) {
+                  collectedScanlines.push({ rotY: rowOut.rotY, points })
+                }
+              }
+              for (let ii = 0; ii < rowIn.intervals.length; ii += 1) {
+                if (hasRunsByInterval[ii] === 1) {
+                  const [x1, x2] = rowIn.intervals[ii]
+                  adaptiveStripRecords.push({
+                    rotY: rowIn.rotY,
+                    xStart: x1,
+                    xEnd: x2,
+                    spacing: spacingForRow,
+                  })
+                }
+              }
+            }
+            if (useDirectionPlanner) {
+              return emitPlannedScanlines(collectedScanlines, Math.max(stepoverDistance, sMax), moves, outStepLevels, pos)
+            }
+            if (collectedRuns.length > 0) {
+              const optimized = optimizeSurfaceLinks({
+                segments: collectedRuns,
+                maxStepover: sMax,
+                maxLinkDistance: linkMaxDistance,
+                safeZ,
+                startPoint: pos,
+                liftedLink,
+                straightLinkCheck: safeLinkCheck,
+                retainedCheck,
+              })
+              appendAll(moves, optimized.moves)
+              pos = optimized.endPoint
+            }
+            return pos
+          },
         }
-
-        if (collectedRuns.length > 0) {
-          const optimized = optimizeSurfaceLinks({
-            segments: collectedRuns,
-            maxStepover: sMax,
-            maxLinkDistance: linkMaxDistance,
-            safeZ,
-            startPoint: pos,
-            liftedLink,
-            straightLinkCheck: safeLinkCheck,
-            retainedCheck,
-          })
-          appendAll(moves, optimized.moves)
-          pos = optimized.endPoint
-        }
-
-        return pos
       }
 
-      // 'variable_pitch': continuous unbroken full-width rows with half-step lookahead
-      // and strictly zero mid-surface retract/plunge hops across unmasked rows.
       const rowStepSampleDist = Math.max(heightMapCellSize, Math.min(effectiveSMin * 0.5, tipRadius * 0.25))
       const rowStepAt = (rotY: number): number => {
         const intervals = scanlineIntervalsForContours(rotatedContours, rotY)
@@ -2555,90 +3068,152 @@ export function generateFinishSurfaceParallel(
         }
       }
 
-      if (useDirectionPlanner) {
-        const collectedScanlines: ParallelScanlineRun[] = []
-        for (let ri = 0; ri < rowPlans.length; ri += 1) {
-          const { rotY, spacing } = rowPlans[ri]
-          adaptiveRowSpacings.push({ rotY, spacing })
-          const intervals = scanlineIntervalsForContours(rotatedContours, rotY)
-          for (const [x1, x2] of intervals) {
-            const rowRuns: ToolpathPoint[][] = []
-            processSurfaceSegmentToRuns(x1, x2, rotY, outStepLevels, rowRuns)
-            for (const points of rowRuns) {
-              collectedScanlines.push({ rotY, points })
-            }
-          }
-        }
-        return emitPlannedScanlines(collectedScanlines, Math.max(stepoverDistance, sMax), moves, outStepLevels, pos)
-      }
-
+      const rows: ParallelScanlineRowInput[] = []
       for (let ri = 0; ri < rowPlans.length; ri += 1) {
         const { rotY, spacing } = rowPlans[ri]
         adaptiveRowSpacings.push({ rotY, spacing })
-        const scanSegments: Array<Array<{ x: number; y: number; z: number; rotX: number }>> = []
-        const intervals = scanlineIntervalsForContours(rotatedContours, rotY)
-        for (const [x1, x2] of intervals) {
-          const segment = buildTopSurfaceSegment(x1, x2, rotY, cosPos, sinPos, heightMap, topSurfaceSampleDistance)
-          if (segment.length >= 2) {
-            appendAll(scanSegments, splitSurfaceSegmentOnFloorChange(segment, minCutZAtPoint))
-          }
-        }
-        if (scanSegments.length === 0) continue
-
-        scanSegments.sort((a, b) => a[0].rotX - b[0].rotX)
-        const remainingSegments = [...scanSegments]
-        while (remainingSegments.length > 0) {
-          let bestIdx = 0
-          let bestReverse = false
-          let bestDist = Number.POSITIVE_INFINITY
-          for (let i = 0; i < remainingSegments.length; i += 1) {
-            const seg = remainingSegments[i]
-            const startP = seg[0]
-            const endP = seg[seg.length - 1]
-            const dStart = pos ? (startP.x - pos.x) ** 2 + (startP.y - pos.y) ** 2 : 0
-            const dEnd = pos ? (endP.x - pos.x) ** 2 + (endP.y - pos.y) ** 2 : 0
-            const local = Math.min(dStart, dEnd)
-            if (local < bestDist) {
-              bestDist = local
-              bestIdx = i
-              bestReverse = dEnd < dStart
+        rows.push({ rotY, intervals: scanlineIntervalsForContours(rotatedContours, rotY) })
+      }
+      if (useDirectionPlanner) {
+        return {
+          mode: 'full',
+          rows,
+          emitFromRowOutputs(rowOutputs, moves, outStepLevels, pos) {
+            const collectedScanlines: ParallelScanlineRun[] = []
+            for (const rowOut of rowOutputs) {
+              for (const z of rowOut.stepLevels) outStepLevels.add(z)
+              for (const points of rowOut.runs) collectedScanlines.push({ rotY: rowOut.rotY, points })
             }
+            return emitPlannedScanlines(collectedScanlines, Math.max(stepoverDistance, sMax), moves, outStepLevels, pos)
+          },
+        }
+      }
+      return {
+        mode: 'segment-protect',
+        rows,
+        emitFromRowOutputs(rowOutputs, moves, outStepLevels, pos) {
+          return foldSegmentProtectRows(rowOutputs, moves, outStepLevels, pos)
+        },
+      }
+    }
+
+    const rows: ParallelScanlineRowInput[] = []
+    for (let rotY = rotMinY + stepoverDistance / 2; rotY < rotMaxY; rotY += stepoverDistance) {
+      rows.push({ rotY, intervals: scanlineIntervalsForContours(rotatedContours, rotY) })
+    }
+
+    if (restDomainPaths) {
+      return {
+        mode: 'full',
+        rows,
+        emitFromRowOutputs(rowOutputs, moves, outStepLevels, pos) {
+          if (useDirectionPlanner) {
+            const collectedScanlines: ParallelScanlineRun[] = []
+            for (const rowOut of rowOutputs) {
+              for (const z of rowOut.stepLevels) outStepLevels.add(z)
+              for (const points of rowOut.runs) collectedScanlines.push({ rotY: rowOut.rotY, points })
+            }
+            return emitPlannedScanlines(collectedScanlines, stepoverDistance, moves, outStepLevels, pos)
           }
-          const segment = remainingSegments.splice(bestIdx, 1)[0]
-          if (bestReverse) segment.reverse()
-
-          applyGougeProtection(segment, heightMap, tool, axialLeave, support, () => {
-            shankClearanceHit = true
-          })
-
-          for (const machinable of splitSegmentAtUnmachinableSurface(segment, hasMachinableSurface)) {
-            const clampedPoints = refineSurfacePathAtCliffs(
-              clampSurfaceSegmentToMinZ(machinable, minCutZAtPoint),
-              scanPointZ,
-              heightMapCellSize,
-              false,
-              parallelCliffOracle,
-            )
-            const runs = retainedCheck === null
-              ? [clampedPoints]
-              : retainedCheck
-                .splitPolyline(clampedPoints, false, (point) => point.z, (x, y, z) => ({ x, y, z }))
-                .map((run) => run.points)
-
-            for (const cutPoints3D of runs) {
-              for (const sp of cutPoints3D) {
-                outStepLevels.add(sp.z)
+          const collectedRuns: ToolpathPoint[][] = []
+          for (const rowOut of rowOutputs) {
+            for (const z of rowOut.stepLevels) outStepLevels.add(z)
+            appendAll(collectedRuns, rowOut.runs)
+          }
+          if (collectedRuns.length > 0) {
+            const gridCell = Math.max(linkMaxDistance, stepoverDistance * 4, 1e-4)
+            const endpointGrid = new Map<string, Array<{ idx: number; reverse: boolean }>>()
+            const addEndpoint = (x: number, y: number, idx: number, reverse: boolean): void => {
+              const key = `${Math.floor(x / gridCell)}:${Math.floor(y / gridCell)}`
+              let bucket = endpointGrid.get(key)
+              if (!bucket) {
+                bucket = []
+                endpointGrid.set(key, bucket)
               }
+              bucket.push({ idx, reverse })
+            }
+            for (let i = 0; i < collectedRuns.length; i += 1) {
+              const run = collectedRuns[i]
+              addEndpoint(run[0].x, run[0].y, i, false)
+              addEndpoint(run[run.length - 1].x, run[run.length - 1].y, i, true)
+            }
+            const used = new Uint8Array(collectedRuns.length)
+            let remainingCount = collectedRuns.length
+            const maxLinkDistSq = linkMaxDistance * linkMaxDistance
+            while (remainingCount > 0) {
+              let chosenIdx = -1
+              let chosenReverse = false
+              let preLifted: ToolpathPoint[] | null = null
+              if (pos !== null && pos.z < safeZ) {
+                const gx = Math.floor(pos.x / gridCell)
+                const gy = Math.floor(pos.y / gridCell)
+                const candidates: Array<{ idx: number; reverse: boolean; distSq: number }> = []
+                for (let dy = -1; dy <= 1; dy += 1) {
+                  for (let dx = -1; dx <= 1; dx += 1) {
+                    const bucket = endpointGrid.get(`${gx + dx}:${gy + dy}`)
+                    if (!bucket) continue
+                    for (const ep of bucket) {
+                      if (used[ep.idx]) continue
+                      const run = collectedRuns[ep.idx]
+                      const pt = ep.reverse ? run[run.length - 1] : run[0]
+                      const d2 = (pt.x - pos.x) ** 2 + (pt.y - pos.y) ** 2
+                      if (d2 <= maxLinkDistSq) {
+                        candidates.push({ idx: ep.idx, reverse: ep.reverse, distSq: d2 })
+                      }
+                    }
+                  }
+                }
+                candidates.sort((a, b) => a.distSq - b.distSq)
+                for (const cand of candidates) {
+                  const run = collectedRuns[cand.idx]
+                  const entry = cand.reverse ? run[run.length - 1] : run[0]
+                  if (retainedCheck !== null && !retainedCheck.segmentIsClear(pos, entry)) continue
+                  const lifted = liftedLink(pos, entry)
+                  if (lifted) {
+                    chosenIdx = cand.idx
+                    chosenReverse = cand.reverse
+                    preLifted = lifted
+                    break
+                  }
+                  if (safeLinkCheck(pos, entry)) {
+                    chosenIdx = cand.idx
+                    chosenReverse = cand.reverse
+                    break
+                  }
+                }
+              }
+              if (chosenIdx < 0) {
+                let bestDistSq = Number.POSITIVE_INFINITY
+                for (let i = 0; i < collectedRuns.length; i += 1) {
+                  if (used[i]) continue
+                  const run = collectedRuns[i]
+                  const startP = run[0]
+                  const endP = run[run.length - 1]
+                  const dStart = pos ? (startP.x - pos.x) ** 2 + (startP.y - pos.y) ** 2 : 0
+                  const dEnd = pos ? (endP.x - pos.x) ** 2 + (endP.y - pos.y) ** 2 : 0
+                  const local = Math.min(dStart, dEnd)
+                  if (local < bestDistSq) {
+                    bestDistSq = local
+                    chosenIdx = i
+                    chosenReverse = dEnd < dStart
+                  }
+                }
+              }
+              used[chosenIdx] = 1
+              remainingCount -= 1
+              const rawRun = collectedRuns[chosenIdx]
+              const cutPoints3D = chosenReverse ? [...rawRun].reverse() : rawRun
               const entryPoint = cutPoints3D[0]
-
-              if (pos && pos.z < safeZ) {
+              if (preLifted) {
+                appendAll(moves, liftedLinkMoves(preLifted))
+                pos = preLifted[preLifted.length - 1]
+              } else if (pos && pos.z < safeZ) {
                 const lifted = liftedLink(pos, entryPoint)
                 if (lifted) {
                   appendAll(moves, liftedLinkMoves(lifted))
                   pos = lifted[lifted.length - 1]
                 }
               }
-
               if (pos && pos.z < safeZ && (
                 (slopeDomain !== null && !safeLinkCheck(pos, entryPoint))
                 || (retainedCheck !== null && !retainedCheck.segmentIsClear(pos, entryPoint))
@@ -2650,308 +3225,33 @@ export function generateFinishSurfaceParallel(
               pos = cutPoints3D[cutPoints3D.length - 1]
             }
           }
-        }
+          return pos
+        },
       }
-
-      return pos
-    }
-
-    if (restDomainPaths) {
-      if (useDirectionPlanner) {
-        const collectedScanlines: ParallelScanlineRun[] = []
-        for (
-          let rotY = rotMinY + stepoverDistance / 2;
-          rotY < rotMaxY;
-          rotY += stepoverDistance
-        ) {
-          const intervals = scanlineIntervalsForContours(rotatedContours, rotY)
-          for (const [x1, x2] of intervals) {
-            const rowRuns: ToolpathPoint[][] = []
-            processSurfaceSegmentToRuns(x1, x2, rotY, outStepLevels, rowRuns)
-            for (const points of rowRuns) {
-              collectedScanlines.push({ rotY, points })
-            }
-          }
-        }
-        return emitPlannedScanlines(collectedScanlines, stepoverDistance, moves, outStepLevels, pos)
-      }
-
-      const collectedRuns: ToolpathPoint[][] = []
-      for (
-        let rotY = rotMinY + stepoverDistance / 2;
-        rotY < rotMaxY;
-        rotY += stepoverDistance
-      ) {
-        const intervals = scanlineIntervalsForContours(rotatedContours, rotY)
-        for (const [x1, x2] of intervals) {
-          const segment = buildTopSurfaceSegment(x1, x2, rotY, cosPos, sinPos, heightMap, topSurfaceSampleDistance)
-          if (segment.length < 2) continue
-          for (const floorSegment of splitSurfaceSegmentOnFloorChange(segment, minCutZAtPoint)) {
-            applyGougeProtection(floorSegment, heightMap, tool, axialLeave, support, () => {
-              shankClearanceHit = true
-            })
-            for (const machinable of splitSegmentAtUnmachinableSurface(floorSegment, hasMachinableSurface)) {
-              const clampedPoints = refineSurfacePathAtCliffs(
-                clampSurfaceSegmentToMinZ(machinable, minCutZAtPoint),
-                scanPointZ,
-                heightMapCellSize,
-                false,
-                parallelCliffOracle,
-              )
-              const runs = retainedCheck === null
-                ? [clampedPoints]
-                : retainedCheck
-                  .splitPolyline(clampedPoints, false, (point) => point.z, (x, y, z) => ({ x, y, z }))
-                  .map((run) => run.points)
-              for (const cutPoints3D of runs) {
-                if (cutPoints3D.length >= 2) {
-                  for (const sp of cutPoints3D) outStepLevels.add(sp.z)
-                  collectedRuns.push(cutPoints3D)
-                }
-              }
-            }
-          }
-        }
-      }
-
-      if (collectedRuns.length > 0) {
-        const gridCell = Math.max(linkMaxDistance, stepoverDistance * 4, 1e-4)
-        const endpointGrid = new Map<string, Array<{ idx: number; reverse: boolean }>>()
-        const addEndpoint = (x: number, y: number, idx: number, reverse: boolean): void => {
-          const key = `${Math.floor(x / gridCell)}:${Math.floor(y / gridCell)}`
-          let bucket = endpointGrid.get(key)
-          if (!bucket) {
-            bucket = []
-            endpointGrid.set(key, bucket)
-          }
-          bucket.push({ idx, reverse })
-        }
-        for (let i = 0; i < collectedRuns.length; i += 1) {
-          const run = collectedRuns[i]
-          addEndpoint(run[0].x, run[0].y, i, false)
-          addEndpoint(run[run.length - 1].x, run[run.length - 1].y, i, true)
-        }
-
-        const used = new Uint8Array(collectedRuns.length)
-        let remainingCount = collectedRuns.length
-        const maxLinkDistSq = linkMaxDistance * linkMaxDistance
-
-        while (remainingCount > 0) {
-          let chosenIdx = -1
-          let chosenReverse = false
-          let preLifted: ToolpathPoint[] | null = null
-
-          if (pos !== null && pos.z < safeZ) {
-            const gx = Math.floor(pos.x / gridCell)
-            const gy = Math.floor(pos.y / gridCell)
-            const candidates: Array<{ idx: number; reverse: boolean; distSq: number }> = []
-            for (let dy = -1; dy <= 1; dy += 1) {
-              for (let dx = -1; dx <= 1; dx += 1) {
-                const bucket = endpointGrid.get(`${gx + dx}:${gy + dy}`)
-                if (!bucket) continue
-                for (const ep of bucket) {
-                  if (used[ep.idx]) continue
-                  const run = collectedRuns[ep.idx]
-                  const pt = ep.reverse ? run[run.length - 1] : run[0]
-                  const d2 = (pt.x - pos.x) ** 2 + (pt.y - pos.y) ** 2
-                  if (d2 <= maxLinkDistSq) {
-                    candidates.push({ idx: ep.idx, reverse: ep.reverse, distSq: d2 })
-                  }
-                }
-              }
-            }
-            candidates.sort((a, b) => a.distSq - b.distSq)
-            for (const cand of candidates) {
-              const run = collectedRuns[cand.idx]
-              const entry = cand.reverse ? run[run.length - 1] : run[0]
-              if (retainedCheck !== null && !retainedCheck.segmentIsClear(pos, entry)) continue
-              const lifted = liftedLink(pos, entry)
-              if (lifted) {
-                chosenIdx = cand.idx
-                chosenReverse = cand.reverse
-                preLifted = lifted
-                break
-              }
-              if (safeLinkCheck(pos, entry)) {
-                chosenIdx = cand.idx
-                chosenReverse = cand.reverse
-                break
-              }
-            }
-          }
-
-          if (chosenIdx < 0) {
-            let bestDistSq = Number.POSITIVE_INFINITY
-            for (let i = 0; i < collectedRuns.length; i += 1) {
-              if (used[i]) continue
-              const run = collectedRuns[i]
-              const startP = run[0]
-              const endP = run[run.length - 1]
-              const dStart = pos ? (startP.x - pos.x) ** 2 + (startP.y - pos.y) ** 2 : 0
-              const dEnd = pos ? (endP.x - pos.x) ** 2 + (endP.y - pos.y) ** 2 : 0
-              const local = Math.min(dStart, dEnd)
-              if (local < bestDistSq) {
-                bestDistSq = local
-                chosenIdx = i
-                chosenReverse = dEnd < dStart
-              }
-            }
-          }
-
-          used[chosenIdx] = 1
-          remainingCount -= 1
-          const rawRun = collectedRuns[chosenIdx]
-          const cutPoints3D = chosenReverse ? [...rawRun].reverse() : rawRun
-          const entryPoint = cutPoints3D[0]
-
-          if (preLifted) {
-            appendAll(moves, liftedLinkMoves(preLifted))
-            pos = preLifted[preLifted.length - 1]
-          } else if (pos && pos.z < safeZ) {
-            const lifted = liftedLink(pos, entryPoint)
-            if (lifted) {
-              appendAll(moves, liftedLinkMoves(lifted))
-              pos = lifted[lifted.length - 1]
-            }
-          }
-
-          if (pos && pos.z < safeZ && (
-            (slopeDomain !== null && !safeLinkCheck(pos, entryPoint))
-            || (retainedCheck !== null && !retainedCheck.segmentIsClear(pos, entryPoint))
-          )) {
-            pos = retractToSafe(moves, pos, safeZ)
-          }
-          pos = transitionToCutEntry(moves, pos, entryPoint, safeZ, linkMaxDistance, safeLinkCheck)
-          appendAll(moves, toOpenCutMoves3D(cutPoints3D))
-          pos = cutPoints3D[cutPoints3D.length - 1]
-        }
-      }
-
-      return pos
     }
 
     if (useDirectionPlanner) {
-      const collectedScanlines: ParallelScanlineRun[] = []
-      for (
-        let rotY = rotMinY + stepoverDistance / 2;
-        rotY < rotMaxY;
-        rotY += stepoverDistance
-      ) {
-        const intervals = scanlineIntervalsForContours(rotatedContours, rotY)
-        for (const [x1, x2] of intervals) {
-          const rowRuns: ToolpathPoint[][] = []
-          processSurfaceSegmentToRuns(x1, x2, rotY, outStepLevels, rowRuns)
-          for (const points of rowRuns) {
-            collectedScanlines.push({ rotY, points })
+      return {
+        mode: 'full',
+        rows,
+        emitFromRowOutputs(rowOutputs, moves, outStepLevels, pos) {
+          const collectedScanlines: ParallelScanlineRun[] = []
+          for (const rowOut of rowOutputs) {
+            for (const z of rowOut.stepLevels) outStepLevels.add(z)
+            for (const points of rowOut.runs) collectedScanlines.push({ rotY: rowOut.rotY, points })
           }
-        }
-      }
-      return emitPlannedScanlines(collectedScanlines, stepoverDistance, moves, outStepLevels, pos)
-    }
-
-    for (
-      let rotY = rotMinY + stepoverDistance / 2;
-      rotY < rotMaxY;
-      rotY += stepoverDistance
-    ) {
-      const scanSegments: Array<Array<{ x: number; y: number; z: number; rotX: number }>> = []
-
-      const intervals = scanlineIntervalsForContours(rotatedContours, rotY)
-      for (const [x1, x2] of intervals) {
-        const segment = buildTopSurfaceSegment(x1, x2, rotY, cosPos, sinPos, heightMap, topSurfaceSampleDistance)
-        if (segment.length >= 2) {
-          appendAll(scanSegments, splitSurfaceSegmentOnFloorChange(segment, minCutZAtPoint))
-        }
-      }
-
-      if (scanSegments.length === 0) continue
-
-      scanSegments.sort((a, b) => a[0].rotX - b[0].rotX)
-
-      // Closer-endpoint pickup. Instead of always cutting segments in their
-      // sorted-rotX order with a blanket reverse on odd scanlines, pick the
-      // next segment whose nearest endpoint is closest to the current tool
-      // position and reverse the segment only if its end is nearer than its
-      // start. This preserves the zigzag macro-pattern (the geometric reason
-      // we still chose to keep zigzag) while shortening cross-table travel
-      // between segments, especially on scanlines split by protected regions.
-      const remainingSegments = [...scanSegments]
-      while (remainingSegments.length > 0) {
-        let bestIdx = 0
-        let bestReverse = false
-        let bestDist = Number.POSITIVE_INFINITY
-        for (let i = 0; i < remainingSegments.length; i += 1) {
-          const seg = remainingSegments[i]
-          const startP = seg[0]
-          const endP = seg[seg.length - 1]
-          const dStart = pos ? (startP.x - pos.x) ** 2 + (startP.y - pos.y) ** 2 : 0
-          const dEnd = pos ? (endP.x - pos.x) ** 2 + (endP.y - pos.y) ** 2 : 0
-          const local = Math.min(dStart, dEnd)
-          if (local < bestDist) {
-            bestDist = local
-            bestIdx = i
-            bestReverse = dEnd < dStart
-          }
-        }
-        const segment = remainingSegments.splice(bestIdx, 1)[0]
-        if (bestReverse) segment.reverse()
-
-        applyGougeProtection(segment, heightMap, tool, axialLeave, support, () => {
-          shankClearanceHit = true
-        })
-
-        // A scanline can now leave the surface part-way along it (issue #711),
-        // so what used to be one emission is a run per machinable stretch.
-        for (const machinable of splitSegmentAtUnmachinableSurface(segment, hasMachinableSurface)) {
-          const clampedPoints = refineSurfacePathAtCliffs(
-            clampSurfaceSegmentToMinZ(machinable, minCutZAtPoint),
-            scanPointZ,
-            heightMapCellSize,
-            false,
-            parallelCliffOracle,
-          )
-          // The mesh height map knows nothing of retained 2.5D material, so a
-          // scanline runs straight over a plate or into a pocket wall; break it
-          // where the cutter body would enter one (issue #773). The whole
-          // segment is its own only run when nothing is violated.
-          const runs = retainedCheck === null
-            ? [clampedPoints]
-            : retainedCheck
-              .splitPolyline(clampedPoints, false, (point) => point.z, (x, y, z) => ({ x, y, z }))
-              .map((run) => run.points)
-
-          for (const cutPoints3D of runs) {
-            for (const sp of cutPoints3D) {
-              outStepLevels.add(sp.z)
-            }
-            const entryPoint = cutPoints3D[0]
-
-            // A link kept down follows the surface rather than cutting the
-            // chord over a crest (issue #1301); it ends on the entry.
-            if (pos && pos.z < safeZ) {
-              const lifted = liftedLink(pos, entryPoint)
-              if (lifted) {
-                appendAll(moves, liftedLinkMoves(lifted))
-                pos = lifted[lifted.length - 1]
-              }
-            }
-
-            // The transition helper's same-XY shortcut bypasses its link check.
-            if (pos && pos.z < safeZ && (
-              (slopeDomain !== null && !safeLinkCheck(pos, entryPoint))
-              || (retainedCheck !== null && !retainedCheck.segmentIsClear(pos, entryPoint))
-            )) {
-              pos = retractToSafe(moves, pos, safeZ)
-            }
-            pos = transitionToCutEntry(moves, pos, entryPoint, safeZ, linkMaxDistance, safeLinkCheck)
-            appendAll(moves, toOpenCutMoves3D(cutPoints3D))
-            pos = cutPoints3D[cutPoints3D.length - 1]
-          }
-        }
+          return emitPlannedScanlines(collectedScanlines, stepoverDistance, moves, outStepLevels, pos)
+        },
       }
     }
 
-    return pos
+    return {
+      mode: 'segment-protect',
+      rows,
+      emitFromRowOutputs(rowOutputs, moves, outStepLevels, pos) {
+        return foldSegmentProtectRows(rowOutputs, moves, outStepLevels, pos)
+      },
+    }
   }
 
   const allMoves: ToolpathMove[] = []
@@ -3007,86 +3307,186 @@ export function generateFinishSurfaceParallel(
     linkInPlannedDomain = linkInSlopeDomain ?? createSurfaceDomainLinkCheck(coverageContoursToClipperPaths(clippedContours))
   }
   const clippedBounds = computeContourBounds([clippedContours])
-  if (clippedBounds) {
-    emitScanlines(clippedContours, clippedBounds, scanIndex, allMoves, allStepLevels, null)
-  } else if (operation.debugToolpath && regionMask && !regionMask.baseIncludesSubject) {
-    warnings.push({ code: 'debug', params: { text: 'Debug: region mask does not intersect the model silhouette' } })
-  } else if (operation.debugToolpath) {
-    warnings.push({ code: 'debug', params: { text: 'Debug: protected footprints remove all finish surface coverage' } })
-  }
-  if (shankClearanceHit) {
-    warnings.push({ code: 'taperedBallShankClearance' })
-  }
-
-  if (!adaptiveActive) {
-    return { moves: allMoves, stepLevels: allStepLevels }
-  }
-
-  const tipDiameter = 2 * tipRadius
-  let stepoverRatioAtMove: ((move: ToolpathMove) => number | undefined) | undefined
-  if (adaptiveStyle === 'variable_pitch' && adaptiveRowSpacings.length > 0) {
-    const rows = adaptiveRowSpacings
-    stepoverRatioAtMove = (move: ToolpathMove): number | undefined => {
-      if (move.kind === 'rapid' || move.kind === 'plunge') return undefined
-      const mx = 0.5 * (move.from.x + move.to.x)
-      const my = 0.5 * (move.from.y + move.to.y)
-      const rotY = mx * sinNeg + my * cosNeg
-      let lo = 0
-      let hi = rows.length - 1
-      while (lo < hi) {
-        const mid = (lo + hi) >> 1
-        if (rows[mid].rotY < rotY) lo = mid + 1
-        else hi = mid
-      }
-      let bestIdx = lo
-      if (lo > 0 && Math.abs(rows[lo - 1].rotY - rotY) < Math.abs(rows[lo].rotY - rotY)) {
-        bestIdx = lo - 1
-      }
-      return rows[bestIdx].spacing / tipDiameter
+  const finishParallelResult = (): FinishSurfaceParallelResult => {
+    if (shankClearanceHit) {
+      warnings.push({ code: 'taperedBallShankClearance' })
     }
-  } else if (adaptiveStyle === 'local_infill' && adaptiveStripRecords.length > 0) {
-    const bandHeight = Math.max(sBase, 1e-6)
-    const stripBands = new Map<number, AdaptiveStripRecord[]>()
-    for (let i = 0; i < adaptiveStripRecords.length; i += 1) {
-      const rec = adaptiveStripRecords[i]
-      const band = Math.floor((rec.rotY - adaptiveStripOriginY) / bandHeight)
-      let list = stripBands.get(band)
-      if (!list) {
-        list = []
-        stripBands.set(band, list)
-      }
-      list.push(rec)
+
+    if (!adaptiveActive) {
+      return { moves: allMoves, stepLevels: allStepLevels }
     }
-    stepoverRatioAtMove = (move: ToolpathMove): number | undefined => {
-      if (move.kind === 'rapid' || move.kind === 'plunge') return undefined
-      const mx = 0.5 * (move.from.x + move.to.x)
-      const my = 0.5 * (move.from.y + move.to.y)
-      const rotX = mx * cosNeg - my * sinNeg
-      const rotY = mx * sinNeg + my * cosNeg
-      const centerBand = Math.floor((rotY - adaptiveStripOriginY) / bandHeight)
-      let bestSpacing = sBase
-      for (let b = centerBand - 1; b <= centerBand + 1; b += 1) {
-        const list = stripBands.get(b)
-        if (!list) continue
-        for (let i = 0; i < list.length; i += 1) {
-          const rec = list[i]
-          if (
-            rec.spacing < bestSpacing
-            && Math.abs(rec.rotY - rotY) <= 1.05 * rec.spacing
-            && rotX >= rec.xStart - 1e-4
-            && rotX <= rec.xEnd + 1e-4
-          ) {
-            bestSpacing = rec.spacing
+
+    const tipDiameter = 2 * tipRadius
+    let stepoverRatioAtMove: ((move: ToolpathMove) => number | undefined) | undefined
+    if (adaptiveStyle === 'variable_pitch' && adaptiveRowSpacings.length > 0) {
+      const rows = adaptiveRowSpacings
+      stepoverRatioAtMove = (move: ToolpathMove): number | undefined => {
+        if (move.kind === 'rapid' || move.kind === 'plunge') return undefined
+        const mx = 0.5 * (move.from.x + move.to.x)
+        const my = 0.5 * (move.from.y + move.to.y)
+        const rotY = mx * sinNeg + my * cosNeg
+        let lo = 0
+        let hi = rows.length - 1
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1
+          if (rows[mid].rotY < rotY) lo = mid + 1
+          else hi = mid
+        }
+        let bestIdx = lo
+        if (lo > 0 && Math.abs(rows[lo - 1].rotY - rotY) < Math.abs(rows[lo].rotY - rotY)) {
+          bestIdx = lo - 1
+        }
+        return rows[bestIdx].spacing / tipDiameter
+      }
+    } else if (adaptiveStyle === 'local_infill' && adaptiveStripRecords.length > 0) {
+      const bandHeight = Math.max(sBase, 1e-6)
+      const stripBands = new Map<number, AdaptiveStripRecord[]>()
+      for (let i = 0; i < adaptiveStripRecords.length; i += 1) {
+        const rec = adaptiveStripRecords[i]
+        const band = Math.floor((rec.rotY - adaptiveStripOriginY) / bandHeight)
+        let list = stripBands.get(band)
+        if (!list) {
+          list = []
+          stripBands.set(band, list)
+        }
+        list.push(rec)
+      }
+      stepoverRatioAtMove = (move: ToolpathMove): number | undefined => {
+        if (move.kind === 'rapid' || move.kind === 'plunge') return undefined
+        const mx = 0.5 * (move.from.x + move.to.x)
+        const my = 0.5 * (move.from.y + move.to.y)
+        const rotX = mx * cosNeg - my * sinNeg
+        const rotY = mx * sinNeg + my * cosNeg
+        const centerBand = Math.floor((rotY - adaptiveStripOriginY) / bandHeight)
+        let bestSpacing = sBase
+        for (let b = centerBand - 1; b <= centerBand + 1; b += 1) {
+          const list = stripBands.get(b)
+          if (!list) continue
+          for (let i = 0; i < list.length; i += 1) {
+            const rec = list[i]
+            if (
+              rec.spacing < bestSpacing
+              && Math.abs(rec.rotY - rotY) <= 1.05 * rec.spacing
+              && rotX >= rec.xStart - 1e-4
+              && rotX <= rec.xEnd + 1e-4
+            ) {
+              bestSpacing = rec.spacing
+            }
           }
         }
+        return bestSpacing / tipDiameter
       }
-      return bestSpacing / tipDiameter
+    }
+
+    return {
+      moves: allMoves,
+      stepLevels: allStepLevels,
+      ...(stepoverRatioAtMove !== undefined ? { stepoverRatioAtMove } : {}),
     }
   }
 
-  return {
-    moves: allMoves,
-    stepLevels: allStepLevels,
-    ...(stepoverRatioAtMove !== undefined ? { stepoverRatioAtMove } : {}),
+  if (!clippedBounds) {
+    if (operation.debugToolpath && regionMask && !regionMask.baseIncludesSubject) {
+      warnings.push({ code: 'debug', params: { text: 'Debug: region mask does not intersect the model silhouette' } })
+    } else if (operation.debugToolpath) {
+      warnings.push({ code: 'debug', params: { text: 'Debug: protected footprints remove all finish surface coverage' } })
+    }
+    return finishParallelResult()
   }
+
+  const planned = planScanlineEmission(clippedContours, clippedBounds, scanIndex)
+  const buildWorkerSetup = (): ParallelScanlineWorkerSetup => ({
+    heightMap,
+    positions: transformedPos,
+    index,
+    tool,
+    axialLeave,
+    topSurfaceSampleDistance,
+    heightMapCellSize,
+    cosPos,
+    sinPos,
+    floor: parallelContext?.floorContext ?? {
+      stockFloor: Number.NEGATIVE_INFINITY,
+      effectiveBottom: Number.NEGATIVE_INFINITY,
+      tabFootprints: [],
+      relatedSubtracts: [],
+    },
+    retainedBands: parallelContext?.retainedBands ?? null,
+    mode: planned.mode,
+    hasVisibleTabs,
+    maxTabTop,
+    hasMultipleSubtractSteps,
+  })
+  const foldAndEmit = (rowOutputs: readonly ParallelScanlineRowOutput[]): FinishSurfaceParallelResult => {
+    planned.emitFromRowOutputs(rowOutputs, allMoves, allStepLevels, null)
+    return finishParallelResult()
+  }
+
+  if (parallelContext?.surfaceBatchPool && planned.rows.length > 0) {
+    const jobs = batchParallelScanlineRowJobs(planned.rows)
+    return runSurfaceKernelBatch(
+      parallelContext.surfaceBatchPool,
+      SURFACE_KERNEL_IDS.parallelScanlines,
+      buildWorkerSetup(),
+      jobs,
+      createParallelScanlineKernelInstance,
+    ).then((jobResults) => {
+      const rowOutputs: ParallelScanlineRowOutput[] = []
+      for (let i = 0; i < jobResults.length; i += 1) {
+        const res = jobResults[i].payload
+        if (res.shankClearanceHit) shankClearanceHit = true
+        appendAll(rowOutputs, res.rows)
+      }
+      return foldAndEmit(rowOutputs)
+    })
+  }
+
+  const rowOutputs: ParallelScanlineRowOutput[] = []
+  if (planned.mode === 'full') {
+    for (let ri = 0; ri < planned.rows.length; ri += 1) {
+      const row = planned.rows[ri]
+      const runs: ToolpathPoint[][] = []
+      const runIntervalIndices: number[] = []
+      const stepSet = new Set<number>()
+      for (let ii = 0; ii < row.intervals.length; ii += 1) {
+        const [x1, x2] = row.intervals[ii]
+        const beforeLen = runs.length
+        processSurfaceSegmentToRuns(x1, x2, row.rotY, stepSet, runs)
+        for (let k = beforeLen; k < runs.length; k += 1) {
+          runIntervalIndices.push(ii)
+        }
+      }
+      rowOutputs.push({
+        rotY: row.rotY,
+        runs,
+        runIntervalIndices,
+        floorSegments: [],
+        stepLevels: [...stepSet],
+      })
+    }
+  } else {
+    for (let ri = 0; ri < planned.rows.length; ri += 1) {
+      const row = planned.rows[ri]
+      const floorSegments: ParallelScanlineSegmentPoint[][] = []
+      for (let ii = 0; ii < row.intervals.length; ii += 1) {
+        const [x1, x2] = row.intervals[ii]
+        const segment = buildTopSurfaceSegment(x1, x2, row.rotY, cosPos, sinPos, heightMap, topSurfaceSampleDistance)
+        if (segment.length < 2) continue
+        for (const floorSegment of splitSurfaceSegmentOnFloorChange(segment, minCutZAtPoint)) {
+          applyGougeProtection(floorSegment, heightMap, tool, axialLeave, support, () => {
+            shankClearanceHit = true
+          })
+          floorSegments.push(floorSegment)
+        }
+      }
+      rowOutputs.push({
+        rotY: row.rotY,
+        runs: [],
+        runIntervalIndices: [],
+        floorSegments,
+        stepLevels: [],
+      })
+    }
+  }
+  return foldAndEmit(rowOutputs)
 }

@@ -33,17 +33,21 @@ import {
   polyTreeToRegions,
 } from './pocket'
 import { loadSTLTransformedGeometry, type STLTransformedData } from '../csg'
+import type { MeshSliceIndexHost } from './meshSlicing'
 import { resolvedProjectFeatures } from '../../store/helpers/resolveFeatures'
 import { buildRegionMask, splitFeatureTargets } from './regions'
 import { resolveRegionDomainArea } from './regionDomain'
 import {
-  buildCumulativeModelKeepOutPlan,
+  finishModelSlabUndercutFromShadow,
   modelMayHaveUndercut,
   modelSilhouetteClipperPaths,
+  modelSlabUndercutShadowPaths,
   resolveClosedModelSection,
   sliceDecimationTolerance,
   type CumulativeModelKeepOutPlan,
   type ModelSection,
+  type SlabUndercutShadow,
+  type UndercutRasterScratch,
 } from './modelSection'
 import {
   appendClampBlockedWarnings,
@@ -58,8 +62,14 @@ import {
 } from './modelProtection'
 import { addFeatureTopZs, buildRetainedMaterial, containingAddFeatures, type RetainedMaterial } from './retainedMaterial'
 import { appendAll } from './appendAll'
-import { barSectionAtZ, clipPathsToBarSection } from './barSection'
+import { barSectionAtZ, clipPathsToBarSection, type BarSection } from './barSection'
 import { appendUniqueWarning } from './warningDedup'
+import type { ComputeJob, ComputeKernelInstance } from '../computePool/protocol'
+import {
+  SURFACE_KERNEL_IDS,
+  runSurfaceKernelBatch,
+  type SurfaceComputePoolProvider,
+} from './surfaceParallelKernels'
 
 export interface Resolved3DSurfaceLevel {
   z: number
@@ -109,6 +119,171 @@ interface Resolve3DSurfaceStepdownOptions {
     modelBottomZ: number
     effectiveBottom: number
   }) => number
+  surfaceBatchPool?: SurfaceComputePoolProvider
+}
+
+export interface StepdownSliceModelSpec {
+  readonly featureId: string
+  readonly positions: Float32Array
+  readonly index: Uint32Array
+  readonly decimationTolerance: number
+  readonly units: Project['meta']['units']
+  readonly computeUndercut: boolean
+}
+
+export interface StepdownSliceWorkerSetup {
+  readonly models: readonly StepdownSliceModelSpec[]
+  readonly protectionLevels: readonly number[]
+}
+
+export interface StepdownSliceWorkerJob {
+  readonly levelIndex: number
+}
+
+export interface StepdownModelSliceOutput {
+  readonly section: ModelSection
+  readonly undercutShadow: SlabUndercutShadow | null
+}
+
+export interface StepdownSliceWorkerResult {
+  readonly levelIndex: number
+  readonly models: StepdownModelSliceOutput[]
+}
+
+export interface StepdownLevelWorkerSetup {
+  readonly cleanupEpsilon: number
+}
+
+export interface StepdownLevelWorkItem {
+  readonly levelIndex: number
+  readonly z: number
+  readonly protectionZ: number
+  readonly levelOutlinePaths: ClipperPath[]
+  readonly protectedAtLevel: ClipperPath[]
+  readonly appliedDecimation: number
+  readonly initialInset: number
+  readonly barSection: BarSection | null
+  readonly isCriticalFloorLevel: boolean
+  readonly sliceArea: number
+  readonly protectedAboveCount: number
+}
+
+export interface StepdownLevelWorkerJob {
+  readonly items: readonly StepdownLevelWorkItem[]
+}
+
+export interface StepdownLevelWorkerOutput {
+  readonly levelIndex: number
+  readonly z: number
+  readonly protectionZ: number
+  readonly clearablePaths: ClipperPath[]
+  readonly baseRegions: ResolvedPocketRegion[]
+  readonly insetRegions: ResolvedPocketRegion[]
+  readonly isCriticalFloorLevel: boolean
+  readonly sliceArea: number
+  readonly protectedAboveCount: number
+}
+
+export interface StepdownLevelWorkerResult {
+  readonly items: StepdownLevelWorkerOutput[]
+}
+
+export function createStepdownSliceKernelInstance(
+  setup: StepdownSliceWorkerSetup,
+): ComputeKernelInstance<StepdownSliceWorkerJob, StepdownSliceWorkerResult> {
+  const scratch: UndercutRasterScratch = { buffers: null }
+  return {
+    run(jobs) {
+      return jobs.map((job) => {
+        const i = job.payload.levelIndex
+        const z = setup.protectionLevels[i]
+        const zHigh = i > 0 ? setup.protectionLevels[i - 1] : Number.POSITIVE_INFINITY
+        const outputs: StepdownModelSliceOutput[] = new Array(setup.models.length)
+        for (let m = 0; m < setup.models.length; m += 1) {
+          const spec = setup.models[m]
+          const geometry: MeshSliceIndexHost = {
+            positions: spec.positions,
+            index: spec.index,
+          }
+          const section = resolveClosedModelSection(geometry, z, spec.decimationTolerance)
+          const mayUndercut = spec.computeUndercut
+            && !(section.paths.length === 0 && section.openChainCount > 0)
+            && modelMayHaveUndercut(geometry, z)
+          const undercutShadow = mayUndercut
+            ? modelSlabUndercutShadowPaths(geometry, z, zHigh, spec.decimationTolerance, scratch, spec.units)
+            : null
+          outputs[m] = { section, undercutShadow }
+        }
+        return {
+          jobIndex: job.jobIndex,
+          payload: { levelIndex: i, models: outputs },
+        }
+      })
+    },
+  }
+}
+
+export function createStepdownLevelKernelInstance(
+  setup: StepdownLevelWorkerSetup,
+): ComputeKernelInstance<StepdownLevelWorkerJob, StepdownLevelWorkerResult> {
+  return {
+    run(jobs) {
+      return jobs.map((job) => {
+        const items: StepdownLevelWorkerOutput[] = []
+        for (let idx = 0; idx < job.payload.items.length; idx += 1) {
+          const item = job.payload.items[idx]
+          let clearablePaths = differenceClipperPaths(item.levelOutlinePaths, item.protectedAtLevel)
+          if (clearablePaths.length > 0) {
+            clearablePaths = offsetClipperPaths(
+              offsetClipperPaths(clearablePaths, -(setup.cleanupEpsilon + item.appliedDecimation)),
+              setup.cleanupEpsilon,
+            )
+            if (item.barSection) {
+              clearablePaths = item.barSection.halfWidth <= 0
+                ? []
+                : clipPathsToBarSection(item.barSection, clearablePaths)
+            }
+          }
+          let baseRegions: ResolvedPocketRegion[] = []
+          let insetRegions: ResolvedPocketRegion[] = []
+          if (clearablePaths.length > 0) {
+            baseRegions = polyTreeToRegions(executeDifference(clearablePaths, []), [], [])
+            insetRegions = baseRegions.flatMap((baseRegion) => buildInsetRegions(baseRegion, item.initialInset))
+          }
+          items.push({
+            levelIndex: item.levelIndex,
+            z: item.z,
+            protectionZ: item.protectionZ,
+            clearablePaths,
+            baseRegions,
+            insetRegions,
+            isCriticalFloorLevel: item.isCriticalFloorLevel,
+            sliceArea: item.sliceArea,
+            protectedAboveCount: item.protectedAboveCount,
+          })
+        }
+        return {
+          jobIndex: job.jobIndex,
+          payload: { items },
+        }
+      })
+    },
+  }
+}
+
+function batchStepdownLevelJobs(
+  items: readonly StepdownLevelWorkItem[],
+): ComputeJob<StepdownLevelWorkerJob>[] {
+  if (items.length === 0) return []
+  const batchSize = Math.max(1, Math.ceil(items.length / 24))
+  const jobs: ComputeJob<StepdownLevelWorkerJob>[] = []
+  for (let start = 0; start < items.length; start += batchSize) {
+    jobs.push({
+      jobIndex: jobs.length,
+      payload: { items: items.slice(start, start + batchSize) },
+    })
+  }
+  return jobs
 }
 
 const Z_TOLERANCE = 1e-6
@@ -276,18 +451,24 @@ function framesOverlap(a: ClipperFrame, b: ClipperFrame): boolean {
  * level, and a project of many models pays only for its neighbours. `reach`
  * covers the envelope growing to pay for decimation as the levels go down.
  */
-function neighbourModelKeepOutPlan(
+interface NeighbourModelDescriptor {
+  readonly featureId: string
+  readonly geometry: STLTransformedData | null
+  readonly silhouettePaths: ClipperPath[]
+  readonly decimationTolerance: number
+  readonly units: Project['meta']['units']
+}
+
+function collectNeighbourModelDescriptors(
   project: Project,
   targetFeatureIds: Set<string>,
   envelopePaths: ClipperPath[],
   reach: number,
   decimationTolerance: number,
-  protectionLevels: number[],
-  warnings: ToolpathWarning[],
-): CumulativeModelKeepOutPlan | null {
+): NeighbourModelDescriptor[] {
   const envelope = clipperFrame(envelopePaths, reach)
-  if (envelope === null) return null
-  const sections = resolvedProjectFeatures(project)
+  if (envelope === null) return []
+  return resolvedProjectFeatures(project)
     .filter((feature) => feature.operation === 'model' && feature.kind === 'stl' && !targetFeatureIds.has(feature.id))
     .map((feature) => ({ feature, silhouettePaths: modelSilhouetteClipperPaths(feature) }))
     .filter(({ silhouettePaths }) => {
@@ -301,7 +482,6 @@ function neighbourModelKeepOutPlan(
       decimationTolerance,
       units: project.meta.units,
     }))
-  return sections.length > 0 ? buildCumulativeModelKeepOutPlan(sections, protectionLevels, warnings) : null
 }
 
 export function resolve3DSurfaceStepdown(
@@ -309,6 +489,31 @@ export function resolve3DSurfaceStepdown(
   operation: Operation,
   options?: Resolve3DSurfaceStepdownOptions,
 ): Resolve3DSurfaceStepdownResult {
+  return runResolve3DSurfaceStepdownPipeline(project, operation, options, false) as Resolve3DSurfaceStepdownResult
+}
+
+export async function resolve3DSurfaceStepdownAsync(
+  project: Project,
+  operation: Operation,
+  options?: Resolve3DSurfaceStepdownOptions,
+): Promise<Resolve3DSurfaceStepdownResult> {
+  if (!options?.surfaceBatchPool) {
+    return resolve3DSurfaceStepdown(project, operation, options)
+  }
+  return await (runResolve3DSurfaceStepdownPipeline(
+    project,
+    operation,
+    options,
+    true,
+  ) as Promise<Resolve3DSurfaceStepdownResult>)
+}
+
+function runResolve3DSurfaceStepdownPipeline(
+  project: Project,
+  operation: Operation,
+  options: Resolve3DSurfaceStepdownOptions | undefined,
+  runAsync: boolean,
+): Resolve3DSurfaceStepdownResult | Promise<Resolve3DSurfaceStepdownResult> {
   const operationLabel = options?.operationLabel ?? '3D surface operation'
   const target = operation.target
   if (target.source !== 'features' || target.featureIds.length === 0) {
@@ -621,338 +826,454 @@ export function resolve3DSurfaceStepdown(
     useModelFloorEnvelope
     || targetModels.some(({ geometry }) => modelMayHaveUndercut(geometry, lowestProtectionZ))
   )
-  const envelopeProtectionLevels = protectsTargetUndercuts ? roughLevels.map((z) => z - axialLeave) : []
-  const modelSectionPlan = protectsTargetUndercuts
-    ? buildCumulativeModelKeepOutPlan(targetModels.map(({ feature, geometry }) => ({
+  const envelopeProtectionLevels = roughLevels.map((z) => z - axialLeave)
+  const targetFeatureIdsSet = new Set(target.featureIds)
+  const protectsNeighbourMeshes = operation.kind === 'rough_surface' || operation.kind === 'finish_surface_cleanup'
+  const neighbourDescriptors = protectsNeighbourMeshes
+    ? collectNeighbourModelDescriptors(project, targetFeatureIdsSet, outlineForShift(0), tool.diameter, decimationTolerance)
+    : []
+
+  const sliceModelSpecs: StepdownSliceModelSpec[] = []
+  const targetModelSliceIndex = new Map<string, number>()
+  for (let t = 0; t < targetModels.length; t += 1) {
+    const { feature, geometry } = targetModels[t]
+    targetModelSliceIndex.set(feature.id, sliceModelSpecs.length)
+    sliceModelSpecs.push({
       featureId: feature.id,
-      geometry,
-      silhouettePaths: modelSilhouetteClipperPaths(feature),
+      positions: geometry.positions,
+      index: geometry.index,
       decimationTolerance,
       units: project.meta.units,
-    })), envelopeProtectionLevels, warnings)
-    : null
-  const modelKeepOutsByLevel = modelSectionPlan?.keepOutsByLevel
-  // The deepest level is the pocket floor (or the model's own bottom when that
-  // is lower), so this is the model standing above the floor.
-  //
-  // A free-standing model keeps its stored outline, joined with its undercuts
-  // when it has any: those are grown past the true shadow, and where a lip is
-  // the outline itself that growth would otherwise come out of the outer-wall
-  // band, which is `OUTER_WALL_MARGIN` wide, and the pass along the lip would
-  // collapse. Without an undercut there is no footprint here and the stored
-  // outline's own envelope is used as before.
-  const undercutPaths = modelSectionPlan?.undercutPaths ?? []
-  const floorFootprintPaths = useModelFloorEnvelope
-    ? modelKeepOutsByLevel?.get(envelopeProtectionLevels[envelopeProtectionLevels.length - 1]) ?? []
-    : undercutPaths.length > 0
-      ? unionClipperPaths([...silhouetteUnion, ...undercutPaths])
-      : []
-  const pocketEnvelopeCache = new Map<number, ClipperPath[]>()
-  const pocketEnvelopeForShift = (shift: number): ClipperPath[] => {
-    const key = Math.round(shift * DEFAULT_CLIPPER_SCALE)
-    const cached = pocketEnvelopeCache.get(key)
-    if (cached) return cached
-    const paths = outlineForFootprint(floorFootprintPaths, key / DEFAULT_CLIPPER_SCALE)
-    pocketEnvelopeCache.set(key, paths)
-    return paths
-  }
-
-  const depthWarning = checkMaxCutDepthWarning(tool, Math.abs(stockTop - effectiveBottom))
-  if (depthWarning) {
-    warnings.push(depthWarning)
-  }
-
-  if (operation.debugToolpath) {
-    warnings.push({ code: 'debug', params: { text: `Debug: Z range ${stockTop.toFixed(4)} -> ${modelBottomZ.toFixed(4)}, bottom ${effectiveBottom.toFixed(4)}` } })
-    warnings.push({ code: 'debug', params: { text: `Debug: silhouette area = ${silhouetteArea.toFixed(4)}` } })
-    warnings.push({ code: 'debug', params: { text: `Debug: flat Zs = ${mergedFloorAreas.length}, machinable at >= ${floorAreaThreshold.toFixed(4)} mm^2 = ${machinableFloorLevels.length}` } })
-    warnings.push({ code: 'debug', params: { text: `Debug: floor candidate Zs = ${machinableFloorLevels.map((entry) => entry.z.toFixed(4)).join(', ')}` } })
-    warnings.push({ code: 'debug', params: { text: `Debug: rough levels = ${roughLevels.map((z) => z.toFixed(4)).join(', ')}` } })
-    warnings.push({ code: 'debug', params: { text: `Debug: mesh triangles = ${triangleCount}` } })
-    warnings.push({ code: 'debug', params: { text: `Debug: initialInset=${initialInset.toFixed(4)} stepover=${effectiveStepover.toFixed(4)} stepdown=${resolvedStepdown.toFixed(4)}` } })
-  }
-
-  const levels: Resolved3DSurfaceLevel[] = []
-  // `buildProtectedFootprintPaths` drops an add that contains the level outline
-  // as base geometry, and dropping it used to mean ignoring it: a plate larger
-  // than the grown outline was roughed straight through, which only went
-  // unnoticed because a typical cutter grows the outline past a typical plate
-  // (issue #773). What of those adds stands above the level, after the subtracts
-  // cut into them, is protected instead. Only when it reaches the outline, so a
-  // level that never touches it runs exactly the Clipper work it did before.
-  // Cached by the dropped set, which changes only when the outline does.
-  const retainedTargetIds = new Set(target.featureIds)
-  const retainedByAddSet = new Map<string, RetainedMaterial | null>()
-  const retainedPathsAtLevel = (protectionZ: number, envelopePaths: ClipperPath[]): ClipperPath[] => {
-    const adds = containingAddFeatures(project, retainedTargetIds, envelopePaths, 0)
-    if (adds.length === 0) return []
-    const key = adds.map((feature) => feature.id).join('|')
-    let material = retainedByAddSet.get(key)
-    if (material === undefined) {
-      material = buildRetainedMaterial(project, retainedTargetIds, adds)
-      retainedByAddSet.set(key, material)
-    }
-    const footprint = material?.footprintAbove(protectionZ) ?? []
-    return footprint.length > 0 && intersectClipperPaths(footprint, envelopePaths).length > 0 ? footprint : []
-  }
-  // Each target model's own section at a level, joined into one (issue #933).
-  // A lone model is returned exactly as it always was. A model with no closed
-  // section but open chains stands in by its silhouette, the same fallback a
-  // lone model takes below, so one unclosed mesh cannot leave a hole in the
-  // others' protection.
-  const targetSectionAt = (protectionZ: number): ModelSection => {
-    const sections = targetModels.map(({ feature, geometry }) => ({
-      feature,
-      section: modelSectionPlan?.sectionsByLevel.get(protectionZ)?.get(feature.id)
-        ?? resolveClosedModelSection(geometry, protectionZ, decimationTolerance),
-    }))
-    if (sections.length === 1) return sections[0].section
-    const paths: ClipperPath[] = []
-    let deviation = 0
-    for (const { feature, section } of sections) {
-      if (section.deviation > deviation) deviation = section.deviation
-      if (section.paths.length > 0) {
-        appendAll(paths, section.paths)
-      } else if (section.openChainCount > 0) {
-        appendAll(paths, modelSilhouetteClipperPaths(feature).map((path) => [...path].reverse()))
-        appendUniqueWarning(warnings, { code: 'surface3dOpenMesh' })
-      }
-    }
-    return { paths: unionClipperPaths(paths), deviation, openChainCount: 0 }
-  }
-
-  // Models that are not targets are protected by what their mesh occupies, from
-  // their top down (issue #933): a flat endmill removes the column above its
-  // tip, so a level below a neighbour's bottom still may not clear under it.
-  // Their stored silhouette, inside their own span only, was what protected
-  // them before, and roughing cut up into them from below. Finish cleanup
-  // shares this resolver and takes the same protection (issue #934).
-  const protectsNeighbourMeshes = operation.kind === 'rough_surface' || operation.kind === 'finish_surface_cleanup'
-  const neighbourPlan = protectsNeighbourMeshes
-    ? neighbourModelKeepOutPlan(project, targetFeatureIds, outlineForShift(0), tool.diameter, decimationTolerance,
-      roughLevels.map((z) => z - axialLeave), warnings)
-    : null
-
-  let protectedAbovePaths: ClipperPath[] = []
-  let usedOpenSliceFallback = false
-  // Running maximum of what decimation has actually cost so far. It is a
-  // running maximum rather than this level's own figure because
-  // `protectedAbovePaths` carries the levels above, already expanded by theirs.
-  let appliedDecimation = 0
-
-  for (const z of roughLevels) {
-    const protectionZ = z - axialLeave
-    const modelSection = targetSectionAt(protectionZ)
-    const slicePaths = modelSection.paths
-    if (modelSection.deviation > appliedDecimation) {
-      appliedDecimation = modelSection.deviation
-    }
-    // A neighbour's sections are decimated too, and the same erosion below has
-    // to pay for them.
-    for (const section of neighbourPlan?.sectionsByLevel.get(protectionZ)?.values() ?? []) {
-      if (section.deviation > appliedDecimation) appliedDecimation = section.deviation
-    }
-    const neighbourKeepOutPaths = neighbourPlan?.keepOutsByLevel.get(protectionZ) ?? []
-    const activeSubtractPaths = relatedSubtracts.length > 0
-      ? unionClipperPaths(
-        relatedSubtracts
-          // A related pocket's floor restricts how low its part of the model
-          // can be roughed. Its top is the rim of an opening, not an upper
-          // machining bound: a model can rise or widen through that rim.
-          .filter((subtract) => z >= subtract.bottomZ - 1e-9)
-          .flatMap((subtract) => subtract.paths),
-      )
-      : []
-    // The model's envelope, bounded by the pocket it sits in. Inside the pocket
-    // the boundary is that intersection, so no level reaches pocket area that
-    // lies outside the model's own outline. A missing envelope — a slice sampler
-    // top boundary, or no usable section at all — keeps the conservative stored
-    // silhouette.
-    const outlinePaths = floorFootprintPaths.length > 0
-      ? pocketEnvelopeForShift(2 * appliedDecimation)
-      : outlineForShift(2 * appliedDecimation)
-    const levelOutlinePaths = relatedSubtracts.length > 0
-      ? intersectClipperPaths(outlinePaths, activeSubtractPaths)
-      : outlinePaths
-
-    if (levelOutlinePaths.length === 0) {
-      if (operation.debugToolpath) {
-        warnings.push({ code: 'debug', params: { text: `Debug: Z=${z.toFixed(4)} outside active subtract pocket depth` } })
-      }
-      continue
-    }
-
-    // What the mesh actually occupies at this level: the cumulative keep-out
-    // Pocket and Surface Clean protect with. This is the boundary the cutter
-    // approaches, and it stands in for the stored silhouette wherever a level
-    // would otherwise fall back to it.
-    const modelKeepOutPaths = modelKeepOutsByLevel?.get(protectionZ) ?? []
-
-    // Name the clamps that actually ate into this level, the same way the 2D
-    // generators do. Avoiding a clamp without saying so leaves an unexplained
-    // bare patch on the finished surface (issue #458).
-    appendClampBlockedWarnings(
-      warnings,
-      clampsBlockingArea(project, levelOutlinePaths, { z, expansion: initialInset }),
-    )
-    const surroundingProtectedPaths = buildProtectedFootprintPaths(project, {
-      targetFeatureIds: new Set(target.featureIds),
-      z,
-      // A tip on a plate top is touching it, not cutting it, and stock to leave
-      // holds the tip that far above (issue #773).
-      featureClearanceZ: protectionZ,
-      featureExpansion: 0,
-      tabExpansion: 0,
-      clampExpansion: 0,
-      machiningEnvelopePaths: levelOutlinePaths,
-      excludeModels: protectsNeighbourMeshes,
-      protectBelowBottom: protectsNeighbourMeshes,
+      computeUndercut: protectsTargetUndercuts,
     })
-    // Stock to leave keeps the tip that far above a retained top, the same way
-    // the mesh slice is taken at `protectionZ` rather than at `z`.
-    const retainedPaths = retainedPathsAtLevel(protectionZ, levelOutlinePaths)
+  }
+  const neighbourSliceIndex = new Map<string, number>()
+  for (let n = 0; n < neighbourDescriptors.length; n += 1) {
+    const desc = neighbourDescriptors[n]
+    if (!desc.geometry) continue
+    neighbourSliceIndex.set(desc.featureId, sliceModelSpecs.length)
+    sliceModelSpecs.push({
+      featureId: desc.featureId,
+      positions: desc.geometry.positions,
+      index: desc.geometry.index,
+      decimationTolerance: desc.decimationTolerance,
+      units: desc.units,
+      computeUndercut: true,
+    })
+  }
 
-    // Last point before any mesh-driven Clipper work at this level, and the
-    // first at which the driver is known. Everything above is either cached
-    // slicing or 2D-feature work whose cost does not move with mesh density.
-    const levelVertexCount = countPathVertices(slicePaths)
-      + countPathVertices(protectedAbovePaths)
-      + countPathVertices(surroundingProtectedPaths)
-      + countPathVertices(retainedPaths)
-      + countPathVertices(neighbourKeepOutPaths)
-    if (levelVertexCount > DEFAULT_SURFACE_3D_SLICE_VERTEX_BUDGET) {
-      return {
-        ok: false,
-        result: emptyResult(operation, {
-          code: 'surface3dMeshTooDense',
-          params: {
-            z: z.toFixed(4),
-            vertices: levelVertexCount,
-            budget: DEFAULT_SURFACE_3D_SLICE_VERTEX_BUDGET,
-          },
-        }),
+  const foldSliceResultsAndBuildWork = (
+    sliceOutputs: readonly StepdownSliceWorkerResult[],
+  ): {
+    aborted?: Resolve3DSurfaceStepdownResult
+    workItems: StepdownLevelWorkItem[]
+    finalDecimation: number
+  } => {
+    let modelSectionPlan: CumulativeModelKeepOutPlan | null = null
+    if (protectsTargetUndercuts) {
+      const keepOutsByLevel = new Map<number, ClipperPath[]>()
+      const sectionsByLevel = new Map<number, ReadonlyMap<string, ModelSection>>()
+      const undercutPaths: ClipperPath[] = []
+      let cumulativeTargetAbove: ClipperPath[] = []
+      for (let li = 0; li < envelopeProtectionLevels.length; li += 1) {
+        const pz = envelopeProtectionLevels[li]
+        const levelResult = sliceOutputs[li]
+        const sectionsAtLevel = new Map<string, ModelSection>()
+        const pathsAtLevel: ClipperPath[] = []
+        for (const { feature } of targetModels) {
+          const mIdx = targetModelSliceIndex.get(feature.id)!
+          const section = levelResult.models[mIdx].section
+          sectionsAtLevel.set(feature.id, section)
+          if (section.paths.length > 0) {
+            appendAll(pathsAtLevel, section.paths)
+          } else if (section.openChainCount > 0) {
+            const sil = modelSilhouetteClipperPaths(feature)
+            if (sil.length > 0) appendUniqueWarning(warnings, { code: 'surface3dOpenMesh' })
+            for (const p of sil) pathsAtLevel.push([...p].reverse())
+          }
+        }
+        if (pathsAtLevel.length > 0) {
+          cumulativeTargetAbove = unionClipperPaths([...cumulativeTargetAbove, ...pathsAtLevel])
+        }
+        const undercuts: ClipperPath[] = []
+        for (const { feature } of targetModels) {
+          const mIdx = targetModelSliceIndex.get(feature.id)!
+          const shadow = levelResult.models[mIdx].undercutShadow
+          if (shadow && shadow.shadow.length > 0) {
+            appendAll(undercuts, finishModelSlabUndercutFromShadow(shadow.shadow, cumulativeTargetAbove, shadow.margin))
+          }
+        }
+        if (undercuts.length > 0) {
+          cumulativeTargetAbove = unionClipperPaths([...cumulativeTargetAbove, ...undercuts])
+          appendAll(undercutPaths, undercuts)
+        }
+        keepOutsByLevel.set(pz, cumulativeTargetAbove)
+        sectionsByLevel.set(pz, sectionsAtLevel)
       }
+      modelSectionPlan = { keepOutsByLevel, sectionsByLevel, undercutPaths }
     }
 
-    let protectedAtLevel = unionClipperPaths([
-      ...protectedAbovePaths,
-      ...slicePaths,
-      ...modelKeepOutPaths,
-      ...surroundingProtectedPaths,
-      ...retainedPaths,
-      ...neighbourKeepOutPaths,
-    ])
-
-    if (modelSection.openChainCount > 0 && slicePaths.length === 0) {
-      protectedAtLevel = unionClipperPaths([
-        ...protectedAtLevel,
-        ...modelFootprintPaths,
-      ])
-      if (!usedOpenSliceFallback) {
-        warnings.push({ code: 'surface3dOpenMesh' })
-        usedOpenSliceFallback = true
+    let neighbourPlan: CumulativeModelKeepOutPlan | null = null
+    if (neighbourDescriptors.length > 0) {
+      const keepOutsByLevel = new Map<number, ClipperPath[]>()
+      const sectionsByLevel = new Map<number, ReadonlyMap<string, ModelSection>>()
+      const undercutPaths: ClipperPath[] = []
+      let cumulativeNeighbourAbove: ClipperPath[] = []
+      for (let li = 0; li < envelopeProtectionLevels.length; li += 1) {
+        const pz = envelopeProtectionLevels[li]
+        const levelResult = sliceOutputs[li]
+        const sectionsAtLevel = new Map<string, ModelSection>()
+        const pathsAtLevel: ClipperPath[] = []
+        for (const desc of neighbourDescriptors) {
+          const cumSil = desc.silhouettePaths.map((p) => [...p].reverse())
+          const mIdx = neighbourSliceIndex.get(desc.featureId)
+          if (mIdx === undefined) {
+            if (desc.silhouettePaths.length > 0) appendUniqueWarning(warnings, { code: 'surface3dLoadFailed' })
+            appendAll(pathsAtLevel, cumSil)
+            continue
+          }
+          const section = levelResult.models[mIdx].section
+          sectionsAtLevel.set(desc.featureId, section)
+          if (section.paths.length > 0) {
+            if (section.deviation > 0) {
+              appendAll(pathsAtLevel, offsetClipperPaths(section.paths, section.deviation))
+            } else {
+              appendAll(pathsAtLevel, section.paths)
+            }
+          } else if (section.openChainCount > 0) {
+            if (desc.silhouettePaths.length > 0) appendUniqueWarning(warnings, { code: 'surface3dOpenMesh' })
+            appendAll(pathsAtLevel, cumSil)
+          }
+        }
+        if (pathsAtLevel.length > 0) {
+          cumulativeNeighbourAbove = unionClipperPaths([...cumulativeNeighbourAbove, ...pathsAtLevel])
+        }
+        const undercuts: ClipperPath[] = []
+        for (const desc of neighbourDescriptors) {
+          const mIdx = neighbourSliceIndex.get(desc.featureId)
+          if (mIdx === undefined) continue
+          const shadow = levelResult.models[mIdx].undercutShadow
+          if (shadow && shadow.shadow.length > 0) {
+            appendAll(undercuts, finishModelSlabUndercutFromShadow(shadow.shadow, cumulativeNeighbourAbove, shadow.margin))
+          }
+        }
+        if (undercuts.length > 0) {
+          cumulativeNeighbourAbove = unionClipperPaths([...cumulativeNeighbourAbove, ...undercuts])
+          appendAll(undercutPaths, undercuts)
+        }
+        keepOutsByLevel.set(pz, cumulativeNeighbourAbove)
+        sectionsByLevel.set(pz, sectionsAtLevel)
       }
+      neighbourPlan = { keepOutsByLevel, sectionsByLevel, undercutPaths }
     }
 
-    let clearablePaths = differenceClipperPaths(levelOutlinePaths, protectedAtLevel)
-    if (clearablePaths.length > 0) {
-      // The erode/dilate pair is the pre-existing sliver cleanup; the extra
-      // `appliedDecimation` on the erode is the decimation safety margin, and
-      // it rides along for free (issue #674). Eroding by `a + m` and dilating by
-      // `a` is an opening of `C (-) m`, and opening is anti-extensive, so the
-      // result stays inside `C (-) m` — the keep-out therefore still contains
-      // the true cross-section, and every consumer inherits it: `insetRegions`
-      // for the cut, and `clearablePaths` itself, which `roughSurface.ts` insets
-      // by the tool radius for its safe-link domain. A keep-out that shrank
-      // there would let the link planner rule a travel move safe across
-      // standing stock, which is why the margin cannot live at the
-      // `buildInsetRegions` call site the plan first proposed — that reaches
-      // `insetRegions` only.
-      const cleanupEpsilon = 1e-3
-      clearablePaths = offsetClipperPaths(
-        offsetClipperPaths(clearablePaths, -(cleanupEpsilon + appliedDecimation)),
-        cleanupEpsilon,
-      )
-      // A round bar only has material where its section at this Z does, so a
-      // level never cuts beside the bar (#1054 slice 3). The clip is on the
-      // material region, before the inset that carries the cutter radius, and
-      // on the same shape `roughSurface.ts` insets for its safe-link domain, so
-      // a link cannot be ruled safe across air the bar does not occupy.
-      const section = barSectionAtZ(project, z)
-      if (section) {
-        clearablePaths = section.halfWidth <= 0 ? [] : clipPathsToBarSection(section, clearablePaths)
-      }
+    const modelKeepOutsByLevel = modelSectionPlan?.keepOutsByLevel
+    const undercutPaths = modelSectionPlan?.undercutPaths ?? []
+    const floorFootprintPaths = useModelFloorEnvelope
+      ? modelKeepOutsByLevel?.get(envelopeProtectionLevels[envelopeProtectionLevels.length - 1]) ?? []
+      : undercutPaths.length > 0
+        ? unionClipperPaths([...silhouetteUnion, ...undercutPaths])
+        : []
+    const pocketEnvelopeCache = new Map<number, ClipperPath[]>()
+    const pocketEnvelopeForShift = (shift: number): ClipperPath[] => {
+      const key = Math.round(shift * DEFAULT_CLIPPER_SCALE)
+      const cached = pocketEnvelopeCache.get(key)
+      if (cached) return cached
+      const paths = outlineForFootprint(floorFootprintPaths, key / DEFAULT_CLIPPER_SCALE)
+      pocketEnvelopeCache.set(key, paths)
+      return paths
+    }
+
+    const depthWarning = checkMaxCutDepthWarning(tool, Math.abs(stockTop - effectiveBottom))
+    if (depthWarning) {
+      warnings.push(depthWarning)
     }
 
     if (operation.debugToolpath) {
-      const sliceArea = calculateClipperArea(slicePaths)
-      warnings.push({ code: 'debug', params: { text: `Debug: Z=${z.toFixed(4)} protectionZ=${protectionZ.toFixed(4)} sliceArea=${sliceArea.toFixed(4)} protectedAbovePaths=${protectedAbovePaths.length} clearable=${clearablePaths.length}` } })
+      warnings.push({ code: 'debug', params: { text: `Debug: Z range ${stockTop.toFixed(4)} -> ${modelBottomZ.toFixed(4)}, bottom ${effectiveBottom.toFixed(4)}` } })
+      warnings.push({ code: 'debug', params: { text: `Debug: silhouette area = ${silhouetteArea.toFixed(4)}` } })
+      warnings.push({ code: 'debug', params: { text: `Debug: flat Zs = ${mergedFloorAreas.length}, machinable at >= ${floorAreaThreshold.toFixed(4)} mm^2 = ${machinableFloorLevels.length}` } })
+      warnings.push({ code: 'debug', params: { text: `Debug: floor candidate Zs = ${machinableFloorLevels.map((entry) => entry.z.toFixed(4)).join(', ')}` } })
+      warnings.push({ code: 'debug', params: { text: `Debug: rough levels = ${roughLevels.map((z) => z.toFixed(4)).join(', ')}` } })
+      warnings.push({ code: 'debug', params: { text: `Debug: mesh triangles = ${triangleCount}` } })
+      warnings.push({ code: 'debug', params: { text: `Debug: initialInset=${initialInset.toFixed(4)} stepover=${effectiveStepover.toFixed(4)} stepdown=${resolvedStepdown.toFixed(4)}` } })
     }
 
-    if (clearablePaths.length > 0) {
-      const baseRegions = polyTreeToRegions(executeDifference(clearablePaths, []), [], [])
-      const insetRegions = baseRegions.flatMap((baseRegion) => buildInsetRegions(baseRegion, initialInset))
-      const isCriticalFloorLevel = criticalLevels.some((criticalLevel) => sameZ(criticalLevel, z))
-      if (insetRegions.length === 0) {
-        if (isCriticalFloorLevel) {
-          warnings.push({ code: 'surface3dFloorCollapsed', params: { z: z.toFixed(4) } })
-        }
-        if (operation.debugToolpath) {
-          warnings.push({ code: 'debug', params: { text: `Debug: Z=${z.toFixed(4)} no machinable region after initial inset` } })
-        }
-      } else {
-        levels.push({
-          z,
-          clearablePaths,
-          baseRegions,
-          insetRegions,
-          isCriticalFloorLevel,
-        })
+    const retainedTargetIds = new Set(target.featureIds)
+    const retainedByAddSet = new Map<string, RetainedMaterial | null>()
+    const retainedPathsAtLevel = (protectionZ: number, envelopePaths: ClipperPath[]): ClipperPath[] => {
+      const adds = containingAddFeatures(project, retainedTargetIds, envelopePaths, 0)
+      if (adds.length === 0) return []
+      const key = adds.map((feature) => feature.id).join('|')
+      let material = retainedByAddSet.get(key)
+      if (material === undefined) {
+        material = buildRetainedMaterial(project, retainedTargetIds, adds)
+        retainedByAddSet.set(key, material)
       }
-    } else if (operation.debugToolpath) {
-      warnings.push({ code: 'debug', params: { text: `Debug: Z=${z.toFixed(4)} fully protected — no clearance area` } })
+      const footprint = material?.footprintAbove(protectionZ) ?? []
+      return footprint.length > 0 && intersectClipperPaths(footprint, envelopePaths).length > 0 ? footprint : []
     }
 
-    const sliceArea = calculateClipperArea(slicePaths)
-    const isSolidFloor = sliceArea > 0.95 * silhouetteArea
-    if (isSolidFloor || (modelSection.openChainCount > 0 && slicePaths.length === 0)) {
-      // A solid-floor level is where the stored silhouette — an import-time
-      // outline — diverges most from what the mesh actually occupies, so the
-      // mesh's own cumulative keep-out stands in for it whenever there is one.
-      // An open slice with nothing closed is the one case with no mesh section
-      // to read a boundary from, and keeps the conservative fallback.
-      const solidFloorPaths = useModelFloorEnvelope && slicePaths.length > 0 && modelKeepOutPaths.length > 0
-        ? modelKeepOutPaths
-        : modelFootprintPaths
-      protectedAbovePaths = unionClipperPaths([
-        ...protectedAbovePaths,
-        ...solidFloorPaths,
-      ])
-    } else if (slicePaths.length > 0) {
-      protectedAbovePaths = unionClipperPaths([
+    const targetSectionAt = (levelIdx: number): ModelSection => {
+      const levelOut = sliceOutputs[levelIdx]
+      const sections = targetModels.map(({ feature }) => {
+        const mIdx = targetModelSliceIndex.get(feature.id)!
+        return {
+          feature,
+          section: levelOut.models[mIdx].section,
+        }
+      })
+      if (sections.length === 1) return sections[0].section
+      const paths: ClipperPath[] = []
+      let deviation = 0
+      for (const { feature, section } of sections) {
+        if (section.deviation > deviation) deviation = section.deviation
+        if (section.paths.length > 0) {
+          appendAll(paths, section.paths)
+        } else if (section.openChainCount > 0) {
+          appendAll(paths, modelSilhouetteClipperPaths(feature).map((path) => [...path].reverse()))
+          appendUniqueWarning(warnings, { code: 'surface3dOpenMesh' })
+        }
+      }
+      return { paths: unionClipperPaths(paths), deviation, openChainCount: 0 }
+    }
+
+    const workItems: StepdownLevelWorkItem[] = []
+    let protectedAbovePaths: ClipperPath[] = []
+    let usedOpenSliceFallback = false
+    let appliedDecimation = 0
+
+    for (let li = 0; li < roughLevels.length; li += 1) {
+      const z = roughLevels[li]
+      const protectionZ = z - axialLeave
+      const modelSection = targetSectionAt(li)
+      const slicePaths = modelSection.paths
+      if (modelSection.deviation > appliedDecimation) {
+        appliedDecimation = modelSection.deviation
+      }
+      for (const section of neighbourPlan?.sectionsByLevel.get(protectionZ)?.values() ?? []) {
+        if (section.deviation > appliedDecimation) appliedDecimation = section.deviation
+      }
+      const neighbourKeepOutPaths = neighbourPlan?.keepOutsByLevel.get(protectionZ) ?? []
+      const activeSubtractPaths = relatedSubtracts.length > 0
+        ? unionClipperPaths(
+          relatedSubtracts
+            .filter((subtract) => z >= subtract.bottomZ - 1e-9)
+            .flatMap((subtract) => subtract.paths),
+        )
+        : []
+      const outlinePaths = floorFootprintPaths.length > 0
+        ? pocketEnvelopeForShift(2 * appliedDecimation)
+        : outlineForShift(2 * appliedDecimation)
+      const levelOutlinePaths = relatedSubtracts.length > 0
+        ? intersectClipperPaths(outlinePaths, activeSubtractPaths)
+        : outlinePaths
+
+      if (levelOutlinePaths.length === 0) {
+        if (operation.debugToolpath) {
+          warnings.push({ code: 'debug', params: { text: `Debug: Z=${z.toFixed(4)} outside active subtract pocket depth` } })
+        }
+        continue
+      }
+
+      const modelKeepOutPaths = modelKeepOutsByLevel?.get(protectionZ) ?? []
+      appendClampBlockedWarnings(
+        warnings,
+        clampsBlockingArea(project, levelOutlinePaths, { z, expansion: initialInset }),
+      )
+      const surroundingProtectedPaths = buildProtectedFootprintPaths(project, {
+        targetFeatureIds: new Set(target.featureIds),
+        z,
+        featureClearanceZ: protectionZ,
+        featureExpansion: 0,
+        tabExpansion: 0,
+        clampExpansion: 0,
+        machiningEnvelopePaths: levelOutlinePaths,
+        excludeModels: protectsNeighbourMeshes,
+        protectBelowBottom: protectsNeighbourMeshes,
+      })
+      const retainedPaths = retainedPathsAtLevel(protectionZ, levelOutlinePaths)
+
+      const levelVertexCount = countPathVertices(slicePaths)
+        + countPathVertices(protectedAbovePaths)
+        + countPathVertices(surroundingProtectedPaths)
+        + countPathVertices(retainedPaths)
+        + countPathVertices(neighbourKeepOutPaths)
+      if (levelVertexCount > DEFAULT_SURFACE_3D_SLICE_VERTEX_BUDGET) {
+        return {
+          aborted: {
+            ok: false,
+            result: emptyResult(operation, {
+              code: 'surface3dMeshTooDense',
+              params: {
+                z: z.toFixed(4),
+                vertices: levelVertexCount,
+                budget: DEFAULT_SURFACE_3D_SLICE_VERTEX_BUDGET,
+              },
+            }),
+          },
+          workItems: [],
+          finalDecimation: appliedDecimation,
+        }
+      }
+
+      let protectedAtLevel = unionClipperPaths([
         ...protectedAbovePaths,
         ...slicePaths,
+        ...modelKeepOutPaths,
+        ...surroundingProtectedPaths,
+        ...retainedPaths,
+        ...neighbourKeepOutPaths,
       ])
+
+      if (modelSection.openChainCount > 0 && slicePaths.length === 0) {
+        protectedAtLevel = unionClipperPaths([
+          ...protectedAtLevel,
+          ...modelFootprintPaths,
+        ])
+        if (!usedOpenSliceFallback) {
+          warnings.push({ code: 'surface3dOpenMesh' })
+          usedOpenSliceFallback = true
+        }
+      }
+
+      const sliceArea = calculateClipperArea(slicePaths)
+      const isCriticalFloorLevel = criticalLevels.some((criticalLevel) => sameZ(criticalLevel, z))
+      workItems.push({
+        levelIndex: li,
+        z,
+        protectionZ,
+        levelOutlinePaths,
+        protectedAtLevel,
+        appliedDecimation,
+        initialInset,
+        barSection: barSectionAtZ(project, z),
+        isCriticalFloorLevel,
+        sliceArea,
+        protectedAboveCount: protectedAbovePaths.length,
+      })
+
+      const isSolidFloor = sliceArea > 0.95 * silhouetteArea
+      if (isSolidFloor || (modelSection.openChainCount > 0 && slicePaths.length === 0)) {
+        const solidFloorPaths = useModelFloorEnvelope && slicePaths.length > 0 && modelKeepOutPaths.length > 0
+          ? modelKeepOutPaths
+          : modelFootprintPaths
+        protectedAbovePaths = unionClipperPaths([
+          ...protectedAbovePaths,
+          ...solidFloorPaths,
+        ])
+      } else if (slicePaths.length > 0) {
+        protectedAbovePaths = unionClipperPaths([
+          ...protectedAbovePaths,
+          ...slicePaths,
+        ])
+      }
+    }
+
+    return { workItems, finalDecimation: appliedDecimation }
+  }
+
+  const assembleResolvedStepdown = (
+    outputs: readonly StepdownLevelWorkerOutput[],
+    finalDecimation: number,
+  ): Resolve3DSurfaceStepdownResult => {
+    const levels: Resolved3DSurfaceLevel[] = []
+    for (let i = 0; i < outputs.length; i += 1) {
+      const out = outputs[i]
+      if (operation.debugToolpath) {
+        warnings.push({ code: 'debug', params: { text: `Debug: Z=${out.z.toFixed(4)} protectionZ=${out.protectionZ.toFixed(4)} sliceArea=${out.sliceArea.toFixed(4)} protectedAbovePaths=${out.protectedAboveCount} clearable=${out.clearablePaths.length}` } })
+      }
+      if (out.clearablePaths.length > 0) {
+        if (out.insetRegions.length === 0) {
+          if (out.isCriticalFloorLevel) {
+            warnings.push({ code: 'surface3dFloorCollapsed', params: { z: out.z.toFixed(4) } })
+          }
+          if (operation.debugToolpath) {
+            warnings.push({ code: 'debug', params: { text: `Debug: Z=${out.z.toFixed(4)} no machinable region after initial inset` } })
+          }
+        } else {
+          levels.push({
+            z: out.z,
+            clearablePaths: out.clearablePaths,
+            baseRegions: out.baseRegions,
+            insetRegions: out.insetRegions,
+            isCriticalFloorLevel: out.isCriticalFloorLevel,
+          })
+        }
+      } else if (operation.debugToolpath) {
+        warnings.push({ code: 'debug', params: { text: `Debug: Z=${out.z.toFixed(4)} fully protected — no clearance area` } })
+      }
+    }
+
+    if (levels.length === 0) {
+      warnings.push({ code: 'surface3dNoLevels' })
+    }
+
+    return {
+      ok: true,
+      resolved: {
+        operationId: operation.id,
+        safeZ,
+        tool,
+        direction,
+        effectiveStepover,
+        maxLinkDistance,
+        decimationTolerance: finalDecimation,
+        regionMasked: regionMask !== null,
+        levels,
+        warnings,
+      },
     }
   }
 
-  if (levels.length === 0) {
-    warnings.push({ code: 'surface3dNoLevels' })
+  const sliceSetup: StepdownSliceWorkerSetup = {
+    models: sliceModelSpecs,
+    protectionLevels: envelopeProtectionLevels,
+  }
+  const sliceJobs: ComputeJob<StepdownSliceWorkerJob>[] = envelopeProtectionLevels.map((_, idx) => ({
+    jobIndex: idx,
+    payload: { levelIndex: idx },
+  }))
+  const levelSetup: StepdownLevelWorkerSetup = { cleanupEpsilon: 1e-3 }
+
+  if (runAsync && options?.surfaceBatchPool) {
+    const pool = options.surfaceBatchPool
+    return (async (): Promise<Resolve3DSurfaceStepdownResult> => {
+      const sliceJobResults = await runSurfaceKernelBatch(
+        pool,
+        SURFACE_KERNEL_IDS.stepdownSlices,
+        sliceSetup,
+        sliceJobs,
+        createStepdownSliceKernelInstance,
+      )
+      const sliceOutputs = sliceJobResults.map((res) => res.payload)
+      const folded = foldSliceResultsAndBuildWork(sliceOutputs)
+      if (folded.aborted) return folded.aborted
+      const levelJobs = batchStepdownLevelJobs(folded.workItems)
+      const levelJobResults = await runSurfaceKernelBatch(
+        pool,
+        SURFACE_KERNEL_IDS.stepdownLevels,
+        levelSetup,
+        levelJobs,
+        createStepdownLevelKernelInstance,
+      )
+      const outputs: StepdownLevelWorkerOutput[] = []
+      for (let i = 0; i < levelJobResults.length; i += 1) {
+        appendAll(outputs, levelJobResults[i].payload.items)
+      }
+      return assembleResolvedStepdown(outputs, folded.finalDecimation)
+    })()
   }
 
-  return {
-    ok: true,
-    resolved: {
-      operationId: operation.id,
-      safeZ,
-      tool,
-      direction,
-      effectiveStepover,
-      maxLinkDistance,
-      decimationTolerance: appliedDecimation,
-      regionMasked: regionMask !== null,
-      levels,
-      warnings,
-    },
-  }
+  const sliceInstance = createStepdownSliceKernelInstance(sliceSetup)
+  const sliceOutputs = sliceInstance.run(sliceJobs).map((res) => res.payload)
+  sliceInstance.dispose?.()
+  const folded = foldSliceResultsAndBuildWork(sliceOutputs)
+  if (folded.aborted) return folded.aborted
+  const levelInstance = createStepdownLevelKernelInstance(levelSetup)
+  const levelOutputs = folded.workItems.length > 0
+    ? levelInstance.run([{ jobIndex: 0, payload: { items: folded.workItems } }])[0].payload.items
+    : []
+  levelInstance.dispose?.()
+  return assembleResolvedStepdown(levelOutputs, folded.finalDecimation)
 }

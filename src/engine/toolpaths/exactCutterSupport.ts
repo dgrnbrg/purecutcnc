@@ -37,6 +37,11 @@
 import type { HeightMap } from './finishSurfaceParallel'
 import type { NormalizedTool } from './types'
 import { taperedBallSurfaceOffset, type TaperedBallProfile } from '../../taperedBallGeometry'
+import {
+  buildWorkerGeometryCacheKey,
+  getOrBuildCachedArtifact,
+} from './workerGeometryCache'
+import { exactMeshBufferFingerprint } from './modelSection'
 
 /**
  * A step between neighbouring cells taller than this many cells marks a cliff
@@ -77,6 +82,34 @@ interface SupportMesh {
   index: Uint32Array
 }
 
+const IDENTITY_SUPPORT_MATRIX = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 } as const
+
+function fingerprintHeightMap(heightMap: HeightMap): string {
+  const { data, cellRise, wallCoverage, modelOnly, width, height, originX, originY, cellSize } = heightMap
+  let h1 = 0x811c9dc5 | 0
+  let h2 = 0x811c9dc5 | 0
+  h1 = Math.imul(h1 ^ width, 0x01000193)
+  h2 = Math.imul(h2 ^ height, 0x01000193)
+  h1 = Math.imul(h1 ^ (Math.round(originX * 1000) | 0), 0x01000193)
+  h2 = Math.imul(h2 ^ (Math.round(originY * 1000) | 0), 0x01000193)
+  h1 = Math.imul(h1 ^ (Math.round(cellSize * 100000) | 0), 0x01000193)
+  const stride = Math.max(1, Math.floor(data.length / 64))
+  for (let i = 0; i < data.length; i += stride) {
+    const v = Number.isFinite(data[i]) ? (Math.round(data[i] * 1000) | 0) : 0x7f800000
+    h1 = Math.imul(h1 ^ v, 0x01000193)
+    h2 = Math.imul(h2 ^ (i + v), 0x01000193)
+  }
+  const riseFlag = cellRise !== undefined ? Math.round(cellRise * 1e6) : 0
+  const wallFlag = wallCoverage ? wallCoverage.length : 0
+  const modelFlag = modelOnly ? modelOnly.length : 0
+  return `${width}x${height}:${riseFlag}:${wallFlag}:${modelFlag}:${(h1 >>> 0).toString(16)}-${(h2 >>> 0).toString(16)}`
+}
+
+interface CachedExactCutterSupportBox {
+  readonly support: ExactCutterSupport | null
+  readonly byteSize: number
+}
+
 /**
  * The exact support for `tool` over `mesh`, consulted where `heightMap` has a
  * cliff in reach; `null` for a cutter it cannot drop exactly.
@@ -100,8 +133,50 @@ export function buildExactCutterSupport(
   }
   const radius = taperedBall ? taperedBall.outerRadius : tool.radius
   if (!(radius > 0)) return null
+
+  const taperedExtra = taperedBall
+    ? `:tb:${taperedBall.tipRadius}:${taperedBall.outerRadius}:${taperedBall.cuttingLength}:${taperedBall.taperAngle}:${taperedBall.apexOffset}`
+    : ''
+  const workerKey = buildWorkerGeometryCacheKey({
+    kind: 'exactCutterSupport',
+    definitionId: 'mesh-support',
+    meshHash: exactMeshBufferFingerprint(mesh.positions, mesh.index),
+    transform: IDENTITY_SUPPORT_MATRIX,
+    zTop: 0,
+    zBottom: 0,
+    query: {
+      cellSize: heightMap.cellSize,
+      bbox: {
+        minX: heightMap.originX,
+        maxX: heightMap.originX + heightMap.width * heightMap.cellSize,
+        minY: heightMap.originY,
+        maxY: heightMap.originY + heightMap.height * heightMap.cellSize,
+      },
+      toolRadius: radius,
+      toolType: tool.type,
+      vBitAngle: isVBit ? (tool.vBitAngle ?? null) : null,
+      extraKey: `${fingerprintHeightMap(heightMap)}${taperedExtra}`,
+    },
+  })
+
+  return getOrBuildCachedArtifact<CachedExactCutterSupportBox>(
+    workerKey,
+    () => buildExactCutterSupportUncached(mesh, heightMap, radius, isBall, isVBit, vBitInvSlope, taperedBall),
+    { estimateBytes: (box) => box.byteSize },
+  ).support
+}
+
+function buildExactCutterSupportUncached(
+  mesh: SupportMesh,
+  heightMap: HeightMap,
+  radius: number,
+  isBall: boolean,
+  isVBit: boolean,
+  vBitInvSlope: number,
+  taperedBall: TaperedBallProfile | null,
+): CachedExactCutterSupportBox {
   const near = cliffReach(heightMap, radius)
-  if (!near) return null
+  if (!near) return { support: null, byteSize: 64 }
 
   const { positions, index } = mesh
   const triangleCount = Math.floor(index.length / 3)
@@ -173,7 +248,18 @@ export function buildExactCutterSupport(
   let nearBlock: Uint8Array | null = null
   let lastQueryShankHit = false
 
-  return {
+  const byteSize = (
+    256
+    + triangleMaxZ.byteLength
+    + box.byteLength
+    + counts.byteLength
+    + spans.byteLength
+    + members.byteLength
+    + seen.byteLength
+    + nearBlockCols * ((hmHeight + 3) >> 2)
+  )
+
+  const support: ExactCutterSupport = {
     lastTipHitShank(): boolean {
       return lastQueryShankHit
     },
@@ -308,6 +394,7 @@ export function buildExactCutterSupport(
       return best
     },
   }
+  return { support, byteSize }
 }
 
 const MAX_PACKED_TRIANGLES = 2 ** 21
