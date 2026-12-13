@@ -20,6 +20,10 @@ import { findOperationTool } from '../toolPolicy'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { SimulationPlaybackInput, SimulationSetupView } from '../components/simulation/SimulationViewport'
 import type { FlatRoundBarDescriptor, SimulationGrid, SimulationReplayItem, SimulationResult } from '../engine/simulation'
+import {
+  buildGpuDeferredSimulationResult,
+  canDeferSimulationToGpu,
+} from '../engine/simulation/gpuDeferredReplay'
 import type { ComputeWorkerSource } from '../engine/computePool/protocol'
 import {
   createSimulationWorkerSource,
@@ -155,6 +159,7 @@ interface UseSimulationModelArgs {
     purpose: 'simulation',
     signal?: AbortSignal,
   ) => Promise<ToolpathResult | null>
+  getGpuReplayContext?: () => WebGL2RenderingContext | null
 }
 
 export function useSimulationModel({
@@ -165,6 +170,7 @@ export function useSimulationModel({
   selectedOperation,
   selectedToolpath,
   requestToolpath,
+  getGpuReplayContext,
 }: UseSimulationModelArgs): {
   simulationResult: SimulationResult | null
   simulationChainWarning: ToolpathWarning | null
@@ -412,6 +418,7 @@ export function useSimulationModel({
   const requestedBuildInput = useRef<SimulationResultInput | null>(simulationBuildInput)
   const requestEpochRef = useRef(0)
   const workerSourceRef = useRef<ComputeWorkerSource<unknown, unknown, unknown> | null>(null)
+  const getGpuReplayContextRef = useRef(getGpuReplayContext)
   const setupInputRef = useRef(setupInput)
   const canonicalPathsRef = useRef(canonicalPaths)
   const projectRef = useRef(project)
@@ -419,12 +426,13 @@ export function useSimulationModel({
   const setupScopedOperationsRef = useRef(setupScopedOperations)
   useLayoutEffect(() => {
     requestedBuildInput.current = simulationBuildInput
+    getGpuReplayContextRef.current = getGpuReplayContext
     setupInputRef.current = setupInput
     canonicalPathsRef.current = canonicalPaths
     projectRef.current = project
     simulationSetupRef.current = simulationSetup
     setupScopedOperationsRef.current = setupScopedOperations
-  }, [simulationBuildInput, setupInput, canonicalPaths, project, simulationSetup, setupScopedOperations])
+  }, [simulationBuildInput, getGpuReplayContext, setupInput, canonicalPaths, project, simulationSetup, setupScopedOperations])
 
   useEffect(() => {
     const source = createSimulationBrowserWorkerSource()
@@ -468,26 +476,34 @@ export function useSimulationModel({
     }
 
     const workerSource = workerSourceRef.current
-    const packed = workerSource !== null ? replayItemsForSimulationInput(simulationBuildInput) : null
-    if (workerSource !== null && packed !== null && packed.items.length > 0) {
+    const gpuGl = getGpuReplayContextRef.current?.() ?? null
+    const packed = (workerSource !== null || gpuGl !== null) ? replayItemsForSimulationInput(simulationBuildInput) : null
+    if (packed !== null && packed.items.length > 0) {
       void (async () => {
         await new Promise<void>((resolve) => { setTimeout(resolve, 0) })
         if (cancelled || controller.signal.aborted || buildEpoch !== requestEpochRef.current) return
-        try {
-          const tiled = await tiledSimulateReplayItemsAsync(
-            packed.localProject,
-            packed.items,
-            packed.options,
-            { workerSource, signal: controller.signal },
-          )
-          if (tiled !== null) {
-            commitResult(tiled)
-            return
-          }
-        } catch {
-          // Degrade cleanly to synchronous chunked fallback.
+        const activeGl = getGpuReplayContextRef.current?.() ?? gpuGl
+        if (canDeferSimulationToGpu(activeGl, packed.localProject, packed.items, packed.options)) {
+          commitResult(buildGpuDeferredSimulationResult(packed.localProject, packed.items, packed.options))
+          return
         }
-        if (cancelled || controller.signal.aborted || buildEpoch !== requestEpochRef.current) return
+        if (workerSource !== null) {
+          try {
+            const tiled = await tiledSimulateReplayItemsAsync(
+              packed.localProject,
+              packed.items,
+              packed.options,
+              { workerSource, signal: controller.signal },
+            )
+            if (tiled !== null) {
+              commitResult(tiled)
+              return
+            }
+          } catch {
+            // Degrade cleanly to synchronous chunked fallback.
+          }
+          if (cancelled || controller.signal.aborted || buildEpoch !== requestEpochRef.current) return
+        }
         const fallback = await computeSimulationResultAsync(simulationBuildInput, { signal: controller.signal })
         commitResult(fallback)
       })()
@@ -509,12 +525,13 @@ export function useSimulationModel({
   useEffect(() => {
     const workerSource = workerSourceRef.current
     const currentSetupInput = setupInputRef.current
+    const gpuGl = getGpuReplayContextRef.current?.() ?? null
     if (
       centerTab !== 'simulation'
       || simulationMode !== 'selected'
       || !hasSetupAndPaths
       || selectedInSetupId.length === 0
-      || workerSource === null
+      || (workerSource === null && gpuGl === null)
       || currentSetupInput === null
     ) {
       return
@@ -540,9 +557,17 @@ export function useSimulationModel({
     }
     if (replayCache.peek(baseKey) !== null) return
 
+    const options = simulationBuildOptions(currentSetupInput, simulationDetailCells)
+    const selectedTool = scopedOps[selectedIndex] ? findOperationTool(currentSetupInput.project, scopedOps[selectedIndex]) : null
+    const selectedIsProfiled = selectedTool?.type === 'bowl_tray' || selectedTool?.type === 'point_roundover'
+    if (!selectedIsProfiled && canDeferSimulationToGpu(gpuGl, currentSetupInput.project, priorItems, options)) {
+      replayCache.remember(baseKey, buildGpuDeferredSimulationResult(currentSetupInput.project, priorItems, options))
+      return
+    }
+    if (workerSource === null) return
+
     const controller = new AbortController()
     let cancelled = false
-    const options = simulationBuildOptions(currentSetupInput, simulationDetailCells)
     void tiledSimulateReplayItemsAsync(
       currentSetupInput.project,
       priorItems,

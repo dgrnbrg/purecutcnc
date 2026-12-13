@@ -19,11 +19,15 @@
  * Run with: npx tsx src/app/useSimulationModel.test.ts
  */
 
+import * as React from 'react'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { parseHTML } from 'linkedom'
+import { materializeGpuDeferredGrid } from '../engine/simulation/gpuDeferredReplay'
+import type { SimulationResult } from '../engine/simulation/types'
 import type { ToolpathResult } from '../engine/toolpaths'
 import type { Operation, Project, Tool } from '../types/project'
-import { newProject } from '../types/project'
+import { newProject, rectProfile } from '../types/project'
 import { useSimulationModel } from './useSimulationModel'
 import { computeSimulationResult } from './simulationCompute'
 import { applySimulationBuild, simulationResultForInput } from './simulationBuild'
@@ -302,7 +306,161 @@ function testVisibleOperationCount() {
   console.log('visible simulation operation count: PASSED')
 }
 
-try {
+function makeMockGpuContext(eligible: boolean): WebGL2RenderingContext {
+  const gl = {
+    RENDERER: 0x1f01,
+    MAX_TEXTURE_SIZE: 0x0d33,
+    isContextLost: () => false,
+    getExtension(name: string): unknown {
+      if (name === 'EXT_color_buffer_float') return eligible ? {} : null
+      if (name === 'EXT_blend_minmax') return eligible ? { MIN_EXT: 0x8007, MAX_EXT: 0x8008 } : null
+      if (name === 'EXT_float_blend') return eligible ? {} : null
+      if (name === 'WEBGL_debug_renderer_info') return { UNMASKED_RENDERER_WEBGL: 0x9246 }
+      return null
+    },
+    getParameter(pname: number): unknown {
+      if (pname === 0x9246 || pname === 0x1f01) return eligible ? 'Apple M2 Pro' : 'SwiftShader'
+      if (pname === 0x0d33) return 4096
+      return null
+    },
+  }
+  return gl as unknown as WebGL2RenderingContext
+}
+
+async function testGpuReplayDeferralAndCpuFallback() {
+  console.log('Testing getGpuReplayContext deferral and CPU replay fallback...')
+
+  const { window, document } = parseHTML('<!doctype html><html><body></body></html>')
+  const globals = globalThis as unknown as Record<string, unknown>
+  globals.window = window
+  globals.document = document
+  globals.HTMLElement = window.HTMLElement
+  globals.Element = window.Element
+  globals.Node = window.Node
+  globals.IS_REACT_ACT_ENVIRONMENT = true
+  if (typeof globals.navigator === 'undefined') {
+    globals.navigator = { language: 'en', languages: ['en'], userAgent: 'node', platform: '' }
+  }
+  ;(globalThis as unknown as { React?: typeof React }).React = React
+
+  const { createRoot } = await import('react-dom/client')
+  const { act } = React
+  const tick = (): Promise<void> => new Promise((resolve) => { setTimeout(resolve, 0) })
+
+  const op1 = makeOperation({ id: 'op-1', name: 'Op 1' })
+  const op2 = makeOperation({ id: 'op-2', name: 'Op 2' })
+  const base = newProject('gpu-defer-hook-test', 'mm')
+  const project: Project = {
+    ...base,
+    stock: { ...base.stock, profile: rectProfile(0, 0, 40, 30), thickness: 8 },
+    tools: [makeTool({ id: 'tool-1', diameter: 4 })],
+    operations: [op1, op2],
+  }
+  const tp1: ToolpathResult = {
+    operationId: op1.id,
+    moves: [
+      { kind: 'plunge', from: { x: 10, y: 15, z: 8 }, to: { x: 10, y: 15, z: 5 } },
+      { kind: 'cut', from: { x: 10, y: 15, z: 5 }, to: { x: 30, y: 15, z: 5 } },
+    ],
+    warnings: [],
+    bounds: { minX: 10, minY: 15, minZ: 5, maxX: 30, maxY: 15, maxZ: 8 },
+  }
+  const tp2: ToolpathResult = {
+    operationId: op2.id,
+    moves: [
+      { kind: 'plunge', from: { x: 15, y: 10, z: 8 }, to: { x: 15, y: 10, z: 4 } },
+      { kind: 'cut', from: { x: 15, y: 10, z: 4 }, to: { x: 15, y: 22, z: 4 } },
+    ],
+    warnings: [],
+    bounds: { minX: 15, minY: 10, minZ: 4, maxX: 15, maxY: 22, maxZ: 8 },
+  }
+  const pathMap = new Map<string, ToolpathResult>([
+    [op1.id, tp1],
+    [op2.id, tp2],
+  ])
+
+  const runCase = async (
+    label: string,
+    getGpuReplayContext?: () => WebGL2RenderingContext | null,
+    selectedOp: Operation = op1,
+  ): Promise<{ result: SimulationResult; playbackBase: ReturnType<NonNullable<UseSimulationModelResult['simulationPlaybackInput']>['getBaseGrid']> | null }> => {
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    const caseProject: Project = { ...project }
+    const requestToolpath = async (id: string) => pathMap.get(id) ?? null
+    const selectedToolpath = pathMap.get(selectedOp.id) ?? null
+    const state: { latest: UseSimulationModelResult | null } = { latest: null }
+    const recordLatest = (model: UseSimulationModelResult) => {
+      state.latest = model
+    }
+
+    function Harness() {
+      const model = useSimulationModel({
+        project: caseProject,
+        centerTab: 'simulation',
+        simulationMode: 'selected',
+        simulationDetailCells: 120,
+        selectedOperation: selectedOp,
+        selectedToolpath,
+        requestToolpath,
+        ...(getGpuReplayContext ? { getGpuReplayContext } : {}),
+      })
+      React.useEffect(() => {
+        recordLatest(model)
+      })
+      return null
+    }
+
+    try {
+      await act(async () => {
+        root.render(createElement(Harness))
+      })
+      for (let i = 0; i < 60 && !state.latest?.simulationResult; i += 1) {
+        await act(async () => { await tick() })
+      }
+      const resolved = state.latest
+      assert(resolved !== null && resolved.simulationResult !== null, `${label}: simulationResult should resolve`)
+      const result = resolved!.simulationResult!
+      const playbackBase = resolved!.simulationPlaybackInput ? resolved!.simulationPlaybackInput.getBaseGrid() : null
+      return { result, playbackBase }
+    } finally {
+      await act(async () => { root.unmount() })
+      host.remove()
+    }
+  }
+
+  // 1. Eligible WebGL2 context defers CPU cut (virgin topZ, populated moveTable & tileArena)
+  const eligibleGl = makeMockGpuContext(true)
+  const gpuCase = await runCase('eligible-gpu', () => eligibleGl, op2)
+  assert(gpuCase.result.stats.removedCellCount === 0, 'eligible GPU path must skip CPU applyMoveToGrid')
+  assert(gpuCase.result.grid.topZ.every((z) => z === 8), 'eligible GPU path must leave virgin topZ untouched')
+  assert(gpuCase.result.grid.moveTable?.count === 2, 'eligible GPU path must populate moveTable')
+  assert(gpuCase.result.grid.tileArena?.moveCount === 2, 'eligible GPU path must populate tileArena')
+  assert(gpuCase.playbackBase !== null, 'op2 should produce playbackBase')
+  assert(gpuCase.playbackBase!.moveTable?.count === 2, 'op2 pre-warmed playbackBase must populate moveTable')
+  assert(gpuCase.playbackBase!.tileArena?.moveCount === 2, 'op2 pre-warmed playbackBase must populate tileArena')
+  assert(gpuCase.playbackBase!.topZ.every((z) => z === 8), 'op2 pre-warmed GPU playbackBase must skip CPU cut')
+
+  const materializedStats = materializeGpuDeferredGrid(gpuCase.result.grid)
+  assert(materializedStats !== null && materializedStats.removedCellCount > 0, 'lazy materialization should cut cells')
+
+  // 2. Absent, null, and ineligible getGpuReplayContext seamlessly fall back to CPU replay
+  for (const [label, getter] of [
+    ['absent-getter', undefined],
+    ['null-getter', () => null],
+    ['ineligible-getter', () => makeMockGpuContext(false)],
+  ] as const) {
+    const cpuCase = await runCase(label, getter, op1)
+    assert(cpuCase.result.stats.removedCellCount > 0, `${label}: CPU fallback must cut stock`)
+    assert(cpuCase.result.grid.topZ.some((z) => z < 8), `${label}: CPU fallback must lower grid.topZ`)
+    assert(materializeGpuDeferredGrid(cpuCase.result.grid) === null, `${label}: CPU grid must not be marked deferred`)
+  }
+
+  console.log('getGpuReplayContext deferral and CPU fallback: PASSED')
+}
+
+async function main() {
   testSimulationResultIsNullOffSimulationTab()
   testSelectedOperationCount()
   testSimulationResultIsBuiltAfterTheTabCommits()
@@ -310,8 +468,8 @@ try {
   testPlaybackBaseGridIsLazyAndCached()
   testPlasmaOperationIsCountedAndPlayable()
   testVisibleOperationCount()
+  await testGpuReplayDeferralAndCpuFallback()
   console.log('\nAll useSimulationModel tests PASSED.')
-} catch (e) {
-  console.error(e)
-  throw e
 }
+
+await main()
