@@ -53,10 +53,21 @@ function test(name: string, fn: () => void): void {
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const SRC = resolve(HERE, '../..')
-const ENTRIES = [
+const ENTRIES: ReadonlyArray<{
+  readonly name: string
+  readonly path: string
+  readonly minModules: number
+  readonly extraForbiddenPackages?: readonly string[]
+}> = [
   { name: 'toolpath.worker.ts', path: resolve(HERE, 'toolpath.worker.ts'), minModules: 5 },
   { name: 'computeSub.worker.ts', path: resolve(HERE, 'computeSub.worker.ts'), minModules: 2 },
-] as const
+  {
+    name: 'simulationSub.worker.ts',
+    path: resolve(SRC, 'engine/simulation/simulationSub.worker.ts'),
+    minModules: 5,
+    extraForbiddenPackages: ['three', 'manifold-3d'],
+  },
+]
 
 /**
  * Forbidden *source* areas, by path prefix relative to `src/`. These own the
@@ -169,10 +180,12 @@ for (const entry of ENTRIES) {
   })
 
   test(`[${entry.name}] no React, store singleton or native-shell package is reachable`, () => {
-    for (const forbidden of FORBIDDEN_PACKAGES) {
-      const chain = graph.packages.get(forbidden)
-      if (chain) {
-        throw new Error(`${forbidden} is reachable via ${chain.map(short).join(' → ')}`)
+    const forbiddenList = [...FORBIDDEN_PACKAGES, ...(entry.extraForbiddenPackages ?? [])]
+    for (const forbidden of forbiddenList) {
+      for (const [pkg, chain] of graph.packages.entries()) {
+        if (pkg === forbidden || pkg.startsWith(`${forbidden}/`)) {
+          throw new Error(`${pkg} is reachable via ${chain.map(short).join(' → ')}`)
+        }
       }
     }
   })
