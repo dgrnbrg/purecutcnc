@@ -554,6 +554,7 @@ export interface WaterlineSliceWorkerSetup {
   readonly modelTopZ: number
   readonly sliceSampleEpsilon: number
   readonly sliceLimit: number
+  readonly useWasm?: boolean
 }
 
 export interface WaterlineSliceWorkerJob {
@@ -570,6 +571,7 @@ export interface WaterlineSliceWorkerResult {
 
 export interface WaterlineOffsetWorkerSetup {
   readonly toolOffset: number
+  readonly useWasm?: boolean
 }
 
 export interface WaterlineOffsetWorkerJob {
@@ -596,6 +598,7 @@ export interface WaterlineBandWorkerSetup {
   readonly intersectingAdds: readonly IntersectingAddSpan[]
   readonly toolOffset: number
   readonly projectTerminalCapsToTargetContact: boolean
+  readonly useWasm?: boolean
   readonly taperedBall?: {
     readonly profile: TaperedBallProfile
     readonly radialLeave: number
@@ -652,32 +655,47 @@ export interface WaterlineParallelExecutionContext {
   readonly surfaceBatchPool?: SurfaceComputePoolProvider
 }
 
-function waterlineUnion(paths: ClipperPath[]): ClipperPath[] {
-  return serializeCurveChords(paths).length > 0 ? unionClipperPaths(paths) : unionPathsWasm(paths)
+/**
+ * Minimum mesh triangle count for routing Waterline Clipper calls through Seam 4
+ * WASM (`clipper2_kernel.wasm`).
+ *
+ * Clipper2 WASM matches `clipper-lib` within `<= 0.5 µm` (`surfaceWasmEquivalence.test.ts`),
+ * but Clipper2's scanbeam ring order, `clean_closed_ring`, and `__int128` rounding
+ * differ from Clipper1 (`clipper-lib`) on legacy `< 10,000`-tri `.camj` fixtures
+ * locked by `finishSurfaceSlopeParity.test.ts`'s byte-exact G-code SHA-256 baseline,
+ * whereas `>= 10,000`-tri reliefs (`53k`, `61k` `hillsWaterlineProject`) get the
+ * full Waterline WASM speedup (`~139–141 ms`).
+ */
+const WATERLINE_WASM_MIN_TRIANGLES = 10_000
+
+function waterlineUnion(paths: ClipperPath[], useWasm = true): ClipperPath[] {
+  if (!useWasm || serializeCurveChords(paths).length > 0) return unionClipperPaths(paths)
+  return unionPathsWasm(paths)
 }
 
-function waterlineUnionEvenOdd(paths: ClipperPath[]): ClipperPath[] {
-  return serializeCurveChords(paths).length > 0
-    ? unionClipperPathsEvenOdd(paths)
-    : unionPathsWasm(paths, CLIPPER_WASM_FILL_TYPE.EvenOdd)
+function waterlineUnionEvenOdd(paths: ClipperPath[], useWasm = true): ClipperPath[] {
+  if (!useWasm || serializeCurveChords(paths).length > 0) return unionClipperPathsEvenOdd(paths)
+  return unionPathsWasm(paths, CLIPPER_WASM_FILL_TYPE.EvenOdd)
 }
 
-function waterlineDifference(subject: ClipperPath[], clip: ClipperPath[]): ClipperPath[] {
-  return serializeCurveChords(subject).length > 0 || serializeCurveChords(clip).length > 0
-    ? differenceClipperPaths(subject, clip)
-    : differencePathsWasm(subject, clip)
+function waterlineDifference(subject: ClipperPath[], clip: ClipperPath[], useWasm = true): ClipperPath[] {
+  if (!useWasm || serializeCurveChords(subject).length > 0 || serializeCurveChords(clip).length > 0) {
+    return differenceClipperPaths(subject, clip)
+  }
+  return differencePathsWasm(subject, clip)
 }
 
-function waterlineIntersect(subject: ClipperPath[], clip: ClipperPath[]): ClipperPath[] {
-  return serializeCurveChords(subject).length > 0 || serializeCurveChords(clip).length > 0
-    ? intersectClipperPaths(subject, clip)
-    : intersectPathsWasm(subject, clip)
+function waterlineIntersect(subject: ClipperPath[], clip: ClipperPath[], useWasm = true): ClipperPath[] {
+  if (!useWasm || serializeCurveChords(subject).length > 0 || serializeCurveChords(clip).length > 0) {
+    return intersectClipperPaths(subject, clip)
+  }
+  return intersectPathsWasm(subject, clip)
 }
 
-function waterlineOffset(paths: ClipperPath[], delta: number): ClipperPath[] {
+function waterlineOffset(paths: ClipperPath[], delta: number, useWasm = true): ClipperPath[] {
   if (paths.length === 0) return []
   if (Math.abs(delta) <= 1e-9) return paths
-  if (serializeCurveChords(paths).length > 0) return offsetClipperPaths(paths, delta)
+  if (!useWasm || serializeCurveChords(paths).length > 0) return offsetClipperPaths(paths, delta)
   return offsetPolygons(
     paths,
     Math.round(delta * DEFAULT_CLIPPER_SCALE),
@@ -688,7 +706,8 @@ function waterlineOffset(paths: ClipperPath[], delta: number): ClipperPath[] {
   )
 }
 
-function waterlinePointInPaths(paths: ClipperPath[], point: { x: number; y: number }): boolean {
+function waterlinePointInPaths(paths: ClipperPath[], point: { x: number; y: number }, useWasm = true): boolean {
+  if (!useWasm) return pointInClipperPaths(paths, point)
   return pointInPathsWasm(
     paths,
     Math.round(point.x * DEFAULT_CLIPPER_SCALE),
@@ -702,6 +721,7 @@ function clipWaterlineRingsAgainstAdds(
   intersectingAdds: readonly IntersectingAddSpan[],
   toolOffset: number,
   taperedBall?: { readonly profile: TaperedBallProfile; readonly radialLeave: number },
+  useWasm = true,
 ): ClipperPath[] {
   if (intersectingAdds.length === 0) return paths
   const active = intersectingAdds.filter((add) => z >= add.bottomZ - 1e-9 && z <= add.topZ + 1e-9)
@@ -711,14 +731,14 @@ function clipWaterlineRingsAgainstAdds(
     const parts: ClipperPath[] = []
     for (const add of active) {
       const reach = taperedBallReach(taperedBall.profile, Math.max(0, add.topZ - z)) + taperedBall.radialLeave
-      appendAll(parts, waterlineOffset(add.paths, reach))
+      appendAll(parts, waterlineOffset(add.paths, reach, useWasm))
     }
-    expanded = waterlineUnion(parts)
+    expanded = waterlineUnion(parts, useWasm)
   } else {
-    expanded = waterlineOffset(waterlineUnion(active.flatMap((add) => add.paths)), toolOffset)
+    expanded = waterlineOffset(waterlineUnion(active.flatMap((add) => add.paths), useWasm), toolOffset, useWasm)
   }
   if (expanded.length === 0) return paths
-  return waterlineDifference(paths, expanded)
+  return waterlineDifference(paths, expanded, useWasm)
 }
 
 function simplifySlicePolygonsWithCount(
@@ -751,6 +771,7 @@ export function createWaterlineSliceKernelInstance(
           Math.max(setup.effectiveBottom + setup.sliceSampleEpsilon, z + setup.sliceSampleEpsilon),
         )
   )
+  const useWasm = setup.useWasm ?? (Math.floor(setup.index.length / 3) >= WATERLINE_WASM_MIN_TRIANGLES)
   return {
     run(jobs) {
       if (jobs.length > 1) {
@@ -788,7 +809,7 @@ export function createWaterlineSliceKernelInstance(
             payload: { z, clampedZ, meshPaths: [], sliceVerts },
           }
         }
-        const meshPaths = waterlineUnionEvenOdd(paths)
+        const meshPaths = waterlineUnionEvenOdd(paths, useWasm)
         const meshPathChords = serializeCurveChords(meshPaths)
         return {
           jobIndex: job.jobIndex,
@@ -808,12 +829,13 @@ export function createWaterlineSliceKernelInstance(
 export function createWaterlineOffsetKernelInstance(
   setup: WaterlineOffsetWorkerSetup,
 ): ComputeKernelInstance<WaterlineOffsetWorkerJob, WaterlineOffsetWorkerResult> {
+  const useWasm = setup.useWasm ?? true
   return {
     run(jobs) {
       return jobs.map((job) => {
         const shadow = job.payload.shadow
         restoreCurveChords(shadow, job.payload.shadowChords)
-        const contourPaths = shadow.length > 0 ? waterlineOffset(shadow, setup.toolOffset) : []
+        const contourPaths = shadow.length > 0 ? waterlineOffset(shadow, setup.toolOffset, useWasm) : []
         const contourChords = serializeCurveChords(contourPaths)
         return {
           jobIndex: job.jobIndex,
@@ -851,6 +873,7 @@ function evaluateWaterlineBandTask(
     intersectingAdds,
     toolOffset,
     projectTerminalCapsToTargetContact,
+    useWasm = true,
     taperedBall,
   } = setup
   const rings: WaterlineEmittedBandRing[] = []
@@ -881,11 +904,12 @@ function evaluateWaterlineBandTask(
           break
         }
         const inward = clipWaterlineRingsAgainstAdds(
-          waterlineOffset([task.path], -distance),
+          waterlineOffset([task.path], -distance, useWasm),
           task.z,
           intersectingAdds,
           toolOffset,
           taperedBall,
+          useWasm,
         )
         if (inward.length === 0) {
           stoppedByCollapse = true
@@ -908,18 +932,19 @@ function evaluateWaterlineBandTask(
       stoppedByCollapse = true
       break
     }
-    const inward = waterlineOffset([task.lowerPath], -distance)
+    const inward = waterlineOffset([task.lowerPath], -distance, useWasm)
     if (inward.length === 0) {
       stoppedByCollapse = true
       break
     }
     const z = task.lowerZ + (task.upperZ - task.lowerZ) * Math.max(0, Math.min(1, distance / task.gap))
     const clippedToBand = clipWaterlineRingsAgainstAdds(
-      waterlineIntersect(inward, task.bandPaths),
+      waterlineIntersect(inward, task.bandPaths, useWasm),
       z,
       intersectingAdds,
       toolOffset,
       taperedBall,
+      useWasm,
     )
     if (clippedToBand.length === 0) {
       stoppedByCollapse = true
@@ -985,6 +1010,7 @@ function slicePolygonsToClipperPaths(
   decimationTolerance: number,
   budget: WaterlineSliceBudget,
   z: number,
+  useWasm = true,
 ): ClipperPath[] {
   const { paths, sliceVerts } = simplifySlicePolygonsWithCount(slicePolygons, decimationTolerance)
   // Counted before the even-odd union rather than after it: the union is itself
@@ -993,7 +1019,7 @@ function slicePolygonsToClipperPaths(
   if (!chargeWaterlineSliceBudget(sliceVerts, budget, z)) {
     return []
   }
-  return waterlineUnionEvenOdd(paths)
+  return waterlineUnionEvenOdd(paths, useWasm)
 }
 
 function clipperPathsToPointContoursForWaterline(paths: ClipperPath[]): Array<Array<{ x: number; y: number }>> {
@@ -1005,10 +1031,25 @@ function clipperPathsToPointContoursForWaterline(paths: ClipperPath[]): Array<Ar
     })))
 }
 
-export function maxContourGap(pathsA: ClipperPath[], pathsB: ClipperPath[]): number {
+export function maxContourGap(pathsA: ClipperPath[], pathsB: ClipperPath[], useWasm = true): number {
   if (pathsA.length === 0 && pathsB.length === 0) return 0
 
-  const xorResult = xorPathsWasm(pathsA, pathsB)
+  let xorResult: ClipperPath[]
+  if (useWasm) {
+    xorResult = xorPathsWasm(pathsA, pathsB)
+  } else {
+    const clipper = new ClipperLib.Clipper()
+    if (pathsA.length > 0) clipper.AddPaths(pathsA, ClipperLib.PolyType.ptSubject, true)
+    if (pathsB.length > 0) clipper.AddPaths(pathsB, ClipperLib.PolyType.ptClip, true)
+    const solution = new ClipperLib.Paths()
+    clipper.Execute(
+      ClipperLib.ClipType.ctXor,
+      solution,
+      ClipperLib.PolyFillType.pftNonZero,
+      ClipperLib.PolyFillType.pftNonZero,
+    )
+    xorResult = solution as ClipperPath[]
+  }
 
   if (xorResult.length === 0) return 0
 
@@ -1334,11 +1375,12 @@ function offsetClipperPathsRound(
   paths: ClipperPath[],
   delta: number,
   arcTolerance: number,
+  useWasm = true,
 ): ClipperPath[] {
   if (paths.length === 0) return []
   const scaledDelta = Math.round(delta * DEFAULT_CLIPPER_SCALE)
   if (scaledDelta === 0) return paths
-  if (serializeCurveChords(paths).length > 0) {
+  if (!useWasm || serializeCurveChords(paths).length > 0) {
     const offset = new ClipperLib.ClipperOffset()
     offset.ArcTolerance = arcTolerance
     offset.AddPaths(paths, ClipperLib.JoinType.jtRound, ClipperLib.EndType.etClosedPolygon)
@@ -1356,8 +1398,21 @@ function offsetClipperPathsRound(
   )
 }
 
-function rawUnionClipperPaths(paths: ClipperPath[]): ClipperPath[] {
-  return waterlineUnion(paths)
+function rawUnionClipperPaths(paths: ClipperPath[], useWasm = true): ClipperPath[] {
+  if (!useWasm) {
+    if (paths.length === 0) return []
+    const clipper = new ClipperLib.Clipper()
+    clipper.AddPaths(paths, ClipperLib.PolyType.ptSubject, true)
+    const solution = new ClipperLib.Paths()
+    clipper.Execute(
+      ClipperLib.ClipType.ctUnion,
+      solution,
+      ClipperLib.PolyFillType.pftNonZero,
+      ClipperLib.PolyFillType.pftNonZero,
+    )
+    return solution as ClipperPath[]
+  }
+  return waterlineUnion(paths, useWasm)
 }
 
 function createTaperedBallEnvelopeEvaluator(
@@ -1365,6 +1420,7 @@ function createTaperedBallEnvelopeEvaluator(
   sortedCoarseZs: number[],
   budget: WaterlineSliceBudget,
   config: TaperedBallEnvelopeConfig,
+  useWasm = true,
 ): TaperedBallEnvelopeEvaluator {
   const { profile, radialLeave, topZ, bottomZ, stepoverDistance, lengthEpsilon, onShankClearance } = config
   const cachedSlices = new Map<string, ClipperPath[]>()
@@ -1444,7 +1500,7 @@ function createTaperedBallEnvelopeEvaluator(
     const cached = sliceOffsetCache.get(key)
     if (cached !== undefined) return cached
     const res = roundArcTolOpt !== null
-      ? offsetClipperPathsRound(paths, delta, roundArcTolOpt)
+      ? offsetClipperPathsRound(paths, delta, roundArcTolOpt, useWasm)
       : offsetClipperPaths(paths, delta)
     sliceOffsetCache.set(key, res)
     return res
@@ -1465,7 +1521,7 @@ function createTaperedBallEnvelopeEvaluator(
       const raw: ClipperPath[] = []
       for (const zU of zs) appendAll(raw, getSlice(zU))
       const union = raw.length > 0
-        ? simplifyEnvelopePaths(rawUnionClipperPaths(raw), slabSimpTol)
+        ? simplifyEnvelopePaths(rawUnionClipperPaths(raw, useWasm), slabSimpTol)
         : []
       slabs.push({ topZ: zs[0], botZ: zs[zs.length - 1], zs, union })
     }
@@ -1542,31 +1598,32 @@ function createTaperedBallEnvelopeEvaluator(
             const slabKey = `${item.idx}:${item.intDelta}`
             let offsetSlab = slabOffsetCache.get(slabKey)
             if (offsetSlab === undefined) {
-              offsetSlab = offsetClipperPathsRound(slabs[item.idx].union, item.delta, roundArcTol)
+              offsetSlab = offsetClipperPathsRound(slabs[item.idx].union, item.delta, roundArcTol, useWasm)
               slabOffsetCache.set(slabKey, offsetSlab)
             }
             appendAll(upperParts, offsetSlab)
           }
-          cachedUpper = upperParts.length > 0 ? rawUnionClipperPaths(upperParts) : []
+          cachedUpper = upperParts.length > 0 ? rawUnionClipperPaths(upperParts, useWasm) : []
           upperEnvelopeCache.set(upperKey, cachedUpper)
         }
         appendAll(fluteParts, cachedUpper)
       }
 
       if (aboveFluteRaw.length > 0 || aboveFluteSlabs.length > 0) {
-        const fluteEnvelope = rawUnionClipperPaths(fluteParts)
-        const shankSource = rawUnionClipperPaths([...aboveFluteRaw, ...aboveFluteSlabs])
+        const fluteEnvelope = rawUnionClipperPaths(fluteParts, useWasm)
+        const shankSource = rawUnionClipperPaths([...aboveFluteRaw, ...aboveFluteSlabs], useWasm)
         const shankEnvelope = offsetClipperPathsRound(
           shankSource,
           profile.outerRadius + radialLeave + slabSimpTol,
           roundArcTol,
+          useWasm,
         )
-        if (waterlineDifference(shankEnvelope, fluteEnvelope).length > 0) {
+        if (waterlineDifference(shankEnvelope, fluteEnvelope, useWasm).length > 0) {
           onShankClearance()
         }
-        return rawUnionClipperPaths([...fluteEnvelope, ...shankEnvelope])
+        return rawUnionClipperPaths([...fluteEnvelope, ...shankEnvelope], useWasm)
       }
-      return rawUnionClipperPaths(fluteParts)
+      return rawUnionClipperPaths(fluteParts, useWasm)
     }
 
     for (const zU of envelopeZs) {
@@ -1582,14 +1639,14 @@ function createTaperedBallEnvelopeEvaluator(
     }
 
     if (aboveFluteRaw.length > 0) {
-      const fluteEnvelope = waterlineUnion(fluteParts)
-      const shankEnvelope = waterlineOffset(waterlineUnion(aboveFluteRaw), profile.outerRadius + radialLeave)
-      if (waterlineDifference(shankEnvelope, fluteEnvelope).length > 0) {
+      const fluteEnvelope = waterlineUnion(fluteParts, useWasm)
+      const shankEnvelope = waterlineOffset(waterlineUnion(aboveFluteRaw, useWasm), profile.outerRadius + radialLeave, useWasm)
+      if (waterlineDifference(shankEnvelope, fluteEnvelope, useWasm).length > 0) {
         onShankClearance()
       }
-      return waterlineUnion([...fluteEnvelope, ...shankEnvelope])
+      return waterlineUnion([...fluteEnvelope, ...shankEnvelope], useWasm)
     }
-    return waterlineUnion(fluteParts)
+    return waterlineUnion(fluteParts, useWasm)
   }
 
   return { getSlice, envelopeAt }
@@ -1601,13 +1658,14 @@ function buildWaterlineLevels(
   toolOffset: number,
   budget: WaterlineSliceBudget,
   taperedBallConfig?: TaperedBallEnvelopeConfig,
+  useWasm = true,
 ): WaterlineLevelBuild & { envelopeEvaluator?: TaperedBallEnvelopeEvaluator } {
   const levels: WaterlineLevel[] = []
   const sliceMaterialByZ = new Map<number, ClipperPath[]>()
   const sortedZs = uniqueDescendingZLevels(zLevels)
 
   if (taperedBallConfig) {
-    const evaluator = createTaperedBallEnvelopeEvaluator(sliceAtZ, sortedZs, budget, taperedBallConfig)
+    const evaluator = createTaperedBallEnvelopeEvaluator(sliceAtZ, sortedZs, budget, taperedBallConfig, useWasm)
     for (const z of sortedZs) {
       if (budget.exceeded) break
       sliceMaterialByZ.set(z, evaluator.getSlice(z))
@@ -1627,10 +1685,10 @@ function buildWaterlineLevels(
     if (slice.length > 0) {
       shadow = shadow.length === 0
         ? slice
-        : waterlineUnion([...shadow, ...slice])
+        : waterlineUnion([...shadow, ...slice], useWasm)
     }
     sliceMaterialByZ.set(z, slice)
-    const contourPaths = shadow.length > 0 ? waterlineOffset(shadow, toolOffset) : []
+    const contourPaths = shadow.length > 0 ? waterlineOffset(shadow, toolOffset, useWasm) : []
     levels.push({ z, contourPaths })
   }
 
@@ -1742,22 +1800,22 @@ function bboxOverlapRatio(
   return smaller > 0 ? inter / smaller : 0
 }
 
-function pathsAreRelatedForProjectedBand(upperPath: ClipperPath, lowerPath: ClipperPath): boolean {
+function pathsAreRelatedForProjectedBand(upperPath: ClipperPath, lowerPath: ClipperPath, useWasm = true): boolean {
   const upperArea = ClipperLib.Clipper.Area(upperPath)
   const lowerArea = ClipperLib.Clipper.Area(lowerPath)
   if (Math.sign(upperArea) !== Math.sign(lowerArea)) return false
 
   const upperCentroid = clipperPathCentroid(upperPath)
   const lowerCentroid = clipperPathCentroid(lowerPath)
-  if (waterlinePointInPaths([lowerPath], upperCentroid)) return true
-  if (waterlinePointInPaths([upperPath], lowerCentroid)) return true
+  if (waterlinePointInPaths([lowerPath], upperCentroid, useWasm)) return true
+  if (waterlinePointInPaths([upperPath], lowerCentroid, useWasm)) return true
   return bboxOverlapRatio(
     clipperPathBounds(upperPath),
     clipperPathBounds(lowerPath),
   ) >= WATERLINE_PROJECTED_MIN_BBOX_OVERLAP
 }
 
-function matchUpperPathsToLowerPaths(upperPaths: ClipperPath[], lowerPaths: ClipperPath[]): Map<number, ClipperPath[]> {
+function matchUpperPathsToLowerPaths(upperPaths: ClipperPath[], lowerPaths: ClipperPath[], useWasm = true): Map<number, ClipperPath[]> {
   const matches = new Map<number, ClipperPath[]>()
 
   for (const upperPath of upperPaths) {
@@ -1765,8 +1823,8 @@ function matchUpperPathsToLowerPaths(upperPaths: ClipperPath[], lowerPaths: Clip
     let bestGap = Number.POSITIVE_INFINITY
     for (let lowerIndex = 0; lowerIndex < lowerPaths.length; lowerIndex += 1) {
       const lowerPath = lowerPaths[lowerIndex]
-      if (!pathsAreRelatedForProjectedBand(upperPath, lowerPath)) continue
-      const gap = maxContourGap([upperPath], [lowerPath])
+      if (!pathsAreRelatedForProjectedBand(upperPath, lowerPath, useWasm)) continue
+      const gap = maxContourGap([upperPath], [lowerPath], useWasm)
       if (gap < bestGap) {
         bestGap = gap
         bestLowerIndex = lowerIndex
@@ -1781,7 +1839,7 @@ function matchUpperPathsToLowerPaths(upperPaths: ClipperPath[], lowerPaths: Clip
   return matches
 }
 
-function upperPathHasHigherParent(path: ClipperPath, higherLevel: WaterlineLevel | undefined): boolean {
+function upperPathHasHigherParent(path: ClipperPath, higherLevel: WaterlineLevel | undefined, useWasm = true): boolean {
   if (!higherLevel) return false
   const pathArea = Math.abs(ClipperLib.Clipper.Area(path))
   for (const higherPath of higherLevel.contourPaths) {
@@ -1789,7 +1847,7 @@ function upperPathHasHigherParent(path: ClipperPath, higherLevel: WaterlineLevel
     const smallerArea = Math.max(1, Math.min(pathArea, higherArea))
     const areaRatio = Math.max(pathArea, higherArea) / smallerArea
     if (areaRatio > WATERLINE_PROJECTED_PARENT_MAX_AREA_RATIO) continue
-    if (pathsAreRelatedForProjectedBand(higherPath, path)) return true
+    if (pathsAreRelatedForProjectedBand(higherPath, path, useWasm)) return true
   }
   return false
 }
@@ -1808,6 +1866,7 @@ function planProjectedWaterlineLevels(
   budget: WaterlineSliceBudget,
   pass: WaterlineRefinementPass,
   taperedBall?: { profile: TaperedBallProfile; radialLeave: number; envelopeEvaluator?: TaperedBallEnvelopeEvaluator },
+  useWasm = true,
 ): {
   coarseCopy: WaterlineLevel[]
   tasks: WaterlineBandTask[]
@@ -1820,7 +1879,7 @@ function planProjectedWaterlineLevels(
     topZ,
   }))
   const clipRingsAgainstAdds = (paths: ClipperPath[], z: number): ClipperPath[] =>
-    clipWaterlineRingsAgainstAdds(paths, z, intersectingAddSpans, toolOffset, taperedBall)
+    clipWaterlineRingsAgainstAdds(paths, z, intersectingAddSpans, toolOffset, taperedBall, useWasm)
   const coarseCopy: WaterlineLevel[] = coarseBuild.levels.map((level) => ({
     ...level,
     contourPaths: [...level.contourPaths],
@@ -1850,7 +1909,7 @@ function planProjectedWaterlineLevels(
     const slice = sliceProjectedAtZ(z)
     const contours = slice.length === 0
       ? []
-      : clipRingsAgainstAdds(waterlineOffset(slice, toolOffset), z)
+      : clipRingsAgainstAdds(waterlineOffset(slice, toolOffset, useWasm), z)
     pass.contourCache.set(key, contours)
     return contours
   }
@@ -1867,9 +1926,9 @@ function planProjectedWaterlineLevels(
     if (budget.exceeded) return false
     const center = clipperPathCentroid(path)
     const terminalCapPaths = clipRingsAgainstAdds([path], z)
-    if (!waterlinePointInPaths(terminalCapPaths, center)) return true
+    if (!waterlinePointInPaths(terminalCapPaths, center, useWasm)) return true
     const terminalMaterial = projectedMaterialAtZ(z - waterlineLengthEpsilon)
-    if (!waterlinePointInPaths(terminalMaterial, center)) return true
+    if (!waterlinePointInPaths(terminalMaterial, center, useWasm)) return true
 
     if (pass.dryRun) {
       if (projectTerminalCapsToTargetContact) pass.demandArea += clipperPathsArea(terminalCapPaths)
@@ -1888,7 +1947,7 @@ function planProjectedWaterlineLevels(
       { X: centerX - terminalRadius, Y: centerY + terminalRadius },
     ]
     const clippedTerminalPaths = clipRingsAgainstAdds(
-      waterlineIntersect([terminalPath], [path]),
+      waterlineIntersect([terminalPath], [path], useWasm),
       z,
     ).filter((candidate) => candidate.length >= 3)
 
@@ -1911,11 +1970,11 @@ function planProjectedWaterlineLevels(
     minimumGap: number,
   ): boolean => {
     if (budget.exceeded) return false
-    const gap = maxContourGap(matchedUpperPaths, [lowerPath])
+    const gap = maxContourGap(matchedUpperPaths, [lowerPath], useWasm)
     if (gap > maxObservedGap) maxObservedGap = gap
     if (gap <= minimumGap) return true
 
-    const bandPaths = waterlineDifference([lowerPath], matchedUpperPaths)
+    const bandPaths = waterlineDifference([lowerPath], matchedUpperPaths, useWasm)
     if (bandPaths.length === 0) return true
 
     if (pass.dryRun) {
@@ -1974,7 +2033,7 @@ function planProjectedWaterlineLevels(
       for (const activePath of active) {
         const related = nextContours.filter((path) => (
           !claimedNextContours.has(path)
-          && pathsAreRelatedForProjectedBand(path, activePath.path)
+          && pathsAreRelatedForProjectedBand(path, activePath.path, useWasm)
         ))
         if (related.length === 0) {
           if (!planProjectedBandFill(
@@ -2022,7 +2081,7 @@ function planProjectedWaterlineLevels(
     const higher = coarseBuild.levels[i - 1]
     if (upper.contourPaths.length === 0 || lower.contourPaths.length === 0) continue
 
-    const matches = matchUpperPathsToLowerPaths(upper.contourPaths, lower.contourPaths)
+    const matches = matchUpperPathsToLowerPaths(upper.contourPaths, lower.contourPaths, useWasm)
     const matchedLowerIndices = new Set(matches.keys())
     for (let lowerIndex = 0; lowerIndex < lower.contourPaths.length; lowerIndex += 1) {
       if (!matchedLowerIndices.has(lowerIndex)) {
@@ -2056,7 +2115,7 @@ function planProjectedWaterlineLevels(
         ? matchedLowerArea > upperSignedArea * 1.3
         : false
       const isLocalTop = forcedLocalTopPaths.has(upperPath)
-        || (!upperPathHasHigherParent(upperPath, higher)
+        || (!upperPathHasHigherParent(upperPath, higher, useWasm)
           && (isShrinkingFromLower || isCriticalFloorZ(upper.z)))
       if (!isLocalTop) continue
 
@@ -2239,6 +2298,7 @@ function generateProjectedWaterlineLevels(
   budget: WaterlineSliceBudget,
   pass: WaterlineRefinementPass,
   taperedBall?: { profile: TaperedBallProfile; radialLeave: number; envelopeEvaluator?: TaperedBallEnvelopeEvaluator },
+  useWasm = true,
 ): WaterlineLevelBuild & { metrics: WaterlineRefinementMetrics; suppressedCoarsePaths: WaterlineSuppressedPath[] } {
   const planned = planProjectedWaterlineLevels(
     coarseBuild,
@@ -2254,6 +2314,7 @@ function generateProjectedWaterlineLevels(
     budget,
     pass,
     taperedBall,
+    useWasm,
   )
   const bandSetup: WaterlineBandWorkerSetup = {
     stepoverDistance,
@@ -2263,6 +2324,7 @@ function generateProjectedWaterlineLevels(
     toolOffset,
     projectTerminalCapsToTargetContact,
     ...(taperedBall ? { taperedBall: { profile: taperedBall.profile, radialLeave: taperedBall.radialLeave } } : {}),
+    useWasm,
   }
   const outputs = planned.tasks.map((task) => evaluateWaterlineBandTask(task, bandSetup))
   return foldProjectedWaterlineBandOutputs(
@@ -2292,6 +2354,7 @@ async function generateProjectedWaterlineLevelsAsync(
   budget: WaterlineSliceBudget,
   pass: WaterlineRefinementPass,
   taperedBall?: { profile: TaperedBallProfile; radialLeave: number; envelopeEvaluator?: TaperedBallEnvelopeEvaluator },
+  useWasm = true,
 ): Promise<WaterlineLevelBuild & { metrics: WaterlineRefinementMetrics; suppressedCoarsePaths: WaterlineSuppressedPath[] }> {
   const planned = planProjectedWaterlineLevels(
     coarseBuild,
@@ -2307,6 +2370,7 @@ async function generateProjectedWaterlineLevelsAsync(
     budget,
     pass,
     taperedBall,
+    useWasm,
   )
   const bandSetup: WaterlineBandWorkerSetup = {
     stepoverDistance,
@@ -2324,6 +2388,7 @@ async function generateProjectedWaterlineLevelsAsync(
     toolOffset,
     projectTerminalCapsToTargetContact,
     ...(taperedBall ? { taperedBall: { profile: taperedBall.profile, radialLeave: taperedBall.radialLeave } } : {}),
+    useWasm,
   }
   const serializedTasks = planned.tasks.map((task) => {
     const taskChords = serializeCurveChords(collectWaterlineBandTaskContours(task))
@@ -2363,13 +2428,14 @@ function suppressProjectedCoarsePaths(
   suppressedPaths: WaterlineSuppressedPath[],
   xyTolerance: number,
   zTolerance: number,
+  useWasm = true,
 ): WaterlineLevel[] {
   if (suppressedPaths.length === 0) return coarseLevels
   return coarseLevels.map((level) => ({
     ...level,
     contourPaths: level.contourPaths.filter((path) => !suppressedPaths.some((suppressed) => (
       Math.abs(suppressed.z - level.z) <= zTolerance
-      && maxContourGap([path], [suppressed.path]) <= xyTolerance
+      && maxContourGap([path], [suppressed.path], useWasm) <= xyTolerance
     ))),
   }))
 }
@@ -2880,6 +2946,9 @@ function runFinishSurfaceWaterlinePipeline(
   )
   const adaptiveRefinementEnabled = operation.waterlineAdaptiveRefinement ?? true
 
+  // Every target model, as one surface (issue #934).
+  const stlData = surface.mesh
+  const useWasm = Math.floor(stlData.index.length / 3) >= WATERLINE_WASM_MIN_TRIANGLES
   const regionMask = restDomainPaths ? null : buildRegionMask(regionFeatures)
   // Build the composite allowed area for pre-generation contour clipping.
   // The waterline rings are tool-centre paths (already offset by toolOffset
@@ -2890,12 +2959,10 @@ function runFinishSurfaceWaterlinePipeline(
   // over-reach can never introduce a cut the unmasked operation would not
   // have made (see planning/REGION_FEATURE_SEMANTICS.md).
   const compositeAllowedForRegion: ClipperPath[] | null = restDomainPaths
-    ? (modelSilhouettePaths.length > 0 ? waterlineIntersect(modelSilhouettePaths, restDomainPaths) : restDomainPaths)
+    ? (modelSilhouettePaths.length > 0 ? waterlineIntersect(modelSilhouettePaths, restDomainPaths, useWasm) : restDomainPaths)
     : regionMask
       ? resolveRegionDomainCentre(modelSilhouettePaths, regionMask, toolOffset)
       : null
-  // Every target model, as one surface (issue #934).
-  const stlData = surface.mesh
   const sliceIndex = getCachedModelSliceIndex(stlData)
   const sliceSampleEpsilon = Math.max(Math.abs(modelTopZ - effectiveBottom) * 1e-6, 1e-6)
   const sliceDecimationTolerance = convertLength(
@@ -2955,7 +3022,7 @@ function runFinishSurfaceWaterlinePipeline(
     const polygons = sliceMeshAtZ(sliceIndex, clampedZ)
     return polygons.length === 0
       ? []
-      : slicePolygonsToClipperPaths(polygons, sliceDecimationTolerance, sliceBudget, clampedZ)
+      : slicePolygonsToClipperPaths(polygons, sliceDecimationTolerance, sliceBudget, clampedZ, useWasm)
   }
 
   const sliceAtZ = (z: number): ClipperPath[] => {
@@ -2969,8 +3036,8 @@ function runFinishSurfaceWaterlinePipeline(
       appendAll(addPaths, add.paths)
     }
     if (addPaths.length === 0) return meshPaths
-    if (meshPaths.length === 0) return waterlineUnion(addPaths)
-    return waterlineUnion([...meshPaths, ...addPaths])
+    if (meshPaths.length === 0) return waterlineUnion(addPaths, useWasm)
+    return waterlineUnion([...meshPaths, ...addPaths], useWasm)
   }
 
   // Clip envelope for waterline contours. When an intersecting add feature
@@ -2982,7 +3049,7 @@ function runFinishSurfaceWaterlinePipeline(
   // clearable region. When no intersecting adds are present, leave the
   // envelope undefined to avoid unnecessary clipping.
   const contourClipEnvelope = intersectingAdds.length > 0 && modelSilhouettePaths.length > 0
-    ? waterlineOffset(waterlineUnion(modelSilhouettePaths), toolOffset + 1e-3)
+    ? waterlineOffset(waterlineUnion(modelSilhouettePaths, useWasm), toolOffset + 1e-3, useWasm)
     : null
 
   // Containing subtracts define the pocket the model sits inside (e.g., the
@@ -3002,7 +3069,7 @@ function runFinishSurfaceWaterlinePipeline(
   // (block-with-pocket topology) won't have its union cover the model
   // silhouette, so containingSubtracts stays empty and clipping is skipped.
   const allRelatedSubtractPaths = relatedSubtracts.length > 0
-    ? waterlineUnion(relatedSubtracts.flatMap((sub) => sub.paths))
+    ? waterlineUnion(relatedSubtracts.flatMap((sub) => sub.paths), useWasm)
     : []
   const subtractUnionContainsModel = modelSilhouettePaths.length > 0
     && allRelatedSubtractPaths.length > 0
@@ -3016,13 +3083,13 @@ function runFinishSurfaceWaterlinePipeline(
       .filter((sub) => z >= sub.bottomZ - 1e-9 && z <= sub.topZ + 1e-9)
       .flatMap((sub) => sub.paths)
     if (active.length === 0) return []
-    return waterlineUnion(active)
+    return waterlineUnion(active, useWasm)
   }
   const machiningRegionAtZ = (z: number): ClipperPath[] | null => {
     const subtractMask = activeContainingSubtractMaskAtZ(z)
     if (subtractMask.length === 0) return null
     return contourClipEnvelope
-      ? waterlineIntersect(subtractMask, contourClipEnvelope)
+      ? waterlineIntersect(subtractMask, contourClipEnvelope, useWasm)
       : subtractMask
   }
 
@@ -3081,8 +3148,8 @@ function runFinishSurfaceWaterlinePipeline(
       appendAll(addPaths, add.paths)
     }
     if (addPaths.length === 0) return meshPaths
-    if (meshPaths.length === 0) return waterlineUnion(addPaths)
-    return waterlineUnion([...meshPaths, ...addPaths])
+    if (meshPaths.length === 0) return waterlineUnion(addPaths, useWasm)
+    return waterlineUnion([...meshPaths, ...addPaths], useWasm)
   }
 
   let coarseLevelBuild!: ReturnType<typeof buildWaterlineLevels>
@@ -3234,6 +3301,7 @@ function runFinishSurfaceWaterlinePipeline(
             envelopeEvaluator: projectedInputBuild.envelopeEvaluator,
           }
         : undefined,
+      useWasm,
     )
     const refinementFootprintArea = heightMapFootprintArea(baseHeightMap)
     const refinementBudgetArea = WATERLINE_REFINEMENT_COVERAGE * refinementFootprintArea
@@ -3255,6 +3323,7 @@ function runFinishSurfaceWaterlinePipeline(
             projectedLevelBuild.suppressedCoarsePaths,
             Math.max(waterlineLengthEpsilon, stepoverDistance * 0.25),
             waterlineLengthEpsilon,
+            useWasm,
           )
         : coarseLevelBuild.levels
       const refinedLevelBuild = projectedLevelBuild
@@ -3359,6 +3428,7 @@ function runFinishSurfaceWaterlinePipeline(
         direction,
         warnings,
         () => shankClearanceHit,
+        useWasm,
       )
     }
 
@@ -3385,6 +3455,7 @@ function runFinishSurfaceWaterlinePipeline(
               envelopeEvaluator: projectedInputBuild.envelopeEvaluator,
             }
           : undefined,
+        useWasm,
       ).then((projectedLevelBuild) => continueAfterProjectedBuild(projectedLevelBuild))
     }
 
@@ -3405,6 +3476,7 @@ function runFinishSurfaceWaterlinePipeline(
       modelTopZ,
       sliceSampleEpsilon,
       sliceLimit: sliceBudget.limit,
+      useWasm,
     }
     const runSliceBatchAsync = async (): Promise<{ moves: ToolpathMove[]; stepLevels: Set<number> }> => {
       if (sortedCoarseZs.length > 0) {
@@ -3470,7 +3542,7 @@ function runFinishSurfaceWaterlinePipeline(
           }
         }
         if (sliceBudget.exceeded) return refuseMeshTooDense(sliceBudget, warnings)
-        coarseLevelBuild = buildWaterlineLevels(effectiveStepLevels, sliceAtZ, toolOffset, sliceBudget, taperedBallCoarseConfig)
+        coarseLevelBuild = buildWaterlineLevels(effectiveStepLevels, sliceAtZ, toolOffset, sliceBudget, taperedBallCoarseConfig, useWasm)
         projectedInputBuild = intersectingAdds.length > 0
           ? buildWaterlineLevels(
               effectiveStepLevels,
@@ -3478,6 +3550,7 @@ function runFinishSurfaceWaterlinePipeline(
               toolOffset,
               sliceBudget,
               { ...taperedBallCoarseConfig, topZ: modelTopZ },
+              useWasm,
             )
           : coarseLevelBuild
         return continueAfterCoarseLevels()
@@ -3491,7 +3564,7 @@ function runFinishSurfaceWaterlinePipeline(
           const meshSlice = preSlicedMeshByKey.get(waterlineZKey(z)) ?? []
           const slice = useAdds ? mergeAddPathsForZ(z, meshSlice) : meshSlice
           if (slice.length > 0) {
-            shadow = shadow.length === 0 ? slice : waterlineUnion([...shadow, ...slice])
+            shadow = shadow.length === 0 ? slice : waterlineUnion([...shadow, ...slice], useWasm)
           }
           sliceMaterialByZ.set(z, slice)
           shadowPerZ.push(shadow)
@@ -3509,7 +3582,7 @@ function runFinishSurfaceWaterlinePipeline(
         const offsetResults = await runSurfaceKernelBatch(
           pool,
           SURFACE_KERNEL_IDS.waterlineOffsets,
-          { toolOffset },
+          { toolOffset, useWasm },
           offsetJobs,
           createWaterlineOffsetKernelInstance,
         )
@@ -3555,7 +3628,7 @@ function runFinishSurfaceWaterlinePipeline(
     sliceMeshAtLevelsBatch(sliceIndex, serialClampedZs)
   }
 
-  coarseLevelBuild = buildWaterlineLevels(effectiveStepLevels, sliceAtZ, toolOffset, sliceBudget, taperedBallCoarseConfig)
+  coarseLevelBuild = buildWaterlineLevels(effectiveStepLevels, sliceAtZ, toolOffset, sliceBudget, taperedBallCoarseConfig, useWasm)
   projectedInputBuild = intersectingAdds.length > 0
     ? buildWaterlineLevels(
         effectiveStepLevels,
@@ -3563,6 +3636,7 @@ function runFinishSurfaceWaterlinePipeline(
         toolOffset,
         sliceBudget,
         taperedBallCoarseConfig ? { ...taperedBallCoarseConfig, topZ: modelTopZ } : undefined,
+        useWasm,
       )
     : coarseLevelBuild
   return continueAfterCoarseLevels()
@@ -3604,6 +3678,7 @@ function emitWaterlineColumns(
   direction: CutDirection,
   warnings: ToolpathWarning[],
   getShankClearanceHit: () => boolean,
+  useWasm = true,
 ): { moves: ToolpathMove[]; stepLevels: Set<number> } {
 
   // Flatten waterlineLevels into individual closed-ring entries. Each level may
@@ -3727,8 +3802,10 @@ function emitWaterlineColumns(
         ? waterlineIntersect(
             waterlineLevels.flatMap((level) => level.contourPaths),
             contourClipEnvelope,
+            useWasm,
           )
         : waterlineLevels.flatMap((level) => level.contourPaths),
+      useWasm,
     )
     return machiningEnvelopePaths
   }
@@ -3802,7 +3879,7 @@ function emitWaterlineColumns(
   // footprint risks the body sweeping wedge material. Using 2*toolRadius
   // is a safe upper bound that covers the common radialLeave=0 case.
   const intersectingAddUnion = intersectingAdds.length > 0
-    ? waterlineUnion(intersectingAdds.flatMap((add) => add.paths))
+    ? waterlineUnion(intersectingAdds.flatMap((add) => add.paths), useWasm)
     : []
   const entryIsNearIntersectingAdd = intersectingAddUnion.length > 0
     ? (point: { x: number; y: number }): boolean => (
