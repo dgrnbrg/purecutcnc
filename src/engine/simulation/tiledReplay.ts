@@ -40,6 +40,7 @@ import {
   type ComputeJob,
   type ComputeJobResult,
   type ComputeKernel,
+  type ComputePool,
   type ComputePoolOptions,
   type ComputeWorkerSource,
 } from '../computePool/pool'
@@ -48,7 +49,13 @@ import type {
   ComputeWorkerReply,
   ComputeWorkerRequest,
 } from '../computePool/protocol'
-import { isComputeWorkerReply, registerComputeKernel } from '../computePool/protocol'
+import {
+  COMPUTE_LEASE_PING_INTERVAL_MS,
+  collectTransferables,
+  estimateSetupBytes,
+  isComputeWorkerReply,
+  registerComputeKernel,
+} from '../computePool/protocol'
 import type { ToolpathMove } from '../toolpaths/types'
 import type { ToolpathWarning } from '../toolpaths/warningCodes'
 import {
@@ -1861,6 +1868,7 @@ export const TILED_REPLAY_KERNEL_ID = 'simulation:replayStrip'
 export const MODEL_TARGET_STRIP_KERNEL_ID = 'simulation:modelTargetStrip'
 export const MODEL_DEVIATION_CLASSIFY_KERNEL_ID = 'simulation:modelDeviationClassify'
 export const MODEL_DEVIATION_REGIONS_KERNEL_ID = 'simulation:modelDeviationRegions'
+export const SIMULATION_TILED_KERNEL_ID = 'simulation:tiled'
 
 export type StripSplitAxis = 'rows' | 'cols'
 
@@ -1877,9 +1885,72 @@ export interface StripPartition {
   readonly winRowEnd: number
 }
 
-// ── Default Browser Worker Source Registry ──────────────────────────────────
+// ── Default Browser Worker Source & Persistent Pool Registry ────────────────
 
-let defaultSimulationWorkerSource: ComputeWorkerSource<unknown, unknown, unknown> | null = null
+type GenericComputePool = ComputePool<unknown, unknown, unknown>
+type GenericComputeWorkerSource = ComputeWorkerSource<unknown, unknown, unknown>
+
+let defaultSimulationWorkerSource: GenericComputeWorkerSource | null = null
+
+const simulationPoolCache = new WeakMap<GenericComputeWorkerSource, Map<string, GenericComputePool>>()
+const activeSimulationPools = new Set<GenericComputePool>()
+const poolToSource = new WeakMap<GenericComputePool, { readonly source: GenericComputeWorkerSource; readonly key: string }>()
+const poolInFlightBatches = new WeakMap<GenericComputePool, number>()
+let totalInFlightBatches = 0
+
+const fnKeyIds = new WeakMap<(...args: never[]) => unknown, number>()
+let nextFnKeyId = 1
+
+function getFunctionKeyId(fn: ((...args: never[]) => unknown) | undefined): string {
+  if (fn === undefined) return ''
+  let id = fnKeyIds.get(fn)
+  if (id === undefined) {
+    id = nextFnKeyId
+    nextFnKeyId += 1
+    fnKeyIds.set(fn, id)
+  }
+  return String(id)
+}
+
+function poolOptionsCacheKey(options?: ComputePoolOptions): string {
+  if (!options) return 'default'
+  const mw = options.maxWorkers !== undefined ? String(options.maxWorkers) : ''
+  const mb = options.maxBufferBytes !== undefined ? String(options.maxBufferBytes) : ''
+  const pw = options.perWorkerBytes !== undefined ? String(options.perWorkerBytes) : ''
+  const es = getFunctionKeyId(options.estimateSetupBytes as ((...args: never[]) => unknown) | undefined)
+  if (mw === '' && mb === '' && pw === '' && es === '') return 'default'
+  return `${mw}|${mb}|${pw}|${es}`
+}
+
+export interface SimulationLockManager {
+  request(name: string, callback: () => void | Promise<void>): Promise<void>
+}
+
+export interface SimulationWorkerSourceOptions {
+  readonly locks?: SimulationLockManager | null
+  readonly parentLockName?: string
+  readonly leasePingIntervalMs?: number
+}
+
+const sourceCleanupMap = new WeakMap<GenericComputeWorkerSource, () => void>()
+const activeSourceCleanups = new Set<() => void>()
+
+function generateSimulationParentLockName(): string {
+  const cryptoObj = typeof crypto !== 'undefined' ? crypto : undefined
+  if (cryptoObj && typeof cryptoObj.randomUUID === 'function') {
+    return `purecut-sim-parent-${cryptoObj.randomUUID()}`
+  }
+  return `purecut-sim-parent-${Math.random().toString(36).slice(2)}-${Date.now().toString(36)}`
+}
+
+function resolveDefaultSimulationLocks(): SimulationLockManager | null {
+  if (typeof navigator === 'undefined') return null
+  const locks = (navigator as { locks?: unknown }).locks
+  if (locks !== null && typeof locks === 'object' && typeof (locks as SimulationLockManager).request === 'function') {
+    return locks as SimulationLockManager
+  }
+  return null
+}
 
 export interface SimulationWorkerLike {
   postMessage(message: unknown, transfer?: Transferable[]): void
@@ -1891,15 +1962,99 @@ export interface SimulationWorkerLike {
 
 /**
  * Wrap a browser `Worker` factory in a `ComputeWorkerSource` without referencing
- * global `Worker` or `navigator` inside `tiledReplay.ts` (so worker graphs stay clean).
+ * global `Worker` directly inside `tiledReplay.ts` (so worker graphs stay clean).
+ * Holds an exclusive Web Lock (`parentLockName`) while workers are live so
+ * `simulationSub.worker.ts` stays alive across idle gaps and closes immediately
+ * on parent death, falling back to a periodic `ping` when Web Locks are absent.
  */
 export function createSimulationWorkerSource(
   workerFactory: () => SimulationWorkerLike,
   availableParallelism?: number,
+  options: SimulationWorkerSourceOptions = {},
 ): ComputeWorkerSource<unknown, unknown, unknown> {
-  return {
+  const locks = options.locks !== undefined ? options.locks : resolveDefaultSimulationLocks()
+  const parentLockName = options.parentLockName ?? generateSimulationParentLockName()
+  const leasePingIntervalMs = options.leasePingIntervalMs ?? COMPUTE_LEASE_PING_INTERVAL_MS
+
+  let releaseParentLock: (() => void) | null = null
+  let parentLockActive = false
+  let lockGen = 0
+  let pingTimer: ReturnType<typeof setInterval> | null = null
+  const livePorts = new Set<{ sendPing(): void; terminate(): void }>()
+
+  const stopPingLoop = (): void => {
+    if (pingTimer !== null) {
+      clearInterval(pingTimer)
+      pingTimer = null
+    }
+  }
+
+  const startPingLoop = (): void => {
+    if (pingTimer !== null || livePorts.size === 0) return
+    pingTimer = setInterval(() => {
+      for (const port of livePorts) {
+        port.sendPing()
+      }
+    }, leasePingIntervalMs)
+    ;(pingTimer as unknown as { unref?: () => void }).unref?.()
+  }
+
+  const releaseLockAndStopPings = (): void => {
+    lockGen += 1
+    stopPingLoop()
+    if (releaseParentLock !== null) {
+      const release = releaseParentLock
+      releaseParentLock = null
+      release()
+    }
+    parentLockActive = false
+  }
+
+  const cleanup = (): void => {
+    releaseLockAndStopPings()
+    for (const port of [...livePorts]) {
+      port.terminate()
+    }
+    livePorts.clear()
+    activeSourceCleanups.delete(cleanup)
+  }
+
+  const ensureParentLock = (): void => {
+    if (parentLockActive) return
+    if (locks === null) {
+      startPingLoop()
+      return
+    }
+    const myGen = lockGen
+    parentLockActive = true
+    try {
+      void Promise.resolve(locks.request(parentLockName, () => new Promise<void>((resolve) => {
+        if (myGen !== lockGen) {
+          resolve()
+          return
+        }
+        releaseParentLock = resolve
+      }))).catch(() => {
+        if (myGen === lockGen) {
+          parentLockActive = false
+          releaseParentLock = null
+          startPingLoop()
+        }
+      })
+    } catch {
+      if (myGen === lockGen) {
+        parentLockActive = false
+        releaseParentLock = null
+        startPingLoop()
+      }
+    }
+  }
+
+  const source: ComputeWorkerSource<unknown, unknown, unknown> = {
     availableParallelism,
     create: <TSetup, TJob, TResult>(): ComputeWorkerPort<TSetup, TJob, TResult> => {
+      ensureParentLock()
+      activeSourceCleanups.add(cleanup)
       const worker = workerFactory()
       let replyHandler: ((reply: ComputeWorkerReply<TResult>) => void) | null = null
       let failureHandler: ((error: Error) => void) | null = null
@@ -1907,16 +2062,41 @@ export function createSimulationWorkerSource(
       let bufferedFailure: Error | null = null
       let terminated = false
 
+      const managed = {
+        sendPing(): void {
+          if (terminated) return
+          try {
+            worker.postMessage({ kind: 'ping', epoch: 0 })
+          } catch {
+            // Best-effort lease heartbeat.
+          }
+        },
+        terminate(): void {
+          if (terminated) return
+          terminated = true
+          livePorts.delete(managed)
+          if (livePorts.size === 0) {
+            releaseLockAndStopPings()
+            activeSourceCleanups.delete(cleanup)
+          }
+          try {
+            worker.terminate()
+          } catch {
+            // Best-effort worker termination.
+          }
+        },
+      }
+
       const shutdown = (error: Error): void => {
         if (terminated) return
-        terminated = true
-        try {
-          worker.terminate()
-        } catch {
-          // Best-effort worker termination.
-        }
+        managed.terminate()
         if (failureHandler !== null) failureHandler(error)
         else bufferedFailure = error
+      }
+
+      livePorts.add(managed)
+      if (!parentLockActive) {
+        startPingLoop()
       }
 
       worker.onmessage = (event: { data: unknown }) => {
@@ -1942,7 +2122,10 @@ export function createSimulationWorkerSource(
       return {
         post(message: ComputeWorkerRequest<TSetup, TJob>, transfer: readonly ArrayBuffer[]): void {
           if (terminated) throw new Error('simulation sub-worker is terminated')
-          worker.postMessage(message, transfer as Transferable[])
+          const outbound = message.kind === 'install' && parentLockActive
+            ? { ...message, parentLockName }
+            : message
+          worker.postMessage(outbound, transfer as Transferable[])
         },
         onReply(handler) {
           replyHandler = handler
@@ -1957,19 +2140,85 @@ export function createSimulationWorkerSource(
           }
         },
         terminate() {
-          if (terminated) return
-          terminated = true
-          worker.terminate()
+          managed.terminate()
         },
       }
     },
+  }
+
+  sourceCleanupMap.set(source, cleanup)
+  return source
+}
+
+export function hasInFlightSimulationPoolBatch(): boolean {
+  return totalInFlightBatches > 0
+}
+
+export function releaseSimulationPoolContexts(
+  source?: ComputeWorkerSource<unknown, unknown, unknown> | null,
+): void {
+  if (source === null) return
+  if (source !== undefined) {
+    const byOptions = simulationPoolCache.get(source)
+    if (!byOptions) return
+    for (const pool of byOptions.values()) {
+      if ((poolInFlightBatches.get(pool) ?? 0) > 0) continue
+      pool.releaseContext()
+    }
+    return
+  }
+  for (const pool of activeSimulationPools) {
+    if ((poolInFlightBatches.get(pool) ?? 0) > 0) continue
+    pool.releaseContext()
+  }
+}
+
+export async function disposeSimulationPools(
+  source?: ComputeWorkerSource<unknown, unknown, unknown> | null,
+): Promise<void> {
+  if (source === null) return
+  if (source !== undefined) {
+    const byOptions = simulationPoolCache.get(source)
+    simulationPoolCache.delete(source)
+    const pools = byOptions ? [...byOptions.values()] : []
+    byOptions?.clear()
+    for (const pool of pools) {
+      activeSimulationPools.delete(pool)
+      try {
+        await pool.dispose()
+      } catch {
+        // Best-effort pool disposal.
+      }
+    }
+    sourceCleanupMap.get(source)?.()
+    return
+  }
+  const pools = [...activeSimulationPools]
+  activeSimulationPools.clear()
+  for (const pool of pools) {
+    const entry = poolToSource.get(pool)
+    if (entry) {
+      simulationPoolCache.get(entry.source)?.delete(entry.key)
+    }
+    try {
+      await pool.dispose()
+    } catch {
+      // Best-effort pool disposal.
+    }
+  }
+  for (const cleanup of [...activeSourceCleanups]) {
+    cleanup()
   }
 }
 
 export function setDefaultSimulationWorkerSource(
   source: ComputeWorkerSource<unknown, unknown, unknown> | null,
 ): void {
+  const previous = defaultSimulationWorkerSource
   defaultSimulationWorkerSource = source
+  if (previous !== null && previous !== source) {
+    void disposeSimulationPools(previous)
+  }
 }
 
 export function getDefaultSimulationWorkerSource(): ComputeWorkerSource<unknown, unknown, unknown> | null {
@@ -2983,18 +3232,20 @@ export async function tiledReplayItemsIntoGridAsync(
     }
   }
 
-  const pool = createComputePool(
-    REPLAY_STRIP_KERNEL,
-    source as ComputeWorkerSource<ReplayStripSetup, ReplayStripJob, ReplayStripResult> | null,
-    options.poolOptions,
-  )
+  let results: readonly ComputeJobResult<ReplayStripResult>[]
   try {
-    const results = await pool.runBatch(plan.jobs, { setup: plan.setup })
+    results = await runSimulationTiledBatch<ReplayStripJob, ReplayStripResult>(
+      source,
+      options.poolOptions,
+      { subKernelId: TILED_REPLAY_KERNEL_ID, subSetup: plan.setup },
+      plan.jobs,
+    )
+  } catch (error) {
     if (options.signal?.aborted) return null
-    stitchReplayResults(grid, results, lastItem)
-  } finally {
-    await pool.dispose()
+    throw error
   }
+  if (options.signal?.aborted) return null
+  stitchReplayResults(grid, results, lastItem)
 
   return {
     processedMoveCount: plan.moveCount,
@@ -3223,19 +3474,15 @@ export async function rasterModelTargetMeshesTiledAsync(
     }
   }
 
-  const pool = createComputePool(
-    MODEL_TARGET_STRIP_KERNEL,
-    source as ComputeWorkerSource<ModelTargetStripSetup, ModelTargetStripJob, ModelTargetStripResult> | null,
+  const results = await runSimulationTiledBatch<ModelTargetStripJob, ModelTargetStripResult>(
+    source,
     options.poolOptions,
+    { subKernelId: MODEL_TARGET_STRIP_KERNEL_ID, subSetup: setup },
+    jobs,
   )
-  try {
-    const results = await pool.runBatch(jobs, { setup })
-    for (let i = 0; i < results.length; i += 1) {
-      const r = results[i].payload
-      heights.set(r.heights, r.rowStart * grid.cols)
-    }
-  } finally {
-    await pool.dispose()
+  for (let i = 0; i < results.length; i += 1) {
+    const r = results[i].payload
+    heights.set(r.heights, r.rowStart * grid.cols)
   }
   return heights
 }
@@ -3674,21 +3921,17 @@ export async function classifyModelDeviationTiledAsync(
     }
   }
 
-  const pool = createComputePool(
-    MODEL_DEVIATION_CLASSIFY_KERNEL,
-    source as ComputeWorkerSource<ModelDeviationClassifySetup, ModelDeviationClassifyJob, ModelDeviationClassifyResult> | null,
+  const results = await runSimulationTiledBatch<ModelDeviationClassifyJob, ModelDeviationClassifyResult>(
+    source,
     options.poolOptions,
+    { subKernelId: MODEL_DEVIATION_CLASSIFY_KERNEL_ID, subSetup: setup },
+    jobs,
   )
-  try {
-    const results = await pool.runBatch(jobs, { setup })
-    for (let i = 0; i < results.length; i += 1) {
-      const r = results[i].payload
-      const off = r.rowStart * cols
-      cellClasses.set(r.cellClasses, off)
-      deviation.set(r.deviation, off)
-    }
-  } finally {
-    await pool.dispose()
+  for (let i = 0; i < results.length; i += 1) {
+    const r = results[i].payload
+    const off = r.rowStart * cols
+    cellClasses.set(r.cellClasses, off)
+    deviation.set(r.deviation, off)
   }
   return { cellClasses, deviation }
 }
@@ -3981,16 +4224,167 @@ export async function extractDeviationStripComponentsAsync(
     }
   }
 
-  const pool = createComputePool(
-    MODEL_DEVIATION_REGIONS_KERNEL,
-    source as ComputeWorkerSource<ModelDeviationRegionsSetup, ModelDeviationRegionsJob, ModelDeviationRegionsResult> | null,
+  const results = await runSimulationTiledBatch<ModelDeviationRegionsJob, ModelDeviationRegionsResult>(
+    source,
     options.poolOptions,
+    { subKernelId: MODEL_DEVIATION_REGIONS_KERNEL_ID, subSetup: setup },
+    jobs,
   )
+  return results.map((r) => r.payload)
+}
+
+export type SimulationTiledSubKernelId =
+  | typeof TILED_REPLAY_KERNEL_ID
+  | typeof MODEL_TARGET_STRIP_KERNEL_ID
+  | typeof MODEL_DEVIATION_CLASSIFY_KERNEL_ID
+  | typeof MODEL_DEVIATION_REGIONS_KERNEL_ID
+
+export type SimulationTiledSetup =
+  | { readonly subKernelId: typeof TILED_REPLAY_KERNEL_ID; readonly subSetup: ReplayStripSetup }
+  | { readonly subKernelId: typeof MODEL_TARGET_STRIP_KERNEL_ID; readonly subSetup: ModelTargetStripSetup }
+  | { readonly subKernelId: typeof MODEL_DEVIATION_CLASSIFY_KERNEL_ID; readonly subSetup: ModelDeviationClassifySetup }
+  | { readonly subKernelId: typeof MODEL_DEVIATION_REGIONS_KERNEL_ID; readonly subSetup: ModelDeviationRegionsSetup }
+
+export type SimulationTiledJob =
+  | ReplayStripJob
+  | ModelTargetStripJob
+  | ModelDeviationClassifyJob
+  | ModelDeviationRegionsJob
+
+export type SimulationTiledResult =
+  | ReplayStripResult
+  | ModelTargetStripResult
+  | ModelDeviationClassifyResult
+  | ModelDeviationRegionsResult
+
+function resolveTiledSubKernel(
+  subKernelId: SimulationTiledSubKernelId,
+): ComputeKernel<SimulationTiledSetup['subSetup'], SimulationTiledJob, SimulationTiledResult> {
+  switch (subKernelId) {
+    case TILED_REPLAY_KERNEL_ID:
+      return REPLAY_STRIP_KERNEL as unknown as ComputeKernel<
+        SimulationTiledSetup['subSetup'],
+        SimulationTiledJob,
+        SimulationTiledResult
+      >
+    case MODEL_TARGET_STRIP_KERNEL_ID:
+      return MODEL_TARGET_STRIP_KERNEL as unknown as ComputeKernel<
+        SimulationTiledSetup['subSetup'],
+        SimulationTiledJob,
+        SimulationTiledResult
+      >
+    case MODEL_DEVIATION_CLASSIFY_KERNEL_ID:
+      return MODEL_DEVIATION_CLASSIFY_KERNEL as unknown as ComputeKernel<
+        SimulationTiledSetup['subSetup'],
+        SimulationTiledJob,
+        SimulationTiledResult
+      >
+    case MODEL_DEVIATION_REGIONS_KERNEL_ID:
+      return MODEL_DEVIATION_REGIONS_KERNEL as unknown as ComputeKernel<
+        SimulationTiledSetup['subSetup'],
+        SimulationTiledJob,
+        SimulationTiledResult
+      >
+  }
+}
+
+export const SIMULATION_TILED_MULTIPLEX_KERNEL: ComputeKernel<
+  SimulationTiledSetup,
+  SimulationTiledJob,
+  SimulationTiledResult
+> = {
+  kernelId: SIMULATION_TILED_KERNEL_ID,
+
+  estimateSetupBytes(setup) {
+    const sub = resolveTiledSubKernel(setup.subKernelId)
+    return sub.estimateSetupBytes ? sub.estimateSetupBytes(setup.subSetup) : estimateSetupBytes(setup.subSetup)
+  },
+
+  estimatePerWorkerBytes(setup) {
+    const sub = resolveTiledSubKernel(setup.subKernelId)
+    if (sub.estimatePerWorkerBytes) return sub.estimatePerWorkerBytes(setup.subSetup)
+    return sub.estimateSetupBytes ? sub.estimateSetupBytes(setup.subSetup) : estimateSetupBytes(setup.subSetup)
+  },
+
+  resultTransfer(results) {
+    if (results.length === 0) return []
+    const sample = results[0].payload
+    if ('interiorTopZ' in sample && REPLAY_STRIP_KERNEL.resultTransfer) {
+      return REPLAY_STRIP_KERNEL.resultTransfer(results as readonly ComputeJobResult<ReplayStripResult>[])
+    }
+    if ('heights' in sample && MODEL_TARGET_STRIP_KERNEL.resultTransfer) {
+      return MODEL_TARGET_STRIP_KERNEL.resultTransfer(results as readonly ComputeJobResult<ModelTargetStripResult>[])
+    }
+    if ('cellClasses' in sample && MODEL_DEVIATION_CLASSIFY_KERNEL.resultTransfer) {
+      return MODEL_DEVIATION_CLASSIFY_KERNEL.resultTransfer(results as readonly ComputeJobResult<ModelDeviationClassifyResult>[])
+    }
+    if ('stripLabels' in sample && MODEL_DEVIATION_REGIONS_KERNEL.resultTransfer) {
+      return MODEL_DEVIATION_REGIONS_KERNEL.resultTransfer(results as readonly ComputeJobResult<ModelDeviationRegionsResult>[])
+    }
+    return collectTransferables(results)
+  },
+
+  create(setup) {
+    const sub = resolveTiledSubKernel(setup.subKernelId)
+    return sub.create(setup.subSetup)
+  },
+}
+
+registerComputeKernel(SIMULATION_TILED_MULTIPLEX_KERNEL)
+
+function getOrCreateSimulationPool(
+  source: GenericComputeWorkerSource,
+  poolOptions?: ComputePoolOptions,
+): ComputePool<SimulationTiledSetup, SimulationTiledJob, SimulationTiledResult> {
+  let byOptions = simulationPoolCache.get(source)
+  if (byOptions === undefined) {
+    byOptions = new Map<string, GenericComputePool>()
+    simulationPoolCache.set(source, byOptions)
+  }
+  const key = poolOptionsCacheKey(poolOptions)
+  let pool = byOptions.get(key)
+  if (pool === undefined) {
+    pool = createComputePool(
+      SIMULATION_TILED_MULTIPLEX_KERNEL,
+      source as ComputeWorkerSource<SimulationTiledSetup, SimulationTiledJob, SimulationTiledResult>,
+      poolOptions,
+    ) as GenericComputePool
+    byOptions.set(key, pool)
+    activeSimulationPools.add(pool)
+    poolToSource.set(pool, { source, key })
+  }
+  return pool as ComputePool<SimulationTiledSetup, SimulationTiledJob, SimulationTiledResult>
+}
+
+async function runSimulationTiledBatch<TJob extends SimulationTiledJob, TResult extends SimulationTiledResult>(
+  source: GenericComputeWorkerSource | null,
+  poolOptions: ComputePoolOptions | undefined,
+  subSetup: SimulationTiledSetup,
+  jobs: readonly ComputeJob<TJob>[],
+): Promise<readonly ComputeJobResult<TResult>[]> {
+  if (source === null) {
+    const serialPool = createComputePool(
+      SIMULATION_TILED_MULTIPLEX_KERNEL,
+      null,
+      poolOptions,
+    )
+    try {
+      const results = await serialPool.runBatch(jobs, { setup: subSetup })
+      return results as readonly ComputeJobResult<TResult>[]
+    } finally {
+      await serialPool.dispose()
+    }
+  }
+  const pool = getOrCreateSimulationPool(source, poolOptions)
+  totalInFlightBatches += 1
+  poolInFlightBatches.set(pool, (poolInFlightBatches.get(pool) ?? 0) + 1)
   try {
-    const results = await pool.runBatch(jobs, { setup })
-    return results.map((r) => r.payload)
+    const results = await pool.runBatch(jobs, { setup: subSetup })
+    return results as readonly ComputeJobResult<TResult>[]
   } finally {
-    await pool.dispose()
+    const remaining = Math.max(0, (poolInFlightBatches.get(pool) ?? 1) - 1)
+    poolInFlightBatches.set(pool, remaining)
+    totalInFlightBatches = Math.max(0, totalInFlightBatches - 1)
   }
 }
 

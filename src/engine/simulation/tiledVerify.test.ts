@@ -45,6 +45,7 @@ import {
 import { createNodeComputeWorkerSource } from '../computePool/nodeTransport'
 import type { ComputeWorkerSource } from '../computePool/pool'
 import type { ToolpathMove } from '../toolpaths/types'
+import { runVerification } from '../../app/verify/verifyRun'
 import { createSimulationGrid } from './grid'
 import {
   classifyModelDeviation,
@@ -55,6 +56,13 @@ import {
   type ModelDeviationRegion,
 } from './modelDeviation'
 import { buildModelTargetHeightfield, buildModelTargetHeights } from './modelTarget'
+import {
+  disposeSimulationPools,
+  hasInFlightSimulationPoolBatch,
+  releaseSimulationPoolContexts,
+  setDefaultSimulationWorkerSource,
+  tiledReplayItemsIntoGridAsync,
+} from './tiledReplay'
 import type { SimulationGrid, SimulationReplayItem } from './types'
 
 const STRIP_COUNTS = [1, 2, 3, 7, 8] as const
@@ -333,6 +341,180 @@ async function testEndToEndVerifyWithNodeWorkerPool(): Promise<void> {
   bytesEqual(workerVerify.deviation, reference.deviation, 'verify-worker-deviation')
   assert.deepEqual(workerVerify.summary, reference.summary, 'verify-worker-summary')
   assertRegionsMatch(workerVerify.regions, reference.regions, 'verify-worker-regions')
+  assert(
+    spawnCount <= 8,
+    `all 4 Verify stages share <= 8 warm workers (spawnCount=${spawnCount})`,
+  )
+  await disposeSimulationPools(nodeWorkerSource)
+}
+
+async function testWarmPoolReuseAcrossReplayAndVerify(): Promise<void> {
+  console.log('Testing warm multiplexed pool reuse across Replay + multi-stage Verify + runVerification...')
+  const baseProject = buildTestBlockProject()
+  const project: Project = {
+    ...baseProject,
+    tools: [
+      {
+        id: 'tool-1',
+        name: '4mm Flat',
+        type: 'flat_endmill',
+        diameter: 4,
+        units: 'mm',
+        vBitAngle: null,
+        flutes: 2,
+        material: 'carbide',
+        defaultRpm: 18000,
+        defaultFeed: 1500,
+        defaultPlungeFeed: 400,
+        defaultStepdown: 2,
+        defaultStepover: 0.5,
+        maxCutDepth: 20,
+      },
+      {
+        id: 'tool-2',
+        name: '6mm Flat',
+        type: 'flat_endmill',
+        diameter: 6,
+        units: 'mm',
+        vBitAngle: null,
+        flutes: 2,
+        material: 'carbide',
+        defaultRpm: 18000,
+        defaultFeed: 1500,
+        defaultPlungeFeed: 400,
+        defaultStepdown: 2,
+        defaultStepover: 0.5,
+        maxCutDepth: 20,
+      },
+    ],
+    operations: baseProject.operations.map((op, i) => ({
+      ...op,
+      toolRef: i === 0 ? 'tool-1' : 'tool-2',
+    })),
+  }
+  const items: SimulationReplayItem[] = [
+    {
+      operationId: 'op-rough',
+      operationName: 'Rough',
+      toolRef: 'tool-1',
+      toolType: 'flat_endmill',
+      toolRadius: 2,
+      vBitAngle: null,
+      toolpath: {
+        operationId: 'op-rough',
+        moves: [
+          { kind: 'cut', from: { x: 14, y: 12, z: 6.4 }, to: { x: 28, y: 12, z: 6.4 } },
+          { kind: 'cut', from: { x: 14, y: 18, z: 6.4 }, to: { x: 28, y: 18, z: 6.4 } },
+        ],
+        bounds: null,
+        warnings: [],
+      },
+    },
+    {
+      operationId: 'op-finish',
+      operationName: 'Finish',
+      toolRef: 'tool-2',
+      toolType: 'flat_endmill',
+      toolRadius: 3,
+      vBitAngle: null,
+      toolpath: {
+        operationId: 'op-finish',
+        moves: [
+          { kind: 'cut', from: { x: 13.5, y: 15, z: 6.0 }, to: { x: 28.5, y: 15, z: 6.0 } },
+        ],
+        bounds: null,
+        warnings: [],
+      },
+    },
+  ]
+
+  const kernelModuleUrl = new URL('./tiledReplay.ts', import.meta.url).href
+  const baseWorkerSource = createNodeComputeWorkerSource({
+    availableParallelism: 10,
+    kernelModules: [kernelModuleUrl],
+  })
+  let spawnCount = 0
+  const nodeWorkerSource: ComputeWorkerSource<unknown, unknown, unknown> = {
+    availableParallelism: 10,
+    create(index: number) {
+      spawnCount += 1
+      return baseWorkerSource.create(index)
+    },
+  }
+
+  setDefaultSimulationWorkerSource(nodeWorkerSource)
+  try {
+    // 1. Replay stage warms up at most 8 workers
+    const replayGrid = createSimulationGrid(project, { targetLongAxisCells: 80 })
+    const replayOutcome = await tiledReplayItemsIntoGridAsync(replayGrid, items, {
+      workerSource: nodeWorkerSource,
+    })
+    assert(replayOutcome !== null)
+    const workersAfterReplay = spawnCount
+    assert(workersAfterReplay > 0 && workersAfterReplay <= 8, `Replay spawned ${workersAfterReplay} <= 8 workers`)
+
+    // 2. Full 4-stage Verify (target + replay attribution + classify + regions) reuses the SAME warm pool
+    const verify1 = await verifyAgainstModel({
+      project,
+      items,
+      detailCells: 80,
+      tiled: { workerSource: nodeWorkerSource },
+    })
+    assert.equal(verify1.status, 'verified')
+    assert.equal(
+      spawnCount,
+      workersAfterReplay,
+      `Verify stages reused Replay workers without respawning (${spawnCount} vs ${workersAfterReplay})`,
+    )
+
+    // 3. Second Verify after releaseSimulationPoolContexts() keeps workers warm (0 respawns)
+    releaseSimulationPoolContexts(nodeWorkerSource)
+    const verify2 = await verifyAgainstModel({
+      project,
+      items,
+      detailCells: 80,
+      tiled: { workerSource: nodeWorkerSource },
+    })
+    assert.equal(verify2.status, 'verified')
+    assert.equal(spawnCount, workersAfterReplay, 'releaseSimulationPoolContexts keeps Verify workers warm')
+
+    // 4. End-to-end runVerification releases idle context in finally without respawning workers
+    const toolpaths = new Map(items.map((item) => [item.operationId, item.toolpath]))
+    const setup = project.setups[0]
+    const runRes = await runVerification({
+      request: {
+        project,
+        setupId: setup.id,
+        comparison: 'modelInternal',
+        uptoOperationId: 'op-finish',
+        detailCells: 80,
+        tolerance: null,
+      },
+      setup,
+      operations: project.operations,
+      toolpaths,
+      definition: null,
+    }, {
+      yieldNow: async () => {},
+    })
+    assert(runRes !== null && runRes.status === 'verified')
+    assert.equal(spawnCount, workersAfterReplay, 'runVerification uses warm pool without respawning')
+    assert.equal(hasInFlightSimulationPoolBatch(), false)
+
+    // 5. Explicit disposeSimulationPools tears down workers cleanly
+    await disposeSimulationPools(nodeWorkerSource)
+    const verify3 = await verifyAgainstModel({
+      project,
+      items,
+      detailCells: 80,
+      tiled: { workerSource: nodeWorkerSource },
+    })
+    assert.equal(verify3.status, 'verified')
+    assert.equal(spawnCount, workersAfterReplay * 2, 'post-dispose Verify spawns fresh workers cleanly')
+  } finally {
+    setDefaultSimulationWorkerSource(null)
+    await disposeSimulationPools()
+  }
 }
 
 async function testTiedMaxDeviationParity(): Promise<void> {
@@ -385,6 +567,7 @@ async function main(): Promise<void> {
   await testMultiSeamUnionFindAndDeviationParity()
   await testTiedMaxDeviationParity()
   await testEndToEndVerifyWithNodeWorkerPool()
+  await testWarmPoolReuseAcrossReplayAndVerify()
   console.log('All tiled Verify tests PASSED.')
 }
 

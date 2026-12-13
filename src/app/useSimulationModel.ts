@@ -23,6 +23,7 @@ import type { FlatRoundBarDescriptor, SimulationGrid, SimulationReplayItem, Simu
 import type { ComputeWorkerSource } from '../engine/computePool/protocol'
 import {
   createSimulationWorkerSource,
+  disposeSimulationPools,
   setDefaultSimulationWorkerSource,
   tiledSimulateReplayItemsAsync,
   type SimulationWorkerLike,
@@ -430,6 +431,7 @@ export function useSimulationModel({
     workerSourceRef.current = source
     setDefaultSimulationWorkerSource(source)
     return () => {
+      void disposeSimulationPools(workerSourceRef.current)
       if (workerSourceRef.current === source) {
         workerSourceRef.current = null
       }
