@@ -25,7 +25,9 @@ import type { SurfaceRestInput } from './finishSurface'
 import { DEFAULT_CLIPPER_SCALE, fromClipperPath, normalizeToolForProject, resolveFeatureZSpan, toClipperPath } from './geometry'
 import type { ClosedGuideFragment } from './guideFragments'
 import { differenceClipperPaths, intersectClipperPaths, unionClipperPaths } from './modelProtection'
+import { appendAll } from './appendAll'
 import { serializeCurveChords } from './curveChordEvidence'
+import { blellochUnionClipperPaths, toConservativeUpperF32 } from './fastSweepingGeodesic'
 import {
   CLIPPER_WASM_END_TYPE,
   CLIPPER_WASM_JOIN_TYPE,
@@ -236,7 +238,12 @@ export function sweptMovesAtDepth(moves: readonly ToolpathMove[], tool: Normaliz
       if (from.z > z) from = atDepth
       else to = atDepth
     }
-    const radius = Math.floor(profileRadius(tool, Math.max(from.z, to.z), z) / GRID) * GRID
+    const rawTipZ = Math.max(from.z, to.z)
+    const upperTipZ = toConservativeUpperF32(rawTipZ)
+    const tipZ = rawTipZ <= z
+      ? Math.min(z, upperTipZ)
+      : Math.min(z + GRID / 10, upperTipZ)
+    const radius = Math.floor(profileRadius(tool, tipZ, z) / GRID) * GRID
     if (radius <= GRID) {
       active = undefined
       continue
@@ -259,6 +266,21 @@ export function sweptMovesAtDepth(moves: readonly ToolpathMove[], tool: Normaliz
     paths: dedupeSweepPaths(paths),
   }))
   return runSweptUnionWasm(groups, 1.0)
+}
+
+/**
+ * Pairwise `O(log N)` Blelloch binary-tree polygon union for `linkedRest.ts`,
+ * preserving Seam 4 WASM Clipper2 + curve-chord handling.
+ */
+export function parallelUnionClipperPaths(groups: readonly (readonly ClipperPath[])[]): ClipperPath[] {
+  return blellochUnionClipperPaths(groups, (left, right) => {
+    const combined: ClipperPath[] = []
+    appendAll(combined, left)
+    appendAll(combined, right)
+    return serializeCurveChords(combined).length > 0
+      ? unionClipperPaths(combined)
+      : unionPathsWasm(combined)
+  })
 }
 
 function coverageFor(result: ToolpathResult, tool: NormalizedTool): CutCoverage {
@@ -367,7 +389,17 @@ function remainingAreas(
   const ensureCoveredUnion = (z: number): ClipperPath[] => {
     let union = coveredUnionByLevel.get(z)
     if (!union) {
-      union = unionPathsWasm(previous.flatMap((pass) => pass.atDepth(z)))
+      const perPass = previous.map((pass) => pass.atDepth(z)).filter((paths) => paths.length > 0)
+      union = perPass.length === 0
+        ? []
+        : perPass.length === 1
+          ? unionPathsWasm(perPass[0])
+          : blellochUnionClipperPaths(perPass, (left, right) => {
+              const combined: ClipperPath[] = []
+              appendAll(combined, left)
+              appendAll(combined, right)
+              return unionPathsWasm(combined)
+            })
       coveredUnionByLevel.set(z, union)
     }
     return union

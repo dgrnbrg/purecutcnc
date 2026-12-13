@@ -50,9 +50,11 @@ import {
   collectTransferables,
   computeSetupFailure,
   copyComputeSetup,
+  estimateSetupByteBreakdown,
   estimateSetupBytes,
   isComputeSetupFailure,
 } from './protocol'
+import { AtomicsWorkQueue, isSharedMemoryAvailable } from './sharedMemory'
 
 export {
   COMPUTE_POOL_BUDGET_BYTES,
@@ -87,10 +89,26 @@ export interface ComputePool<TSetup, TJob, TResult> {
   dispose(): Promise<void>
 }
 
+/**
+ * Estimate total pool memory across `workerCount` workers when shared buffers
+ * are counted 1x and private per-worker buffers/scratch are counted N times.
+ */
+export function estimateTotalPoolBytes(input: {
+  readonly workerCount: number
+  readonly sharedSetupBytes: number
+  readonly perWorkerBytes: number
+}): number {
+  const shared = Math.max(0, input.sharedSetupBytes)
+  const privatePerWorker = Math.max(0, input.perWorkerBytes)
+  const workers = Math.max(1, Math.floor(input.workerCount))
+  return shared + workers * privatePerWorker
+}
+
 export function planComputePool(input: {
   readonly jobCount: number
   readonly availableParallelism?: number | null
   readonly perWorkerBytes: number
+  readonly sharedSetupBytes?: number
   readonly maxWorkers?: number
   readonly maxBufferBytes?: number
 }): ComputePoolWorkerPlan {
@@ -99,15 +117,24 @@ export function planComputePool(input: {
     Math.min(MAX_COMPUTE_POOL_WORKERS, Math.floor(input.maxWorkers ?? MAX_COMPUTE_POOL_WORKERS)),
   )
   const maxBufferBytes = Math.max(0, input.maxBufferBytes ?? COMPUTE_POOL_BUDGET_BYTES)
+  const sharedSetupBytes = Math.max(0, input.sharedSetupBytes ?? 0)
   const perWorkerBytes = Math.max(0, input.perWorkerBytes)
   const parallelism = input.availableParallelism
   const known = typeof parallelism === 'number' && Number.isFinite(parallelism) && parallelism >= 1
   const cores = known ? Math.max(1, Math.floor(parallelism) - 2) : 0
-  const budgetWorkers = perWorkerBytes > 0
-    ? Math.floor(maxBufferBytes / perWorkerBytes)
-    : (maxBufferBytes > 0 ? maxWorkers : 0)
+  const remainingBudget = Math.max(0, maxBufferBytes - sharedSetupBytes)
+  const budgetWorkers = sharedSetupBytes > maxBufferBytes
+    ? 1
+    : perWorkerBytes > 0
+      ? Math.floor(remainingBudget / perWorkerBytes)
+      : (maxBufferBytes > 0 ? maxWorkers : 0)
   const jobs = Math.max(0, Math.floor(input.jobCount))
   const workers = Math.max(1, Math.min(jobs, maxWorkers, cores, budgetWorkers))
+  const inflightBytes = estimateTotalPoolBytes({
+    workerCount: workers,
+    sharedSetupBytes,
+    perWorkerBytes,
+  })
   const reason: ComputePoolWorkerPlan['reason'] = workers > 1
     ? 'parallel'
     : jobs < 2
@@ -121,6 +148,8 @@ export function planComputePool(input: {
     workers,
     availableParallelism: known ? Math.floor(parallelism) : null,
     perWorkerBytes,
+    sharedSetupBytes,
+    inflightBytes,
     budgetWorkers,
     reason,
   }
@@ -137,6 +166,7 @@ interface ActiveBatch<TJob, TResult> {
   readonly jobsByIndex: Map<number, ComputeJob<TJob>>
   readonly collected: Map<number, ComputeJobResult<TResult>>
   readonly missing: Set<number>[]
+  readonly workQueue: AtomicsWorkQueue | null
   pendingWorkers: number
   settled: boolean
   resolve: (results: readonly ComputeJobResult<TResult>[]) => void
@@ -171,6 +201,8 @@ export function createComputePool<TSetup, TJob, TResult>(
   let mode: ComputePoolStats['mode'] = 'serial'
   let fallback: ComputePoolStats['fallback'] = 'none'
   let setupBytes = 0
+  let sharedSetupBytes = 0
+  let inflightBytes = 0
   let batches = 0
   let rejectedReplies = 0
   let installs = 0
@@ -197,10 +229,33 @@ export function createComputePool<TSetup, TJob, TResult>(
     return estimateSetupBytes(setup)
   }
 
-  const measurePerWorkerBytes = (setup: TSetup): number => {
-    if (options.perWorkerBytes !== undefined) return options.perWorkerBytes
-    if (kernel.estimatePerWorkerBytes) return kernel.estimatePerWorkerBytes(setup)
-    return measureSetupBytes(setup)
+  const measureSharedSetupBytes = (setup: TSetup, breakdownSharedBytes: number): number => {
+    if (kernel.estimateSharedSetupBytes) return Math.max(0, kernel.estimateSharedSetupBytes(setup))
+    if (options.sharedSetupBytes !== undefined) return Math.max(0, options.sharedSetupBytes)
+    return breakdownSharedBytes
+  }
+
+  const measurePerWorkerBytes = (setup: TSetup, sharedBytes: number, breakdownPrivateBytes: number): number => {
+    if (options.perWorkerBytes !== undefined) return Math.max(0, options.perWorkerBytes)
+    if (kernel.estimatePerWorkerBytes) return Math.max(0, kernel.estimatePerWorkerBytes(setup) - sharedBytes)
+    if (options.estimateSetupBytes) return Math.max(0, options.estimateSetupBytes(setup) - sharedBytes)
+    return breakdownPrivateBytes
+  }
+
+  const planForSetup = (setup: TSetup, jobCount: number): ComputePoolWorkerPlan => {
+    const breakdown = estimateSetupByteBreakdown(setup)
+    const sharedBytes = measureSharedSetupBytes(setup, breakdown.sharedBytes)
+    const perWorkerBytes = measurePerWorkerBytes(setup, sharedBytes, breakdown.privateBytes)
+    return planComputePool({
+      jobCount,
+      ...(source?.availableParallelism !== undefined
+        ? { availableParallelism: source.availableParallelism }
+        : {}),
+      perWorkerBytes,
+      sharedSetupBytes: sharedBytes,
+      maxWorkers,
+      maxBufferBytes,
+    })
   }
 
   const cloneSetup = (setup: TSetup): TSetup => (
@@ -259,6 +314,8 @@ export function createComputePool<TSetup, TJob, TResult>(
     workers: ports.length,
     fallback,
     setupBytes,
+    sharedSetupBytes,
+    inflightBytes,
     batches,
     rejectedReplies,
     installs,
@@ -275,6 +332,7 @@ export function createComputePool<TSetup, TJob, TResult>(
     const batch = active
     if (batch === null || batch.settled) return
     batch.settled = true
+    batch.workQueue?.abort()
     active = null
     batch.reject(error)
   }
@@ -298,6 +356,8 @@ export function createComputePool<TSetup, TJob, TResult>(
     installed = false
     installedWorkers = 0
     setupBytes = 0
+    sharedSetupBytes = 0
+    inflightBytes = 0
     portEpochs.fill(-1)
     for (const port of ports) {
       try {
@@ -318,6 +378,10 @@ export function createComputePool<TSetup, TJob, TResult>(
     installed = false
     installedWorkers = 0
     installedContextKey = null
+    installedSetup = null
+    setupBytes = 0
+    sharedSetupBytes = 0
+    inflightBytes = 0
   }
 
   const onReply = (workerIndex: number, reply: ComputeWorkerReply<TResult>): void => {
@@ -371,43 +435,69 @@ export function createComputePool<TSetup, TJob, TResult>(
           rejectedReplies += 1
           return
         }
-        const missing = batch.missing[workerIndex]
-        if (missing === undefined) {
-          rejectBatch(new Error(
-            `compute pool: reply arrived from worker ${workerIndex} with no assigned jobs in batch ${batch.id}`,
-          ))
-          return
+        if (batch.workQueue !== null) {
+          for (const result of reply.results) {
+            const jobIndex = result.jobIndex
+            if (!Number.isInteger(jobIndex) || jobIndex < 0) {
+              rejectBatch(new Error(`compute pool: worker ${workerIndex} returned invalid jobIndex ${jobIndex}`))
+              return
+            }
+            const expectedJob = batch.jobsByIndex.get(jobIndex)
+            if (expectedJob === undefined) {
+              rejectBatch(new Error(`compute pool: worker ${workerIndex} returned job ${jobIndex} (out-of-range jobIndex)`))
+              return
+            }
+            if (batch.collected.has(jobIndex)) {
+              rejectBatch(new Error(`compute pool: worker ${workerIndex} returned job ${jobIndex} (duplicate result)`))
+              return
+            }
+            if (kernel.validateResult && !kernel.validateResult(result, expectedJob)) {
+              rejectBatch(new Error(`compute pool: invalid result for job ${jobIndex}`))
+              return
+            }
+            batch.collected.set(jobIndex, result)
+          }
+          batch.pendingWorkers -= 1
+          if (batch.pendingWorkers > 0) return
+        } else {
+          const missing = batch.missing[workerIndex]
+          if (missing === undefined) {
+            rejectBatch(new Error(
+              `compute pool: reply arrived from worker ${workerIndex} with no assigned jobs in batch ${batch.id}`,
+            ))
+            return
+          }
+          for (const result of reply.results) {
+            const jobIndex = result.jobIndex
+            if (!Number.isInteger(jobIndex) || jobIndex < 0) {
+              rejectBatch(new Error(`compute pool: worker ${workerIndex} returned invalid jobIndex ${jobIndex}`))
+              return
+            }
+            if (!missing.has(jobIndex)) {
+              const detail = batch.collected.has(jobIndex)
+                ? ' (duplicate result)'
+                : !batch.jobsByIndex.has(jobIndex)
+                  ? ' (out-of-range jobIndex)'
+                  : ' (not assigned to this worker)'
+              rejectBatch(new Error(`compute pool: worker ${workerIndex} returned job ${jobIndex}${detail}`))
+              return
+            }
+            const expectedJob = batch.jobsByIndex.get(jobIndex)
+            if (expectedJob === undefined) {
+              rejectBatch(new Error(`compute pool: unknown job ${jobIndex}`))
+              return
+            }
+            if (kernel.validateResult && !kernel.validateResult(result, expectedJob)) {
+              rejectBatch(new Error(`compute pool: invalid result for job ${jobIndex}`))
+              return
+            }
+            missing.delete(jobIndex)
+            batch.collected.set(jobIndex, result)
+          }
+          if (missing.size > 0) return
+          batch.pendingWorkers -= 1
+          if (batch.pendingWorkers > 0) return
         }
-        for (const result of reply.results) {
-          const jobIndex = result.jobIndex
-          if (!Number.isInteger(jobIndex) || jobIndex < 0) {
-            rejectBatch(new Error(`compute pool: worker ${workerIndex} returned invalid jobIndex ${jobIndex}`))
-            return
-          }
-          if (!missing.has(jobIndex)) {
-            const detail = batch.collected.has(jobIndex)
-              ? ' (duplicate result)'
-              : !batch.jobsByIndex.has(jobIndex)
-                ? ' (out-of-range jobIndex)'
-                : ' (not assigned to this worker)'
-            rejectBatch(new Error(`compute pool: worker ${workerIndex} returned job ${jobIndex}${detail}`))
-            return
-          }
-          const expectedJob = batch.jobsByIndex.get(jobIndex)
-          if (expectedJob === undefined) {
-            rejectBatch(new Error(`compute pool: unknown job ${jobIndex}`))
-            return
-          }
-          if (kernel.validateResult && !kernel.validateResult(result, expectedJob)) {
-            rejectBatch(new Error(`compute pool: invalid result for job ${jobIndex}`))
-            return
-          }
-          missing.delete(jobIndex)
-          batch.collected.set(jobIndex, result)
-        }
-        if (missing.size > 0) return
-        batch.pendingWorkers -= 1
-        if (batch.pendingWorkers > 0) return
 
         // Strict jobIndex deterministic assembly matching jobs order.
         const ordered: ComputeJobResult<TResult>[] = []
@@ -517,6 +607,13 @@ export function createComputePool<TSetup, TJob, TResult>(
     installedContextKey = contextKey ?? null
     installedSetup = setup
     setupBytes = measureSetupBytes(setup)
+    const workerPlan = planForSetup(setup, workerCount)
+    sharedSetupBytes = workerPlan.sharedSetupBytes
+    inflightBytes = estimateTotalPoolBytes({
+      workerCount,
+      sharedSetupBytes: workerPlan.sharedSetupBytes,
+      perWorkerBytes: workerPlan.perWorkerBytes,
+    })
     installs += 1
     mode = 'parallel'
   }
@@ -528,6 +625,12 @@ export function createComputePool<TSetup, TJob, TResult>(
     batchCounter += 1
     const batchId = batchCounter
     const dispatchEpoch = epoch
+    const useWorkStealing = isSharedMemoryAvailable()
+      && (options.useWorkStealing === true || (options.useWorkStealing !== false && source?.supportsSharedMemory === true))
+      && jobs.length >= 2
+      && workerCount > 1
+    const workQueue = useWorkStealing ? AtomicsWorkQueue.create(jobs.length) : null
+    const activeWorkQueue = workQueue && workQueue.isShared ? workQueue : null
     const assignments: ComputeJob<TJob>[][] = Array.from({ length: workerCount }, () => [])
     const jobsByIndex = new Map<number, ComputeJob<TJob>>()
     for (let position = 0; position < jobs.length; position += 1) {
@@ -539,7 +642,9 @@ export function createComputePool<TSetup, TJob, TResult>(
         throw new Error(`compute pool: duplicate input jobIndex ${job.jobIndex}`)
       }
       jobsByIndex.set(job.jobIndex, job)
-      assignments[position % workerCount].push(job)
+      if (activeWorkQueue === null) {
+        assignments[position % workerCount].push(job)
+      }
     }
 
     const promise = observed(new Promise<readonly ComputeJobResult<TResult>[]>((resolve, reject) => {
@@ -548,8 +653,13 @@ export function createComputePool<TSetup, TJob, TResult>(
         jobs,
         jobsByIndex,
         collected: new Map(),
-        missing: assignments.map((chunk) => new Set(chunk.map((j) => j.jobIndex))),
-        pendingWorkers: assignments.filter((chunk) => chunk.length > 0).length,
+        missing: activeWorkQueue !== null
+          ? []
+          : assignments.map((chunk) => new Set(chunk.map((j) => j.jobIndex))),
+        workQueue: activeWorkQueue,
+        pendingWorkers: activeWorkQueue !== null
+          ? workerCount
+          : assignments.filter((chunk) => chunk.length > 0).length,
         settled: false,
         resolve,
         reject,
@@ -557,16 +667,30 @@ export function createComputePool<TSetup, TJob, TResult>(
     }))
 
     try {
-      for (let index = 0; index < workerCount; index += 1) {
-        const chunk = assignments[index]
-        if (chunk.length === 0) continue
-        const clonedChunk = cloneJobs(chunk)
-        ports[index].post({
-          kind: 'batch',
-          epoch: dispatchEpoch,
-          batchId,
-          jobs: clonedChunk,
-        }, transferOfJobs(clonedChunk))
+      if (activeWorkQueue !== null) {
+        const descriptor = { buffer: activeWorkQueue.buffer, totalJobs: jobs.length }
+        for (let index = 0; index < workerCount; index += 1) {
+          const clonedJobs = cloneJobs(jobs)
+          ports[index].post({
+            kind: 'batch',
+            epoch: dispatchEpoch,
+            batchId,
+            jobs: clonedJobs,
+            workQueue: descriptor,
+          }, transferOfJobs(clonedJobs))
+        }
+      } else {
+        for (let index = 0; index < workerCount; index += 1) {
+          const chunk = assignments[index]
+          if (chunk.length === 0) continue
+          const clonedChunk = cloneJobs(chunk)
+          ports[index].post({
+            kind: 'batch',
+            epoch: dispatchEpoch,
+            batchId,
+            jobs: clonedChunk,
+          }, transferOfJobs(clonedChunk))
+        }
       }
     } catch (error) {
       const failure = asComputeSetupFailure(error)
@@ -602,22 +726,21 @@ export function createComputePool<TSetup, TJob, TResult>(
           invalidateWorkerContext()
           installedSetup = setup
           installedContextKey = contextKey ?? null
+          setupBytes = measureSetupBytes(setup)
+          const serialPlan = planForSetup(setup, 1)
+          sharedSetupBytes = serialPlan.sharedSetupBytes
+          inflightBytes = serialPlan.inflightBytes
           mode = 'serial'
           return
         }
-        const workerPlan = planComputePool({
-          jobCount: jobCountHint,
-          ...(source.availableParallelism !== undefined
-            ? { availableParallelism: source.availableParallelism }
-            : {}),
-          perWorkerBytes: measurePerWorkerBytes(setup),
-          maxWorkers,
-          maxBufferBytes,
-        })
+        const workerPlan = planForSetup(setup, jobCountHint)
         if (workerPlan.workers <= 1) {
           invalidateWorkerContext()
           installedSetup = setup
           installedContextKey = contextKey ?? null
+          setupBytes = measureSetupBytes(setup)
+          sharedSetupBytes = workerPlan.sharedSetupBytes
+          inflightBytes = workerPlan.inflightBytes
           mode = 'serial'
           return
         }
@@ -659,21 +782,20 @@ export function createComputePool<TSetup, TJob, TResult>(
 
         if (serialMode || !source) {
           mode = 'serial'
+          setupBytes = measureSetupBytes(setup)
+          const serialPlan = planForSetup(setup, 1)
+          sharedSetupBytes = serialPlan.sharedSetupBytes
+          inflightBytes = serialPlan.inflightBytes
           return runSerial(setup, contextKey, jobs)
         }
 
         try {
-          const workerPlan = planComputePool({
-            jobCount: jobs.length,
-            ...(source.availableParallelism !== undefined
-              ? { availableParallelism: source.availableParallelism }
-              : {}),
-            perWorkerBytes: measurePerWorkerBytes(setup),
-            maxWorkers,
-            maxBufferBytes,
-          })
+          const workerPlan = planForSetup(setup, jobs.length)
           if (workerPlan.workers <= 1) {
             mode = 'serial'
+            setupBytes = measureSetupBytes(setup)
+            sharedSetupBytes = workerPlan.sharedSetupBytes
+            inflightBytes = workerPlan.inflightBytes
             return runSerial(setup, contextKey, jobs)
           }
           const needsInstall = !matchesInstalledContext(setup, contextKey) || !allWorkersInstalled(workerPlan.workers)
@@ -683,6 +805,13 @@ export function createComputePool<TSetup, TJob, TResult>(
           const workers = Math.min(ports.length, workerPlan.workers, jobs.length)
           if (workers <= 1) {
             mode = 'serial'
+            setupBytes = measureSetupBytes(setup)
+            sharedSetupBytes = workerPlan.sharedSetupBytes
+            inflightBytes = estimateTotalPoolBytes({
+              workerCount: 1,
+              sharedSetupBytes: workerPlan.sharedSetupBytes,
+              perWorkerBytes: workerPlan.perWorkerBytes,
+            })
             return runSerial(setup, contextKey, jobs)
           }
           mode = 'parallel'
@@ -690,6 +819,10 @@ export function createComputePool<TSetup, TJob, TResult>(
         } catch (error) {
           if (disposed || !isComputeSetupFailure(error)) throw error
           degrade()
+          setupBytes = measureSetupBytes(setup)
+          const serialPlan = planForSetup(setup, 1)
+          sharedSetupBytes = serialPlan.sharedSetupBytes
+          inflightBytes = serialPlan.inflightBytes
           return runSerial(setup, contextKey, jobs)
         }
       })
@@ -704,6 +837,8 @@ export function createComputePool<TSetup, TJob, TResult>(
       installedContextKey = null
       installedSetup = null
       setupBytes = 0
+      sharedSetupBytes = 0
+      inflightBytes = 0
       portEpochs.fill(-1)
       serialKernel?.dispose?.()
       serialKernel = null
@@ -730,6 +865,9 @@ export function createComputePool<TSetup, TJob, TResult>(
       installedWorkers = 0
       installedContextKey = null
       installedSetup = null
+      setupBytes = 0
+      sharedSetupBytes = 0
+      inflightBytes = 0
       portEpochs.length = 0
       serialKernel?.dispose?.()
       serialKernel = null
