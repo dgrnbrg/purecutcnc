@@ -46,7 +46,7 @@ import {
   polyTreeToRegions,
 } from './pocket'
 import { loadSTLTransformedGeometry, type STLTransformedData } from '../csg'
-import type { MeshSliceIndexHost } from './meshSlicing'
+import { sliceMeshAtLevelsBatch, type MeshSliceIndexHost } from './meshSlicing'
 import { resolvedProjectFeatures } from '../../store/helpers/resolveFeatures'
 import { buildRegionMask, splitFeatureTargets } from './regions'
 import { resolveRegionDomainArea } from './regionDomain'
@@ -247,6 +247,36 @@ export function createStepdownSliceKernelInstance(
   })
   return {
     run(jobs) {
+      if (jobs.length > 1) {
+        let hasSectionPhase = false
+        for (let j = 0; j < jobs.length; j += 1) {
+          if (jobs[j].payload.phase !== 'undercuts') {
+            hasSectionPhase = true
+            break
+          }
+        }
+        if (hasSectionPhase) {
+          for (let m = 0; m < modelStates.length; m += 1) {
+            const { geometry, meshHash } = modelStates[m]
+            const index = geometry.sliceIndex ?? getCachedModelSliceIndex(geometry, meshHash)
+            const sampleEpsilon = Math.max(Math.abs(index.maxZ - index.minZ) * 1e-6, 1e-6)
+            const sampleZs: number[] = []
+            for (let j = 0; j < jobs.length; j += 1) {
+              if (jobs[j].payload.phase === 'undercuts') continue
+              const z = setup.protectionLevels[jobs[j].payload.levelIndex]
+              if (z <= index.maxZ - sampleEpsilon && z >= index.minZ - sampleEpsilon) {
+                sampleZs.push(Math.min(
+                  index.maxZ - sampleEpsilon,
+                  Math.max(index.minZ + sampleEpsilon, z + sampleEpsilon),
+                ))
+              }
+            }
+            if (sampleZs.length > 0) {
+              sliceMeshAtLevelsBatch(index, sampleZs)
+            }
+          }
+        }
+      }
       return jobs.map((job) => {
         const i = job.payload.levelIndex
         const phase = job.payload.phase

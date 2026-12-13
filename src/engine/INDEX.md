@@ -64,6 +64,7 @@ Pure-logic CAM core. No React, no DOM. Everything here is testable in isolation.
 ## Subfolders
 - [clipperWasm/](clipperWasm/INDEX.md) — Seam 4 polygon-engine adapter: arena-allocated native-`i64` WebAssembly Clipper2 kernel (`clipper2_kernel.wasm`), flat `Int32Array`/`BigInt64Array` contour codec (`±2e9` overflow guard), chained rest/inset pipelines, and automatic `clipper-lib` fallback.
 - [computePool/](computePool/INDEX.md) — transport-agnostic bounded multi-worker `ComputePool` core (Seam 1), wire protocol, 512 MiB memory governor, and Node `worker_threads` transport.
+- [meshSimdWasm/](meshSimdWasm/INDEX.md) — Plan D2 dual-target (`simd128` + `relaxed-simd`) WebAssembly mesh kernel (`mesh_kernel_*.wasm`) for resident SoA cutter-drop support (`ball`, `flat`, `v_bit`, `tapered_ball_endmill`), single-sweep multi-Z slicing, `#689` bidirectional `O(E)` stitching, and automatic TS fallback.
 - [toolpaths/](toolpaths/INDEX.md) — toolpath generation (pocket, profile, v-carve, surface rough/finish, drill, edge…). **The heart of CAM.**
 - [operations/camPlan/](operations/camPlan/INDEX.md) — deterministic CAM Plan: semantic feature/depth recognition, explainable tool planning, residual-backed rest proposals, dependency ordering, coverage, and shared edge-tab drafts. `operations/autoTabs.ts` is the pure tab-placement builder shared with the manual store action.
 - `test-fixtures/` — committed engine-test assets such as `.camj` regression files shared by engine tests, including the issue #401 real cone finish project
