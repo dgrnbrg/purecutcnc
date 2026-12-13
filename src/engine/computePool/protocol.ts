@@ -59,6 +59,7 @@ export interface ComputeKernel<TSetup, TJob, TResult> {
   estimateSetupBytes?(setup: TSetup): number
   estimatePerWorkerBytes?(setup: TSetup): number
   copySetup?(setup: TSetup): TSetup
+  copyJobs?(jobs: readonly ComputeJob<TJob>[]): readonly ComputeJob<TJob>[]
   setupTransfer?(setup: TSetup): ArrayBuffer[]
   jobTransfer?(jobs: readonly ComputeJob<TJob>[]): ArrayBuffer[]
   resultTransfer?(results: readonly ComputeJobResult<TResult>[]): ArrayBuffer[]

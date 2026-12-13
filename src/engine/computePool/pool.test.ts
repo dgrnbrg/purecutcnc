@@ -84,6 +84,36 @@ const SCALE_ADD_KERNEL: ComputeKernel<ScaleAddSetup, ScaleAddJob, ScaleAddResult
 
 registerComputeKernel(SCALE_ADD_KERNEL)
 
+interface JobBufSetup {
+  readonly crashWorker0: boolean
+}
+
+interface JobBufJob {
+  readonly data: Float32Array
+}
+
+const JOB_BUF_CRASH_KERNEL: ComputeKernel<JobBufSetup, JobBufJob, number> = {
+  kernelId: 'test:job-buf-crash',
+  create(setup) {
+    return {
+      run(jobs) {
+        if (setup.crashWorker0 && !isMainThread && jobs.some((job) => job.jobIndex === 0)) {
+          process.exit(1)
+        }
+        return jobs.map((job) => {
+          let sum = 0
+          for (let i = 0; i < job.payload.data.length; i += 1) {
+            sum += job.payload.data[i]
+          }
+          return { jobIndex: job.jobIndex, payload: sum }
+        })
+      },
+    }
+  },
+}
+
+registerComputeKernel(JOB_BUF_CRASH_KERNEL)
+
 type FakeMode =
   | 'normal'
   | 'reverse-workers-and-jobs'
@@ -484,6 +514,178 @@ async function runTests(): Promise<void> {
     const third = await pool.runBatch(jobs, { setup: setup2, contextKey: 'node-ctx-2' })
     assertResultsEqual(third, SCALE_ADD_KERNEL.create(setup2).run(jobs), 'real node worker_threads after releaseContext')
     assert.equal(pool.stats().installs, 2)
+    await pool.dispose()
+  }
+
+  // 8. Regression: installContext with jobCountHint=1 must invalidate any prior parallel worker context.
+  {
+    const fake = fakeSource('normal', 2, jobs.length)
+    const pool = createComputePool(SCALE_ADD_KERNEL, fake.source, { maxWorkers: 2 })
+    const setupA: ScaleAddSetup = { factor: 2, weights: setup.weights }
+    const setupB: ScaleAddSetup = { factor: 10, weights: setup.weights }
+    await pool.installContext(setupA, 'ctx-a', 4)
+    const first = await pool.runBatch(jobs.slice(0, 2))
+    assertResultsEqual(first, SCALE_ADD_KERNEL.create(setupA).run(jobs.slice(0, 2)), 'prior parallel context')
+
+    await pool.installContext(setupB, 'ctx-b', 1)
+    const second = await pool.runBatch(jobs.slice(0, 4))
+    assertResultsEqual(
+      second,
+      SCALE_ADD_KERNEL.create(setupB).run(jobs.slice(0, 4)),
+      'subsequent installContext with serial hint must not run against stale worker context',
+    )
+    await pool.dispose()
+  }
+
+  // 9. Regression: jobs carrying TypedArrays must not detach caller buffers or corrupt serial crash fallback.
+  {
+    const nodeSource = createNodeComputeWorkerSource<JobBufSetup, JobBufJob, number>({
+      availableParallelism: 6,
+      kernelModules: [import.meta.url],
+    })
+    const pool = createComputePool(JOB_BUF_CRASH_KERNEL, nodeSource, { maxWorkers: 2 })
+    const buf0 = new Float32Array([10, 20])
+    const buf1 = new Float32Array([30, 40])
+    const bufJobs: ComputeJob<JobBufJob>[] = [
+      { jobIndex: 0, payload: { data: buf0 } },
+      { jobIndex: 1, payload: { data: buf1 } },
+    ]
+    const recovered = await pool.runBatch(bufJobs, {
+      setup: { crashWorker0: true },
+      contextKey: 'job-buf-crash',
+    })
+    assert.equal(buf0.byteLength, 8, 'caller job buffer must stay non-detached on serial fallback')
+    assert.deepEqual(recovered.map((r) => r.payload), [30, 70])
+    await pool.dispose()
+  }
+
+  // 10. Regression: overlapping runBatch calls must settle (queue or reject) rather than silently hanging.
+  {
+    const fake = fakeSource('reverse-workers-and-jobs', 2, jobs.length)
+    const pool = createComputePool(SCALE_ADD_KERNEL, fake.source, { maxWorkers: 2 })
+    const p1 = pool.runBatch(jobs.slice(0, 4), { setup, contextKey: 'overlap' })
+    const p2 = pool.runBatch(jobs.slice(4, 8), { setup, contextKey: 'overlap' })
+    void p1.catch(() => {})
+    void p2.catch(() => {})
+    const settled = await Promise.race([
+      Promise.allSettled([p1, p2]).then(() => true),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 150)),
+    ])
+    await pool.dispose()
+    assert.equal(settled, true, 'overlapping runBatch calls must not hang indefinitely')
+  }
+
+  // 11. Regression (bug 1): warm-worker partial install mismatch across 4 -> 2 -> 4 jobs.
+  {
+    const fake = fakeSource('normal', 4, jobs.length, 8)
+    const pool = createComputePool(SCALE_ADD_KERNEL, fake.source, { maxWorkers: 4 })
+    const setup1: ScaleAddSetup = { factor: 2, weights: setup.weights }
+    const setup2: ScaleAddSetup = { factor: 5, weights: setup.weights }
+
+    const r1 = await pool.runBatch(jobs.slice(0, 4), { setup: setup1, contextKey: 'ctx-1' })
+    assertResultsEqual(r1, SCALE_ADD_KERNEL.create(setup1).run(jobs.slice(0, 4)), '4-worker ctx-1')
+
+    const r2 = await pool.runBatch(jobs.slice(0, 2), { setup: setup2, contextKey: 'ctx-2' })
+    assertResultsEqual(r2, SCALE_ADD_KERNEL.create(setup2).run(jobs.slice(0, 2)), '2-worker ctx-2')
+
+    const r3 = await pool.runBatch(jobs.slice(0, 4), { setup: setup2, contextKey: 'ctx-2' })
+    assertResultsEqual(r3, SCALE_ADD_KERNEL.create(setup2).run(jobs.slice(0, 4)), '4-worker ctx-2 must re-install all 4 ports')
+    assert.equal(pool.stats().mode, 'parallel')
+    await pool.dispose()
+  }
+
+  // 12. Regression (bug 2): releaseContext() mid-install rejects cleanly without degrade() or serial fallback.
+  {
+    let releaseSlowInstall!: () => void
+    let installCount = 0
+    const slowPorts: Array<ComputeWorkerPort<ScaleAddSetup, ScaleAddJob, ScaleAddResult>> = []
+    const slowSource: ComputeWorkerSource<ScaleAddSetup, ScaleAddJob, ScaleAddResult> = {
+      availableParallelism: 6,
+      create(index) {
+        let replyHandler: ((reply: ComputeWorkerReply<ScaleAddResult>) => void) | null = null
+        let instance: ReturnType<typeof SCALE_ADD_KERNEL.create> | null = null
+        let installedEpoch = -1
+        const port: ComputeWorkerPort<ScaleAddSetup, ScaleAddJob, ScaleAddResult> = {
+          post(message) {
+            if (message.kind === 'install') {
+              installCount += 1
+              instance = SCALE_ADD_KERNEL.create(message.setup)
+              installedEpoch = message.epoch
+              if (message.epoch === 2 && index === 0) {
+                releaseSlowInstall = () => {
+                  replyHandler?.({
+                    kind: 'installed',
+                    protocolVersion: COMPUTE_POOL_PROTOCOL_VERSION,
+                    epoch: message.epoch,
+                  })
+                }
+                return
+              }
+              setTimeout(() => {
+                replyHandler?.({
+                  kind: 'installed',
+                  protocolVersion: COMPUTE_POOL_PROTOCOL_VERSION,
+                  epoch: message.epoch,
+                })
+              }, 0)
+            } else if (message.kind === 'batch' && instance && installedEpoch === message.epoch) {
+              const results = instance.run(message.jobs)
+              setTimeout(() => {
+                replyHandler?.({ kind: 'result', epoch: message.epoch, batchId: message.batchId, results })
+              }, 0)
+            }
+          },
+          onReply(handler) { replyHandler = handler },
+          onFailure() {},
+          terminate() {},
+        }
+        slowPorts.push(port)
+        return port
+      },
+    }
+
+    const pool = createComputePool(SCALE_ADD_KERNEL, slowSource, { maxWorkers: 2 })
+    const abortedInstall = pool.runBatch(jobs.slice(0, 2), { setup, contextKey: 'ctx-abort' })
+    await new Promise((r) => setTimeout(r, 10))
+    assert.ok(installCount >= 2, 'install reached workers')
+    pool.releaseContext()
+    await assert.rejects(() => abortedInstall, /context released/)
+    releaseSlowInstall?.()
+    assert.equal(pool.stats().fallback, 'none', 'releaseContext mid-install must not trigger startup fallback')
+
+    const setupNext: ScaleAddSetup = { factor: 3, weights: setup.weights }
+    const nextOut = await pool.runBatch(jobs.slice(0, 2), { setup: setupNext, contextKey: 'ctx-next' })
+    assertResultsEqual(nextOut, SCALE_ADD_KERNEL.create(setupNext).run(jobs.slice(0, 2)), 'next context after mid-install release')
+    assert.equal(pool.stats().mode, 'parallel', 'pool stays parallel after mid-install releaseContext')
+    assert.equal(pool.stats().fallback, 'none')
+    await pool.dispose()
+  }
+
+  // 13. Regression (bug 3): synchronous onFailure inside ensurePorts terminates port cleanly without leaking it.
+  {
+    let terminatedCount = 0
+    const syncFailSource: ComputeWorkerSource<ScaleAddSetup, ScaleAddJob, ScaleAddResult> = {
+      availableParallelism: 6,
+      create() {
+        return {
+          post() {},
+          onReply() {},
+          onFailure(handler) {
+            handler(new Error('immediate buffered startup failure'))
+          },
+          terminate() {
+            terminatedCount += 1
+          },
+        }
+      },
+    }
+    const pool = createComputePool(SCALE_ADD_KERNEL, syncFailSource, { maxWorkers: 2 })
+    const recovered = await pool.runBatch(jobs.slice(0, 2), { setup, contextKey: 'sync-fail' })
+    assertResultsEqual(recovered, serialExpected.slice(0, 2), 'sync onFailure serial fallback')
+    assert.equal(pool.stats().mode, 'serial')
+    assert.equal(pool.stats().fallback, 'startup')
+    assert.equal(pool.stats().workers, 0, 'no leaked port in pool.stats().workers')
+    assert.ok(terminatedCount >= 1, 'synchronous failure terminated the created port')
     await pool.dispose()
   }
 

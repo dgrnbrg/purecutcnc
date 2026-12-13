@@ -162,6 +162,7 @@ export function createComputePool<TSetup, TJob, TResult>(
   const maxBufferBytes = Math.max(0, options.maxBufferBytes ?? COMPUTE_POOL_BUDGET_BYTES)
 
   const ports: ComputeWorkerPort<TSetup, TJob, TResult>[] = []
+  const portEpochs: number[] = []
   let serialKernel: ComputeKernelInstance<TJob, TResult> | null = null
   let serialContextKey: string | null = null
   let serialSetup: TSetup | null = null
@@ -175,12 +176,20 @@ export function createComputePool<TSetup, TJob, TResult>(
   let installs = 0
   let disposed = false
   let installed = false
+  let installedWorkers = 0
   let installedContextKey: string | null = null
   let installedSetup: TSetup | null = null
   let serialMode = source === undefined || source === null
   let batchCounter = 0
   let active: ActiveBatch<TJob, TResult> | null = null
   let installWait: InstallWait | null = null
+  let queueTail: Promise<void> = Promise.resolve()
+
+  const enqueue = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = queueTail.then(fn, fn)
+    queueTail = next.then(() => {}, () => {})
+    return next
+  }
 
   const measureSetupBytes = (setup: TSetup): number => {
     if (kernel.estimateSetupBytes) return kernel.estimateSetupBytes(setup)
@@ -196,6 +205,10 @@ export function createComputePool<TSetup, TJob, TResult>(
 
   const cloneSetup = (setup: TSetup): TSetup => (
     kernel.copySetup ? kernel.copySetup(setup) : copyComputeSetup(setup)
+  )
+
+  const cloneJobs = (jobs: readonly ComputeJob<TJob>[]): readonly ComputeJob<TJob>[] => (
+    kernel.copyJobs ? kernel.copyJobs(jobs) : copyComputeSetup(jobs)
   )
 
   const transferOfSetup = (setup: TSetup): ArrayBuffer[] => (
@@ -275,6 +288,24 @@ export function createComputePool<TSetup, TJob, TResult>(
       }
     }
     ports.length = 0
+    portEpochs.length = 0
+  }
+
+  const invalidateWorkerContext = (): void => {
+    if (!installed && ports.length === 0) return
+    const previousEpoch = epoch
+    epoch += 1
+    installed = false
+    installedWorkers = 0
+    setupBytes = 0
+    portEpochs.fill(-1)
+    for (const port of ports) {
+      try {
+        port.post({ kind: 'releaseContext', epoch: previousEpoch }, [])
+      } catch {
+        // Best-effort release notification to warm workers.
+      }
+    }
   }
 
   const degrade = (): void => {
@@ -285,6 +316,7 @@ export function createComputePool<TSetup, TJob, TResult>(
     serialMode = true
     terminateAllPorts()
     installed = false
+    installedWorkers = 0
     installedContextKey = null
   }
 
@@ -426,9 +458,13 @@ export function createComputePool<TSetup, TJob, TResult>(
       } catch (error) {
         throw computeSetupFailure(error)
       }
+      ports.push(port)
+      portEpochs.push(-1)
       port.onReply((reply) => onReply(index, reply))
       port.onFailure((error) => workerFailed(index, error))
-      ports.push(port)
+      if (disposed || serialMode) {
+        throw computeSetupFailure('worker failed during initialization')
+      }
     }
   }
 
@@ -437,16 +473,16 @@ export function createComputePool<TSetup, TJob, TResult>(
     contextKey: string | undefined,
     workerCount: number,
   ): Promise<void> => {
-    if (installed) {
-      epoch += 1
-      installed = false
-      installedContextKey = null
-    }
+    epoch += 1
+    installed = false
+    installedWorkers = 0
+    installedContextKey = null
     const installEpoch = epoch
+    let wait!: Promise<void>
     try {
       ensurePorts(workerCount)
       const activePortIndices = Array.from({ length: workerCount }, (_, idx) => idx)
-      const wait = observed(new Promise<void>((resolve, reject) => {
+      wait = observed(new Promise<void>((resolve, reject) => {
         installWait = {
           epoch: installEpoch,
           pending: new Set(activePortIndices),
@@ -463,15 +499,21 @@ export function createComputePool<TSetup, TJob, TResult>(
           epoch: installEpoch,
           setup: copy,
         }, transferOfSetup(copy))
+        portEpochs[index] = installEpoch
       }
-      await wait
     } catch (error) {
       if (disposed) throw error
       const failure = asComputeSetupFailure(error)
       rejectInstall(failure)
       throw failure
     }
+
+    await wait
+    if (disposed || epoch !== installEpoch) {
+      throw new Error('compute pool: context released while installing')
+    }
     installed = true
+    installedWorkers = workerCount
     installedContextKey = contextKey ?? null
     installedSetup = setup
     setupBytes = measureSetupBytes(setup)
@@ -518,12 +560,13 @@ export function createComputePool<TSetup, TJob, TResult>(
       for (let index = 0; index < workerCount; index += 1) {
         const chunk = assignments[index]
         if (chunk.length === 0) continue
+        const clonedChunk = cloneJobs(chunk)
         ports[index].post({
           kind: 'batch',
           epoch: dispatchEpoch,
           batchId,
-          jobs: chunk,
-        }, transferOfJobs(chunk))
+          jobs: clonedChunk,
+        }, transferOfJobs(clonedChunk))
       }
     } catch (error) {
       const failure = asComputeSetupFailure(error)
@@ -542,67 +585,28 @@ export function createComputePool<TSetup, TJob, TResult>(
     return contextKey === undefined && installedContextKey === null && installedSetup === setup
   }
 
+  const allWorkersInstalled = (workerCount: number): boolean => {
+    if (installedWorkers < workerCount || ports.length < workerCount) return false
+    for (let index = 0; index < workerCount; index += 1) {
+      if (portEpochs[index] !== epoch) return false
+    }
+    return true
+  }
+
   return {
-    async installContext(setup, contextKey, jobCountHint = maxWorkers) {
-      if (disposed) throw new Error('compute pool: disposed before installContext')
-      installedSetup = setup
-      if (serialMode || !source) {
-        installedContextKey = contextKey ?? null
-        mode = 'serial'
-        return
-      }
-      if (matchesInstalledContext(setup, contextKey)) return
-      const workerPlan = planComputePool({
-        jobCount: jobCountHint,
-        ...(source.availableParallelism !== undefined
-          ? { availableParallelism: source.availableParallelism }
-          : {}),
-        perWorkerBytes: measurePerWorkerBytes(setup),
-        maxWorkers,
-        maxBufferBytes,
-      })
-      if (workerPlan.workers <= 1) {
-        installedContextKey = contextKey ?? null
-        mode = 'serial'
-        return
-      }
-      try {
-        await installOnWorkers(setup, contextKey, workerPlan.workers)
-      } catch (error) {
-        if (disposed || !isComputeSetupFailure(error)) throw error
-        degrade()
-      }
-    },
-
-    async runBatch(jobs, context) {
-      if (disposed) throw new Error('compute pool: disposed before batch ran')
-      const setup = context ? context.setup : installedSetup
-      const contextKey = context ? context.contextKey : installedContextKey ?? undefined
-      if (setup === null) {
-        throw new Error('compute pool: runBatch called without an installed context or setup')
-      }
-      if (jobs.length === 0) return []
-
-      // Validate input job indices upfront so malformed caller inputs fail identically in serial/parallel.
-      const seenInputIndices = new Set<number>()
-      for (const job of jobs) {
-        if (!Number.isInteger(job.jobIndex) || job.jobIndex < 0) {
-          throw new Error(`compute pool: invalid jobIndex ${job.jobIndex}`)
+    installContext(setup, contextKey, jobCountHint = maxWorkers) {
+      if (disposed) return Promise.reject(new Error('compute pool: disposed before installContext'))
+      return enqueue(async () => {
+        if (disposed) throw new Error('compute pool: disposed before installContext')
+        if (serialMode || !source) {
+          invalidateWorkerContext()
+          installedSetup = setup
+          installedContextKey = contextKey ?? null
+          mode = 'serial'
+          return
         }
-        if (seenInputIndices.has(job.jobIndex)) {
-          throw new Error(`compute pool: duplicate input jobIndex ${job.jobIndex}`)
-        }
-        seenInputIndices.add(job.jobIndex)
-      }
-
-      if (serialMode || !source) {
-        mode = 'serial'
-        return runSerial(setup, contextKey, jobs)
-      }
-
-      try {
         const workerPlan = planComputePool({
-          jobCount: jobs.length,
+          jobCount: jobCountHint,
           ...(source.availableParallelism !== undefined
             ? { availableParallelism: source.availableParallelism }
             : {}),
@@ -611,25 +615,84 @@ export function createComputePool<TSetup, TJob, TResult>(
           maxBufferBytes,
         })
         if (workerPlan.workers <= 1) {
+          invalidateWorkerContext()
+          installedSetup = setup
+          installedContextKey = contextKey ?? null
           mode = 'serial'
-          return runSerial(setup, contextKey, jobs)
+          return
         }
-        const needsInstall = !matchesInstalledContext(setup, contextKey) || ports.length < workerPlan.workers
-        if (needsInstall) {
+        if (matchesInstalledContext(setup, contextKey) && allWorkersInstalled(workerPlan.workers)) {
+          return
+        }
+        installedSetup = setup
+        try {
           await installOnWorkers(setup, contextKey, workerPlan.workers)
+        } catch (error) {
+          if (disposed || !isComputeSetupFailure(error)) throw error
+          degrade()
         }
-        const workers = Math.min(ports.length, workerPlan.workers, jobs.length)
-        if (workers <= 1) {
+      })
+    },
+
+    runBatch(jobs, context) {
+      if (disposed) return Promise.reject(new Error('compute pool: disposed before batch ran'))
+      return enqueue(async () => {
+        if (disposed) throw new Error('compute pool: disposed before batch ran')
+        const setup = context ? context.setup : installedSetup
+        const contextKey = context ? context.contextKey : installedContextKey ?? undefined
+        if (setup === null) {
+          throw new Error('compute pool: runBatch called without an installed context or setup')
+        }
+        if (jobs.length === 0) return []
+
+        // Validate input job indices upfront so malformed caller inputs fail identically in serial/parallel.
+        const seenInputIndices = new Set<number>()
+        for (const job of jobs) {
+          if (!Number.isInteger(job.jobIndex) || job.jobIndex < 0) {
+            throw new Error(`compute pool: invalid jobIndex ${job.jobIndex}`)
+          }
+          if (seenInputIndices.has(job.jobIndex)) {
+            throw new Error(`compute pool: duplicate input jobIndex ${job.jobIndex}`)
+          }
+          seenInputIndices.add(job.jobIndex)
+        }
+
+        if (serialMode || !source) {
           mode = 'serial'
           return runSerial(setup, contextKey, jobs)
         }
-        mode = 'parallel'
-        return await dispatchBatch(jobs, workers)
-      } catch (error) {
-        if (disposed || !isComputeSetupFailure(error)) throw error
-        degrade()
-        return runSerial(setup, contextKey, jobs)
-      }
+
+        try {
+          const workerPlan = planComputePool({
+            jobCount: jobs.length,
+            ...(source.availableParallelism !== undefined
+              ? { availableParallelism: source.availableParallelism }
+              : {}),
+            perWorkerBytes: measurePerWorkerBytes(setup),
+            maxWorkers,
+            maxBufferBytes,
+          })
+          if (workerPlan.workers <= 1) {
+            mode = 'serial'
+            return runSerial(setup, contextKey, jobs)
+          }
+          const needsInstall = !matchesInstalledContext(setup, contextKey) || !allWorkersInstalled(workerPlan.workers)
+          if (needsInstall) {
+            await installOnWorkers(setup, contextKey, workerPlan.workers)
+          }
+          const workers = Math.min(ports.length, workerPlan.workers, jobs.length)
+          if (workers <= 1) {
+            mode = 'serial'
+            return runSerial(setup, contextKey, jobs)
+          }
+          mode = 'parallel'
+          return await dispatchBatch(jobs, workers)
+        } catch (error) {
+          if (disposed || !isComputeSetupFailure(error)) throw error
+          degrade()
+          return runSerial(setup, contextKey, jobs)
+        }
+      })
     },
 
     releaseContext() {
@@ -637,9 +700,11 @@ export function createComputePool<TSetup, TJob, TResult>(
       const previousEpoch = epoch
       epoch += 1
       installed = false
+      installedWorkers = 0
       installedContextKey = null
       installedSetup = null
       setupBytes = 0
+      portEpochs.fill(-1)
       serialKernel?.dispose?.()
       serialKernel = null
       serialContextKey = null
@@ -662,8 +727,10 @@ export function createComputePool<TSetup, TJob, TResult>(
       disposed = true
       epoch += 1
       installed = false
+      installedWorkers = 0
       installedContextKey = null
       installedSetup = null
+      portEpochs.length = 0
       serialKernel?.dispose?.()
       serialKernel = null
       serialContextKey = null
