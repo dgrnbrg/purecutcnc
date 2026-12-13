@@ -601,3 +601,94 @@ test('double-precision spatial bucket sizing matches TS across non-binary32 radi
   setMeshSimdTierForTest(null)
   clearWorkerGeometryCache()
 })
+
+test('interleaved simd128/relaxed batch staging growth, direct Float64Array fast path, and extreme-slope hypot parity', () => {
+  clearWorkerGeometryCache()
+  const baselineBytes = getMeshSimdMemoryStats().allocatedBytes
+
+  // Mesh with steep near-vertical wall triangles (large |gx, gy|) and tiny edges
+  const mesh = makeReliefMesh(20, 20, 12, (x, y) => (x > 5.01 && x < 5.02 ? 15 : x > 5.02 ? 10 : Math.sin(x) + Math.cos(y)))
+  const map = buildHeightMap(mesh.positions, mesh.index, { minX: 0, maxX: 12, minY: 0, maxY: 12 }, 0.3)
+  const tool = taperedBall(1.5, 0.4, 15, 1.5)
+
+  setMeshSimdTierForTest('ts')
+  clearWorkerGeometryCache()
+  const tsSupport = buildExactCutterSupport(mesh, map, tool)!
+
+  setMeshSimdTierForTest('simd128')
+  const hSimd = uploadSoaMeshHandle(mesh.positions, mesh.index, { supportBucketRadius: 1.5 })
+  setMeshSimdTierForTest('relaxed')
+  const hRelaxed = uploadSoaMeshHandle(mesh.positions, mesh.index, { supportBucketRadius: 1.5 })
+
+  const spec: ExactSupportToolSpec = {
+    type: 'tapered_ball_endmill',
+    radius: 1.5,
+    vBitAngle: null,
+    taperedBall: tool.taperedBall,
+  }
+
+  try {
+    // Grow staging sizes 16 -> 512 -> 2048 -> 32 across both WASM memory instances interleaved
+    for (const count of [16, 512, 2048, 32]) {
+      const xs = new Float64Array(count)
+      const ys = new Float64Array(count)
+      const als = new Float64Array(count).fill(Number.NEGATIVE_INFINITY)
+      for (let i = 0; i < count; i += 1) {
+        xs[i] = 3.5 + (i / count) * 3.5
+        ys[i] = 1.0 + ((i * 17) % 100) * 0.1
+      }
+
+      setMeshSimdTierForTest('simd128')
+      const simdBatch = queryExactCutterSupportBatchWasm(hSimd, xs, ys, als, spec)!
+      setMeshSimdTierForTest('relaxed')
+      const relaxedBatch = queryExactCutterSupportBatchWasm(hRelaxed, xs, ys, als, spec)!
+
+      for (let i = 0; i < count; i += 1) {
+        const expected = tsSupport.tipZAt(xs[i], ys[i], als[i])
+        const expectedShank = tsSupport.lastTipHitShank!() ? 1 : 0
+        assert.ok(Math.abs(simdBatch.tipZs[i] - expected) <= MAX_TOLERANCE_MM)
+        assert.ok(Math.abs(relaxedBatch.tipZs[i] - expected) <= MAX_TOLERANCE_MM)
+        assert.equal(simdBatch.shankHits[i], expectedShank)
+        assert.equal(relaxedBatch.shankHits[i], expectedShank)
+      }
+    }
+
+    // Exercise ExactCutterSupport.tipZBatch all-near Float64Array fast path (all -Infinity atLeast)
+    setMeshSimdTierForTest('relaxed')
+    clearWorkerGeometryCache()
+    const wasmSupport = buildExactCutterSupport(mesh, map, vBit(1.5, 60))!
+    setMeshSimdTierForTest('ts')
+    clearWorkerGeometryCache()
+    const tsVbitSupport = buildExactCutterSupport(mesh, map, vBit(1.5, 60))!
+
+    const fastN = 300
+    const fxs = new Float64Array(fastN)
+    const fys = new Float64Array(fastN)
+    const fals = new Float64Array(fastN).fill(Number.NEGATIVE_INFINITY)
+    for (let i = 0; i < fastN; i += 1) {
+      fxs[i] = 3.5 + (i / fastN) * 3.5
+      fys[i] = 2 + (i % 10) * 0.8
+    }
+    setMeshSimdTierForTest('relaxed')
+    const fastRes = wasmSupport.tipZBatch!(fxs, fys, fals)
+    for (let i = 0; i < fastN; i += 1) {
+      const exp = tsVbitSupport.tipZAt(fxs[i], fys[i], fals[i])
+      assert.ok(Math.abs(fastRes.tipZs[i] - exp) <= MAX_TOLERANCE_MM)
+    }
+  } finally {
+    setMeshSimdTierForTest('simd128')
+    freeSoaMeshHandle(hSimd)
+    setMeshSimdTierForTest('relaxed')
+    freeSoaMeshHandle(hRelaxed)
+    clearImportedModelCaches()
+  }
+
+  for (const tier of ['simd128', 'relaxed'] as const) {
+    setMeshSimdTierForTest(tier)
+    const stats = getMeshSimdMemoryStats()
+    assert.equal(stats.activeHandleCount, 0, `${tier} must have zero active handles`)
+    assert.equal(stats.allocatedBytes, baselineBytes, `${tier} must release query scratch back to baselineBytes`)
+  }
+  setMeshSimdTierForTest(null)
+  clearWorkerGeometryCache()
+})
