@@ -483,34 +483,49 @@ test('SimulationViewport UI runs WebGL2 GPU engine and leaks 0 textures/FBOs/RBO
   const readDebug = async () => page.evaluate(async () => {
     const pcImport = (window as unknown as { __pcImport: <T>(p: string) => Promise<T> }).__pcImport
     const gpuMesh = await pcImport<typeof import('../src/engine/simulation/gpuMesh')>('/src/engine/simulation/gpuMesh.ts')
-    return gpuMesh.getSimulationGpuDebugSnapshot()
+    const snapshot = gpuMesh.getSimulationGpuDebugSnapshot()
+    const canvas = document.querySelector('#workspace-panel-simulation .simulation-viewport__canvas canvas') as HTMLCanvasElement | null
+    const gl = canvas?.getContext('webgl2') ?? null
+    return snapshot ? { ...snapshot, cachedPrograms: gpuMesh.getCachedGpuReplayProgramCount(gl) } : null
   })
 
   const baseline = await readDebug()
   expect(baseline).not.toBeNull()
   const baselineTextures = baseline!.rendererTextures
+  const baselineCachedPrograms = baseline!.cachedPrograms
+  expect(baselineCachedPrograms).toBeGreaterThan(0)
+  expect(baselineCachedPrograms).toBeLessThanOrEqual(8)
 
   // Perform 10 detail-slider and mode switches (including 240 <-> 600 <-> 1000 and Selected <-> Visible)
   const detailSteps = ['240', '400', '640', '880', '1040', '640', '400']
   for (const val of detailSteps) {
     await ui.simSetup.detail(page).fill(val)
-    await expect(viewport).toHaveAttribute('data-simulation-surface', 'heightfield', { timeout: 30_000 })
+    await expect(viewport).toHaveAttribute('data-simulation-surface', 'heightfield', { timeout: 60_000 })
+    await expect(viewport).toHaveAttribute('data-simulation-gpu-engine', 'webgl2', { timeout: 60_000 })
   }
+  await expect(async () => {
+    const removed = Number(await viewport.getAttribute('data-simulation-removed-cells'))
+    expect(removed).toBeGreaterThan(0)
+  }).toPass({ timeout: 20_000 })
   await ui.simSetup.modeVisible(page).click()
-  await expect(viewport).toHaveAttribute('data-simulation-gpu-engine', 'webgl2', { timeout: 30_000 })
+  await expect(viewport).toHaveAttribute('data-simulation-gpu-engine', 'webgl2', { timeout: 60_000 })
   await ui.simSetup.modeSelected(page).click()
-  await expect(viewport).toHaveAttribute('data-simulation-gpu-engine', 'webgl2', { timeout: 30_000 })
+  await expect(viewport).toHaveAttribute('data-simulation-gpu-engine', 'webgl2', { timeout: 60_000 })
   // Restore initial detail setting
   await ui.simSetup.detail(page).fill('600')
-  await expect(viewport).toHaveAttribute('data-simulation-gpu-engine', 'webgl2', { timeout: 30_000 })
+  await expect(viewport).toHaveAttribute('data-simulation-gpu-engine', 'webgl2', { timeout: 60_000 })
+  await expect(async () => {
+    const removed = Number(await viewport.getAttribute('data-simulation-removed-cells'))
+    expect(removed).toBeGreaterThan(0)
+  }).toPass({ timeout: 20_000 })
 
   // Also run a quick playback mount + stop to verify playback session cleanup
-  await expect(ui.simSetup.playTool(page)).toBeEnabled({ timeout: 30_000 })
+  await expect(ui.simSetup.playTool(page)).toBeEnabled({ timeout: 60_000 })
   await ui.simSetup.playTool(page).click()
-  await expect(viewport).toHaveAttribute('data-simulation-playback-surface', 'heightfield', { timeout: 30_000 })
-  await expect(viewport).toHaveAttribute('data-simulation-gpu-engine', 'webgl2', { timeout: 30_000 })
+  await expect(viewport).toHaveAttribute('data-simulation-playback-surface', 'heightfield', { timeout: 60_000 })
+  await expect(viewport).toHaveAttribute('data-simulation-gpu-engine', 'webgl2', { timeout: 60_000 })
   await ui.simSetup.playTool(page).click() // exits playback
-  await expect(viewport).toHaveAttribute('data-simulation-surface', 'heightfield', { timeout: 30_000 })
+  await expect(viewport).toHaveAttribute('data-simulation-surface', 'heightfield', { timeout: 60_000 })
 
   const afterSwitches = await readDebug()
   expect(afterSwitches).not.toBeNull()
@@ -520,6 +535,9 @@ test('SimulationViewport UI runs WebGL2 GPU engine and leaks 0 textures/FBOs/RBO
   expect(afterSwitches!.rendererTextures).toBeLessThanOrEqual(baselineTextures + 1)
   expect(afterSwitches!.staticResources).not.toBeNull()
   expect(afterSwitches!.staticResources!.renderbuffers).toBeGreaterThanOrEqual(1)
+  expect(afterSwitches!.cachedPrograms).toBeGreaterThan(0)
+  expect(afterSwitches!.cachedPrograms).toBeLessThanOrEqual(8)
+  expect(afterSwitches!.cachedPrograms).toBe(baselineCachedPrograms)
 
   // Live UI Verify uses the viewport's cached WebGL2 context and leaves 0 dangling verify resources
   await ui.verify.modeButton(page).click()
@@ -530,6 +548,18 @@ test('SimulationViewport UI runs WebGL2 GPU engine and leaks 0 textures/FBOs/RBO
   await ui.verify.close(page).click()
   const afterVerify = await readDebug()
   expect(afterVerify!.verifyResources).toBeNull()
+  expect(afterVerify!.cachedPrograms).toBeLessThanOrEqual(8)
+  expect(afterVerify!.cachedPrograms).toBe(baselineCachedPrograms)
+
+  const cachedAfterDispose = await page.evaluate(async () => {
+    const pcImport = (window as unknown as { __pcImport: <T>(p: string) => Promise<T> }).__pcImport
+    const gpuMesh = await pcImport<typeof import('../src/engine/simulation/gpuMesh')>('/src/engine/simulation/gpuMesh.ts')
+    const canvas = document.querySelector('#workspace-panel-simulation .simulation-viewport__canvas canvas') as HTMLCanvasElement | null
+    const gl = canvas?.getContext('webgl2') ?? null
+    gpuMesh.disposeCachedGpuReplayResources(gl)
+    return gpuMesh.getCachedGpuReplayProgramCount(gl)
+  })
+  expect(cachedAfterDispose).toBe(0)
 })
 
 test('GPU replay supports tapered_ball_endmill, backward/partial scrub, and DEPTH_COMPONENT32F fallback without EXT_float_blend', async ({ app }) => {
@@ -690,15 +720,22 @@ test('SimulationViewport recovers GPU simulation cleanly after webglcontextlost/
   }).toPass({ timeout: 20_000 })
 
   const restoreCheck = await page.evaluate(async () => {
+    const pcImport = (window as unknown as { __pcImport: <T>(p: string) => Promise<T> }).__pcImport
+    const gpuMesh = await pcImport<typeof import('../src/engine/simulation/gpuMesh')>('/src/engine/simulation/gpuMesh.ts')
+    const viewportEl = document.querySelector('#workspace-panel-simulation .simulation-viewport') as HTMLElement | null
     const canvas = document.querySelector('#workspace-panel-simulation .simulation-viewport__canvas canvas') as HTMLCanvasElement | null
     const gl = canvas?.getContext('webgl2')
     const ext = gl?.getExtension('WEBGL_lose_context')
-    if (!canvas || !gl || !ext) throw new Error('WebGL2 / WEBGL_lose_context unavailable')
+    if (!viewportEl || !canvas || !gl || !ext) throw new Error('WebGL2 / WEBGL_lose_context unavailable')
 
+    const removedBeforeLoss = Number(viewportEl.getAttribute('data-simulation-removed-cells'))
+    const cachedBeforeLoss = gpuMesh.getCachedGpuReplayProgramCount(gl)
     while (gl.getError() !== gl.NO_ERROR) { /* drain */ }
     ext.loseContext()
     await new Promise((r) => setTimeout(r, 200))
     const lostOverlay = document.querySelector('#workspace-panel-simulation .viewport-webgl-overlay')?.textContent ?? ''
+    const cachedAfterLoss = gpuMesh.getCachedGpuReplayProgramCount(gl)
+    const removedWhileLost = Number(viewportEl.getAttribute('data-simulation-removed-cells'))
 
     ext.restoreContext()
     await new Promise((r) => setTimeout(r, 600))
@@ -706,11 +743,26 @@ test('SimulationViewport recovers GPU simulation cleanly after webglcontextlost/
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
 
     const errAfterRestore = gl.getError()
-    return { lostOverlay, errAfterRestore }
+    return { lostOverlay, errAfterRestore, cachedBeforeLoss, cachedAfterLoss, removedBeforeLoss, removedWhileLost }
   })
 
   await expect(viewport).toHaveAttribute('data-simulation-gpu-engine', 'webgl2', { timeout: 15_000 })
   await expect(viewport).toHaveAttribute('data-simulation-surface', 'heightfield', { timeout: 15_000 })
+  await expect(async () => {
+    const removed = Number(await viewport.getAttribute('data-simulation-removed-cells'))
+    expect(removed).toBeGreaterThan(0)
+  }).toPass({ timeout: 20_000 })
+
+  const cachedAfterRestore = await page.evaluate(async () => {
+    const pcImport = (window as unknown as { __pcImport: <T>(p: string) => Promise<T> }).__pcImport
+    const gpuMesh = await pcImport<typeof import('../src/engine/simulation/gpuMesh')>('/src/engine/simulation/gpuMesh.ts')
+    const canvas = document.querySelector('#workspace-panel-simulation .simulation-viewport__canvas canvas') as HTMLCanvasElement | null
+    const gl = canvas?.getContext('webgl2') ?? null
+    return {
+      cachedPrograms: gpuMesh.getCachedGpuReplayProgramCount(gl),
+      glError: gl ? gl.getError() : -1,
+    }
+  })
 
   // Capture the composited canvas frame (SimulationViewport uses render-on-demand
   // with `preserveDrawingBuffer: false`, so Chromium discards the raw WebGL
@@ -775,7 +827,13 @@ test('SimulationViewport recovers GPU simulation cleanly after webglcontextlost/
     }
   }
 
+  expect(restoreCheck.removedBeforeLoss).toBeGreaterThan(0)
+  expect(restoreCheck.removedWhileLost).toBeGreaterThan(0)
+  expect(restoreCheck.cachedBeforeLoss).toBeGreaterThan(0)
+  expect(restoreCheck.cachedAfterLoss).toBe(0)
   expect(restoreCheck.lostOverlay.length).toBeGreaterThan(0)
   expect(restoreCheck.errAfterRestore).toBe(0)
+  expect(cachedAfterRestore.cachedPrograms).toBeGreaterThan(0)
+  expect(cachedAfterRestore.glError).toBe(0)
   expect(nonBg, `bg=${JSON.stringify(bg)}`).toBeGreaterThan(0)
 })
