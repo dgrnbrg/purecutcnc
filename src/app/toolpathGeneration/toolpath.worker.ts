@@ -54,10 +54,16 @@
  */
 
 import {
-  computeOperationToolpath,
   computeOperationToolpathAsync,
 } from '../../engine/toolpaths/generateOperation'
 import type { OperationToolpathEnvelope } from '../../engine/toolpaths/generateOperation'
+import {
+  getRegisteredComputeKernel,
+  type ComputeJob,
+  type ComputeJobResult,
+  type ComputeKernel,
+} from '../../engine/computePool/protocol'
+import type { SurfaceComputePoolProvider } from '../../engine/toolpaths/surfaceParallelKernels'
 import { clearImportedModelCaches } from '../../engine/importedMesh'
 import { createRotaryAnglePool } from '../../engine/toolpaths/rotaryAnglePool'
 import type { RotaryAnglePool, RotaryAnglePoolStats } from '../../engine/toolpaths/rotaryAnglePool'
@@ -365,15 +371,33 @@ async function handleGenerate(identity: RequestIdentity, availableParallelism: n
     return
   }
 
-  ensureNestedTransport(availableParallelism)
+  const transport = ensureNestedTransport(availableParallelism)
+  const surfaceBatchPool: SurfaceComputePoolProvider | undefined = transport.supported
+    ? {
+        async runKernelBatch<TSetup, TJob, TResult>(
+          kernelId: string,
+          setup: TSetup,
+          jobs: readonly ComputeJob<TJob>[],
+          batchOptions?: { readonly contextKey?: string },
+        ): Promise<readonly ComputeJobResult<TResult>[] | null> {
+          if (seq !== generation) throw new Error('generation superseded')
+          const kernel = getRegisteredComputeKernel(kernelId) as ComputeKernel<TSetup, TJob, TResult> | undefined
+          if (!kernel) return null
+          const pool = transport.getOrCreatePool(kernel)
+          return pool.runBatch(jobs, { setup, contextKey: batchOptions?.contextKey })
+        },
+      }
+    : undefined
 
-  let envelope
+  let envelope: OperationToolpathEnvelope | null
   try {
-    envelope = computeOperationToolpath(installed.project, operation, {
+    envelope = await computeOperationToolpathAsync(installed.project, operation, {
       trace: identity.traceMode,
       validatedFlatBottomClearance: installed.validatedFlatBottomClearance,
+      ...(surfaceBatchPool ? { surfaceBatchPool } : {}),
     })
   } catch (error: unknown) {
+    if (seq !== generation) return
     fail(identity, {
       category: 'computation',
       message: error instanceof Error ? error.message : String(error),
@@ -381,6 +405,8 @@ async function handleGenerate(identity: RequestIdentity, availableParallelism: n
     })
     return
   }
+
+  if (seq !== generation) return
 
   if (!envelope) {
     fail(identity, { category: 'computation', message: 'no generator for operation kind', detail: operation.kind })

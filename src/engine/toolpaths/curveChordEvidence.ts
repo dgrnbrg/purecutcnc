@@ -35,9 +35,53 @@ export function markCurveChord(from: object, to: object, center: Point): void {
   }
 }
 
+export type SerializedCurveChord = readonly [
+  contourIndex: number,
+  edgeIndex: number,
+  centerX: number,
+  centerY: number,
+]
+
 function chordCenter(from: object, to: object): Point | undefined {
   return outgoing.get(from)?.find(chord => chord.to === to)?.center
     ?? outgoing.get(to)?.find(chord => chord.to === from)?.center
+}
+
+/**
+ * Snapshot curve-chord proof attached to `contours` into structured-cloneable
+ * `[contourIndex, edgeIndex, centerX, centerY]` tuples for worker boundaries.
+ */
+export function serializeCurveChords(
+  contours: readonly (readonly object[])[],
+): SerializedCurveChord[] {
+  const result: SerializedCurveChord[] = []
+  for (let contourIndex = 0; contourIndex < contours.length; contourIndex += 1) {
+    const contour = contours[contourIndex]
+    const len = contour.length
+    if (len < 2) continue
+    for (let edgeIndex = 0; edgeIndex < len; edgeIndex += 1) {
+      const center = chordCenter(contour[edgeIndex], contour[(edgeIndex + 1) % len])
+      if (center !== undefined) {
+        result.push([contourIndex, edgeIndex, center.x, center.y])
+      }
+    }
+  }
+  return result
+}
+
+/** Reattach serialized curve-chord proof onto contours after `postMessage`. */
+export function restoreCurveChords(
+  contours: readonly (readonly object[])[],
+  chords: readonly SerializedCurveChord[] | undefined,
+): void {
+  if (!chords || chords.length === 0) return
+  for (let i = 0; i < chords.length; i += 1) {
+    const [contourIndex, edgeIndex, centerX, centerY] = chords[i]
+    const contour = contours[contourIndex]
+    if (!contour || contour.length < 2) continue
+    if (edgeIndex < 0 || edgeIndex >= contour.length) continue
+    markCurveChord(contour[edgeIndex], contour[(edgeIndex + 1) % contour.length], { x: centerX, y: centerY })
+  }
 }
 
 export function splitCurveChord(from: Point, to: Point, split: Point): void {

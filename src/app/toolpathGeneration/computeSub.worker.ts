@@ -42,6 +42,7 @@ import type {
   ComputeKernelInstance,
   ComputeWorkerReply,
 } from '../../engine/computePool/protocol'
+import '../../engine/toolpaths/surfaceParallelKernels'
 
 export interface ComputeSubWorkerScope {
   postMessage(message: unknown, transfer?: Transferable[]): void

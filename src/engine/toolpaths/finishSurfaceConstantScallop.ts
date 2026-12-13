@@ -52,7 +52,16 @@ import { retractToSafe, transitionToCutEntry } from './pocket'
 import { finishScallopSpacing, hasConfiguredFinishScallopHeight } from './scallopHeight'
 import { effectiveToolTipRadius } from '../../taperedBallGeometry'
 import { adaptiveScallopSpacing, buildSurfaceCurvatureField } from './surfaceCurvatureField'
-import type { RetainedMaterialCheck } from './retainedMaterial'
+import type { RetainedMaterialBand, RetainedMaterialCheck } from './retainedMaterial'
+import type { ComputeJob, ComputeJobResult, ComputeKernelInstance } from '../computePool/protocol'
+import {
+  SURFACE_KERNEL_IDS,
+  buildSurfaceFloorPredicates,
+  reconstructRetainedMaterialCheck,
+  runSurfaceKernelBatch,
+  type SurfaceComputePoolProvider,
+  type SurfaceFloorConstraintContext,
+} from './surfaceParallelKernels'
 import type { FinishModelSurface } from './finishModelSurface'
 import { refineSurfacePathAtCliffs } from './surfacePathCliffs'
 import { buildExactCutterSupport, type ExactCutterSupport } from './exactCutterSupport'
@@ -566,7 +575,116 @@ function orderPiecesForTravel(
   return result
 }
 
-function emitContours(
+export interface ConstantScallopWorkerSetup {
+  readonly heightMap: HeightMap
+  readonly positions: Float32Array
+  readonly index: Uint32Array
+  readonly tool: NormalizedTool
+  readonly axialLeave: number
+  readonly domain: ClipperPath[]
+  readonly floor: SurfaceFloorConstraintContext
+  readonly retainedBands: readonly RetainedMaterialBand[] | null
+}
+
+export interface ConstantScallopContourJob {
+  readonly contours: ReadonlyArray<PlannedContour>
+}
+
+export interface ConstantScallopContourResult {
+  readonly pieces: Array<{ readonly points: ToolpathPoint[]; readonly closed: boolean }>
+  readonly shankClearanceHit: boolean
+}
+
+export interface ConstantScallopParallelContext {
+  readonly surfaceBatchPool?: SurfaceComputePoolProvider
+  readonly floorContext: SurfaceFloorConstraintContext
+  readonly retainedBands: readonly RetainedMaterialBand[] | null
+}
+
+function liftAndClipContours(
+  contours: readonly PlannedContour[],
+  domainCheck: SurfaceDomainCheck,
+  heightMap: HeightMap,
+  tool: NormalizedTool,
+  axialLeave: number,
+  minCutZAtPoint: (point: Point) => number,
+  hasMachinableSurface: (point: Point, liftedSurfaceZ: number) => boolean,
+  retainedCheck: RetainedMaterialCheck | null,
+  support: ExactCutterSupport | null,
+  onShankClearance: () => void,
+): LiftedContour[] {
+  const pieces: LiftedContour[] = []
+  for (const contour of contours) {
+    const dense = { ...contour, points: densify(contour.points, contour.closed, heightMap.cellSize) }
+    for (const fragment of splitByDomain(dense, domainCheck)) {
+      const lifted = liftFragment(
+        fragment,
+        heightMap,
+        tool,
+        axialLeave,
+        minCutZAtPoint,
+        hasMachinableSurface,
+        support,
+        onShankClearance,
+      )
+      // Break a pass where the cutter body would enter retained 2.5D material
+      // (issue #773). The distance field knows nothing of it, so a level set
+      // runs straight up to a pocket wall; this is where it stops.
+      for (const piece of lifted) {
+        appendAll(pieces, retainedCheck === null
+          ? [piece]
+          : retainedCheck.splitPolyline(piece.points, piece.closed, (point) => point.z, (x, y, z) => ({ x, y, z })))
+      }
+    }
+  }
+  return pieces
+}
+
+export function createConstantScallopKernelInstance(
+  setup: ConstantScallopWorkerSetup,
+): ComputeKernelInstance<ConstantScallopContourJob, ConstantScallopContourResult> {
+  const domainCheck = createSurfaceDomainCheck(setup.domain)
+  const support = buildExactCutterSupport({ positions: setup.positions, index: setup.index }, setup.heightMap, setup.tool)
+  const floorPredicates = buildSurfaceFloorPredicates(setup.floor)
+  const retainedCheck = reconstructRetainedMaterialCheck(setup.retainedBands, setup.tool, setup.axialLeave)
+  return {
+    run(jobs) {
+      return jobs.map((job) => {
+        let shankClearanceHit = false
+        const pieces = liftAndClipContours(
+          job.payload.contours,
+          domainCheck,
+          setup.heightMap,
+          setup.tool,
+          setup.axialLeave,
+          floorPredicates.minCutZAtPoint,
+          floorPredicates.hasMachinableSurface,
+          retainedCheck,
+          support,
+          () => {
+            shankClearanceHit = true
+          },
+        )
+        return {
+          jobIndex: job.jobIndex,
+          payload: { pieces, shankClearanceHit },
+        }
+      })
+    },
+  }
+}
+
+interface PreparedConstantScallopEmission {
+  readonly domainCheck: SurfaceDomainCheck
+  readonly support: ExactCutterSupport | null
+  readonly safeLinkCheck: (from: ToolpathPoint, to: ToolpathPoint) => boolean
+  readonly linkMaxDistance: number
+  readonly liftedLink: (from: ToolpathPoint, to: ToolpathPoint) => ToolpathPoint[] | null
+  readonly directedContours: PlannedContour[]
+  readonly uphillOrdered: boolean
+}
+
+function prepareConstantScallopEmission(
   contours: PlannedContour[],
   domain: ClipperPath[],
   heightMap: HeightMap,
@@ -575,13 +693,9 @@ function emitContours(
   safeZ: number,
   spacing: number,
   minCutZAtPoint: (point: Point) => number,
-  hasMachinableSurface: (point: Point, liftedSurfaceZ: number) => boolean,
   retainedCheck: RetainedMaterialCheck | null,
   support: ExactCutterSupport | null,
-  onShankClearance?: () => void,
-): { moves: ToolpathMove[]; stepLevels: Set<number> } {
-  const moves: ToolpathMove[] = []
-  const stepLevels = new Set<number>()
+): PreparedConstantScallopEmission {
   const domainCheck = createSurfaceDomainCheck(domain)
   const axialLeave = Math.max(0, operation.stockToLeaveAxial)
   const safeLinkCheck = buildLinkCheck(
@@ -607,42 +721,34 @@ function emitContours(
     safeZ,
     maxDistance: linkMaxDistance,
   })
-  // Every pass is lifted before any is emitted, because the travel order is
-  // over the lifted pieces and a contour does not know how many it will produce.
-  const pieces: LiftedContour[] = []
-  for (const contour of applyDirection(contours, operation.cutDirection)) {
-    const dense = { ...contour, points: densify(contour.points, contour.closed, heightMap.cellSize) }
-    for (const fragment of splitByDomain(dense, domainCheck)) {
-      const lifted = liftFragment(
-        fragment,
-        heightMap,
-        tool,
-        axialLeave,
-        minCutZAtPoint,
-        hasMachinableSurface,
-        support,
-        onShankClearance,
-      )
-      // Break a pass where the cutter body would enter retained 2.5D material
-      // (issue #773). The distance field knows nothing of it, so a level set
-      // runs straight up to a pocket wall; this is where it stops.
-      for (const piece of lifted) {
-        appendAll(pieces, retainedCheck === null
-          ? [piece]
-          : retainedCheck.splitPolyline(piece.points, piece.closed, (point) => point.z, (x, y, z) => ({ x, y, z })))
-      }
-    }
-  }
-
-  const uphillOrdered = isUphillFinishTool(tool)
-  const orderedPieces = orderPiecesForTravel(
-    pieces,
-    uphillOrdered,
-    spacing,
-    heightMap.cellSize,
+  return {
+    domainCheck,
+    support,
+    safeLinkCheck,
     linkMaxDistance,
     liftedLink,
-    safeLinkCheck,
+    directedContours: applyDirection(contours, operation.cutDirection),
+    uphillOrdered: isUphillFinishTool(tool),
+  }
+}
+
+function emitOrderedConstantScallopPieces(
+  pieces: LiftedContour[],
+  emission: PreparedConstantScallopEmission,
+  heightMap: HeightMap,
+  safeZ: number,
+  spacing: number,
+): { moves: ToolpathMove[]; stepLevels: Set<number> } {
+  const moves: ToolpathMove[] = []
+  const stepLevels = new Set<number>()
+  const orderedPieces = orderPiecesForTravel(
+    pieces,
+    emission.uphillOrdered,
+    spacing,
+    heightMap.cellSize,
+    emission.linkMaxDistance,
+    emission.liftedLink,
+    emission.safeLinkCheck,
   )
 
   let position: ToolpathPoint | null = null
@@ -653,19 +759,19 @@ function emitContours(
     // over a crest between two passes (issue #1295); it ends on the entry, so
     // the transition below has nothing left to travel.
     if (position && position.z < safeZ) {
-      const lifted = liftedLink(position, entry)
-      if (lifted) {
-        appendAll(moves, liftedLinkMoves(lifted))
-        position = lifted[lifted.length - 1]
+      const liftedPath = emission.liftedLink(position, entry)
+      if (liftedPath) {
+        appendAll(moves, liftedLinkMoves(liftedPath))
+        position = liftedPath[liftedPath.length - 1]
       }
     }
     // `transitionToCutEntry`'s same-XY shortcut bypasses its own link
     // check, so an unsafe link from a position still down in the cut has to
     // be retracted here first — the same guard the parallel strategy uses.
-    if (position && position.z < safeZ && !safeLinkCheck(position, entry)) {
+    if (position && position.z < safeZ && !emission.safeLinkCheck(position, entry)) {
       position = retractToSafe(moves, position, safeZ)
     }
-    position = transitionToCutEntry(moves, position, entry, safeZ, linkMaxDistance, safeLinkCheck)
+    position = transitionToCutEntry(moves, position, entry, safeZ, emission.linkMaxDistance, emission.safeLinkCheck)
     appendAll(moves, toCutMoves(presented))
     for (const point of presented.points) stepLevels.add(point.z)
     // Deliberately no retract: the cutter stays down and the next
@@ -722,7 +828,17 @@ function resolveDomain(
   return differenceClipperPaths(domain, protectedPaths)
 }
 
-export function generateFinishSurfaceConstantScallop(
+interface PreparedConstantScallopContext {
+  readonly empty: boolean
+  readonly spacing?: number
+  readonly heightMap?: HeightMap
+  readonly domain?: ClipperPath[]
+  readonly contours?: PlannedContour[]
+  readonly support?: ExactCutterSupport | null
+  readonly emission?: PreparedConstantScallopEmission
+}
+
+function prepareConstantScallopContext(
   project: Project,
   operation: Operation,
   modelFeatures: SketchFeature[],
@@ -731,17 +847,16 @@ export function generateFinishSurfaceConstantScallop(
   surface: FinishModelSurface,
   safeZ: number,
   minCutZAtPoint: (point: Point) => number,
-  hasMachinableSurface: (point: Point, liftedSurfaceZ: number) => boolean,
   warnings: ToolpathWarning[],
-  retainedCheck: RetainedMaterialCheck | null = null,
-  restDomainPaths: ClipperPath[] | null = null,
-): { moves: ToolpathMove[]; stepLevels: Set<number> } {
+  retainedCheck: RetainedMaterialCheck | null,
+  restDomainPaths: ClipperPath[] | null,
+): PreparedConstantScallopContext {
   const stepoverRatio = operation.stepover ?? 0.5
   const tipRadius = effectiveToolTipRadius(tool)
   const spacing = finishScallopSpacing(operation, tool) ?? stepoverRatio * (2 * tipRadius)
   if (!(spacing > 0) || !Number.isFinite(spacing)) {
     warnings.push({ code: 'stepoverRatioRange' })
-    return { moves: [], stepLevels: new Set() }
+    return { empty: true }
   }
   // Every target model, as one surface (issue #934).
   const { positions: transformedPos, index } = surface.mesh
@@ -754,7 +869,7 @@ export function generateFinishSurfaceConstantScallop(
       code: 'constantScallopResolutionTooCoarse',
       params: { spacing: spacing.toFixed(4), cellSize: cellSize.toFixed(4) },
     })
-    return { moves: [], stepLevels: new Set() }
+    return { empty: true }
   }
   const heightMap = getCachedHeightMap(cacheHost, transformedPos, index, bounds, cellSize)
   const domain = resolveDomain(project, operation, modelFeatures, regionFeatures, tool, heightMap, warnings, restDomainPaths)
@@ -762,7 +877,7 @@ export function generateFinishSurfaceConstantScallop(
     if (!warnings.some((warning) => warning.code === 'finishSlopeEmpty')) {
       warnings.push({ code: 'constantScallopEmpty' })
     }
-    return { moves: [], stepLevels: new Set() }
+    return { empty: true }
   }
   const grid = buildCutterLocationGrid(heightMap, domain, tool, Math.max(0, operation.stockToLeaveAxial))
   const scallopSpacing = finishScallopSpacing(operation, tool)
@@ -784,10 +899,6 @@ export function generateFinishSurfaceConstantScallop(
         }
         const kappa = curvatureField.kappa1[i]
         const sSurface = adaptiveScallopSpacing(operation.finishScallopHeight, tipRadius, 1.0, kappa, boundsSpec)
-        // `grid.cutterLocationZ` is the offset surface traced by the cutter
-        // tip (`r_tip` inward on concave features), so converting surface
-        // arc-length `sSurface` to cutter-location distance scales concave
-        // spacing by `1 + r_tip * kappa` (clamped to `[sMin, sMax]`).
         const offsetScale = kappa < 0 ? Math.max(0.25, 1 + tipRadius * kappa) : 1
         localSpacing[i] = Math.min(sMax, Math.max(sMin, sSurface * offsetScale))
       }
@@ -799,20 +910,174 @@ export function generateFinishSurfaceConstantScallop(
   }
   if (!field) {
     warnings.push({ code: 'constantScallopEmpty' })
-    return { moves: [], stepLevels: new Set() }
+    return { empty: true }
   }
   const contours = planContours(
     domain,
     extractConstantDistanceContours(field, contourSpacing, adaptiveScallopActive ? { fillMedialGaps: true } : undefined),
   )
+  const support = buildExactCutterSupport(surface.mesh, heightMap, tool)
+  const emission = prepareConstantScallopEmission(
+    contours,
+    domain,
+    heightMap,
+    tool,
+    operation,
+    safeZ,
+    spacing,
+    minCutZAtPoint,
+    retainedCheck,
+    support,
+  )
+  return { empty: false, spacing, heightMap, domain, contours, support, emission }
+}
+
+function buildConstantScallopContourJobs(
+  directedContours: readonly PlannedContour[],
+): ComputeJob<ConstantScallopContourJob>[] {
+  if (directedContours.length === 0) return []
+  const batchSize = Math.max(1, Math.ceil(directedContours.length / 24))
+  const jobs: ComputeJob<ConstantScallopContourJob>[] = []
+  for (let start = 0; start < directedContours.length; start += batchSize) {
+    jobs.push({
+      jobIndex: jobs.length,
+      payload: { contours: directedContours.slice(start, start + batchSize) },
+    })
+  }
+  return jobs
+}
+
+function foldConstantScallopResults(
+  results: readonly ComputeJobResult<ConstantScallopContourResult>[],
+  warnings: ToolpathWarning[],
+): LiftedContour[] {
+  const pieces: LiftedContour[] = []
   let shankClearanceHit = false
-  const result = emitContours(
-    contours, domain, heightMap, tool, operation, safeZ, spacing, minCutZAtPoint, hasMachinableSurface, retainedCheck,
-    buildExactCutterSupport(surface.mesh, heightMap, tool),
+  for (let i = 0; i < results.length; i += 1) {
+    const payload = results[i].payload
+    appendAll(pieces, payload.pieces)
+    if (payload.shankClearanceHit) shankClearanceHit = true
+  }
+  if (shankClearanceHit) {
+    warnings.push({ code: 'taperedBallShankClearance' })
+  }
+  return pieces
+}
+
+export function generateFinishSurfaceConstantScallop(
+  project: Project,
+  operation: Operation,
+  modelFeatures: SketchFeature[],
+  regionFeatures: SketchFeature[],
+  tool: NormalizedTool,
+  surface: FinishModelSurface,
+  safeZ: number,
+  minCutZAtPoint: (point: Point) => number,
+  hasMachinableSurface: (point: Point, liftedSurfaceZ: number) => boolean,
+  warnings: ToolpathWarning[],
+  retainedCheck: RetainedMaterialCheck | null = null,
+  restDomainPaths: ClipperPath[] | null = null,
+): { moves: ToolpathMove[]; stepLevels: Set<number> } {
+  const prepared = prepareConstantScallopContext(
+    project,
+    operation,
+    modelFeatures,
+    regionFeatures,
+    tool,
+    surface,
+    safeZ,
+    minCutZAtPoint,
+    warnings,
+    retainedCheck,
+    restDomainPaths,
+  )
+  if (prepared.empty || !prepared.emission || !prepared.heightMap || prepared.spacing === undefined) {
+    return { moves: [], stepLevels: new Set() }
+  }
+  let shankClearanceHit = false
+  const pieces = liftAndClipContours(
+    prepared.emission.directedContours,
+    prepared.emission.domainCheck,
+    prepared.heightMap,
+    tool,
+    Math.max(0, operation.stockToLeaveAxial),
+    minCutZAtPoint,
+    hasMachinableSurface,
+    retainedCheck,
+    prepared.support ?? null,
     () => { shankClearanceHit = true },
   )
   if (shankClearanceHit) {
     warnings.push({ code: 'taperedBallShankClearance' })
   }
-  return result
+  return emitOrderedConstantScallopPieces(pieces, prepared.emission, prepared.heightMap, safeZ, prepared.spacing)
+}
+
+export async function generateFinishSurfaceConstantScallopAsync(
+  project: Project,
+  operation: Operation,
+  modelFeatures: SketchFeature[],
+  regionFeatures: SketchFeature[],
+  tool: NormalizedTool,
+  surface: FinishModelSurface,
+  safeZ: number,
+  minCutZAtPoint: (point: Point) => number,
+  hasMachinableSurface: (point: Point, liftedSurfaceZ: number) => boolean,
+  warnings: ToolpathWarning[],
+  retainedCheck: RetainedMaterialCheck | null = null,
+  restDomainPaths: ClipperPath[] | null = null,
+  parallelContext?: ConstantScallopParallelContext,
+): Promise<{ moves: ToolpathMove[]; stepLevels: Set<number> }> {
+  if (!parallelContext?.surfaceBatchPool) {
+    return generateFinishSurfaceConstantScallop(
+      project,
+      operation,
+      modelFeatures,
+      regionFeatures,
+      tool,
+      surface,
+      safeZ,
+      minCutZAtPoint,
+      hasMachinableSurface,
+      warnings,
+      retainedCheck,
+      restDomainPaths,
+    )
+  }
+  const prepared = prepareConstantScallopContext(
+    project,
+    operation,
+    modelFeatures,
+    regionFeatures,
+    tool,
+    surface,
+    safeZ,
+    minCutZAtPoint,
+    warnings,
+    retainedCheck,
+    restDomainPaths,
+  )
+  if (prepared.empty || !prepared.emission || !prepared.heightMap || !prepared.domain || prepared.spacing === undefined) {
+    return { moves: [], stepLevels: new Set() }
+  }
+  const jobs = buildConstantScallopContourJobs(prepared.emission.directedContours)
+  const setup: ConstantScallopWorkerSetup = {
+    heightMap: prepared.heightMap,
+    positions: surface.mesh.positions,
+    index: surface.mesh.index,
+    tool,
+    axialLeave: Math.max(0, operation.stockToLeaveAxial),
+    domain: prepared.domain,
+    floor: parallelContext.floorContext,
+    retainedBands: parallelContext.retainedBands,
+  }
+  const results = await runSurfaceKernelBatch(
+    parallelContext.surfaceBatchPool,
+    SURFACE_KERNEL_IDS.constantScallopContours,
+    setup,
+    jobs,
+    createConstantScallopKernelInstance,
+  )
+  const pieces = foldConstantScallopResults(results, warnings)
+  return emitOrderedConstantScallopPieces(pieces, prepared.emission, prepared.heightMap, safeZ, prepared.spacing)
 }

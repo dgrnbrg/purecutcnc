@@ -63,10 +63,21 @@ import {
   unionClipperPaths,
 } from './modelProtection'
 import { splitFeatureTargets } from './regions'
-import { resolve3DSurfaceStepdown } from './surfaceStepdown3d'
+import {
+  collectPocketRegionContours,
+  resolve3DSurfaceStepdown,
+  resolve3DSurfaceStepdownAsync,
+} from './surfaceStepdown3d'
 import type { Resolved3DSurfaceLevel } from './surfaceStepdown3d'
+import { restoreCurveChords, serializeCurveChords, type SerializedCurveChord } from './curveChordEvidence'
 import type { ClipperPath } from './types'
 import { appendAll } from './appendAll'
+import type { ComputeJob, ComputeKernelInstance } from '../computePool/protocol'
+import {
+  SURFACE_KERNEL_IDS,
+  runSurfaceKernelBatch,
+  type SurfaceComputePoolProvider,
+} from './surfaceParallelKernels'
 
 const KEY_SCALE = 1_000
 const CLEANUP_SAMPLE_LEVEL_COUNT = 32
@@ -636,440 +647,590 @@ function pruneDuplicateWallPaths(paths: CleanupWallPath[]): CleanupWallPath[] {
   return kept
 }
 
+export interface CleanupLevelWorkerSetup {
+  readonly effectiveStepover: number
+  readonly toolDiameter: number
+  readonly toolRadius: number
+  readonly radialLeave: number
+  readonly floorSmoothRadius: number | undefined
+  readonly floorSeedStart: number
+  readonly direction: 'climb' | 'conventional' | 'either'
+  readonly pocketAngle: number
+  readonly floorCoverageRings: boolean
+  readonly floorCoverageRasterSegments: boolean
+}
+
+export interface CleanupWallSegmentInput {
+  readonly points: Point[]
+  readonly closed: boolean
+}
+
+export interface CleanupLevelWorkerItem {
+  readonly z: number
+  readonly wallPaths: readonly CleanupWallSegmentInput[]
+  readonly wallChords?: SerializedCurveChord[]
+  readonly floorRegions: ResolvedPocketRegion[]
+  readonly floorRegionChords?: SerializedCurveChord[]
+}
+
+export interface CleanupLevelWorkerJob {
+  readonly items: readonly CleanupLevelWorkerItem[]
+}
+
+export interface CleanupLevelFloorPlan {
+  readonly z: number
+  readonly floorContours: Point[][]
+  readonly floorContourChords?: SerializedCurveChord[]
+  readonly floorSegments: Point[][]
+  readonly floorSegmentChords?: SerializedCurveChord[]
+  readonly seedStacks: Point[][][]
+  readonly seedStackChords?: SerializedCurveChord[]
+  readonly seedLeftovers: SeedLeftoverExcursion[]
+  readonly seedLeftoverChords?: SerializedCurveChord[]
+}
+
+export interface CleanupLevelWorkerResult {
+  readonly plans: CleanupLevelFloorPlan[]
+}
+
+function computeCleanupLevelFloorPlan(
+  item: CleanupLevelWorkerItem,
+  setup: CleanupLevelWorkerSetup,
+): CleanupLevelFloorPlan {
+  const suppressedWallSegments = new Set<string>()
+  for (const wallPath of item.wallPaths) {
+    const trimmed = trimClosedLoop(wallPath.points)
+    if (trimmed.length < 2) continue
+    const segmentCount = wallPath.closed ? trimmed.length : trimmed.length - 1
+    for (let index = 0; index < segmentCount; index += 1) {
+      const nextIndex = wallPath.closed ? (index + 1) % trimmed.length : index + 1
+      suppressedWallSegments.add(segmentKey(trimmed[index], trimmed[nextIndex]))
+    }
+  }
+
+  const seededFloorRegions: CleanupFloorSeededRegion[] = item.floorRegions.map((region) => ({
+    region,
+    plans: setup.floorSeedStart > 0
+      ? planSeedCircles(
+        region,
+        setup.floorSeedStart,
+        setup.effectiveStepover,
+        setup.toolDiameter,
+        setup.radialLeave,
+      )
+      : [],
+  }))
+  const offsetFloorPasses = setup.floorCoverageRings
+    ? buildCleanupFloorOffsetPasses(
+      seededFloorRegions.map((entry) => ({
+        region: entry.region,
+        seedIslands: entry.plans.map((plan) => plan.island),
+      })),
+      setup.effectiveStepover,
+      suppressedWallSegments,
+    )
+    : { contours: [], segments: [] }
+  const floorContours = setup.floorCoverageRings
+    ? applyContourDirection(
+      smoothClosedContours(offsetFloorPasses.contours, setup.floorSmoothRadius),
+      setup.direction,
+    )
+    : []
+  const floorSegments = setup.floorCoverageRasterSegments
+    ? buildPocketParallelSegments(item.floorRegions, setup.effectiveStepover, setup.pocketAngle)
+    : setup.floorCoverageRings
+      ? applyContourDirection(offsetFloorPasses.segments, setup.direction)
+      : []
+  const seedStacks = seededFloorRegions.flatMap((entry) => entry.plans.map((plan) => (
+    applyContourDirection(seedCircleContours(plan, setup.effectiveStepover), setup.direction)
+  )))
+  const seedLeftovers = planCleanupFloorSeedLeftovers(
+    seededFloorRegions,
+    setup.effectiveStepover,
+    suppressedWallSegments,
+    setup.toolRadius,
+    setup.direction,
+    [...seedStacks.flat(), ...floorContours],
+  )
+  return {
+    z: item.z,
+    floorContours,
+    floorSegments,
+    seedStacks,
+    seedLeftovers,
+  }
+}
+
+export function createCleanupLevelKernelInstance(
+  setup: CleanupLevelWorkerSetup,
+): ComputeKernelInstance<CleanupLevelWorkerJob, CleanupLevelWorkerResult> {
+  return {
+    run(jobs) {
+      return jobs.map((job) => ({
+        jobIndex: job.jobIndex,
+        payload: {
+          plans: job.payload.items.map((item) => {
+            restoreCurveChords(item.wallPaths.map((wp) => wp.points), item.wallChords)
+            restoreCurveChords(collectPocketRegionContours(item.floorRegions), item.floorRegionChords)
+            const plan = computeCleanupLevelFloorPlan(item, setup)
+            const floorContourChords = serializeCurveChords(plan.floorContours)
+            const floorSegmentChords = serializeCurveChords(plan.floorSegments)
+            const seedStackChords = serializeCurveChords(plan.seedStacks.flat())
+            const seedLeftoverChords = serializeCurveChords(plan.seedLeftovers.map((ex) => ex.points))
+            return {
+              ...plan,
+              ...(floorContourChords.length > 0 ? { floorContourChords } : {}),
+              ...(floorSegmentChords.length > 0 ? { floorSegmentChords } : {}),
+              ...(seedStackChords.length > 0 ? { seedStackChords } : {}),
+              ...(seedLeftoverChords.length > 0 ? { seedLeftoverChords } : {}),
+            }
+          }),
+        },
+      }))
+    },
+  }
+}
+
+function batchCleanupLevelJobs(
+  items: readonly CleanupLevelWorkerItem[],
+): ComputeJob<CleanupLevelWorkerJob>[] {
+  if (items.length === 0) return []
+  const batchSize = Math.max(1, Math.ceil(items.length / 24))
+  const jobs: ComputeJob<CleanupLevelWorkerJob>[] = []
+  for (let start = 0; start < items.length; start += batchSize) {
+    jobs.push({
+      jobIndex: jobs.length,
+      payload: { items: items.slice(start, start + batchSize) },
+    })
+  }
+  return jobs
+}
+
+export interface FinishSurfaceCleanupAsyncOptions {
+  readonly surfaceBatchPool?: SurfaceComputePoolProvider
+}
+
 export function generateFinishSurfaceCleanupToolpath(
   project: Project,
   operation: Operation,
 ): PocketToolpathResult {
-  const resolvedResult = resolve3DSurfaceStepdown(project, operation, {
+  return runFinishSurfaceCleanupPipeline(project, operation, false, undefined) as PocketToolpathResult
+}
+
+export async function generateFinishSurfaceCleanupToolpathAsync(
+  project: Project,
+  operation: Operation,
+  options?: FinishSurfaceCleanupAsyncOptions,
+): Promise<PocketToolpathResult> {
+  if (!options?.surfaceBatchPool) {
+    return generateFinishSurfaceCleanupToolpath(project, operation)
+  }
+  return await (runFinishSurfaceCleanupPipeline(
+    project,
+    operation,
+    true,
+    options.surfaceBatchPool,
+  ) as Promise<PocketToolpathResult>)
+}
+
+function runFinishSurfaceCleanupPipeline(
+  project: Project,
+  operation: Operation,
+  runAsync: boolean,
+  surfaceBatchPool: SurfaceComputePoolProvider | undefined,
+): PocketToolpathResult | Promise<PocketToolpathResult> {
+  const stepdownOptions = {
     operationLabel: '3D surface cleanup',
-    resolveStepdown: ({ modelTopZ, effectiveBottom }) => resolveCleanupSamplingStepdown(modelTopZ, effectiveBottom),
-  })
-  if (!resolvedResult.ok) {
-    return resolvedResult.result
+    resolveStepdown: ({ modelTopZ, effectiveBottom }: { modelTopZ: number; effectiveBottom: number }) =>
+      resolveCleanupSamplingStepdown(modelTopZ, effectiveBottom),
+    surfaceBatchPool,
   }
-
-  if (!operation.finishWalls && !operation.finishFloor) {
-    return {
-      operationId: operation.id,
-      moves: [],
-      warnings: [{ code: 'surfaceFinishBothDisabled' }],
-      bounds: null,
-      stepLevels: [],
-    }
-  }
-
-  const { resolved } = resolvedResult
-  const warnings = [...resolved.warnings]
-  if (operation.stockToLeaveRadial > 0 || operation.stockToLeaveAxial > 0) {
-    warnings.push({ code: 'cleanupStockToLeaveOffsets' })
-  }
-  const descendingLevels = [...resolved.levels].sort((a, b) => b.z - a.z)
-  const splitTargets = operation.target.source === 'features'
-    ? splitFeatureTargets(project, operation.target.featureIds)
-    : null
-  // Every target model (issue #934); the resolver above already roughs them as one.
-  const modelFeatures = splitTargets?.machiningFeatures.filter(
-    (feature) => feature.operation === 'model' && feature.kind === 'stl',
-  ) ?? []
-  const modelFootprintPaths = modelFeatures.length === 1
-    ? featureFootprintPaths(modelFeatures[0])
-    : unionClipperPaths(modelFeatures.flatMap((feature) => featureFootprintPaths(feature)))
-  const relatedSubtracts = modelFeatures.length > 0
-    ? relatedSubtractFeatures(
-      project,
-      new Set(operation.target.source === 'features' ? operation.target.featureIds : []),
-      modelFootprintPaths,
-    )
-    : []
-  const intersectingAdds = modelFeatures.length > 0
-    ? relatedIntersectingAddFeatures(
-      project,
-      new Set(operation.target.source === 'features' ? operation.target.featureIds : []),
-      modelFootprintPaths,
-    )
-    : []
-  const levelContexts = new Map<number, CleanupLevelContext>()
-  for (const level of resolved.levels) {
-    const activeSubtractPaths = unionClipperPaths(
-      relatedSubtracts
-        .filter((subtract) => level.z <= subtract.topZ + 1e-9 && level.z >= subtract.bottomZ - 1e-9)
-        .flatMap((subtract) => subtract.paths),
-    )
-    const activeIntersectingAddPaths = intersectingAdds
-      .filter((feature) => level.z <= feature.topZ + 1e-9 && level.z >= feature.bottomZ - 1e-9)
-      .flatMap((feature) => feature.paths)
-    levelContexts.set(level.z, {
-      targetFootprintPaths: unionClipperPaths([
-        ...modelFootprintPaths,
-        ...activeSubtractPaths,
-        ...activeIntersectingAddPaths,
-      ]),
-    })
-  }
-
-  // `resolved.decimationTolerance` is in here because the level contours sit
-  // that much further from the mesh than they used to (issue #674). The probe
-  // steps inward by exactly this distance and asks whether it landed inside the
-  // target footprint, so without the term the outer-wall contour probes to just
-  // *outside* the model and stops counting as target-facing — which silently
-  // drops the outer wall pass at the block's own bottom level.
-  const wallProbeDistance = resolved.tool.radius + Math.max(0, operation.stockToLeaveRadial)
-    + WALL_PROBE_EPSILON + resolved.decimationTolerance
-  const wallPathsByZ = operation.finishWalls
-    ? collectCleanupWallPaths(
-      descendingLevels,
-      levelContexts,
-      wallProbeDistance,
-      resolved.direction,
-    )
-    : new Map<number, CleanupWallPath[]>()
-
-  const floorRegionsByZ = new Map<number, ResolvedPocketRegion[]>()
-  if (operation.finishFloor) {
-    let coveredByDeeper: ReturnType<typeof regionAreaPaths> = []
-    for (const level of [...resolved.levels].sort((a, b) => a.z - b.z)) {
-      if (!level.isCriticalFloorLevel) {
-        continue
-      }
-
-      const currentLevelPaths = unionClipperPaths(level.insetRegions.flatMap((region) => regionAreaPaths(region)))
-      const residualPaths = coveredByDeeper.length > 0
-        ? differenceClipperPaths(currentLevelPaths, coveredByDeeper)
-        : currentLevelPaths
-
-      if (residualPaths.length > 0) {
-        const residualRegions = polyTreeToRegions(executeDifference(residualPaths, []), [], [])
-        const levelTargetFootprintPaths = levelContexts.get(level.z)?.targetFootprintPaths ?? []
-        for (const region of residualRegions) {
-          if (!regionIntersectsTargetFootprint(region, levelTargetFootprintPaths)) {
-            continue
-          }
-          pushMapArrayValue(floorRegionsByZ, level.z, region)
-        }
-      }
-
-      coveredByDeeper = unionClipperPaths([
-        ...coveredByDeeper,
-        ...currentLevelPaths,
-      ])
-    }
-  }
-
-  const stepLevels = new Set<number>([
-    ...wallPathsByZ.keys(),
-    ...floorRegionsByZ.keys(),
-  ])
-  if (stepLevels.size === 0) {
-    warnings.push({ code: 'cleanupNoContours' })
-    return {
-      operationId: resolved.operationId,
-      moves: [],
-      warnings,
-      bounds: null,
-      stepLevels: [],
-    }
-  }
-
-  const sortedLevels = [...stepLevels].sort((a, b) => b - a)
-  const moves: ToolpathMove[] = []
-  const floorSmoothRadius = cornerSmoothingRadius(
-    operation.roundOutsideCorners,
-    resolved.tool.radius,
-    resolved.effectiveStepover,
-  )
-  // What the stored pattern clears the floor with (issue #609). The declared
-  // table is the only gate; before it, `seeded_offset` matched none of the
-  // ternaries below and the floor came out empty with no warning at all.
-  const floorCoverage = areaCoverage(effectivePocketPattern(operation.kind, operation.pocketPattern))
-  const radialLeave = Math.max(0, operation.stockToLeaveRadial)
-  // Seeded circle clearing on the cleanup floor (issues #554/#579/#609). The
-  // schedule starts at the disc the entry has already cleared, which for a kind
-  // that offers no entry strategy is the tool radius — the largest first circle
-  // that still sweeps its own centre.
-  const floorSeedStart = floorCoverage.seedCircles
-    ? seedStartRadius(operation, resolved.tool.radius)
-    : 0
-  // Feed reduction (issue #619). Cleanup clears its floor with the same offset
-  // rings a pocket does, so the same classifier prices them; the declaration
-  // decides whether the kind offers the control, and `resolveSlotFeedScale`
-  // reads it, so no kind test appears here. Cleanup synthesizes no entry
-  // policy, so there is no entry hand-off to scale.
-  const slotScale = resolveSlotFeedScale(operation)
-  const slotDistance = Math.max(
-    resolved.tool.radius * 2 * SLOT_FEED_ENGAGEMENT_FACTOR,
-    resolved.effectiveStepover * SLOT_FEED_ADJACENCY_FACTOR,
-  )
-  const ownTrailTolerance = resolved.effectiveStepover * SLOT_FEED_OWN_TRAIL_FACTOR
-  const telemetry = operation.pocketFeedReduction === 'engagement'
-    ? new EngagementTelemetryAccumulator(nominalEngagement(resolved.effectiveStepover, resolved.tool.radius))
-    : null
-  let currentPosition: ToolpathPoint | null = null
-
-  for (const z of sortedLevels) {
-    const levelStartIndex = moves.length
-    const wallPaths = wallPathsByZ.get(z) ?? []
-    const wallContours = wallPaths
-      .filter((path) => path.closed)
-      .map((path) => path.points)
-    const wallSegments = wallPaths
-      .filter((path) => !path.closed)
-      .map((path) => path.points)
-
-    if (wallContours.length > 0) {
-      const orderedContours = orderClosedContoursGreedy(
-        wallContours,
-        currentPosition ? { x: currentPosition.x, y: currentPosition.y } : null,
-      )
-
-      for (const contour of orderedContours) {
-        const entryPoint = contourStartPoint(contour, z)
-        currentPosition = transitionToCutEntry(
-          moves,
-          currentPosition,
-          entryPoint,
-          resolved.safeZ,
-          resolved.maxLinkDistance,
-        )
-        const cutMoves = toClosedCutMoves(contour, z)
-        appendAll(moves, cutMoves)
-        currentPosition = cutMoves.at(-1)?.to ?? currentPosition
-      }
-
-      currentPosition = retractToSafe(moves, currentPosition, resolved.safeZ)
+  const continueAfterStepdown = (
+    resolvedResult: Awaited<ReturnType<typeof resolve3DSurfaceStepdownAsync>>,
+  ): PocketToolpathResult | Promise<PocketToolpathResult> => {
+    if (!resolvedResult.ok) {
+      return resolvedResult.result
     }
 
-    if (wallSegments.length > 0) {
-      const orderedSegments = orderOpenSegmentsGreedy(
-        wallSegments,
-        currentPosition ? { x: currentPosition.x, y: currentPosition.y } : null,
-      )
-      for (const segment of orderedSegments) {
-        const entryPoint = contourStartPoint(segment, z)
-        currentPosition = transitionToCutEntry(
-          moves,
-          currentPosition,
-          entryPoint,
-          resolved.safeZ,
-          resolved.maxLinkDistance,
-        )
-        const cutMoves = toOpenCutMoves(segment, z)
-        appendAll(moves, cutMoves)
-        currentPosition = cutMoves.at(-1)?.to ?? currentPosition
-      }
-
-      currentPosition = retractToSafe(moves, currentPosition, resolved.safeZ)
-    }
-
-    const floorRegions = floorRegionsByZ.get(z) ?? []
-    if (floorRegions.length === 0) {
-      continue
-    }
-
-    const suppressedWallSegments = new Set<string>()
-    for (const wallPath of wallPaths) {
-      const trimmed = trimClosedLoop(wallPath.points)
-      if (trimmed.length < 2) {
-        continue
-      }
-      const segmentCount = wallPath.closed ? trimmed.length : trimmed.length - 1
-      for (let index = 0; index < segmentCount; index += 1) {
-        const nextIndex = wallPath.closed ? (index + 1) % trimmed.length : index + 1
-        suppressedWallSegments.add(segmentKey(trimmed[index], trimmed[nextIndex]))
+    if (!operation.finishWalls && !operation.finishFloor) {
+      return {
+        operationId: operation.id,
+        moves: [],
+        warnings: [{ code: 'surfaceFinishBothDisabled' }],
+        bounds: null,
+        stepLevels: [],
       }
     }
 
-    // Phase 1 is planned against the residual floor regions the passes are
-    // built from — the same regions, so every circle fits whole and needs no
-    // containment test of its own.
-    const seededFloorRegions: CleanupFloorSeededRegion[] = floorRegions.map((region) => ({
-      region,
-      plans: floorSeedStart > 0
-        ? planSeedCircles(
-          region,
-          floorSeedStart,
-          resolved.effectiveStepover,
-          resolved.tool.radius * 2,
-          radialLeave,
-        )
-        : [],
-    }))
-    const offsetFloorPasses = floorCoverage.rings
-      ? buildCleanupFloorOffsetPasses(
-        seededFloorRegions.map((entry) => ({
-          region: entry.region,
-          seedIslands: entry.plans.map((plan) => plan.island),
-        })),
-        resolved.effectiveStepover,
-        suppressedWallSegments,
-      )
-      : { contours: [], segments: [] }
-    const floorContours = floorCoverage.rings
-      ? applyContourDirection(
-        smoothClosedContours(offsetFloorPasses.contours, floorSmoothRadius),
-        resolved.direction,
+    const { resolved } = resolvedResult
+    const warnings = [...resolved.warnings]
+    if (operation.stockToLeaveRadial > 0 || operation.stockToLeaveAxial > 0) {
+      warnings.push({ code: 'cleanupStockToLeaveOffsets' })
+    }
+    const descendingLevels = [...resolved.levels].sort((a, b) => b.z - a.z)
+    const splitTargets = operation.target.source === 'features'
+      ? splitFeatureTargets(project, operation.target.featureIds)
+      : null
+    const modelFeatures = splitTargets?.machiningFeatures.filter(
+      (feature) => feature.operation === 'model' && feature.kind === 'stl',
+    ) ?? []
+    const modelFootprintPaths = modelFeatures.length === 1
+      ? featureFootprintPaths(modelFeatures[0])
+      : unionClipperPaths(modelFeatures.flatMap((feature) => featureFootprintPaths(feature)))
+    const relatedSubtracts = modelFeatures.length > 0
+      ? relatedSubtractFeatures(
+        project,
+        new Set(operation.target.source === 'features' ? operation.target.featureIds : []),
+        modelFootprintPaths,
       )
       : []
-    const floorSegments = floorCoverage.rasterSegments
-      ? buildPocketParallelSegments(floorRegions, resolved.effectiveStepover, operation.pocketAngle)
-      : floorCoverage.rings
-        ? applyContourDirection(offsetFloorPasses.segments, resolved.direction)
-        : []
-    // Innermost first, so each lap runs one stepover outside the disc the
-    // previous one left. Every open area's stack is cut before the first ring
-    // is, matching the pocket's phase-1-then-phase-2 handoff.
-    const seedStacks = seededFloorRegions.flatMap((entry) => entry.plans.map((plan) => (
-      applyContourDirection(seedCircleContours(plan, resolved.effectiveStepover), resolved.direction)
-    )))
-    // Tangential S-links on the seed path only (issue #609). The domain is the
-    // level's own floor regions — the hard tool-centre boundary a link may
-    // sweep up to. The seed island is deliberately NOT in it: its interior is
-    // stock the stack already removed, so a link may cross the disc.
-    //
-    // Deliberately scoped to the seed path. The ordinary floor rings are not
-    // S-linked today, and `roundLinkCorners` is backfilled `true` on every
-    // operation by `normalize.ts`, so honouring it there would rewrite the
-    // emitted program for every saved project carrying a cleanup operation.
-    // Here it changes nothing that exists, because this pattern emitted no
-    // floor at all before.
-    const seedTangentLink = seedStacks.length > 0
-      ? pocketTangentLinkOptions(operation.roundLinkCorners, resolved.tool.radius * 2, floorRegions)
-      : undefined
-    // Tangential S-links on the floor rings (issue #621). The domain is the
-    // level's own floor regions — the same hard tool-centre boundary the seed
-    // path already uses. The phase-1 -> phase-2 handoff stays unlinked (the
-    // comment below records why); consecutive floor contours are linked.
-    const floorTangentLink = usesTangentLinks(operation.kind, operation.pocketPattern) && operation.roundLinkCorners
-      ? pocketTangentLinkOptions(operation.roundLinkCorners, resolved.tool.radius * 2, floorRegions)
-      : undefined
-    for (const circles of seedStacks) {
-      currentPosition = retractToSafe(moves, currentPosition, resolved.safeZ)
-      let previousCircleEnd: ToolpathPoint | null = null
-      for (const baseCircle of circles) {
-        const circle = rotateContourToNearestEntry(baseCircle, previousCircleEnd ?? currentPosition)
-        const linkStartIndex = moves.length
-        currentPosition = transitionToCutEntry(
-          moves,
-          currentPosition,
-          contourStartPoint(circle, z),
-          resolved.safeZ,
-          resolved.maxLinkDistance,
-        )
-        let circleMoves = toClosedCutMoves(circle, z)
-        // The splice re-seams the arrival circle onto the S's tangent point, so
-        // the next circle departs from the new seam rather than the old one.
-        const splice = spliceTangentSLink(moves, linkStartIndex, circle, circleMoves, seedTangentLink)
-        if (splice) {
-          circleMoves = splice.cutMoves
-          currentPosition = splice.nextPosition
+    const intersectingAdds = modelFeatures.length > 0
+      ? relatedIntersectingAddFeatures(
+        project,
+        new Set(operation.target.source === 'features' ? operation.target.featureIds : []),
+        modelFootprintPaths,
+      )
+      : []
+    const levelContexts = new Map<number, CleanupLevelContext>()
+    for (const level of resolved.levels) {
+      const activeSubtractPaths = unionClipperPaths(
+        relatedSubtracts
+          .filter((subtract) => level.z <= subtract.topZ + 1e-9 && level.z >= subtract.bottomZ - 1e-9)
+          .flatMap((subtract) => subtract.paths),
+      )
+      const activeIntersectingAddPaths = intersectingAdds
+        .filter((feature) => level.z <= feature.topZ + 1e-9 && level.z >= feature.bottomZ - 1e-9)
+        .flatMap((feature) => feature.paths)
+      levelContexts.set(level.z, {
+        targetFootprintPaths: unionClipperPaths([
+          ...modelFootprintPaths,
+          ...activeSubtractPaths,
+          ...activeIntersectingAddPaths,
+        ]),
+      })
+    }
+
+    const wallProbeDistance = resolved.tool.radius + Math.max(0, operation.stockToLeaveRadial)
+      + WALL_PROBE_EPSILON + resolved.decimationTolerance
+    const wallPathsByZ = operation.finishWalls
+      ? collectCleanupWallPaths(
+        descendingLevels,
+        levelContexts,
+        wallProbeDistance,
+        resolved.direction,
+      )
+      : new Map<number, CleanupWallPath[]>()
+
+    const floorRegionsByZ = new Map<number, ResolvedPocketRegion[]>()
+    if (operation.finishFloor) {
+      let coveredByDeeper: ReturnType<typeof regionAreaPaths> = []
+      for (const level of [...resolved.levels].sort((a, b) => a.z - b.z)) {
+        if (!level.isCriticalFloorLevel) {
+          continue
         }
-        appendAll(moves, circleMoves)
-        currentPosition = circleMoves.at(-1)?.to ?? currentPosition
-        previousCircleEnd = currentPosition
+
+        const currentLevelPaths = unionClipperPaths(level.insetRegions.flatMap((region) => regionAreaPaths(region)))
+        const residualPaths = coveredByDeeper.length > 0
+          ? differenceClipperPaths(currentLevelPaths, coveredByDeeper)
+          : currentLevelPaths
+
+        if (residualPaths.length > 0) {
+          const residualRegions = polyTreeToRegions(executeDifference(residualPaths, []), [], [])
+          const levelTargetFootprintPaths = levelContexts.get(level.z)?.targetFootprintPaths ?? []
+          for (const region of residualRegions) {
+            if (!regionIntersectsTargetFootprint(region, levelTargetFootprintPaths)) {
+              continue
+            }
+            pushMapArrayValue(floorRegionsByZ, level.z, region)
+          }
+        }
+
+        coveredByDeeper = unionClipperPaths([
+          ...coveredByDeeper,
+          ...currentLevelPaths,
+        ])
       }
     }
 
-    const orderedFloorContours = orderClosedContoursGreedy(
-      floorContours,
-      currentPosition ? { x: currentPosition.x, y: currentPosition.y } : null,
-    )
-    // No S on the phase-1 -> phase-2 handoff. `transitionToCutEntry` leaves the
-    // last seed circle by retracting to safe Z and plunging back down, so there
-    // is no in-plane link for `spliceTangentSLink` to make tangent — it returns
-    // null every time. Measured: it fired twice on `model-in-pocket` and spliced
-    // nothing, and the output was byte-identical to not calling it. Linking here
-    // needs the transition to stay down first; that is a separate change.
-    for (const contour of orderedFloorContours) {
-      const linkStartIndex = moves.length
-      currentPosition = transitionToCutEntry(
-        moves,
-        currentPosition,
-        contourStartPoint(contour, z),
-        resolved.safeZ,
-        resolved.maxLinkDistance,
-      )
-      let cutMoves = toClosedCutMoves(contour, z)
-      const splice = spliceTangentSLink(moves, linkStartIndex, contour, cutMoves, floorTangentLink)
-      if (splice) {
-        cutMoves = splice.cutMoves
-        currentPosition = splice.nextPosition
+    const stepLevels = new Set<number>([
+      ...wallPathsByZ.keys(),
+      ...floorRegionsByZ.keys(),
+    ])
+    if (stepLevels.size === 0) {
+      warnings.push({ code: 'cleanupNoContours' })
+      return {
+        operationId: resolved.operationId,
+        moves: [],
+        warnings,
+        bounds: null,
+        stepLevels: [],
       }
-      appendAll(moves, cutMoves)
-      currentPosition = cutMoves.at(-1)?.to ?? currentPosition
     }
 
-    const orderedFloorSegments = orderOpenSegmentsGreedy(
-      floorSegments,
-      currentPosition ? { x: currentPosition.x, y: currentPosition.y } : null,
-    )
-    for (const segment of orderedFloorSegments) {
-      const entryPoint = contourStartPoint(segment, z)
-      currentPosition = transitionToCutEntry(
-        moves,
-        currentPosition,
-        entryPoint,
-        resolved.safeZ,
-        resolved.maxLinkDistance,
-      )
-      const cutMoves = toOpenCutMoves(segment, z)
-      appendAll(moves, cutMoves)
-      currentPosition = cutMoves.at(-1)?.to ?? currentPosition
-    }
-
-    // Last at the level, and only last: "already swept" is measured against the
-    // envelope the circles and passes above cut at THIS Z, which is what makes
-    // each excursion's plunge land in a slot rather than in a step of stock.
-    const seedLeftovers = planCleanupFloorSeedLeftovers(
-      seededFloorRegions,
-      resolved.effectiveStepover,
-      suppressedWallSegments,
+    const sortedLevels = [...stepLevels].sort((a, b) => b - a)
+    const floorSmoothRadius = cornerSmoothingRadius(
+      operation.roundOutsideCorners,
       resolved.tool.radius,
-      resolved.direction,
-      [...seedStacks.flat(), ...floorContours],
+      resolved.effectiveStepover,
     )
-    if (seedLeftovers.length > 0) {
-      currentPosition = cutSeedLeftoverExcursions(
-        moves,
-        seedLeftovers,
+    const floorCoverage = areaCoverage(effectivePocketPattern(operation.kind, operation.pocketPattern))
+    const radialLeave = Math.max(0, operation.stockToLeaveRadial)
+    const floorSeedStart = floorCoverage.seedCircles
+      ? seedStartRadius(operation, resolved.tool.radius)
+      : 0
+    const floorSetup: CleanupLevelWorkerSetup = {
+      effectiveStepover: resolved.effectiveStepover,
+      toolDiameter: resolved.tool.radius * 2,
+      toolRadius: resolved.tool.radius,
+      radialLeave,
+      floorSmoothRadius,
+      floorSeedStart,
+      direction: resolved.direction,
+      pocketAngle: operation.pocketAngle ?? 0,
+      floorCoverageRings: floorCoverage.rings,
+      floorCoverageRasterSegments: floorCoverage.rasterSegments,
+    }
+    const floorWorkItems: CleanupLevelWorkerItem[] = []
+    for (const z of sortedLevels) {
+      const floorRegions = floorRegionsByZ.get(z) ?? []
+      if (floorRegions.length === 0) continue
+      const wallPaths = wallPathsByZ.get(z) ?? []
+      const wallInputs = wallPaths.map((wp) => ({ points: wp.points, closed: wp.closed }))
+      const wallChords = serializeCurveChords(wallInputs.map((wp) => wp.points))
+      const floorRegionChords = serializeCurveChords(collectPocketRegionContours(floorRegions))
+      floorWorkItems.push({
         z,
-        resolved.safeZ,
-        currentPosition,
-      )
+        wallPaths: wallInputs,
+        ...(wallChords.length > 0 ? { wallChords } : {}),
+        floorRegions,
+        ...(floorRegionChords.length > 0 ? { floorRegionChords } : {}),
+      })
     }
 
-    // Last at the level, over the level's whole move range: the classifier
-    // decides what each cut was already adjacent to, which only reads true
-    // once every pass at this Z is emitted.
-    applyLevelFeed(
-      moves,
-      levelStartIndex,
-      operation,
-      slotScale,
-      slotDistance,
-      ownTrailTolerance,
-      resolved.tool.radius * 2,
-      resolved.effectiveStepover,
-      telemetry,
-    )
+    const emitFromFloorPlans = (plans: readonly CleanupLevelFloorPlan[]): PocketToolpathResult => {
+      const floorPlanByZ = new Map<number, CleanupLevelFloorPlan>()
+      for (const plan of plans) floorPlanByZ.set(plan.z, plan)
 
-    currentPosition = retractToSafe(moves, currentPosition, resolved.safeZ)
+      const moves: ToolpathMove[] = []
+      const slotScale = resolveSlotFeedScale(operation)
+      const slotDistance = Math.max(
+        resolved.tool.radius * 2 * SLOT_FEED_ENGAGEMENT_FACTOR,
+        resolved.effectiveStepover * SLOT_FEED_ADJACENCY_FACTOR,
+      )
+      const ownTrailTolerance = resolved.effectiveStepover * SLOT_FEED_OWN_TRAIL_FACTOR
+      const telemetry = operation.pocketFeedReduction === 'engagement'
+        ? new EngagementTelemetryAccumulator(nominalEngagement(resolved.effectiveStepover, resolved.tool.radius))
+        : null
+      let currentPosition: ToolpathPoint | null = null
+
+      for (const z of sortedLevels) {
+        const levelStartIndex = moves.length
+        const wallPaths = wallPathsByZ.get(z) ?? []
+        const wallContours = wallPaths
+          .filter((path) => path.closed)
+          .map((path) => path.points)
+        const wallSegments = wallPaths
+          .filter((path) => !path.closed)
+          .map((path) => path.points)
+
+        if (wallContours.length > 0) {
+          const orderedContours = orderClosedContoursGreedy(
+            wallContours,
+            currentPosition ? { x: currentPosition.x, y: currentPosition.y } : null,
+          )
+
+          for (const contour of orderedContours) {
+            const entryPoint = contourStartPoint(contour, z)
+            currentPosition = transitionToCutEntry(
+              moves,
+              currentPosition,
+              entryPoint,
+              resolved.safeZ,
+              resolved.maxLinkDistance,
+            )
+            const cutMoves = toClosedCutMoves(contour, z)
+            appendAll(moves, cutMoves)
+            currentPosition = cutMoves.at(-1)?.to ?? currentPosition
+          }
+
+          currentPosition = retractToSafe(moves, currentPosition, resolved.safeZ)
+        }
+
+        if (wallSegments.length > 0) {
+          const orderedSegments = orderOpenSegmentsGreedy(
+            wallSegments,
+            currentPosition ? { x: currentPosition.x, y: currentPosition.y } : null,
+          )
+          for (const segment of orderedSegments) {
+            const entryPoint = contourStartPoint(segment, z)
+            currentPosition = transitionToCutEntry(
+              moves,
+              currentPosition,
+              entryPoint,
+              resolved.safeZ,
+              resolved.maxLinkDistance,
+            )
+            const cutMoves = toOpenCutMoves(segment, z)
+            appendAll(moves, cutMoves)
+            currentPosition = cutMoves.at(-1)?.to ?? currentPosition
+          }
+
+          currentPosition = retractToSafe(moves, currentPosition, resolved.safeZ)
+        }
+
+        const floorRegions = floorRegionsByZ.get(z) ?? []
+        const floorPlan = floorPlanByZ.get(z)
+        if (floorRegions.length === 0 || !floorPlan) {
+          continue
+        }
+
+        const { floorContours, floorSegments, seedStacks, seedLeftovers } = floorPlan
+        const seedTangentLink = seedStacks.length > 0
+          ? pocketTangentLinkOptions(operation.roundLinkCorners, resolved.tool.radius * 2, floorRegions)
+          : undefined
+        const floorTangentLink = usesTangentLinks(operation.kind, operation.pocketPattern) && operation.roundLinkCorners
+          ? pocketTangentLinkOptions(operation.roundLinkCorners, resolved.tool.radius * 2, floorRegions)
+          : undefined
+        for (const circles of seedStacks) {
+          currentPosition = retractToSafe(moves, currentPosition, resolved.safeZ)
+          let previousCircleEnd: ToolpathPoint | null = null
+          for (const baseCircle of circles) {
+            const circle = rotateContourToNearestEntry(baseCircle, previousCircleEnd ?? currentPosition)
+            const linkStartIndex = moves.length
+            currentPosition = transitionToCutEntry(
+              moves,
+              currentPosition,
+              contourStartPoint(circle, z),
+              resolved.safeZ,
+              resolved.maxLinkDistance,
+            )
+            let circleMoves = toClosedCutMoves(circle, z)
+            const splice = spliceTangentSLink(moves, linkStartIndex, circle, circleMoves, seedTangentLink)
+            if (splice) {
+              circleMoves = splice.cutMoves
+              currentPosition = splice.nextPosition
+            }
+            appendAll(moves, circleMoves)
+            currentPosition = circleMoves.at(-1)?.to ?? currentPosition
+            previousCircleEnd = currentPosition
+          }
+        }
+
+        const orderedFloorContours = orderClosedContoursGreedy(
+          floorContours,
+          currentPosition ? { x: currentPosition.x, y: currentPosition.y } : null,
+        )
+        for (const contour of orderedFloorContours) {
+          const linkStartIndex = moves.length
+          currentPosition = transitionToCutEntry(
+            moves,
+            currentPosition,
+            contourStartPoint(contour, z),
+            resolved.safeZ,
+            resolved.maxLinkDistance,
+          )
+          let cutMoves = toClosedCutMoves(contour, z)
+          const splice = spliceTangentSLink(moves, linkStartIndex, contour, cutMoves, floorTangentLink)
+          if (splice) {
+            cutMoves = splice.cutMoves
+            currentPosition = splice.nextPosition
+          }
+          appendAll(moves, cutMoves)
+          currentPosition = cutMoves.at(-1)?.to ?? currentPosition
+        }
+
+        const orderedFloorSegments = orderOpenSegmentsGreedy(
+          floorSegments,
+          currentPosition ? { x: currentPosition.x, y: currentPosition.y } : null,
+        )
+        for (const segment of orderedFloorSegments) {
+          const entryPoint = contourStartPoint(segment, z)
+          currentPosition = transitionToCutEntry(
+            moves,
+            currentPosition,
+            entryPoint,
+            resolved.safeZ,
+            resolved.maxLinkDistance,
+          )
+          const cutMoves = toOpenCutMoves(segment, z)
+          appendAll(moves, cutMoves)
+          currentPosition = cutMoves.at(-1)?.to ?? currentPosition
+        }
+
+        if (seedLeftovers.length > 0) {
+          currentPosition = cutSeedLeftoverExcursions(
+            moves,
+            seedLeftovers,
+            z,
+            resolved.safeZ,
+            currentPosition,
+          )
+        }
+
+        applyLevelFeed(
+          moves,
+          levelStartIndex,
+          operation,
+          slotScale,
+          slotDistance,
+          ownTrailTolerance,
+          resolved.tool.radius * 2,
+          resolved.effectiveStepover,
+          telemetry,
+        )
+
+        currentPosition = retractToSafe(moves, currentPosition, resolved.safeZ)
+      }
+
+      if (currentPosition && currentPosition.z !== resolved.safeZ) {
+        retractToSafe(moves, currentPosition, resolved.safeZ)
+      }
+
+      let bounds: ToolpathBounds | null = null
+      for (const move of moves) {
+        bounds = updateBounds(bounds, move.from)
+        bounds = updateBounds(bounds, move.to)
+      }
+
+      return {
+        operationId: resolved.operationId,
+        moves,
+        warnings,
+        bounds,
+        stepLevels: sortedLevels,
+        ...(telemetry ? { engagementTelemetry: telemetry.toTelemetry() } : {}),
+      }
+    }
+
+    if (runAsync && surfaceBatchPool) {
+      const jobs = batchCleanupLevelJobs(floorWorkItems)
+      return runSurfaceKernelBatch(
+        surfaceBatchPool,
+        SURFACE_KERNEL_IDS.cleanupLevels,
+        floorSetup,
+        jobs,
+        createCleanupLevelKernelInstance,
+      ).then((jobResults) => {
+        const plans: CleanupLevelFloorPlan[] = []
+        for (let i = 0; i < jobResults.length; i += 1) {
+          for (const plan of jobResults[i].payload.plans) {
+            restoreCurveChords(plan.floorContours, plan.floorContourChords)
+            restoreCurveChords(plan.floorSegments, plan.floorSegmentChords)
+            restoreCurveChords(plan.seedStacks.flat(), plan.seedStackChords)
+            restoreCurveChords(plan.seedLeftovers.map((ex) => ex.points), plan.seedLeftoverChords)
+            plans.push(plan)
+          }
+        }
+        return emitFromFloorPlans(plans)
+      })
+    }
+
+    const plans = floorWorkItems.map((item) => computeCleanupLevelFloorPlan(item, floorSetup))
+    return emitFromFloorPlans(plans)
   }
 
-  if (currentPosition && currentPosition.z !== resolved.safeZ) {
-    retractToSafe(moves, currentPosition, resolved.safeZ)
+  if (runAsync && surfaceBatchPool) {
+    return resolve3DSurfaceStepdownAsync(project, operation, stepdownOptions).then(continueAfterStepdown)
   }
-
-  let bounds: ToolpathBounds | null = null
-  for (const move of moves) {
-    bounds = updateBounds(bounds, move.from)
-    bounds = updateBounds(bounds, move.to)
-  }
-
-  return {
-    operationId: resolved.operationId,
-    moves,
-    warnings,
-    bounds,
-    stepLevels: sortedLevels,
-    ...(telemetry ? { engagementTelemetry: telemetry.toTelemetry() } : {}),
-  }
+  return continueAfterStepdown(resolve3DSurfaceStepdown(project, operation, stepdownOptions))
 }
