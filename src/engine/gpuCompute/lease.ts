@@ -98,6 +98,10 @@ export function recordGpuKernelDispatch(kind: 'heightMap' | 'argmax' | 'undercut
   if (kind === 'heightMap') telemetry.gpuHeightMaps += 1
   else if (kind === 'argmax') telemetry.gpuArgmaxGrids += 1
   else telemetry.gpuUndercutSlabs += 1
+  const cb = (globalThis as Record<string, unknown>).__pcOnGpuComputeEvent
+  if (typeof cb === 'function') {
+    ;(cb as (k: string, snap: GpuComputeTelemetry) => void)(kind, { ...telemetry })
+  }
 }
 
 export function isSoftwareRendererName(renderer: string | null | undefined): boolean {

@@ -28,16 +28,16 @@
  */
 
 import { test as baseTest, expect } from './fixtures'
-import { allowSoftwareToolpathWebgl, getProject, seedProject } from './helpers'
+import { allowSoftwareToolpathWebgl, getProject, reloadWhenIdle, seedProject } from './helpers'
 import { defaultTool, newProject, rectProfile, type Operation, type PersistedImportedMesh, type Project, type Tool } from '../src/types/project'
 import type { ToolpathResult } from '../src/engine/toolpaths/types'
 
 const test = baseTest.extend({
-  page: async ({ page }, use) => {
+  page: async ({ page }, provide) => {
     await page.route('https://gc.zgo.at/**', (route) =>
       route.fulfill({ status: 204, contentType: 'application/javascript', body: '' }),
     )
-    await use(page)
+    await provide(page)
   },
 })
 
@@ -383,16 +383,49 @@ test('#683 Sketch + 3D Preview + Simulation stay healthy across 5 regenerations 
   const { page } = app
   await allowSoftwareToolpathWebgl(page)
   await page.addInitScript(() => {
-    ;(globalThis as Record<string, unknown>).__pcForceGpuCompute = true
+    const g = globalThis as Record<string, unknown>
+    g.__pcForceGpuCompute = true
+    g.__pcWorkerGpuHeightMaps = 0
+    g.__pcWorkerLastTelemetry = null
+    if (typeof BroadcastChannel === 'function') {
+      const ch = new BroadcastChannel('__pcGpuWorkerTelemetry')
+      ch.addEventListener('message', (evt) => {
+        const msg = evt.data as { kind?: string; telemetry?: GpuTelemetrySnapshot }
+        if (msg.kind === 'heightMap') {
+          g.__pcWorkerGpuHeightMaps = Number(g.__pcWorkerGpuHeightMaps ?? 0) + 1
+        }
+        if (msg.telemetry) {
+          g.__pcWorkerLastTelemetry = msg.telemetry
+        }
+      })
+    }
   })
-  await page.evaluate(() => {
-    ;(globalThis as Record<string, unknown>).__pcForceGpuCompute = true
+
+  // Inject worker-visible GPU compute forcing & telemetry reporting into toolpath.worker
+  // (works in both Vite dev ESM workers and dist-e2e bundle chunks), then reload cleanly
+  // so the worker initializes with __pcForceGpuCompute = true.
+  await page.route('**/*toolpath.worker*', async (route) => {
+    const resp = await route.fetch()
+    const body = await resp.text()
+    const prelude = [
+      'globalThis.__pcForceGpuCompute = true;',
+      "const __pcCh = typeof BroadcastChannel === 'function' ? new BroadcastChannel('__pcGpuWorkerTelemetry') : null;",
+      'globalThis.__pcOnGpuComputeEvent = (kind, telemetry) => { __pcCh?.postMessage({ kind, telemetry }); };',
+    ].join('\n')
+    await route.fulfill({
+      status: resp.status(),
+      headers: resp.headers(),
+      body: `${prelude}\n${body}`,
+    })
   })
+  await reloadWhenIdle(page)
+  await page.waitForFunction(() => '__pcTest' in window)
 
   const finMesh = encodeBoxesAsPersistedMesh([
     { x0: 0, x1: 20, y0: 0, y1: 10, z0: 0, z1: 1 },
     { x0: 9.99, x1: 10.01, y0: 0, y1: 10, z0: 1, z1: 10 },
   ])
+  // 2 mm ball, stepover 0.05 -> cellSize = 0.05 -> 400 x 200 = 80,000 >= 65,536 cells!
   const project = buildModelProject(
     'three-viewport-stress',
     20,
@@ -400,7 +433,7 @@ test('#683 Sketch + 3D Preview + Simulation stay healthy across 5 regenerations 
     10,
     finMesh,
     { type: 'ball_endmill', diameter: 2 },
-    { kind: 'finish_surface', pocketPattern: 'parallel', stepover: 0.08 },
+    { kind: 'finish_surface', pocketPattern: 'parallel', stepover: 0.05 },
   )
 
   await seedProject(page, JSON.stringify(project))
@@ -419,7 +452,8 @@ test('#683 Sketch + 3D Preview + Simulation stay healthy across 5 regenerations 
   for (let regen = 0; regen < 5; regen += 1) {
     const live = await getProject(page)
     const ops = live.operations as Array<Record<string, unknown>>
-    ops[0].stepover = 0.06 + regen * 0.01
+    // Keep grid >= 65,536 cells on every regeneration (0.048 .. 0.040 -> 86,805 .. 125,000 cells).
+    ops[0].stepover = 0.048 - regen * 0.002
     await seedProject(page, JSON.stringify(live))
     await expect(ui.generation.gearStatus(page)).toHaveAttribute('aria-label', /up to date/, { timeout: 30_000 })
 
@@ -432,5 +466,141 @@ test('#683 Sketch + 3D Preview + Simulation stay healthy across 5 regenerations 
     await expect(page.locator('#workspace-panel-simulation .viewport-webgl-overlay')).toHaveCount(0)
   }
 
+  const workerStats = await page.evaluate(() => {
+    const g = globalThis as Record<string, unknown>
+    return {
+      gpuHeightMaps: Number(g.__pcWorkerGpuHeightMaps ?? 0),
+      lastTelemetry: g.__pcWorkerLastTelemetry as GpuTelemetrySnapshot | null,
+    }
+  })
+  expect(workerStats.gpuHeightMaps).toBeGreaterThanOrEqual(6)
+  expect(workerStats.lastTelemetry).not.toBeNull()
+  expect(workerStats.lastTelemetry!.webgl2Acquires).toBe(workerStats.lastTelemetry!.webgl2Releases)
+
   await expect(ui.canvas.sketch(page)).toBeAttached()
+})
+
+test('rotated diamond overhanging cap preserves rough_surface CPU vs GPU parity', async ({ app }) => {
+  const { page } = app
+
+  const pos: number[] = []
+  const idx: number[] = []
+  const pushQuadPrism = (vertsXY: ReadonlyArray<[number, number]>, z0: number, z1: number): void => {
+    const base = pos.length / 3
+    for (const [x, y] of vertsXY) pos.push(x, y, z0)
+    for (const [x, y] of vertsXY) pos.push(x, y, z1)
+    const faces: Array<[number, number, number]> = [
+      [0, 2, 1], [0, 3, 2],
+      [4, 5, 6], [4, 6, 7],
+      [0, 1, 5], [0, 5, 4],
+      [1, 2, 6], [1, 6, 5],
+      [2, 3, 7], [2, 7, 6],
+      [3, 0, 4], [3, 4, 7],
+    ]
+    for (const [a, b, c] of faces) idx.push(base + a, base + b, base + c)
+  }
+  pushQuadPrism([[4.5, 4.5], [5.5, 4.5], [5.5, 5.5], [4.5, 5.5]], 0, 4)
+  pushQuadPrism([[5, 1], [9, 5], [5, 9], [1, 5]], 4, 6)
+  const posF32 = new Float32Array(pos)
+  const idxU32 = new Uint32Array(idx)
+  const diamondMesh: PersistedImportedMesh = {
+    storage: 'mesh-v1',
+    sourceFormat: 'stl',
+    vertexCount: posF32.length / 3,
+    triangleCount: idxU32.length / 3,
+    positions: Buffer.from(posF32.buffer, posF32.byteOffset, posF32.byteLength).toString('base64'),
+    indices: Buffer.from(idxU32.buffer, idxU32.byteOffset, idxU32.byteLength).toString('base64'),
+    bounds: { minX: 1, maxX: 9, minY: 1, maxY: 9, minZ: 0, maxZ: 6 },
+  }
+
+  const project = buildModelProject(
+    'diamond-overhang',
+    14,
+    14,
+    6,
+    diamondMesh,
+    { type: 'flat_endmill', diameter: 2, defaultStepdown: 2, defaultStepover: 0.5 },
+    { kind: 'rough_surface', pass: 'rough', stepdown: 2, stepover: 0.5 },
+  )
+
+  const cpu = await runOperationInBrowser(page, project, 'cpu')
+  const gpu = await runOperationInBrowser(page, project, 'gpu')
+
+  expect(gpu.telemetry!.gpuUndercutSlabs).toBeGreaterThanOrEqual(1)
+  const cpuCuts = cpu.result.moves.filter((m) => m.kind === 'cut')
+  const gpuCuts = gpu.result.moves.filter((m) => m.kind === 'cut')
+  expect(gpuCuts.length).toBe(cpuCuts.length)
+})
+
+test('depth-buffer fallback without EXT_float_blend preserves finish_surface heightmap parity', async ({ app }) => {
+  const { page } = app
+
+  const pos = new Float32Array([
+    0, 0, 0, 30, 0, 0, 30, 30, 0,
+    0, 0, 0, 30, 30, 0, 0, 30, 0,
+    0, 0, 1000, 1, 0, 1000, 0, 1, 1000,
+    10, 10, 0.5, 20, 10, 0.5, 20, 20, 0.5,
+    10, 10, 0.5, 20, 20, 0.5, 10, 20, 0.5,
+  ])
+  const idx = new Uint32Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])
+  const mesh: PersistedImportedMesh = {
+    storage: 'mesh-v1',
+    sourceFormat: 'stl',
+    vertexCount: pos.length / 3,
+    triangleCount: idx.length / 3,
+    positions: Buffer.from(pos.buffer, pos.byteOffset, pos.byteLength).toString('base64'),
+    indices: Buffer.from(idx.buffer, idx.byteOffset, idx.byteLength).toString('base64'),
+    bounds: { minX: 0, maxX: 30, minY: 0, maxY: 30, minZ: 0, maxZ: 1000 },
+  }
+
+  const project = buildModelProject(
+    'depth-fallback',
+    30,
+    30,
+    1000,
+    mesh,
+    { type: 'flat_endmill', diameter: 2, defaultStepdown: 1000, defaultStepover: 0.1 },
+    { kind: 'finish_surface', pocketPattern: 'parallel', stepdown: 1000, stepover: 0.1 },
+  )
+
+  const cpu = await runOperationInBrowser(page, project, 'cpu')
+
+  await page.evaluate(() => {
+    const origGetContext = OffscreenCanvas.prototype.getContext
+    ;(globalThis as Record<string, unknown>).__origOffscreenGetContext = origGetContext
+    OffscreenCanvas.prototype.getContext = function (id: string, opts?: unknown) {
+      const ctx = origGetContext.call(this, id as 'webgl2', opts as WebGLContextAttributes)
+      if (id === 'webgl2' && ctx) {
+        const gl = ctx as WebGL2RenderingContext
+        const origGetExt = gl.getExtension.bind(gl)
+        gl.getExtension = ((name: string) =>
+          name === 'EXT_float_blend' ? null : origGetExt(name)) as typeof gl.getExtension
+      }
+      return ctx
+    } as typeof OffscreenCanvas.prototype.getContext
+  })
+
+  let gpu: Awaited<ReturnType<typeof runOperationInBrowser>>
+  try {
+    gpu = await runOperationInBrowser(page, project, 'gpu')
+  } finally {
+    await page.evaluate(() => {
+      const orig = (globalThis as Record<string, unknown>).__origOffscreenGetContext as
+        | typeof OffscreenCanvas.prototype.getContext
+        | undefined
+      if (orig) OffscreenCanvas.prototype.getContext = orig
+    })
+  }
+
+  expect(gpu.telemetry!.gpuHeightMaps).toBeGreaterThanOrEqual(1)
+  const cpuPlateauCuts = cpu.result.moves.filter(
+    (m) => m.kind === 'cut' && Math.abs(m.from.y - 15) < 0.5 && Math.min(m.from.x, m.to.x) <= 15 && Math.max(m.from.x, m.to.x) >= 15,
+  )
+  const gpuPlateauCuts = gpu.result.moves.filter(
+    (m) => m.kind === 'cut' && Math.abs(m.from.y - 15) < 0.5 && Math.min(m.from.x, m.to.x) <= 15 && Math.max(m.from.x, m.to.x) >= 15,
+  )
+  expect(gpuPlateauCuts.length).toBe(cpuPlateauCuts.length)
+  for (let i = 0; i < cpuPlateauCuts.length; i += 1) {
+    expect(Math.abs(gpuPlateauCuts[i].from.z - cpuPlateauCuts[i].from.z)).toBeLessThan(1e-3)
+  }
 })

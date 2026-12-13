@@ -287,7 +287,8 @@ void main() {
   }
 
   uint nearTie = 0u;
-  float tieEps = 2e-5 * (1.0 + abs(bestZ));
+  float rimSlack = (uCutterKind == 1 || uCutterKind == 3) ? max(1e-3, 1.5e-3 * uOuterRadius) : 0.0;
+  float tieEps = max(rimSlack, 2e-5 * (1.0 + abs(bestZ) + uOuterRadius));
   for (int pr = prMin; pr <= prMax; pr += 1) {
     if (abs(pr - bestPr) <= 1) continue;
     float dy = float(pr - prCenter) * uCellSize;
@@ -413,10 +414,11 @@ fn main(
   let inBounds = lx < params.interiorW && ly < params.interiorH;
   let useShared = params.reachCells <= 8;
   let sharedStride = WG_SIZE + u32(max(0, params.reachCells)) * 2u;
+  let sharedActive = useShared && sharedStride <= MAX_SHARED_SIDE;
+  let basePc = i32(params.localCol0 + (gid.x - lid.x)) - params.reachCells;
+  let basePr = i32(params.localRow0 + (gid.y - lid.y)) - params.reachCells;
 
-  if (useShared && sharedStride <= MAX_SHARED_SIDE) {
-    let basePc = i32(params.localCol0 + (gid.x - lid.x)) - params.reachCells;
-    let basePr = i32(params.localRow0 + (gid.y - lid.y)) - params.reachCells;
+  if (sharedActive) {
     let tid = lid.y * WG_SIZE + lid.x;
     let totalShared = sharedStride * sharedStride;
     for (var k = tid; k < totalShared; k = k + (WG_SIZE * WG_SIZE)) {
@@ -454,8 +456,14 @@ fn main(
     let dy = f32(pr - prCenter) * params.cellSize;
     let dySq = dy * dy;
     if (dySq > maxReachSq) { continue; }
+    let sy = pr - basePr;
     for (var pc = pcMin; pc <= pcMax; pc = pc + 1) {
-      let cellZ = heightData[u32(pr) * params.paddedW + u32(pc)];
+      var cellZ: f32;
+      if (sharedActive) {
+        cellZ = sharedTile[u32(sy) * sharedStride + u32(pc - basePc)];
+      } else {
+        cellZ = heightData[u32(pr) * params.paddedW + u32(pc)];
+      }
       if (!(cellZ > -1e30 && cellZ < 1e30)) { continue; }
       let dx = f32(pc - pcCenter) * params.cellSize;
       let dSq = dx * dx + dySq;
@@ -477,15 +485,28 @@ fn main(
   }
 
   var nearTie = 0u;
-  let tieEps = 2e-5 * (1.0 + abs(bestZ));
+  let rimSlack = select(
+    0.0,
+    max(1e-3, 1.5e-3 * params.outerRadius),
+    params.cutterKind == 1u || params.cutterKind == 3u,
+  );
+  let tieEps = max(rimSlack, 2e-5 * (1.0 + abs(bestZ) + params.outerRadius));
   for (var pr = prMin; pr <= prMax; pr = pr + 1) {
+    let dy = f32(pr - prCenter) * params.cellSize;
+    let dySq = dy * dy;
+    if (dySq > maxReachSq) { continue; }
+    let sy = pr - basePr;
     for (var pc = pcMin; pc <= pcMax; pc = pc + 1) {
       if (abs(pc - bestPc) <= 1 && abs(pr - bestPr) <= 1) { continue; }
-      let cellZ = heightData[u32(pr) * params.paddedW + u32(pc)];
+      var cellZ: f32;
+      if (sharedActive) {
+        cellZ = sharedTile[u32(sy) * sharedStride + u32(pc - basePc)];
+      } else {
+        cellZ = heightData[u32(pr) * params.paddedW + u32(pc)];
+      }
       if (!(cellZ > -1e30 && cellZ < 1e30)) { continue; }
       let dx = f32(pc - pcCenter) * params.cellSize;
-      let dy = f32(pr - prCenter) * params.cellSize;
-      let dSq = dx * dx + dy * dy;
+      let dSq = dx * dx + dySq;
       if (dSq > maxReachSq) { continue; }
       let z = evalCutterWgsl(params, cellZ, dSq);
       if (z >= bestZ - tieEps) {
@@ -505,7 +526,8 @@ fn main(
 
 /**
  * WebGPU `subgroups` fast-path WGSL kernel using `subgroupMax` reduction
- * per output cell (`enable subgroups;`).
+ * per output cell (`enable subgroups;`), with cross-subgroup shared-memory
+ * reduction so wave32 (`subgroupSize < 64`) never drops lanes or races.
  */
 export const ARGMAX_SUBGROUPS_WGSL = /* wgsl */ `
 enable subgroups;
@@ -517,9 +539,18 @@ ${ARGMAX_CUTTER_WGSL_COMMON}
 @group(0) @binding(2) var<storage, read_write> outPacked: array<u32>;
 @group(0) @binding(3) var<storage, read_write> outNearTie: array<u32>;
 
+var<workgroup> wgBestZ: array<f32, 64>;
+var<workgroup> wgBestPc: array<i32, 64>;
+var<workgroup> wgBestPr: array<i32, 64>;
+var<workgroup> wgTieFlags: array<u32, 64>;
+var<workgroup> wgFinalZ: f32;
+var<workgroup> wgFinalPc: i32;
+var<workgroup> wgFinalPr: i32;
+
 @compute @workgroup_size(64, 1, 1)
 fn main(
   @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_index) lidx: u32,
   @builtin(subgroup_invocation_id) sgLane: u32,
   @builtin(subgroup_size) sgSize: u32,
 ) {
@@ -545,7 +576,7 @@ fn main(
   var laneBestPc = -1;
   var laneBestPr = -1;
 
-  for (var idx = i32(sgLane); idx < totalCand; idx = idx + i32(sgSize)) {
+  for (var idx = i32(lidx); idx < totalCand; idx = idx + 64) {
     let pr = prMin + (idx / spanW);
     let pc = pcMin + (idx % spanW);
     let cellZ = heightData[u32(pr) * params.paddedW + u32(pc)];
@@ -562,25 +593,72 @@ fn main(
     }
   }
 
-  let globalBestZ = subgroupMax(laneBestZ);
-  let isWinnerLane = laneBestZ == globalBestZ && laneBestPc >= 0;
+  let sgBestZ = subgroupMax(laneBestZ);
+  let isWinnerLane = laneBestZ == sgBestZ && laneBestPc >= 0;
   let winnerMask = subgroupBallot(isWinnerLane);
+  var winnerLane = 0u;
+  var hasSgWinner = false;
+  if (winnerMask.x != 0u) {
+    winnerLane = countTrailingZeros(winnerMask.x);
+    hasSgWinner = true;
+  } else if (winnerMask.y != 0u) {
+    winnerLane = 32u + countTrailingZeros(winnerMask.y);
+    hasSgWinner = true;
+  } else if (winnerMask.z != 0u) {
+    winnerLane = 64u + countTrailingZeros(winnerMask.z);
+    hasSgWinner = true;
+  } else if (winnerMask.w != 0u) {
+    winnerLane = 96u + countTrailingZeros(winnerMask.w);
+    hasSgWinner = true;
+  }
+  let sgBestPc = subgroupShuffle(laneBestPc, winnerLane);
+  let sgBestPr = subgroupShuffle(laneBestPr, winnerLane);
+
+  wgBestZ[lidx] = select(-1e37, sgBestZ, hasSgWinner && sgBestZ > -1e36);
+  wgBestPc[lidx] = select(-1, sgBestPc, hasSgWinner && sgBestZ > -1e36);
+  wgBestPr[lidx] = select(-1, sgBestPr, hasSgWinner && sgBestZ > -1e36);
+  workgroupBarrier();
+
+  let stride = max(1u, sgSize);
+  if (lidx == 0u) {
+    var bestZ = -1e37;
+    var bestPc = -1;
+    var bestPr = -1;
+    for (var k = 0u; k < 64u; k = k + stride) {
+      let candZ = wgBestZ[k];
+      let candPc = wgBestPc[k];
+      if (candPc >= 0 && candZ > bestZ) {
+        bestZ = candZ;
+        bestPc = candPc;
+        bestPr = wgBestPr[k];
+      }
+    }
+    wgFinalZ = bestZ;
+    wgFinalPc = bestPc;
+    wgFinalPr = bestPr;
+  }
+  workgroupBarrier();
+
   let outIdx = ly * params.interiorW + lx;
-  if (globalBestZ <= -1e36 || winnerMask.x == 0u) {
-    if (sgLane == 0u) {
+  let globalBestZ = wgFinalZ;
+  let bestPc = wgFinalPc;
+  let bestPr = wgFinalPr;
+  if (globalBestZ <= -1e36 || bestPc < 0) {
+    if (lidx == 0u) {
       outPacked[outIdx] = 0xFFFFFFFFu;
       outNearTie[outIdx] = 0u;
     }
     return;
   }
 
-  let winnerLane = countTrailingZeros(winnerMask.x);
-  let bestPc = subgroupShuffle(laneBestPc, winnerLane);
-  let bestPr = subgroupShuffle(laneBestPr, winnerLane);
-
-  let tieEps = 2e-5 * (1.0 + abs(globalBestZ));
+  let rimSlack = select(
+    0.0,
+    max(1e-3, 1.5e-3 * params.outerRadius),
+    params.cutterKind == 1u || params.cutterKind == 3u,
+  );
+  let tieEps = max(rimSlack, 2e-5 * (1.0 + abs(globalBestZ) + params.outerRadius));
   var laneTie = 0u;
-  for (var idx = i32(sgLane); idx < totalCand; idx = idx + i32(sgSize)) {
+  for (var idx = i32(lidx); idx < totalCand; idx = idx + 64) {
     let pr = prMin + (idx / spanW);
     let pc = pcMin + (idx % spanW);
     if (abs(pc - bestPc) <= 1 && abs(pr - bestPr) <= 1) { continue; }
@@ -596,12 +674,22 @@ fn main(
       break;
     }
   }
-  let anyTie = subgroupAny(laneTie != 0u);
-  if (sgLane == 0u) {
+  let sgTie = subgroupAny(laneTie != 0u);
+  wgTieFlags[lidx] = select(0u, 1u, sgTie);
+  workgroupBarrier();
+
+  if (lidx == 0u) {
+    var anyTie = 0u;
+    for (var k = 0u; k < 64u; k = k + stride) {
+      if (wgTieFlags[k] != 0u) {
+        anyTie = 1u;
+        break;
+      }
+    }
     let gCol = params.paddedCol0 + u32(bestPc);
     let gRow = params.paddedRow0 + u32(bestPr);
     outPacked[outIdx] = ((gCol & 0xFFFFu) << 16u) | (gRow & 0xFFFFu);
-    outNearTie[outIdx] = select(0u, 1u, anyTie);
+    outNearTie[outIdx] = anyTie;
   }
 }
 `
@@ -742,9 +830,24 @@ export function refineArgmaxCutterDropF64(
             }
           }
 
-          if (Number.isFinite(best3x3Z)) {
+          const centerDataZ = data[at]
+          const centerBeats3x3 = Number.isFinite(centerDataZ)
+            && (!Number.isFinite(best3x3Z) || centerDataZ > best3x3Z)
+          if (centerBeats3x3) {
+            seedTipZ[at] = centerDataZ
+          } else if (Number.isFinite(best3x3Z)) {
             seedTipZ[at] = best3x3Z
           }
+
+          const winDx = (winCol - col) * cellSize
+          const winDy = (winRow - row) * cellSize
+          const winD = pad > 0 ? Math.max(0, Math.hypot(winDx, winDy) - pad) : Math.hypot(winDx, winDy)
+          const nearRimSphereUncertainty = (
+            (cutter.kind === 'ball' && winD * winD > 0.9 * outerRadiusSq)
+            || (cutter.kind === 'tapered_ball'
+              && winD <= cutter.tanRadius + cellSize
+              && winD * winD > 0.9 * cutter.tipRadius * cutter.tipRadius)
+          )
 
           const hasCliffIn3x3 = Number.isFinite(max3x3DataZ)
             && (!Number.isFinite(min3x3DataZ) || (max3x3DataZ - min3x3DataZ) > cliffJumpThreshold)
@@ -753,6 +856,8 @@ export function refineArgmaxCutterDropF64(
             && (!Number.isFinite(center3x3TipZ) || (best3x3Z - center3x3TipZ) > 0.5 * cellSize)
           const hasNearTie = nearTieMask !== undefined && nearTieMask[at] !== 0
           const needsPyramid = !Number.isFinite(best3x3Z)
+            || centerBeats3x3
+            || nearRimSphereUncertainty
             || hasCliffIn3x3
             || shiftedAtSteepEdge
             || hasNearTie

@@ -386,8 +386,94 @@ async function testWebgpuArgmaxDispatch(): Promise<void> {
   console.log('WebGPU argmax (subgroups + shared-memory fallback): passed')
 }
 
+function testBallRimFloat32ErrorExceedingTieEps(): void {
+  // Regression: near the ball rim (d ≈ R), Float32 evaluation of sqrt(R^2 - dSq)
+  // can overestimate tipZ by > tieEps = 2e-5 * (1 + |bestZ|), causing the GPU
+  // kernel to set nearTie = 0 even though a center cell is the true Float64 winner.
+  // On a smooth 3x3 rim plateau, refineArgmaxCutterDropF64 must still achieve 0-ULP parity.
+  const cellSize = 0.1
+  const r = 25.4
+  const width = 520
+  const height = 520
+  const q = 260
+  const dc = 184
+  const dr = 175
+  const data = new Float32Array(width * height).fill(-1.0)
+  const dRim = Math.hypot(dc * cellSize, dr * cellSize)
+  const offRim64 = r - Math.sqrt(Math.max(0, r * r - dRim * dRim))
+  const zRim = Math.fround(offRim64)
+  for (let rr = -1; rr <= 1; rr += 1) {
+    for (let cc = -1; cc <= 1; cc += 1) {
+      const dN = Math.hypot((dc + cc) * cellSize, (dr + rr) * cellSize)
+      if (dN <= r) {
+        const offN = r - Math.sqrt(Math.max(0, r * r - dN * dN))
+        data[(q + dr + rr) * width + (q + dc + cc)] = Math.fround(offN - 0.0002)
+      } else {
+        data[(q + dr + rr) * width + (q + dc + cc)] = zRim - 0.1
+      }
+    }
+  }
+  data[(q + dr) * width + (q + dc)] = zRim
+  data[q * width + q] = Math.fround(0.000005)
+
+  const heightMap: PyramidHeightGrid = { data, width, height, originX: 0, originY: 0, cellSize }
+  const ball = makeTestTool({ type: 'ball_endmill', diameter: 50.8 })
+  const profile = toPyramidCutterProfile(ball)
+  const f32 = Math.fround
+  const uR = f32(r)
+  const uCs = f32(cellSize)
+
+  // Compute exact IEEE-754 Float32 GLSL argmax + nearTie at query cell (q, q)
+  const at = q * width + q
+  const argmaxPacked = new Uint32Array(width * height).fill(ARGMAX_EMPTY_SENTINEL)
+  const nearTieMask = new Uint8Array(width * height)
+  let bestZ = -1e37
+  let bestC = -1
+  let bestR = -1
+  const evalGlsl = (cellZ: number, dCols: number, dRows: number): number => {
+    const dx32 = f32(dCols * uCs)
+    const dy32 = f32(dRows * uCs)
+    const dSq = f32(f32(dx32 * dx32) + f32(dy32 * dy32))
+    const d = f32(Math.sqrt(dSq))
+    if (d > f32(uR + 1e-6)) return -1e38
+    return f32(f32(cellZ - uR) + f32(Math.sqrt(Math.max(0, f32(f32(uR * uR) - f32(d * d))))))
+  }
+  for (let rr = 0; rr < height; rr += 1) {
+    for (let cc = 0; cc < width; cc += 1) {
+      const z = evalGlsl(data[rr * width + cc], cc - q, rr - q)
+      if (z > bestZ) {
+        bestZ = z
+        bestC = cc
+        bestR = rr
+      }
+    }
+  }
+  const tieEps = f32(2e-5 * f32(1.0 + Math.abs(bestZ)))
+  let nearTie = 0
+  for (let rr = 0; rr < height && nearTie === 0; rr += 1) {
+    for (let cc = 0; cc < width; cc += 1) {
+      if (Math.abs(cc - bestC) <= 1 && Math.abs(rr - bestR) <= 1) continue
+      const z = evalGlsl(data[rr * width + cc], cc - q, rr - q)
+      if (z >= f32(bestZ - tieEps)) {
+        nearTie = 1
+        break
+      }
+    }
+  }
+  argmaxPacked[at] = packArgmaxColRow(bestC, bestR)
+  nearTieMask[at] = nearTie
+
+  const refined = refineArgmaxCutterDropF64(heightMap, ball, argmaxPacked, { nearTieMask })
+  const expected = safeToolTipZAtBruteForce((q + 0.5) * cellSize, (q + 0.5) * cellSize, heightMap, profile, 0)
+  assert.ok(
+    Object.is(refined.cutterLocationZ[at], expected),
+    `ball rim Float32 error must not break 0-ULP parity: got ${refined.cutterLocationZ[at]}, expected ${expected} (nearTie=${nearTie})`,
+  )
+}
+
 testOneUlpFloat32ArgmaxTieRecovery()
 testAllCuttersAndCliffExpansion()
 testTileBoundaryWallHaloInvariance()
 await testWebgpuArgmaxDispatch()
+testBallRimFloat32ErrorExceedingTieEps()
 console.log('argmaxRefiner tests: all passed')

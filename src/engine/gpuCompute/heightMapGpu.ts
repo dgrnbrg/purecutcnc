@@ -160,7 +160,7 @@ uniform float uInvZSpan;
 out float vZ;
 void main() {
   vec2 uv = (aPos.xy - uTileOrigin) / uTileSpan;
-  float zNorm = clamp((aPos.z - uZMin) * uInvZSpan, 0.001, 0.999);
+  float zNorm = clamp((aPos.z - uZMin) * uInvZSpan, 0.0, 1.0);
   gl_Position = vec4(uv * 2.0 - 1.0, zNorm * 2.0 - 1.0, 1.0);
   vZ = aPos.z;
 }
@@ -192,7 +192,7 @@ flat out vec3 vEndA;
 flat out vec3 vEndB;
 void main() {
   vec2 uv = aEndA.xy / uTilePixels;
-  float zNorm = clamp((aEndA.z - uZMin) * uInvZSpan, 0.001, 0.999);
+  float zNorm = clamp((aEndA.z - uZMin) * uInvZSpan, 0.0, 1.0);
   gl_Position = vec4(uv * 2.0 - 1.0, zNorm * 2.0 - 1.0, 1.0);
   vEndA = aEndA;
   vEndB = aEndB;
@@ -339,6 +339,17 @@ bool boxOutsideEdge(vec2 a, vec2 b, vec2 center) {
   return dot(n, support - a) > 1e-6;
 }
 
+bool segmentIntersectsBox(vec2 p, vec2 q, vec2 center) {
+  if (max(p.x, q.x) < center.x - 0.5 || min(p.x, q.x) > center.x + 0.5 ||
+      max(p.y, q.y) < center.y - 0.5 || min(p.y, q.y) > center.y + 0.5) {
+    return false;
+  }
+  vec2 d = q - p;
+  vec2 n = vec2(d.y, -d.x);
+  float r = 0.5 * (abs(n.x) + abs(n.y));
+  return abs(dot(n, center - p)) <= r + 1e-6;
+}
+
 void main() {
   vec2 center = gl_FragCoord.xy;
   vec2 bMin = min(vV0, min(vV1, vV2));
@@ -358,6 +369,12 @@ void main() {
   }
   if (abs(area2) >= 1e-12) {
     if (boxOutsideEdge(a, b, center) || boxOutsideEdge(b, c, center) || boxOutsideEdge(c, a, center)) {
+      discard;
+    }
+  } else {
+    if (!segmentIntersectsBox(a, b, center) &&
+        !segmentIntersectsBox(b, c, center) &&
+        !segmentIntersectsBox(c, a, center)) {
       discard;
     }
   }
@@ -567,6 +584,46 @@ interface PreparedHeightMapMesh {
   readonly cellRise: number
 }
 
+function triangleCoversAnyCellCenter(
+  v0x: number,
+  v0y: number,
+  e0x: number,
+  e0y: number,
+  e1x: number,
+  e1y: number,
+  denom: number,
+  colStart: number,
+  colEnd: number,
+  rowStart: number,
+  rowEnd: number,
+  originX: number,
+  originY: number,
+  cellSize: number,
+): boolean {
+  const e2x = e1x - e0x
+  const e2y = e1y - e0y
+  const perim = Math.hypot(e0x, e0y) + Math.hypot(e1x, e1y) + Math.hypot(e2x, e2y)
+  const inradius = perim > 0 ? Math.abs(denom) / perim : 0
+  // Any circle of radius > cellSize / sqrt(2) guarantees an enclosed cell center.
+  if (inradius > 0.75 * cellSize) {
+    return true
+  }
+  for (let row = rowStart; row <= rowEnd; row += 1) {
+    const cy = originY + (row + 0.5) * cellSize
+    const py = cy - v0y
+    for (let col = colStart; col <= colEnd; col += 1) {
+      const cx = originX + (col + 0.5) * cellSize
+      const px = cx - v0x
+      const u = (px * e1y - py * e1x) / denom
+      const v = (py * e0x - px * e0y) / denom
+      if (u >= 0 && v >= 0 && u + v <= 1) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
 function prepareHeightMapTiles(
   positions: Float32Array,
   index: Uint32Array,
@@ -588,7 +645,6 @@ function prepareHeightMapTiles(
   let cellRise = 0
   let zMin = Number.POSITIVE_INFINITY
   let zMax = Number.NEGATIVE_INFINITY
-  const narrowAltThreshold = cellSize * Math.SQRT2
 
   for (let t = 0; t < triCount; t += 1) {
     const i = triangles ? triangles[t] : t * 3
@@ -621,17 +677,24 @@ function prepareHeightMapTiles(
     if (tMinZ < zMin) zMin = tMinZ
     if (tMaxZ > zMax) zMax = tMaxZ
 
-    const spanX = tMaxX - tMinX
-    const spanY = tMaxY - tMinY
-    const minSpan = spanX < spanY ? spanX : spanY
-    const e2x = v2x - v1x, e2y = v2y - v1y
-    const maxEdgeLenSq = Math.max(
-      e0x * e0x + e0y * e0y,
-      e1x * e1x + e1y * e1y,
-      e2x * e2x + e2y * e2y,
-    )
-    const altitude = maxEdgeLenSq > 0 ? Math.abs(denom) / Math.sqrt(maxEdgeLenSq) : 0
-    if (minSpan < cellSize || altitude < narrowAltThreshold) {
+    if (
+      !triangleCoversAnyCellCenter(
+        v0x,
+        v0y,
+        e0x,
+        e0y,
+        e1x,
+        e1y,
+        denom,
+        colStart,
+        colEnd,
+        rowStart,
+        rowEnd,
+        bbox.minX,
+        bbox.minY,
+        cellSize,
+      )
+    ) {
       thinTriangles.push(i)
     } else if (trackRise) {
       const dz0 = v1z - v0z
@@ -930,9 +993,11 @@ export function tryRasterizeHeightMapGpu(
         const uEdgeInvZSpanLoc = useFloatBlend ? null : gl.getUniformLocation(edgeProgram, 'uInvZSpan')
 
         if (!useFloatBlend) {
-          const zMin = Number.isFinite(prepared.zMin) ? prepared.zMin : 0
-          const zMax = Number.isFinite(prepared.zMax) ? prepared.zMax : zMin + 1
-          const zSpan = Math.max(1e-6, zMax - zMin)
+          const rawMin = Number.isFinite(prepared.zMin) ? prepared.zMin : 0
+          const rawMax = Number.isFinite(prepared.zMax) ? prepared.zMax : rawMin + 1
+          const rawSpan = Math.max(1e-6, rawMax - rawMin)
+          const zMin = rawMin - rawSpan * 1e-5
+          const zSpan = rawSpan * (1 + 2e-5)
           gl.uniform1f(uZMinLoc, zMin)
           gl.uniform1f(uInvZSpanLoc, 1 / zSpan)
           gl.useProgram(edgeProgram)
@@ -1150,7 +1215,6 @@ export async function rasterizeHeightMapGpuAsync(
       const vertBufData = new Float32Array(Math.max(1, triCount * 9))
       const thinTriangles: number[] = []
       let cellRise = 0
-      const narrowAltThreshold = cellSize * Math.SQRT2
       let validTris = 0
 
       for (let t = 0; t < triCount; t += 1) {
@@ -1161,6 +1225,15 @@ export async function rasterizeHeightMapGpuAsync(
         const v0x = positions[i0], v0y = positions[i0 + 1], v0z = positions[i0 + 2]
         const v1x = positions[i1], v1y = positions[i1 + 1], v1z = positions[i1 + 2]
         const v2x = positions[i2], v2y = positions[i2 + 1], v2z = positions[i2 + 2]
+        const tMinX = Math.min(v0x, v1x, v2x)
+        const tMaxX = Math.max(v0x, v1x, v2x)
+        const tMinY = Math.min(v0y, v1y, v2y)
+        const tMaxY = Math.max(v0y, v1y, v2y)
+        const colStart = Math.max(0, Math.floor((tMinX - bbox.minX) / cellSize))
+        const colEnd = Math.min(width - 1, Math.floor((tMaxX - bbox.minX) / cellSize))
+        const rowStart = Math.max(0, Math.floor((tMinY - bbox.minY) / cellSize))
+        const rowEnd = Math.min(height - 1, Math.floor((tMaxY - bbox.minY) / cellSize))
+        if (colStart > colEnd || rowStart > rowEnd) continue
         const e0x = v1x - v0x, e0y = v1y - v0y
         const e1x = v2x - v0x, e1y = v2y - v0y
         const denom = e0x * e1y - e0y * e1x
@@ -1171,14 +1244,24 @@ export async function rasterizeHeightMapGpuAsync(
         vertBufData[off + 6] = v2x; vertBufData[off + 7] = v2y; vertBufData[off + 8] = v2z
         validTris += 1
 
-        const minSpan = Math.min(
-          Math.max(v0x, v1x, v2x) - Math.min(v0x, v1x, v2x),
-          Math.max(v0y, v1y, v2y) - Math.min(v0y, v1y, v2y),
-        )
-        const e2x = v2x - v1x, e2y = v2y - v1y
-        const maxEdgeLenSq = Math.max(e0x * e0x + e0y * e0y, e1x * e1x + e1y * e1y, e2x * e2x + e2y * e2y)
-        const altitude = maxEdgeLenSq > 0 ? Math.abs(denom) / Math.sqrt(maxEdgeLenSq) : 0
-        if (minSpan < cellSize || altitude < narrowAltThreshold) {
+        if (
+          !triangleCoversAnyCellCenter(
+            v0x,
+            v0y,
+            e0x,
+            e0y,
+            e1x,
+            e1y,
+            denom,
+            colStart,
+            colEnd,
+            rowStart,
+            rowEnd,
+            bbox.minX,
+            bbox.minY,
+            cellSize,
+          )
+        ) {
           thinTriangles.push(i)
         } else if (options.trackCellRise) {
           const dz0 = v1z - v0z
