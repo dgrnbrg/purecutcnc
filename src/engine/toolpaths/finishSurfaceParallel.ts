@@ -14,6 +14,10 @@
  * limitations under the License.
  */
 
+import {
+  GPU_HEIGHTMAP_MIN_CELLS,
+  tryRasterizeHeightMapGpu,
+} from '../gpuCompute/heightMapGpu'
 import { getProfileBounds, type Operation, type Point, type Project, type SketchFeature } from '../../types/project'
 import type { ToolpathWarning } from './warningCodes'
 import type { ClipperPath, NormalizedTool, ToolpathMove, ToolpathPoint } from './types'
@@ -755,6 +759,33 @@ export function buildHeightMap(
       data, width, height, originX: bbox.minX, originY: bbox.minY, cellSize,
       ...(wallCoverage !== undefined ? { wallCoverage } : null),
       ...(modelOnly !== undefined ? { modelOnly } : null),
+    }
+  }
+
+  if (
+    width * height >= GPU_HEIGHTMAP_MIN_CELLS
+    && options?.window === undefined
+    && wallStart === undefined
+  ) {
+    const gpuMap = tryRasterizeHeightMapGpu(positions, index, bbox, cellSize, {
+      triangles,
+      trackCellRise: options?.trackCellRise,
+      thinFinHooks: {
+        buildPeakLimitMap,
+        triangleMaxZInCell,
+        thinFeaturePeakThreshold,
+      },
+    })
+    if (gpuMap !== null) {
+      return {
+        data: gpuMap.data,
+        width: gpuMap.width,
+        height: gpuMap.height,
+        originX: gpuMap.originX,
+        originY: gpuMap.originY,
+        cellSize: gpuMap.cellSize,
+        ...(options?.trackCellRise ? { cellRise: gpuMap.cellRise ?? 0 } : null),
+      }
     }
   }
 

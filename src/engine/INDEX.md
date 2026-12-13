@@ -63,6 +63,7 @@ Pure-logic CAM core. No React, no DOM. Everything here is testable in isolation.
 
 ## Subfolders
 - [computePool/](computePool/INDEX.md) — transport-agnostic bounded multi-worker `ComputePool` core (Seam 1), wire protocol, 512 MiB memory governor, and Node `worker_threads` transport.
+- [gpuCompute/](gpuCompute/INDEX.md) — Seam 5 ephemeral single-lease WebGPU / `OffscreenCanvas` WebGL2 manager, haloed grid tiling, `#1050`-safe HeightMap/undercut GPU rasterizers, and `(bestCol << 16) | bestRow` argmax + `Float64` `3x3` cutter-drop refiner.
 - [toolpaths/](toolpaths/INDEX.md) — toolpath generation (pocket, profile, v-carve, surface rough/finish, drill, edge…). **The heart of CAM.**
 - [operations/camPlan/](operations/camPlan/INDEX.md) — deterministic CAM Plan: semantic feature/depth recognition, explainable tool planning, residual-backed rest proposals, dependency ordering, coverage, and shared edge-tab drafts. `operations/autoTabs.ts` is the pure tab-placement builder shared with the manual store action.
 - `test-fixtures/` — committed engine-test assets such as `.camj` regression files shared by engine tests, including the issue #401 real cone finish project

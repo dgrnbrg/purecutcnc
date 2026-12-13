@@ -14,6 +14,10 @@
  * limitations under the License.
  */
 
+import {
+  GPU_HEIGHTMAP_MIN_CELLS,
+  tryRasterizeUndercutSlabGpu,
+} from '../gpuCompute/heightMapGpu'
 import type { SketchFeature } from '../../types/project'
 import { convertLength, type Units } from '../../utils/units'
 import type { STLTransformedData } from '../csg'
@@ -485,50 +489,72 @@ function rasterizeSlabUndercutShadow(
     ? rasterCellCentres(keepOut, originX, originY, cell, cols, rows, coveredBuffer)
     : null
   let any = false
-  for (const triangle of index.triangles) {
-    if (triangle.maxZ <= low || triangle.minZ >= high) continue
-    let buf = slabClipA
-    let other = slabClipB
-    const { p0, p1, p2 } = triangle
-    buf[0] = p0.x
-    buf[1] = p0.y
-    buf[2] = p0.z
-    buf[3] = p1.x
-    buf[4] = p1.y
-    buf[5] = p1.z
-    buf[6] = p2.x
-    buf[7] = p2.y
-    buf[8] = p2.z
-    let count = 3
-    if (triangle.minZ < low) {
-      count = clipPolygonAtZFlat(buf, count, other, low, true)
-      const tmp = buf
-      buf = other
-      other = tmp
-    }
-    if (count >= 3 && triangle.maxZ > high) {
-      count = clipPolygonAtZFlat(buf, count, other, high, false)
-      const tmp = buf
-      buf = other
-      other = tmp
-    }
-    if (count < 3) continue
-    if (markConvexPolygonFlat(
-      buf,
-      count,
-      originX,
-      originY,
-      cell,
-      cols,
-      rows,
-      marked,
-      covered,
-      rowFirst,
-      rowLast,
-      activeTiles,
-      tileCols,
-    )) {
-      any = true
+  const gpuSlab = cols * rows >= GPU_HEIGHTMAP_MIN_CELLS
+    ? tryRasterizeUndercutSlabGpu(
+        index.triangles,
+        low,
+        high,
+        originX,
+        originY,
+        cell,
+        cols,
+        rows,
+        marked,
+        covered,
+        rowFirst,
+        rowLast,
+        activeTiles,
+        tileCols,
+      )
+    : null
+  if (gpuSlab !== null) {
+    any = gpuSlab.any
+  } else {
+    for (const triangle of index.triangles) {
+      if (triangle.maxZ <= low || triangle.minZ >= high) continue
+      let buf = slabClipA
+      let other = slabClipB
+      const { p0, p1, p2 } = triangle
+      buf[0] = p0.x
+      buf[1] = p0.y
+      buf[2] = p0.z
+      buf[3] = p1.x
+      buf[4] = p1.y
+      buf[5] = p1.z
+      buf[6] = p2.x
+      buf[7] = p2.y
+      buf[8] = p2.z
+      let count = 3
+      if (triangle.minZ < low) {
+        count = clipPolygonAtZFlat(buf, count, other, low, true)
+        const tmp = buf
+        buf = other
+        other = tmp
+      }
+      if (count >= 3 && triangle.maxZ > high) {
+        count = clipPolygonAtZFlat(buf, count, other, high, false)
+        const tmp = buf
+        buf = other
+        other = tmp
+      }
+      if (count < 3) continue
+      if (markConvexPolygonFlat(
+        buf,
+        count,
+        originX,
+        originY,
+        cell,
+        cols,
+        rows,
+        marked,
+        covered,
+        rowFirst,
+        rowLast,
+        activeTiles,
+        tileCols,
+      )) {
+        any = true
+      }
     }
   }
   const totalTiles = tileCols * tileRows

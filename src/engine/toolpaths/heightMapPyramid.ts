@@ -24,6 +24,10 @@
  * and `smoothToolTipZAt`.
  */
 
+import {
+  ARGMAX_MIN_CELLS,
+  tryBuildCutterLocationGridGpu,
+} from '../gpuCompute/argmaxCutterDropGpu'
 import type { Point } from '../../types/project'
 import type { ExactCutterSupport } from './exactCutterSupport'
 import {
@@ -1273,12 +1277,37 @@ export function buildCutterLocationGrid(
     }
   }
 
-  const cutter = toPyramidCutterProfile(tool)
-  const pyramid = getCachedHeightMapPyramid(heightMap)
   const axialLeave = options?.axialLeave ?? 0
   const pad = options?.cellPad && options.cellPad > 0 ? options.cellPad : 0
   const onlyFinite = options?.onlyFiniteDataCells ?? false
   const mask = options?.validMask
+  const cutter = toPyramidCutterProfile(tool)
+
+  if (
+    cellCount >= ARGMAX_MIN_CELLS
+    && options?.stats === undefined
+    && heightMap.wallCoverage === undefined
+  ) {
+    const pyramid = getCachedHeightMapPyramid(heightMap)
+    const gpuResult = tryBuildCutterLocationGridGpu(heightMap, tool, {
+      validMask: mask,
+      axialLeave,
+      cellPad: pad,
+      onlyFiniteDataCells: onlyFinite,
+      fallbackQuery: (x, y, seedFloor) =>
+        queryPyramidToolTipZ(x, y, heightMap, pyramid, cutter, pad, undefined, undefined, seedFloor),
+    })
+    if (gpuResult !== null) {
+      return {
+        cutterLocationZ: gpuResult.cutterLocationZ,
+        valid: gpuResult.valid,
+        validCells: gpuResult.validCells,
+        seedTipZ: gpuResult.seedTipZ,
+      }
+    }
+  }
+
+  const pyramid = getCachedHeightMapPyramid(heightMap)
   const valid = mask ? new Uint8Array(mask) : new Uint8Array(cellCount)
   if (!mask) {
     for (let i = 0; i < cellCount; i += 1) {

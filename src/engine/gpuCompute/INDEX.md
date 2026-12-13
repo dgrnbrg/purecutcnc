@@ -1,0 +1,11 @@
+# INDEX — src/engine/gpuCompute/
+
+Seam 5: Three.js-free, DOM-free single-lease GPU compute substrate (`WebGPU` + `OffscreenCanvas` `WebGL2`) and tiled grid kernels (`Plan C1`).
+
+- `lease.ts` — Single-lease mutex across WebGPU (`navigator.gpu`, optional `subgroups` probe) and `OffscreenCanvas` WebGL2 (`EXT_color_buffer_float` + `EXT_blend_minmax`), rejecting software renderers (`SwiftShader`, `llvmpipe`, `Microsoft Basic Render Driver`) unless `forceSoftwareGpu` is passed, returning `null` cleanly on unavailable/rejected contexts, and releasing all tracked FBOs/textures/VBOs + calling `WEBGL_lose_context.loseContext()` in `finally` (`#683` iPad 3-context safety).
+- `tiling.ts` — Pure haloed tile planner (`planHaloTiles`, `T = 512`, `H = ceil(R / cellSize) + 2`), clamped/empty border patch extraction (`extractHaloTileF32`), and interior tile stitching (`stitchHaloTile`) for partial edge/corner grids.
+- `heightMapGpu.ts` — WebGPU WGSL + WebGL2 GLSL `MAX_EXT` orthographic triangle rasterizer + `#1050` CPU sub-cell thin-fin hybrid pass (`minSpan < cellSize`) + `16M`-cell binary Z-slab undercut rasterizer (`tryRasterizeUndercutSlabGpu`).
+- `argmaxCutterDropGpu.ts` — Tiled GPU `(bestCol << 16) | bestRow` (`R32UI`/`RGBA32UI` WebGL2 + WebGPU `subgroups` and workgroup shared-memory WGSL kernels) paired with CPU IEEE-754 `Float64` `3x3` exact refinement (`refineArgmaxCutterDropF64`, expanding to pyramid verification on cliff discontinuities) across `flat`, `ball`, `v_bit`, and `tapered_ball`.
+- `tiling.test.ts` — Unit tests for `planHaloTiles` (`T = 64, H = 19` on `250 x 190`), zero-seam stitching, software-renderer rejection, single-lease mutex, WebGPU `subgroups` probe, and spy GL `loseContext()` disposal on throw.
+- `argmaxRefiner.test.ts` — Unit tests for `1-ULP` `Float32` tie recovery via `Float64` `3x3` refiner, cliff-discontinuity expansion across all 4 cutter shapes, tile-boundary wall overhang (`H = 19` vs `H = 0` mutation), and WebGPU `subgroups`/shared-memory dispatch.
+- `gpuCompute.test.ts` — End-to-end unit tests for spy GL `loseContext()` on mid-tile throw, `#1050` `0.02 mm` thin-fin hybrid preservation, undercut-slab & argmax WebGL2 lifecycles, WebGPU `HeightMap` dispatch, and worker-graph purity / zero-`any`.
