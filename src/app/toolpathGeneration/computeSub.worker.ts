@@ -43,6 +43,7 @@ import type {
   ComputeWorkerReply,
 } from '../../engine/computePool/protocol'
 import '../../engine/toolpaths/surfaceParallelKernels'
+import { initClipperWasm, isClipperWasmReady } from '../../engine/clipperWasm'
 
 export interface ComputeSubWorkerScope {
   postMessage(message: unknown, transfer?: Transferable[]): void
@@ -179,9 +180,11 @@ export function attachComputeSubWorker(
     })
   }
 
-  scope.onmessage = (event: MessageEvent<unknown>): void => {
+  const readyPromise = isClipperWasmReady() ? null : initClipperWasm()
+  let messageChain: Promise<void> = Promise.resolve()
+
+  const handleMessage = (raw: unknown): void => {
     if (closed) return
-    const raw = event.data
     if (!isComputeWorkerRequest(raw)) {
       reportError(-1, -1, 'setup', new Error('compute sub-worker: unreadable request'))
       return
@@ -255,6 +258,17 @@ export function attachComputeSubWorker(
       const batchId = 'batchId' in raw && typeof raw.batchId === 'number' ? raw.batchId : -1
       reportError(epoch, batchId, phase, error)
     }
+  }
+
+  scope.onmessage = (event: MessageEvent<unknown>): void => {
+    if (closed) return
+    if (isClipperWasmReady() || readyPromise === null) {
+      handleMessage(event.data)
+      return
+    }
+    messageChain = messageChain.then(() => readyPromise).then(() => {
+      handleMessage(event.data)
+    })
   }
 
   scope.onmessageerror = (): void => {

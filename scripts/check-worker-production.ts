@@ -103,7 +103,13 @@ async function main(): Promise<void> {
     subChunks.length === 1,
     `expected 1, found ${subChunks.length}`,
   )
-  if (workerChunks.length !== 1 || angleChunks.length !== 1 || subChunks.length !== 1) {
+  const wasmChunks = assets.filter((name) => /^clipper2_kernel-.*\.wasm$/.test(name))
+  check(
+    `the build emits exactly one WASM kernel chunk (${wasmChunks.join(', ') || 'none'})`,
+    wasmChunks.length === 1,
+    `expected 1, found ${wasmChunks.length}`,
+  )
+  if (workerChunks.length !== 1 || angleChunks.length !== 1 || subChunks.length !== 1 || wasmChunks.length !== 1) {
     console.log(`\n${passed} passed, ${failed} failed`)
     process.exit(1)
   }
@@ -384,6 +390,35 @@ async function main(): Promise<void> {
       `toolpath.worker spawns nested computeSub.worker under nested path (${nestedProbe.detail})`,
       nestedProbe.ok,
       nestedProbe.detail,
+    )
+
+    const wasmProbe = await page.evaluate(async (wasmFile: string) => {
+      const url = new URL(`./assets/${wasmFile}`, location.href)
+      const response = await fetch(url)
+      const contentType = response.headers.get('content-type') ?? ''
+      const bytes = new Uint8Array(await response.arrayBuffer())
+      const valid = WebAssembly.validate(bytes)
+      let instantiated = false
+      if (valid) {
+        const compiled = await WebAssembly.instantiate(bytes, {})
+        instantiated = typeof compiled.instance.exports.wasm_boolean_i32 === 'function'
+      }
+      return {
+        status: response.status,
+        contentType,
+        byteLength: bytes.byteLength,
+        valid,
+        instantiated,
+      }
+    }, wasmChunks[0])
+
+    check(
+      `clipper2_kernel.wasm loads under nested path with 200 application/wasm (${wasmProbe.byteLength} bytes)`,
+      wasmProbe.status === 200
+        && wasmProbe.contentType.includes('application/wasm')
+        && wasmProbe.valid
+        && wasmProbe.instantiated,
+      JSON.stringify(wasmProbe),
     )
 
     check(

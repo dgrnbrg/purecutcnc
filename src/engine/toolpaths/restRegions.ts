@@ -14,7 +14,17 @@
  * limitations under the License.
  */
 
-import { offsetPathsWithCurves } from './curveChordEvidence'
+import { offsetPathsWithCurves, serializeCurveChords } from './curveChordEvidence'
+import {
+  CLIPPER_WASM_END_TYPE,
+  CLIPPER_WASM_JOIN_TYPE,
+  differencePathsWasm,
+  intersectPathsWasm,
+  offsetPolygons,
+  runSplitRestRegionsWasm,
+  unionPathsWasm,
+  type ClipperJoinType,
+} from '../clipperWasm'
 import { findOperationTool } from '../../toolPolicy'
 import ClipperLib from 'clipper-lib'
 import type { ToolpathWarning } from './warningCodes'
@@ -70,11 +80,42 @@ function pathArea(path: ClipperPath): number {
     / (DEFAULT_CLIPPER_SCALE * DEFAULT_CLIPPER_SCALE)
 }
 
+function toWasmJoinType(joinType: number): ClipperJoinType {
+  if (joinType === ClipperLib.JoinType.jtSquare) return CLIPPER_WASM_JOIN_TYPE.Square
+  if (joinType === ClipperLib.JoinType.jtRound) return CLIPPER_WASM_JOIN_TYPE.Round
+  return CLIPPER_WASM_JOIN_TYPE.Miter
+}
+
+function unionPaths(paths: ClipperPath[]): ClipperPath[] {
+  return serializeCurveChords(paths).length > 0 ? unionClipperPaths(paths) : unionPathsWasm(paths)
+}
+
+function differencePaths(subject: ClipperPath[], clip: ClipperPath[]): ClipperPath[] {
+  return serializeCurveChords(subject).length > 0 || serializeCurveChords(clip).length > 0
+    ? differenceClipperPaths(subject, clip)
+    : differencePathsWasm(subject, clip)
+}
+
+function intersectPaths(subject: ClipperPath[], clip: ClipperPath[]): ClipperPath[] {
+  return serializeCurveChords(subject).length > 0 || serializeCurveChords(clip).length > 0
+    ? intersectClipperPaths(subject, clip)
+    : intersectPathsWasm(subject, clip)
+}
+
 function offsetClosedPaths(paths: ClipperPath[], delta: number, joinType: number): ClipperPath[] {
   if (paths.length === 0) return []
   if (Math.abs(delta) <= 1e-9) return paths
-
-  return offsetPathsWithCurves(paths, Math.round(delta * DEFAULT_CLIPPER_SCALE), joinType)
+  if (serializeCurveChords(paths).length > 0) {
+    return offsetPathsWithCurves(paths, Math.round(delta * DEFAULT_CLIPPER_SCALE), joinType)
+  }
+  return offsetPolygons(
+    paths,
+    Math.round(delta * DEFAULT_CLIPPER_SCALE),
+    toWasmJoinType(joinType),
+    CLIPPER_WASM_END_TYPE.ClosedPolygon,
+    2,
+    0.25,
+  )
 }
 
 function splitNarrowConnections(paths: ClipperPath[], clearance: number): ClipperPath[] {
@@ -97,7 +138,7 @@ function splitNarrowConnections(paths: ClipperPath[], clearance: number): Clippe
   if (eroded.length === 0) return paths
 
   const restored = offsetClosedPaths(eroded, activeClearance, ClipperLib.JoinType.jtMiter)
-  return restored.length > 0 ? unionClipperPaths(restored) : paths
+  return restored.length > 0 ? unionPaths(restored) : paths
 }
 
 function clipperPathBounds(path: ClipperPath): { minX: number; minY: number; maxX: number; maxY: number } | null {
@@ -136,13 +177,13 @@ function rebuildOriginalRestComponents(restPaths: ClipperPath[], splitPaths: Cli
   for (const path of splitPaths) {
     const bounds = clipperPathBounds(path)
     if (!bounds) continue
-    const localRest = intersectClipperPaths(restPaths, [rectanglePath(bounds, expansion)])
+    const localRest = intersectPaths(restPaths, [rectanglePath(bounds, expansion)])
     appendAll(rebuilt, localRest)
   }
 
-  const rebuiltUnion = unionClipperPaths(rebuilt)
-  const missingRest = differenceClipperPaths(restPaths, offsetClosedPaths(rebuiltUnion, expansion, ClipperLib.JoinType.jtMiter))
-  return unionClipperPaths([...rebuiltUnion, ...missingRest])
+  const rebuiltUnion = unionPaths(rebuilt)
+  const missingRest = differencePaths(restPaths, offsetClosedPaths(rebuiltUnion, expansion, ClipperLib.JoinType.jtMiter))
+  return unionPaths([...rebuiltUnion, ...missingRest])
 }
 
 function squaredDistance(a: Point, b: Point): number {
@@ -668,10 +709,20 @@ function generateOutsideEdgeRestRegionDrafts(project: Project, operation: Operat
   sourceBand = resolveRegionDomainCentre(sourceBand, regionMask, centreInset)
   reachableBand = resolveRegionDomainCentre(reachableBand, regionMask, centreInset)
 
-  const restPaths = unionClipperPaths(differenceClipperPaths(sourceBand, reachableBand))
+  const restPaths = unionPaths(differencePaths(sourceBand, reachableBand))
   const splitClearance = Math.max(3 / DEFAULT_CLIPPER_SCALE, toolRadius * 0.08)
-  const splitRestPaths = splitNarrowConnections(restPaths, splitClearance)
-  const outputRestPaths = rebuildOriginalRestComponents(restPaths, splitRestPaths, Math.max(splitClearance * 2, toolRadius * 0.6))
+  const rebuildExpansion = Math.max(splitClearance * 2, toolRadius * 0.6)
+  const outputRestPaths = serializeCurveChords(restPaths).length === 0
+    ? runSplitRestRegionsWasm(
+      restPaths,
+      splitClearance * DEFAULT_CLIPPER_SCALE,
+      rebuildExpansion * DEFAULT_CLIPPER_SCALE,
+    )
+    : rebuildOriginalRestComponents(
+      restPaths,
+      splitNarrowConnections(restPaths, splitClearance),
+      rebuildExpansion,
+    )
 
   return {
     drafts: restPathsToDrafts(outputRestPaths, toolRadius * 2, operation),

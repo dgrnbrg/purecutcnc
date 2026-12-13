@@ -25,6 +25,18 @@ import type { SurfaceRestInput } from './finishSurface'
 import { DEFAULT_CLIPPER_SCALE, fromClipperPath, normalizeToolForProject, resolveFeatureZSpan, toClipperPath } from './geometry'
 import type { ClosedGuideFragment } from './guideFragments'
 import { differenceClipperPaths, intersectClipperPaths, unionClipperPaths } from './modelProtection'
+import { serializeCurveChords } from './curveChordEvidence'
+import {
+  CLIPPER_WASM_END_TYPE,
+  CLIPPER_WASM_JOIN_TYPE,
+  differencePathsWasm,
+  intersectPathsWasm,
+  offsetPolygons,
+  runRestCoveragePipelineWasm,
+  runSweptUnionWasm,
+  unionPathsWasm,
+  type ClipperEndType,
+} from '../clipperWasm'
 import { buildMaskFromClipperPaths } from './regions'
 import { resolveRegionDomainCurve } from './regionDomain'
 import { precedingSurfaceStockOperations, type SurfaceStockSourcePass } from './surfaceStockMap'
@@ -93,13 +105,22 @@ export function createLinkedRestSweepKernelInstance(
   }
 }
 
+function toWasmEndType(end: number): ClipperEndType {
+  if (end === ClipperLib.EndType.etOpenSquare) return CLIPPER_WASM_END_TYPE.OpenSquare
+  if (end === ClipperLib.EndType.etOpenRound) return CLIPPER_WASM_END_TYPE.OpenRound
+  return CLIPPER_WASM_END_TYPE.ClosedPolygon
+}
+
 function offset(paths: ClipperPath[], radius: number, end: number): ClipperPath[] {
   if (paths.length === 0 || radius <= GRID) return []
-  const offsetter = new ClipperLib.ClipperOffset(2, 1)
-  offsetter.AddPaths(paths, ClipperLib.JoinType.jtRound, end)
-  const result: ClipperPath[] = []
-  offsetter.Execute(result, radius * DEFAULT_CLIPPER_SCALE)
-  return result
+  return offsetPolygons(
+    paths,
+    radius * DEFAULT_CLIPPER_SCALE,
+    CLIPPER_WASM_JOIN_TYPE.Round,
+    toWasmEndType(end),
+    2,
+    1,
+  )
 }
 
 export function profileRadius(tool: NormalizedTool, tipZ: number, z: number): number {
@@ -232,13 +253,12 @@ export function sweptMovesAtDepth(moves: readonly ToolpathMove[], tool: Normaliz
       active = { radius, points }
     }
   }
-  const swept: ClipperPath[] = []
-  for (const [radius, paths] of pathsByRadius) {
-    // Identical XY contours often repeat at every stepdown. Offset their
-    // common sweep once, even when many levels reach this depth slice.
-    for (const path of offset(dedupeSweepPaths(paths), radius, ClipperLib.EndType.etOpenRound)) swept.push(path)
-  }
-  return unionClipperPaths(swept)
+  if (pathsByRadius.size === 0) return []
+  const groups = [...pathsByRadius.entries()].map(([radius, paths]) => ({
+    radiusScaled: radius * DEFAULT_CLIPPER_SCALE,
+    paths: dedupeSweepPaths(paths),
+  }))
+  return runSweptUnionWasm(groups, 1.0)
 }
 
 function coverageFor(result: ToolpathResult, tool: NormalizedTool): CutCoverage {
@@ -329,31 +349,67 @@ function remainingAreas(
   toolRadius: number,
   generated: Map<number, ClipperPath[]>,
 ): LinkedRestDomain {
+  const coveredUnionByLevel = new Map<number, ClipperPath[]>()
   const coveredByLevel = new Map<number, ClipperPath[]>()
+  const unionPaths = (paths: ClipperPath[]): ClipperPath[] => (
+    serializeCurveChords(paths).length > 0 ? unionClipperPaths(paths) : unionPathsWasm(paths)
+  )
+  const differencePaths = (subject: ClipperPath[], clip: ClipperPath[]): ClipperPath[] => (
+    serializeCurveChords(subject).length > 0 || serializeCurveChords(clip).length > 0
+      ? differenceClipperPaths(subject, clip)
+      : differencePathsWasm(subject, clip)
+  )
+  const intersectPaths = (subject: ClipperPath[], clip: ClipperPath[]): ClipperPath[] => (
+    serializeCurveChords(subject).length > 0 || serializeCurveChords(clip).length > 0
+      ? intersectClipperPaths(subject, clip)
+      : intersectPathsWasm(subject, clip)
+  )
+  const ensureCoveredUnion = (z: number): ClipperPath[] => {
+    let union = coveredUnionByLevel.get(z)
+    if (!union) {
+      union = unionPathsWasm(previous.flatMap((pass) => pass.atDepth(z)))
+      coveredUnionByLevel.set(z, union)
+    }
+    return union
+  }
   const remaining = (z: number, eligible: ClipperPath[]): ClipperPath[] => {
     let covered = coveredByLevel.get(z)
     if (!covered) {
-      const union = unionClipperPaths(previous.flatMap((pass) => pass.atDepth(z)))
+      const union = ensureCoveredUnion(z)
       // Suppress integer-grid and tessellation crumbs. The overlap below
       // still brings the cutter into the previous pass at a real handoff.
       covered = offset(union, SWEEP_TOLERANCE, ClipperLib.EndType.etClosedPolygon)
       coveredByLevel.set(z, covered)
     }
-    return differenceClipperPaths(eligible, covered)
+    return differencePaths(eligible, covered)
   }
   const remember = (z: number, paths: ClipperPath[]) => {
     if (paths.length === 0) return
-    generated.set(z, unionClipperPaths([...(generated.get(z) ?? []), ...paths]))
+    generated.set(z, unionPaths([...(generated.get(z) ?? []), ...paths]))
   }
   return {
     area(z, eligible, centres) {
       if (centres.length === 0) return []
+      if (serializeCurveChords(eligible).length === 0 && serializeCurveChords(centres).length === 0) {
+        const coveredUnion = ensureCoveredUnion(z)
+        const { allowed, remember: reached } = runRestCoveragePipelineWasm({
+          prevSwept: coveredUnion,
+          eligible,
+          centres,
+          toolRadiusScaled: toolRadius * DEFAULT_CLIPPER_SCALE,
+          sweepToleranceScaled: SWEEP_TOLERANCE * DEFAULT_CLIPPER_SCALE,
+        })
+        if (reached.length > 0) {
+          remember(z, reached)
+        }
+        return allowed
+      }
       const residual = remaining(z, eligible)
       const search = offset(residual, toolRadius + SWEEP_TOLERANCE, ClipperLib.EndType.etClosedPolygon)
-      const allowed = intersectClipperPaths(centres, search)
+      const allowed = intersectPaths(centres, search)
       if (allowed.length > 0) {
         const reachable = offset(allowed, toolRadius, ClipperLib.EndType.etClosedPolygon)
-        remember(z, intersectClipperPaths(residual, reachable))
+        remember(z, intersectPaths(residual, reachable))
       }
       return allowed
     },

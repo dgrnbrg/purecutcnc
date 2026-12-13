@@ -169,6 +169,23 @@ const DEFAULT_WASM_URL = new URL('./clipper2_kernel.wasm', import.meta.url)
 let wasmExports: ClipperWasmExports | null = null
 let initPromise: Promise<boolean> | null = null
 let forcedOffForTest = false
+let autoInitDisabledForTest = false
+
+function tryAutoInitNodeWasmSync(): void {
+  if (wasmExports !== null || autoInitDisabledForTest || DEFAULT_WASM_URL.protocol !== 'file:') {
+    return
+  }
+  autoInitDisabledForTest = true
+  try {
+    const proc = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process
+    const fs = proc?.getBuiltinModule?.('node:fs') as { readFileSync?: (path: URL) => Uint8Array } | undefined
+    if (!fs || typeof fs.readFileSync !== 'function') return
+    const bytes = fs.readFileSync(DEFAULT_WASM_URL)
+    initClipperWasmSync(bytes)
+  } catch {
+    // Keep JS clipper-lib fallback when Node builtin fs or WASM bytes are unavailable.
+  }
+}
 
 function asValidExports(raw: WebAssembly.Exports): ClipperWasmExports | null {
   if (
@@ -225,6 +242,9 @@ export async function initClipperWasm(
   if (source === undefined && initPromise !== null) {
     return await initPromise
   }
+  if (source === undefined) {
+    autoInitDisabledForTest = false
+  }
 
   const run = (async (): Promise<boolean> => {
     try {
@@ -266,9 +286,11 @@ export async function initClipperWasm(
       }
       wasmExports = valid
       wasmExports.wasm_arena_reset()
+      autoInitDisabledForTest = false
       return true
     } catch {
       wasmExports = null
+      if (source !== undefined) autoInitDisabledForTest = true
       return false
     }
   })()
@@ -302,10 +324,12 @@ export function initClipperWasmSync(bytes: Uint8Array | ArrayBuffer): boolean {
     }
     wasmExports = valid
     wasmExports.wasm_arena_reset()
+    autoInitDisabledForTest = false
     initPromise = Promise.resolve(true)
     return true
   } catch {
     wasmExports = null
+    autoInitDisabledForTest = true
     initPromise = null
     return false
   }
@@ -323,6 +347,7 @@ export function resetClipperWasmForTest(): void {
   wasmExports = null
   initPromise = null
   forcedOffForTest = false
+  autoInitDisabledForTest = true
 }
 
 export function getClipperWasmMemoryStats(): ClipperWasmMemoryStats | null {
@@ -338,6 +363,9 @@ export function getClipperWasmMemoryStats(): ClipperWasmMemoryStats | null {
 
 function activeExports(): ClipperWasmExports | null {
   if (forcedOffForTest) return null
+  if (wasmExports === null && !autoInitDisabledForTest && DEFAULT_WASM_URL.protocol === 'file:') {
+    tryAutoInitNodeWasmSync()
+  }
   return wasmExports
 }
 

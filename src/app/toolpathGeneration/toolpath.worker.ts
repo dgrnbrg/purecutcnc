@@ -56,6 +56,7 @@
 import {
   computeOperationToolpathAsync,
 } from '../../engine/toolpaths/generateOperation'
+import { initClipperWasm } from '../../engine/clipperWasm'
 import type { OperationToolpathEnvelope } from '../../engine/toolpaths/generateOperation'
 import {
   getRegisteredComputeKernel,
@@ -112,6 +113,7 @@ interface InstalledSnapshot {
 }
 
 let installed: InstalledSnapshot | null = null
+const clipperWasmReady = initClipperWasm()
 
 /**
  * Bumped by every generate and every snapshot install. A rotary generation
@@ -365,6 +367,8 @@ async function handleGenerate(identity: RequestIdentity, availableParallelism: n
   void releaseResources(takeCurrent())
 
   post({ kind: 'progress', identity, stage: 'generating' })
+  await clipperWasmReady
+  if (seq !== generation) return
 
   if (isRotaryOperationKind(operation.kind)) {
     await generateRotary(seq, identity, installed, operation, availableParallelism)
