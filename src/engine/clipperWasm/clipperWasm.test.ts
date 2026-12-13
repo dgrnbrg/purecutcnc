@@ -26,18 +26,22 @@ import {
   CLIPPER_WASM_END_TYPE,
   CLIPPER_WASM_FILL_TYPE,
   CLIPPER_WASM_JOIN_TYPE,
+  WASM_MIN_TOTAL_VERTICES,
   booleanOp,
   booleanOpPolyTree,
   differencePathsWasm,
+  getClipperWasmDispatchStatsForTest,
   getClipperWasmMemoryStats,
   initClipperWasm,
   intersectPathsWasm,
   isClipperWasmReady,
   offsetPolygons,
+  packClipperPathsChecked,
   packClipperPathsI32,
   packClipperPathsI64,
   pathsExceedI32Limit,
   pointInPathsWasm,
+  resetClipperWasmDispatchStatsForTest,
   resetClipperWasmForTest,
   runInsetRingLoopWasm,
   runLevelInsetTreeWasm,
@@ -241,7 +245,21 @@ async function testCodecAndOverflowGuard(): Promise<void> {
   const packed64 = packClipperPathsI64(huge)
   assert.deepEqual(unpackClipperPathsI64(packed64).paths, huge)
 
-  // Run boolean & offset on giant coordinates > 2^31 - 1
+  // Single-pass packClipperPathsChecked verification: i32, i64 promotion, and non-integer JS fallback
+  const checked32 = packClipperPathsChecked(sample)
+  assert.equal(checked32.kind, 'i32')
+  if (checked32.kind === 'i32') {
+    assert.deepEqual(unpackClipperPathsI32(checked32.data).paths, sample)
+  }
+  const checked64 = packClipperPathsChecked(huge)
+  assert.equal(checked64.kind, 'i64')
+  if (checked64.kind === 'i64') {
+    assert.deepEqual(unpackClipperPathsI64(checked64.data).paths, huge)
+  }
+  const floatPath: ClipperPath[] = [[{ X: 0.5, Y: 0 }, { X: 10, Y: 0 }, { X: 10, Y: 10 }]]
+  assert.equal(packClipperPathsChecked(floatPath).kind, 'js')
+
+  // Run boolean & offset on giant coordinates > 2^31 - 1 (both forced and unforced must hit WASM i64)
   const hugeClip: ClipperPath[] = [
     makeRect(2_500_020_000, 120_000, 2_500_070_000, 170_000),
   ]
@@ -251,7 +269,14 @@ async function testCodecAndOverflowGuard(): Promise<void> {
     CLIPPER_WASM_CLIP_TYPE.Intersection,
   ]) {
     setClipperWasmForcedOffForTest(false)
-    const wasmOut = booleanOp(huge, hugeClip, op)
+    const wasmOut = booleanOp(
+      huge,
+      hugeClip,
+      op,
+      CLIPPER_WASM_FILL_TYPE.NonZero,
+      CLIPPER_WASM_FILL_TYPE.NonZero,
+      { forceWasm: true },
+    )
     setClipperWasmForcedOffForTest(true)
     const jsOut = booleanOp(huge, hugeClip, op)
     setClipperWasmForcedOffForTest(false)
@@ -259,11 +284,97 @@ async function testCodecAndOverflowGuard(): Promise<void> {
   }
 
   setClipperWasmForcedOffForTest(false)
-  const wasmOff = offsetPolygons(huge, 5000, CLIPPER_WASM_JOIN_TYPE.Miter, CLIPPER_WASM_END_TYPE.ClosedPolygon)
+  const wasmOff = offsetPolygons(
+    huge,
+    5000,
+    CLIPPER_WASM_JOIN_TYPE.Miter,
+    CLIPPER_WASM_END_TYPE.ClosedPolygon,
+    2,
+    0.25,
+    { forceWasm: true },
+  )
   setClipperWasmForcedOffForTest(true)
   const jsOff = offsetPolygons(huge, 5000, CLIPPER_WASM_JOIN_TYPE.Miter, CLIPPER_WASM_END_TYPE.ClosedPolygon)
   setClipperWasmForcedOffForTest(false)
   assertGeometricEquivalence('i64 overflow offset', wasmOff, jsOff, 0.0, 1e-9)
+}
+
+function testSmallInputCutoffAndI64Bypass(): void {
+  assert.equal(WASM_MIN_TOTAL_VERTICES, 64)
+  setClipperWasmForcedOffForTest(false)
+  assert.equal(isClipperWasmReady(), true)
+
+  const smallA = [makeRect(0, 0, 10_000, 10_000)]
+  const smallB = [makeRect(5_000, 5_000, 15_000, 15_000)]
+  const smallHuge = [makeRect(2_500_000_000, 0, 2_500_050_000, 50_000)]
+  const smallHugeClip = [makeRect(2_500_020_000, 10_000, 2_500_070_000, 60_000)]
+  const largeCircle = [makeReliefContour(80, 50_000)]
+
+  // 1. Small <= 64-vertex, <= 4-contour calls without forceWasm route to JS fast-path
+  resetClipperWasmDispatchStatsForTest()
+  const jsBool = booleanOp(smallA, smallB, CLIPPER_WASM_CLIP_TYPE.Union)
+  const jsTree = booleanOpPolyTree(smallA, smallB, CLIPPER_WASM_CLIP_TYPE.Difference)
+  const jsOff = offsetPolygons(smallA, 1_000, CLIPPER_WASM_JOIN_TYPE.Miter)
+  assert.equal(jsBool.length, 1)
+  assert.equal(jsTree.length, 1)
+  assert.equal(jsOff.length, 1)
+  const smallStats = getClipperWasmDispatchStatsForTest()
+  assert.equal(smallStats.jsSmallCutoffCalls, 3, 'small <=64-vertex calls must use JS fast-path')
+  assert.equal(smallStats.wasmI32Calls, 0)
+  assert.equal(smallStats.wasmI64Calls, 0)
+
+  // 2. Passing { forceWasm: true } bypasses small-input cutoff and runs WASM i32
+  resetClipperWasmDispatchStatsForTest()
+  const forcedBool = booleanOp(
+    smallA,
+    smallB,
+    CLIPPER_WASM_CLIP_TYPE.Union,
+    CLIPPER_WASM_FILL_TYPE.NonZero,
+    CLIPPER_WASM_FILL_TYPE.NonZero,
+    { forceWasm: true },
+  )
+  const forcedTree = booleanOpPolyTree(
+    smallA,
+    smallB,
+    CLIPPER_WASM_CLIP_TYPE.Difference,
+    CLIPPER_WASM_FILL_TYPE.NonZero,
+    CLIPPER_WASM_FILL_TYPE.NonZero,
+    { forceWasm: true },
+  )
+  const forcedOff = offsetPolygons(
+    smallA,
+    1_000,
+    CLIPPER_WASM_JOIN_TYPE.Miter,
+    CLIPPER_WASM_END_TYPE.ClosedPolygon,
+    2,
+    0.25,
+    { forceWasm: true },
+  )
+  assertGeometricEquivalence('forced small bool', forcedBool, jsBool, 0.0, 1e-9)
+  assert.equal(forcedTree.length, jsTree.length)
+  assertGeometricEquivalence('forced small offset', forcedOff, jsOff, 0.0, 1e-9)
+  const forcedStats = getClipperWasmDispatchStatsForTest()
+  assert.equal(forcedStats.wasmI32Calls, 3, 'forceWasm must execute on WASM i32')
+  assert.equal(forcedStats.jsSmallCutoffCalls, 0)
+
+  // 3. Small <= 64-vertex calls with coordinates > WASM_I32_SAFE_LIMIT MUST bypass JS cutoff and run WASM i64
+  resetClipperWasmDispatchStatsForTest()
+  const i64Bool = booleanOp(smallHuge, smallHugeClip, CLIPPER_WASM_CLIP_TYPE.Union)
+  const i64Off = offsetPolygons(smallHuge, 2_000, CLIPPER_WASM_JOIN_TYPE.Miter)
+  assert.equal(i64Bool.length, 1)
+  assert.equal(i64Off.length, 1)
+  const i64Stats = getClipperWasmDispatchStatsForTest()
+  assert.equal(i64Stats.wasmI64Calls, 2, 'needsI64 must always run on WASM i64 even for <=64 vertices')
+  assert.equal(i64Stats.jsSmallCutoffCalls, 0)
+
+  // 4. Inputs exceeding WASM_MIN_TOTAL_VERTICES or >4 contours route to WASM i32
+  resetClipperWasmDispatchStatsForTest()
+  const manySmall = Array.from({ length: 5 }, (_, k) => makeRect(k * 10_000, 0, k * 10_000 + 5_000, 5_000))
+  booleanOp(largeCircle, smallA, CLIPPER_WASM_CLIP_TYPE.Difference)
+  offsetPolygons(manySmall, 500, CLIPPER_WASM_JOIN_TYPE.Miter)
+  const largeStats = getClipperWasmDispatchStatsForTest()
+  assert.equal(largeStats.wasmI32Calls, 2)
+  assert.equal(largeStats.jsSmallCutoffCalls, 0)
 }
 
 function testDifferentialOracle250(): void {
@@ -326,7 +437,7 @@ function testDifferentialOracle250(): void {
       CLIPPER_WASM_CLIP_TYPE.Xor,
     ]) {
       setClipperWasmForcedOffForTest(false)
-      const wasmOut = booleanOp(fx.subj, fx.clip, op, fx.fill, fx.fill)
+      const wasmOut = booleanOp(fx.subj, fx.clip, op, fx.fill, fx.fill, { forceWasm: true })
       setClipperWasmForcedOffForTest(true)
       const jsOut = booleanOp(fx.subj, fx.clip, op, fx.fill, fx.fill)
       setClipperWasmForcedOffForTest(false)
@@ -352,7 +463,7 @@ function testDifferentialOracle250(): void {
     ] as const)[i % 4]
     const fill = i % 5 === 0 ? CLIPPER_WASM_FILL_TYPE.EvenOdd : CLIPPER_WASM_FILL_TYPE.NonZero
     setClipperWasmForcedOffForTest(false)
-    const wasmOut = booleanOp(subj, clip, op, fill, fill)
+    const wasmOut = booleanOp(subj, clip, op, fill, fill, { forceWasm: true })
     setClipperWasmForcedOffForTest(true)
     const jsOut = booleanOp(subj, clip, op, fill, fill)
     setClipperWasmForcedOffForTest(false)
@@ -374,7 +485,7 @@ function testDifferentialOracle250(): void {
     const join = joins[i % 3]
     const delta = (i % 2 === 0 ? 1 : -1) * (3_000 + Math.round(rng() * 12_000))
     setClipperWasmForcedOffForTest(false)
-    const wasmOut = offsetPolygons(poly, delta, join, CLIPPER_WASM_END_TYPE.ClosedPolygon, 2, 1.0)
+    const wasmOut = offsetPolygons(poly, delta, join, CLIPPER_WASM_END_TYPE.ClosedPolygon, 2, 1.0, { forceWasm: true })
     setClipperWasmForcedOffForTest(true)
     const jsOut = offsetPolygons(poly, delta, join, CLIPPER_WASM_END_TYPE.ClosedPolygon, 2, 1.0)
     setClipperWasmForcedOffForTest(false)
@@ -399,7 +510,7 @@ function testDifferentialOracle250(): void {
     }
     const radius = 4_000 + Math.round(rng() * 10_000)
     setClipperWasmForcedOffForTest(false)
-    const wasmOut = offsetPolygons(strokes, radius, CLIPPER_WASM_JOIN_TYPE.Round, CLIPPER_WASM_END_TYPE.OpenRound, 2, 1.0)
+    const wasmOut = offsetPolygons(strokes, radius, CLIPPER_WASM_JOIN_TYPE.Round, CLIPPER_WASM_END_TYPE.OpenRound, 2, 1.0, { forceWasm: true })
     setClipperWasmForcedOffForTest(true)
     const jsOut = offsetPolygons(strokes, radius, CLIPPER_WASM_JOIN_TYPE.Round, CLIPPER_WASM_END_TYPE.OpenRound, 2, 1.0)
     setClipperWasmForcedOffForTest(false)
@@ -419,17 +530,24 @@ function testDifferentialOracle250(): void {
   // 5. PolyTree hole winding parity check
   const frameOuter = makeRect(0, 0, 120_000, 120_000, true)
   const islandClip = makeRect(30_000, 30_000, 90_000, 90_000, true)
-  const treeRegions = booleanOpPolyTree([frameOuter], [islandClip], CLIPPER_WASM_CLIP_TYPE.Difference)
+  const treeRegions = booleanOpPolyTree(
+    [frameOuter],
+    [islandClip],
+    CLIPPER_WASM_CLIP_TYPE.Difference,
+    CLIPPER_WASM_FILL_TYPE.NonZero,
+    CLIPPER_WASM_FILL_TYPE.NonZero,
+    { forceWasm: true },
+  )
   assert.equal(treeRegions.length, 1, 'One outer pocket with one hole')
   assert.ok(signedAreaGrid2(treeRegions[0].outer) > 0, 'Outer ring must have positive (CCW) winding')
   assert.equal(treeRegions[0].islands.length, 1)
   assert.ok(signedAreaGrid2(treeRegions[0].islands[0]) < 0, 'Hole ring must have negative (CW) winding')
 
   // Convenience helpers & pointInPathsWasm
-  assert.equal(unionPathsWasm([frameOuter]).length, 1)
-  assert.equal(differencePathsWasm([frameOuter], [islandClip]).length, 2)
-  assert.equal(intersectPathsWasm([frameOuter], [islandClip]).length, 1)
-  assert.equal(xorPathsWasm([frameOuter], [islandClip]).length, 2)
+  assert.equal(unionPathsWasm([frameOuter], CLIPPER_WASM_FILL_TYPE.NonZero, { forceWasm: true }).length, 1)
+  assert.equal(differencePathsWasm([frameOuter], [islandClip], CLIPPER_WASM_FILL_TYPE.NonZero, { forceWasm: true }).length, 2)
+  assert.equal(intersectPathsWasm([frameOuter], [islandClip], CLIPPER_WASM_FILL_TYPE.NonZero, { forceWasm: true }).length, 1)
+  assert.equal(xorPathsWasm([frameOuter], [islandClip], CLIPPER_WASM_FILL_TYPE.NonZero, { forceWasm: true }).length, 2)
   assert.equal(pointInPathsWasm([frameOuter, [...islandClip].reverse()], 10_000, 10_000), true)
   assert.equal(pointInPathsWasm([frameOuter, [...islandClip].reverse()], 60_000, 60_000), false)
 }
@@ -687,7 +805,14 @@ function testAdversarialRegressions(): void {
   const largeSqI32 = makeRect(-1_250_000_000, -1_250_000_000, 1_250_000_000, 1_250_000_000, true)
   const largeHoleI32 = makeRect(-250_000_000, -250_000_000, 250_000_000, 250_000_000, true)
   setClipperWasmForcedOffForTest(false)
-  const largeTreeWasm = booleanOpPolyTree([largeSqI32], [largeHoleI32], CLIPPER_WASM_CLIP_TYPE.Difference)
+  const largeTreeWasm = booleanOpPolyTree(
+    [largeSqI32],
+    [largeHoleI32],
+    CLIPPER_WASM_CLIP_TYPE.Difference,
+    CLIPPER_WASM_FILL_TYPE.NonZero,
+    CLIPPER_WASM_FILL_TYPE.NonZero,
+    { forceWasm: true },
+  )
   setClipperWasmForcedOffForTest(true)
   const largeTreeJs = booleanOpPolyTree([largeSqI32], [largeHoleI32], CLIPPER_WASM_CLIP_TYPE.Difference)
   setClipperWasmForcedOffForTest(false)
@@ -698,7 +823,15 @@ function testAdversarialRegressions(): void {
   )
 
   setClipperWasmForcedOffForTest(false)
-  const largeOffWasm = offsetPolygons([largeSqI32], -100_000, CLIPPER_WASM_JOIN_TYPE.Miter)
+  const largeOffWasm = offsetPolygons(
+    [largeSqI32],
+    -100_000,
+    CLIPPER_WASM_JOIN_TYPE.Miter,
+    CLIPPER_WASM_END_TYPE.ClosedPolygon,
+    2,
+    0.25,
+    { forceWasm: true },
+  )
   setClipperWasmForcedOffForTest(true)
   const largeOffJs = offsetPolygons([largeSqI32], -100_000, CLIPPER_WASM_JOIN_TYPE.Miter)
   setClipperWasmForcedOffForTest(false)
@@ -710,7 +843,15 @@ function testAdversarialRegressions(): void {
 
   const hugeSqI64 = makeRect(-1_000_000_000_000, -1_000_000_000_000, 1_000_000_000_000, 1_000_000_000_000, true)
   setClipperWasmForcedOffForTest(false)
-  const hugeOffWasm = offsetPolygons([hugeSqI64], -100_000, CLIPPER_WASM_JOIN_TYPE.Miter)
+  const hugeOffWasm = offsetPolygons(
+    [hugeSqI64],
+    -100_000,
+    CLIPPER_WASM_JOIN_TYPE.Miter,
+    CLIPPER_WASM_END_TYPE.ClosedPolygon,
+    2,
+    0.25,
+    { forceWasm: true },
+  )
   setClipperWasmForcedOffForTest(true)
   const hugeOffJs = offsetPolygons([hugeSqI64], -100_000, CLIPPER_WASM_JOIN_TYPE.Miter)
   setClipperWasmForcedOffForTest(false)
@@ -804,6 +945,7 @@ function testPerfGate(): void {
 async function main(): Promise<void> {
   testBinaryAndInit()
   await testCodecAndOverflowGuard()
+  testSmallInputCutoffAndI64Bypass()
   testDifferentialOracle250()
   testChainedPipelines()
   testArenaReset10000Calls()

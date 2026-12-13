@@ -120,6 +120,8 @@ function buildSmoothReliefHeightMap(width = 200, height = 200, cellSize = 0.08):
 
   const pyr = getCachedHeightMapPyramid(hm)
   assert.equal(getCachedHeightMapPyramid(hm), pyr, 'WeakMap returns same pyramid instance')
+  assert.equal(pyr.levels[0]?.blockSize, 4, 'levels[0] must be 4x4 BlockSummaryPyramid (no 2x2 level)')
+  assert.equal(pyr.levels[0]?.shift, 2, 'levels[0] shift must be 2')
   assert.ok(pyr.levels.length >= 2, `expected >= 2 hierarchy levels for 130x95, got ${pyr.levels.length}`)
   const top = pyr.levels[pyr.levels.length - 1]
   assert.ok(top.cols <= 4 && top.rows <= 4, `top level must be <= 4x4, got ${top.cols}x${top.rows}`)
@@ -330,7 +332,9 @@ function buildSmoothReliefHeightMap(width = 200, height = 200, cellSize = 0.08):
   const hm = buildReliefCliffHeightMap(90, 90, 0.1)
   const tools = [
     makeTestTool({ type: 'ball_endmill', diameter: 4.0 }),
+    makeTestTool({ type: 'ball_endmill', diameter: 5.2 }),
     makeTestTool({ type: 'flat_endmill', diameter: 4.0 }),
+    makeTestTool({ type: 'flat_endmill', diameter: 5.6 }),
     makeTestTool({ type: 'v_bit', diameter: 5.0, vBitAngle: 60 }),
     makeTestTool({ type: 'tapered_ball_endmill', diameter: 6.35, tipRadius: 0.79375, taperAngle: 5, cuttingLength: 20 }),
     makeTestTool({ type: 'tapered_ball_endmill', diameter: 6.35, tipRadius: 0.79375, taperAngle: 5, cuttingLength: 3.5 }),
@@ -464,6 +468,22 @@ function buildSmoothReliefHeightMap(width = 200, height = 200, cellSize = 0.08):
   })
   assert.equal(linkCheck({ x: 2, y: 2, z: maxHmZ + 2 }, { x: 8, y: 2, z: maxHmZ + 2 }), false)
   assert.equal(linkCheck({ x: 2, y: 2, z: maxHmZ + 2 }, { x: 3.5, y: 2, z: maxHmZ + 2 }), true)
+  // Short-link (< 4 * cellSize) & boundary-nc=23/24 safeToolTipZAt/smoothToolTipZAt 0-ULP parity
+  assert.equal(linkCheck({ x: 2, y: 2, z: maxHmZ + 2 }, { x: 2.2, y: 2, z: maxHmZ + 2 }), true)
+  const nc23Ball = makeTestTool({ type: 'ball_endmill', diameter: 4.6 })
+  const nc24Ball = makeTestTool({ type: 'ball_endmill', diameter: 4.8 })
+  for (const boundaryTool of [nc23Ball, nc24Ball]) {
+    const profile = toPyramidCutterProfile(boundaryTool)
+    for (let i = 0; i < 50; i += 1) {
+      const qx = 1.0 + (i % 7) * 1.13
+      const qy = 1.0 + Math.floor(i / 7) * 1.17
+      assert.ok(
+        Object.is(safeToolTipZAt(qx, qy, hm, boundaryTool), safeToolTipZAtBruteForce(qx, qy, hm, profile, 0)),
+        `safeToolTipZAt boundary parity failed for D=${boundaryTool.diameter}`,
+      )
+      assert.ok(Number.isFinite(smoothToolTipZAt(qx, qy, hm, boundaryTool)))
+    }
+  }
   console.log('segmentClearsPyramid: tab, support, cliff, and padding soundness verified')
 }
 

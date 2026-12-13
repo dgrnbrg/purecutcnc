@@ -33,6 +33,7 @@ import {
   type BlockSummaryPyramid,
   type PyramidCutterProfile,
   type PyramidHeightGrid,
+  type PyramidQueryStats as BlockQueryStats,
 } from './surfacePyramid'
 import type { NormalizedTool, ToolpathPoint } from './types'
 
@@ -81,13 +82,42 @@ export interface CutterLocationGridResult {
 }
 
 const MAX_LEVELS = 12
-const MAX_CHILDREN_PER_LEVEL = 16
+const MAX_STACK = 256
 
-// Preallocated per-level child sorting scratch for zero-alloc recursion.
-// Safe across recursive descent because each level `L` only touches slice `[L*16 .. L*16+15]`.
-const scratchNodeRows = new Int32Array(MAX_LEVELS * MAX_CHILDREN_PER_LEVEL)
-const scratchNodeCols = new Int32Array(MAX_LEVELS * MAX_CHILDREN_PER_LEVEL)
-const scratchNodeUpper = new Float64Array(MAX_LEVELS * MAX_CHILDREN_PER_LEVEL)
+// Preallocated flat DFS stack for zero-closure, zero-allocation iterative traversal.
+const stackLevel = new Int32Array(MAX_STACK)
+const stackNr = new Int32Array(MAX_STACK)
+const stackNc = new Int32Array(MAX_STACK)
+const stackUpper = new Float64Array(MAX_STACK)
+
+// Bounded scratch pools for `computeSeparableLowerBoundSeed` and `vanHerk1D`.
+const MAX_POOLED_SEED_CELLS = 4_194_304
+const MAX_POOLED_DIM = 65_536
+let pooledSrcF64 = new Float64Array(0)
+let pooledTmpGrid = new Float64Array(0)
+let pooledFlatTmp = new Float64Array(0)
+let pooledFlatMax = new Float64Array(0)
+let pooledQIdx = new Int32Array(0)
+let pooledQKey = new Float64Array(0)
+let pooledLeftOut = new Float64Array(0)
+let pooledPrefix = new Float64Array(0)
+let pooledSuffix = new Float64Array(0)
+
+// 1-entry fast chord cache to avoid repeated template-string Map lookups in hot loops.
+let lastChordRadius = -1
+let lastChordCellSize = -1
+let lastRowChords: Int32Array = new Int32Array(0)
+
+function fastCircularRowChords(radius: number, cellSize: number): Int32Array {
+  if (radius === lastChordRadius && cellSize === lastChordCellSize) {
+    return lastRowChords
+  }
+  const chords = getCachedCircularRowChords(radius, cellSize)
+  lastChordRadius = radius
+  lastChordCellSize = cellSize
+  lastRowChords = chords
+  return chords
+}
 
 const heightMapPyramidCache = new WeakMap<object, HeightMapPyramid>()
 const toolProfileCache = new WeakMap<NormalizedTool, PyramidCutterProfile>()
@@ -128,56 +158,17 @@ export function toPyramidCutterProfile(tool: NormalizedTool): PyramidCutterProfi
 }
 
 /**
- * Build a multi-level Max-Z pyramid atop `BlockSummaryPyramid` (`2x2` -> `4x4`
- * shared base -> `16x16` -> `64x64` -> ... until `<= 4x4` root blocks).
+ * Build a multi-level Max-Z pyramid atop `BlockSummaryPyramid` (`4x4` shared
+ * base -> `16x16` -> `64x64` -> ... until `<= 4x4` root blocks).
  */
 export function buildHeightMapPyramid(grid: {
   readonly data: Float32Array
   readonly width: number
   readonly height: number
 }): HeightMapPyramid {
-  const { data, width, height } = grid
   const base = getCachedHeightBlockPyramid(grid)
 
-  const cols2 = width > 0 ? (width + 1) >> 1 : 0
-  const rows2 = height > 0 ? (height + 1) >> 1 : 0
-  const max2 = new Float32Array(cols2 * rows2)
-  for (let r = 0; r < rows2; r += 1) {
-    const r0 = r << 1
-    const hasR1 = r0 + 1 < height
-    const rowOff0 = r0 * width
-    const rowOff1 = rowOff0 + width
-    const outOff = r * cols2
-    for (let c = 0; c < cols2; c += 1) {
-      const c0 = c << 1
-      const hasC1 = c0 + 1 < width
-      let m = Number.NEGATIVE_INFINITY
-      const z00 = data[rowOff0 + c0]
-      if (Number.isFinite(z00) && z00 > m) m = z00
-      if (hasC1) {
-        const z01 = data[rowOff0 + c0 + 1]
-        if (Number.isFinite(z01) && z01 > m) m = z01
-      }
-      if (hasR1) {
-        const z10 = data[rowOff1 + c0]
-        if (Number.isFinite(z10) && z10 > m) m = z10
-        if (hasC1) {
-          const z11 = data[rowOff1 + c0 + 1]
-          if (Number.isFinite(z11) && z11 > m) m = z11
-        }
-      }
-      max2[outOff + c] = m
-    }
-  }
-
   const levels: HeightMapPyramidLevel[] = [
-    {
-      cols: cols2,
-      rows: rows2,
-      shift: 1,
-      blockSize: 2,
-      maxZ: max2,
-    },
     {
       cols: base.cols,
       rows: base.rows,
@@ -274,6 +265,19 @@ function cutterOuterRadius(cutter: PyramidCutterProfile): number {
   return cutter.kind === 'tapered_ball' ? cutter.shankRadius : cutter.radius
 }
 
+function taperedBallMinOffset(
+  reach: number,
+  cutter: Extract<PyramidCutterProfile, { kind: 'tapered_ball' }>,
+): number {
+  if (reach <= cutter.tanRadius) {
+    return cutter.tipRadius - Math.sqrt(Math.max(0, cutter.tipRadius * cutter.tipRadius - reach * reach))
+  }
+  if (reach <= cutter.fluteTopRadius) {
+    return cutter.coneOffset + cutter.cotTaperAngle * reach
+  }
+  return cutter.cuttingLength
+}
+
 function cutterMinOffset(reach: number, cutter: PyramidCutterProfile): number {
   switch (cutter.kind) {
     case 'flat':
@@ -282,15 +286,8 @@ function cutterMinOffset(reach: number, cutter: PyramidCutterProfile): number {
       return cutter.radius - Math.sqrt(Math.max(0, cutter.radius * cutter.radius - reach * reach))
     case 'v_bit':
       return reach * cutter.cotHalfAngle
-    case 'tapered_ball': {
-      if (reach <= cutter.tanRadius) {
-        return cutter.tipRadius - Math.sqrt(Math.max(0, cutter.tipRadius * cutter.tipRadius - reach * reach))
-      }
-      if (reach <= cutter.fluteTopRadius) {
-        return cutter.coneOffset + cutter.cotTaperAngle * reach
-      }
-      return cutter.cuttingLength
-    }
+    case 'tapered_ball':
+      return taperedBallMinOffset(reach, cutter)
   }
 }
 
@@ -321,26 +318,24 @@ function evaluateSmoothCutterCell(
   }
 }
 
-function evaluateCutterCell(
-  cellZ: number,
-  dSq: number,
-  pad: number,
-  outerRadius: number,
-  outerRadiusSq: number,
-  cutter: PyramidCutterProfile,
+function evaluateTaperedBallOffset(
+  d: number,
+  cutter: Extract<PyramidCutterProfile, { kind: 'tapered_ball' }>,
 ): number {
-  if (cutter.kind === 'tapered_ball') {
-    const d = pad > 0 ? Math.max(0, Math.sqrt(dSq) - pad) : Math.sqrt(dSq)
-    if (d > outerRadius) return Number.NEGATIVE_INFINITY
-    const offset = d <= cutter.fluteTopRadius
-      ? d <= cutter.tanRadius
-        ? cutter.tipRadius - Math.sqrt(Math.max(0, cutter.tipRadius * cutter.tipRadius - d * d))
-        : cutter.coneOffset + cutter.cotTaperAngle * d
-      : cutter.cuttingLength
-    return cellZ - offset
+  if (d <= cutter.fluteTopRadius) {
+    return d <= cutter.tanRadius
+      ? cutter.tipRadius - Math.sqrt(Math.max(0, cutter.tipRadius * cutter.tipRadius - d * d))
+      : cutter.coneOffset + cutter.cotTaperAngle * d
   }
-  const reachSq = pad > 0 ? Math.pow(Math.max(0, Math.sqrt(dSq) - pad), 2) : dSq
-  if (reachSq > outerRadiusSq) return Number.NEGATIVE_INFINITY
+  return cutter.cuttingLength
+}
+
+function evaluateCutterCellNoTaper(
+  cellZ: number,
+  reachSq: number,
+  outerRadiusSq: number,
+  cutter: Exclude<PyramidCutterProfile, { kind: 'tapered_ball' }>,
+): number {
   switch (cutter.kind) {
     case 'flat':
       return cellZ
@@ -367,22 +362,315 @@ function selectStartLevel(
   return levels.length - 1
 }
 
-function sortLevelChildrenDesc(baseOff: number, count: number): void {
+// Sort `[sp .. sp + count - 1]` ascending by `stackUpper` so the highest
+// upper-bound child sits at the top of the stack (`sp + count - 1`).
+function sortStackSliceAsc(sp: number, count: number): void {
   for (let i = 1; i < count; i += 1) {
-    const r = scratchNodeRows[baseOff + i]
-    const c = scratchNodeCols[baseOff + i]
-    const u = scratchNodeUpper[baseOff + i]
+    const lvl = stackLevel[sp + i]
+    const nr = stackNr[sp + i]
+    const nc = stackNc[sp + i]
+    const u = stackUpper[sp + i]
     let j = i - 1
-    while (j >= 0 && scratchNodeUpper[baseOff + j] < u) {
-      scratchNodeRows[baseOff + j + 1] = scratchNodeRows[baseOff + j]
-      scratchNodeCols[baseOff + j + 1] = scratchNodeCols[baseOff + j]
-      scratchNodeUpper[baseOff + j + 1] = scratchNodeUpper[baseOff + j]
+    while (j >= 0 && stackUpper[sp + j] > u) {
+      stackLevel[sp + j + 1] = stackLevel[sp + j]
+      stackNr[sp + j + 1] = stackNr[sp + j]
+      stackNc[sp + j + 1] = stackNc[sp + j]
+      stackUpper[sp + j + 1] = stackUpper[sp + j]
       j -= 1
     }
-    scratchNodeRows[baseOff + j + 1] = r
-    scratchNodeCols[baseOff + j + 1] = c
-    scratchNodeUpper[baseOff + j + 1] = u
+    stackLevel[sp + j + 1] = lvl
+    stackNr[sp + j + 1] = nr
+    stackNc[sp + j + 1] = nc
+    stackUpper[sp + j + 1] = u
   }
+}
+
+function pushFilteredToolTipNodes(
+  sp: number,
+  levelIdx: number,
+  level: HeightMapPyramidLevel,
+  nr0: number,
+  nr1: number,
+  nc0: number,
+  nc1: number,
+  x: number,
+  y: number,
+  row: number,
+  col: number,
+  minR: number,
+  maxR: number,
+  minC: number,
+  maxC: number,
+  originX: number,
+  originY: number,
+  cellSize: number,
+  rowChords: Int32Array,
+  cutter: PyramidCutterProfile,
+  pad: number,
+  outerRadius: number,
+  outerRadiusSq: number,
+  pruneFloor: number,
+  slackFactor: number,
+  trackShank: boolean,
+  isFlatNoShank: boolean,
+  stats: PyramidQueryStats | undefined,
+): number {
+  const lCols = level.cols
+  const lMaxZ = level.maxZ
+  const shift = level.shift
+  const blockSpan = level.blockSize
+  const eps = 1e-11
+  const epsScale = Number.isFinite(pruneFloor)
+    ? slackFactor * (1 + (pruneFloor > 0 ? pruneFloor : -pruneFloor))
+    : 0
+  const maxDSqNoPad = outerRadiusSq + eps * outerRadiusSq
+  const maxDPad = outerRadius + pad + eps
+  const maxDSqPad = maxDPad * maxDPad
+  const hasPruneFloor = Number.isFinite(pruneFloor)
+  let count = 0
+
+  for (let nr = nr0; nr <= nr1; nr += 1) {
+    const rStart = (nr << shift) > minR ? (nr << shift) : minR
+    const rEndRaw = (nr << shift) + blockSpan - 1
+    const rEnd = rEndRaw < maxR ? rEndRaw : maxR
+    const minDr = row < rStart ? rStart - row : row > rEnd ? row - rEnd : 0
+    const maxDc = minDr < rowChords.length ? rowChords[minDr] : -1
+    if (maxDc < 0) {
+      if (stats !== undefined) stats.prunedNodes += nc1 - nc0 + 1
+      continue
+    }
+
+    const ncChordLo = (col - maxDc) >> shift
+    const ncChordHi = (col + maxDc) >> shift
+    const cLo = ncChordLo > nc0 ? ncChordLo : nc0
+    const cHi = ncChordHi < nc1 ? ncChordHi : nc1
+    if (stats !== undefined) {
+      if (cLo > nc0) stats.prunedNodes += (cLo - 1 < nc1 ? cLo - 1 : nc1) - nc0 + 1
+      if (cHi < nc1) stats.prunedNodes += nc1 - (cHi + 1 > nc0 ? cHi + 1 : nc0) + 1
+    }
+    if (cLo > cHi) continue
+
+    const yLo = originY + (rStart + 0.5) * cellSize
+    const yHi = originY + (rEnd + 0.5) * cellSize
+    const dy = y < yLo ? yLo - y : y > yHi ? y - yHi : 0
+    const dySq = dy * dy
+    const rowOff = nr * lCols
+
+    for (let nc = cLo; nc <= cHi; nc += 1) {
+      const nodeMax = lMaxZ[rowOff + nc]
+      if (!Number.isFinite(nodeMax) || (trackShank ? nodeMax <= pruneFloor - epsScale : nodeMax <= pruneFloor)) {
+        if (stats !== undefined) stats.prunedNodes += 1
+        continue
+      }
+
+      const cStart = (nc << shift) > minC ? (nc << shift) : minC
+      const cEndRaw = (nc << shift) + blockSpan - 1
+      const cEnd = cEndRaw < maxC ? cEndRaw : maxC
+      const xLo = originX + (cStart + 0.5) * cellSize
+      const xHi = originX + (cEnd + 0.5) * cellSize
+      const dx = x < xLo ? xLo - x : x > xHi ? x - xHi : 0
+      const dMinSq = dx * dx + dySq
+
+      let upperBound: number
+      if (pad === 0) {
+        if (dMinSq > maxDSqNoPad) {
+          if (stats !== undefined) stats.prunedNodes += 1
+          continue
+        }
+        if (dMinSq === 0 || cutter.kind === 'flat') {
+          upperBound = nodeMax
+        } else if (cutter.kind === 'ball') {
+          if (hasPruneFloor) {
+            const u = cutter.radius + pruneFloor - nodeMax - epsScale
+            if (u > 0 && outerRadiusSq - dMinSq <= u * u) {
+              if (stats !== undefined) stats.prunedNodes += 1
+              continue
+            }
+          }
+          const rem = outerRadiusSq - dMinSq
+          upperBound = nodeMax - (cutter.radius - (rem > 0 ? Math.sqrt(rem) : 0))
+        } else if (cutter.kind === 'v_bit') {
+          upperBound = nodeMax - Math.sqrt(dMinSq) * cutter.cotHalfAngle
+        } else {
+          upperBound = nodeMax - taperedBallMinOffset(Math.sqrt(dMinSq), cutter)
+        }
+      } else {
+        if (dMinSq > maxDSqPad) {
+          if (stats !== undefined) stats.prunedNodes += 1
+          continue
+        }
+        const dMin = dMinSq > 0 ? Math.sqrt(dMinSq) : 0
+        const reachMin = dMin > pad ? dMin - pad : 0
+        if (reachMin > outerRadius + eps) {
+          if (stats !== undefined) stats.prunedNodes += 1
+          continue
+        }
+        upperBound = nodeMax - cutterMinOffset(reachMin, cutter)
+      }
+
+      if (isFlatNoShank ? upperBound <= pruneFloor : upperBound <= pruneFloor - epsScale) {
+        if (stats !== undefined) stats.prunedNodes += 1
+        continue
+      }
+
+      stackLevel[sp + count] = levelIdx
+      stackNr[sp + count] = nr
+      stackNc[sp + count] = nc
+      stackUpper[sp + count] = upperBound
+      count += 1
+    }
+  }
+
+  if (count === 2) {
+    if (stackUpper[sp] > stackUpper[sp + 1]) {
+      const tr = stackNr[sp]
+      const tc = stackNc[sp]
+      const tu = stackUpper[sp]
+      stackNr[sp] = stackNr[sp + 1]
+      stackNc[sp] = stackNc[sp + 1]
+      stackUpper[sp] = stackUpper[sp + 1]
+      stackNr[sp + 1] = tr
+      stackNc[sp + 1] = tc
+      stackUpper[sp + 1] = tu
+    }
+  } else if (count > 2) {
+    sortStackSliceAsc(sp, count)
+  }
+
+  return sp + count
+}
+
+function pushFilteredSmoothNodes(
+  sp: number,
+  levelIdx: number,
+  level: HeightMapPyramidLevel,
+  nr0: number,
+  nr1: number,
+  nc0: number,
+  nc1: number,
+  x: number,
+  y: number,
+  row: number,
+  col: number,
+  minR: number,
+  maxR: number,
+  minC: number,
+  maxC: number,
+  originX: number,
+  originY: number,
+  cellSize: number,
+  rowChords: Int32Array,
+  cutter: PyramidCutterProfile,
+  outerRadiusSq: number,
+  direct: number,
+  slackFactor: number,
+  stats: PyramidQueryStats | undefined,
+): number {
+  const lCols = level.cols
+  const lMaxZ = level.maxZ
+  const shift = level.shift
+  const blockSpan = level.blockSize
+  const eps = 1e-11
+  const hasDirect = Number.isFinite(direct)
+  const epsScale = hasDirect ? slackFactor * (1 + (direct > 0 ? direct : -direct)) : 0
+  const maxDSq = outerRadiusSq + eps * outerRadiusSq
+  let count = 0
+
+  for (let nr = nr0; nr <= nr1; nr += 1) {
+    const rStart = (nr << shift) > minR ? (nr << shift) : minR
+    const rEndRaw = (nr << shift) + blockSpan - 1
+    const rEnd = rEndRaw < maxR ? rEndRaw : maxR
+    const minDr = row < rStart ? rStart - row : row > rEnd ? row - rEnd : 0
+    const maxDc = minDr < rowChords.length ? rowChords[minDr] : -1
+    if (maxDc < 0) {
+      if (stats !== undefined) stats.prunedNodes += nc1 - nc0 + 1
+      continue
+    }
+
+    const ncChordLo = (col - maxDc) >> shift
+    const ncChordHi = (col + maxDc) >> shift
+    const cLo = ncChordLo > nc0 ? ncChordLo : nc0
+    const cHi = ncChordHi < nc1 ? ncChordHi : nc1
+    if (stats !== undefined) {
+      if (cLo > nc0) stats.prunedNodes += (cLo - 1 < nc1 ? cLo - 1 : nc1) - nc0 + 1
+      if (cHi < nc1) stats.prunedNodes += nc1 - (cHi + 1 > nc0 ? cHi + 1 : nc0) + 1
+    }
+    if (cLo > cHi) continue
+
+    const yLo = originY + (rStart + 0.5) * cellSize
+    const yHi = originY + (rEnd + 0.5) * cellSize
+    const dy = y < yLo ? yLo - y : y > yHi ? y - yHi : 0
+    const dySq = dy * dy
+    const rowOff = nr * lCols
+
+    for (let nc = cLo; nc <= cHi; nc += 1) {
+      const nodeMax = lMaxZ[rowOff + nc]
+      if (!Number.isFinite(nodeMax) || nodeMax < direct - epsScale) {
+        if (stats !== undefined) stats.prunedNodes += 1
+        continue
+      }
+
+      const cStart = (nc << shift) > minC ? (nc << shift) : minC
+      const cEndRaw = (nc << shift) + blockSpan - 1
+      const cEnd = cEndRaw < maxC ? cEndRaw : maxC
+      const xLo = originX + (cStart + 0.5) * cellSize
+      const xHi = originX + (cEnd + 0.5) * cellSize
+      const dx = x < xLo ? xLo - x : x > xHi ? x - xHi : 0
+      const dMinSq = dx * dx + dySq
+      if (dMinSq > maxDSq) {
+        if (stats !== undefined) stats.prunedNodes += 1
+        continue
+      }
+
+      let upperBound: number
+      if (dMinSq === 0 || cutter.kind === 'flat') {
+        upperBound = nodeMax
+      } else if (cutter.kind === 'ball') {
+        if (hasDirect) {
+          const u = cutter.radius + direct - nodeMax - epsScale
+          if (u > 0 && outerRadiusSq - dMinSq < u * u) {
+            if (stats !== undefined) stats.prunedNodes += 1
+            continue
+          }
+        }
+        const rem = outerRadiusSq - dMinSq
+        upperBound = nodeMax - (cutter.radius - (rem > 0 ? Math.sqrt(rem) : 0))
+      } else if (cutter.kind === 'v_bit') {
+        upperBound = nodeMax - Math.sqrt(dMinSq) * cutter.cotHalfAngle
+      } else {
+        upperBound = nodeMax - taperedBallMinOffset(Math.sqrt(dMinSq), cutter)
+      }
+
+      if (upperBound < direct - epsScale) {
+        if (stats !== undefined) stats.prunedNodes += 1
+        continue
+      }
+
+      stackLevel[sp + count] = levelIdx
+      stackNr[sp + count] = nr
+      stackNc[sp + count] = nc
+      stackUpper[sp + count] = upperBound
+      count += 1
+    }
+  }
+
+  if (count === 2) {
+    if (stackUpper[sp] > stackUpper[sp + 1]) {
+      const tr = stackNr[sp]
+      const tc = stackNc[sp]
+      const tu = stackUpper[sp]
+      stackNr[sp] = stackNr[sp + 1]
+      stackNc[sp] = stackNc[sp + 1]
+      stackUpper[sp] = stackUpper[sp + 1]
+      stackNr[sp + 1] = tr
+      stackNc[sp + 1] = tc
+      stackUpper[sp + 1] = tu
+    }
+  } else if (count > 2) {
+    sortStackSliceAsc(sp, count)
+  }
+
+  return sp + count
 }
 
 /**
@@ -442,7 +730,7 @@ export function queryPyramidToolTipZ(
   const maxR = row + neighborCells < height - 1 ? row + neighborCells : height - 1
   if (minC > maxC || minR > maxR) return Number.NEGATIVE_INFINITY
 
-  const rowChords = getCachedCircularRowChords(neighbourRadius, cellSize)
+  const rowChords = fastCircularRowChords(neighbourRadius, cellSize)
 
   if (
     stats === undefined
@@ -455,8 +743,8 @@ export function queryPyramidToolTipZ(
 
   const checkShank = cutter.kind === 'tapered_ball' && cutter.fluteTopRadius < cutter.shankRadius - 1e-12
   const trackShank = shankTracker !== undefined && checkShank
-  const eps = 1e-11
-  const slackFactor = trackShank ? 1e-9 : eps
+  const slackFactor = trackShank ? 1e-9 : 1e-11
+  const isFlatNoShank = cutter.kind === 'flat' && !trackShank
 
   let safeZ = Number.NEGATIVE_INFINITY
   let bestFluteZ = Number.NEGATIVE_INFINITY
@@ -465,216 +753,259 @@ export function queryPyramidToolTipZ(
   const hasSeedFloor = seedFloor !== undefined && Number.isFinite(seedFloor)
   let pruneFloor = hasSeedFloor ? seedFloor : Number.NEGATIVE_INFINITY
 
-  const evaluateSeedCell = (sr: number, sc: number): void => {
-    if (sr < minR || sr > maxR || sc < minC || sc > maxC) return
-    if (stats !== undefined) stats.visitedCells += 1
-    const idx = sr * width + sc
-    let cellZ = data[idx]
-    const cx = originX + (sc + 0.5) * cellSize
-    const cy = originY + (sr + 0.5) * cellSize
-    const dx = cx - x
-    const dy = cy - y
-    const dSq = dx * dx + dy * dy
-    const coverage = wallCoverage?.[idx]
-    if (pad > 0 && coverage !== undefined && (coverage & 2) !== 0 && dSq > outerRadiusSq) {
-      cellZ = modelOnly?.[idx] ?? Number.NEGATIVE_INFINITY
-    }
-    if (!Number.isFinite(cellZ)) return
-    const z = evaluateCutterCell(cellZ, dSq, pad, outerRadius, outerRadiusSq, cutter)
-    if (z > Number.NEGATIVE_INFINITY) {
-      if (cutter.kind === 'tapered_ball' && checkShank) {
-        const d = pad > 0 ? Math.max(0, Math.sqrt(dSq) - pad) : Math.sqrt(dSq)
-        if (d <= cutter.fluteTopRadius) {
-          if (z > bestFluteZ) bestFluteZ = z
-        } else if (z > bestShankZ) {
-          bestShankZ = z
-        }
-      }
-      if (z > safeZ) safeZ = z
-      if (safeZ > pruneFloor) pruneFloor = safeZ
-    }
-  }
-
-  if (row >= minR && row <= maxR && col >= minC && col <= maxC) {
-    seededCenter = true
-    evaluateSeedCell(row, col)
-  }
-
   // For flat endmills without shank tracking, any finite seedFloor produced by
   // van Herk over the inscribed square is already an exact cell height in the disc.
-  if (hasSeedFloor && cutter.kind === 'flat' && !trackShank && seedFloor > safeZ) {
+  if (hasSeedFloor && isFlatNoShank && seedFloor > safeZ) {
     safeZ = seedFloor
   }
 
-  const levels = pyramid.levels
-  const startLevel = selectStartLevel(levels, minR, maxR, minC, maxC)
-
-  const descend = (levelIdx: number, nr0: number, nr1: number, nc0: number, nc1: number): void => {
-    const level = levels[levelIdx]
-    const lCols = level.cols
-    const lMaxZ = level.maxZ
-    const shift = level.shift
-    const blockSpan = level.blockSize
-    const baseOff = levelIdx * MAX_CHILDREN_PER_LEVEL
-    let childCount = 0
-
-    for (let nr = nr0; nr <= nr1; nr += 1) {
-      const rStart = (nr << shift) > minR ? (nr << shift) : minR
-      const rEndRaw = (nr << shift) + blockSpan - 1
-      const rEnd = rEndRaw < maxR ? rEndRaw : maxR
-      const minDr = row < rStart ? rStart - row : row > rEnd ? row - rEnd : 0
-      const maxDc = minDr < rowChords.length ? rowChords[minDr] : -1
-      if (maxDc < 0) {
-        if (stats !== undefined) stats.prunedNodes += nc1 - nc0 + 1
-        continue
-      }
-
-      const ncChordLo = (col - maxDc) >> shift
-      const ncChordHi = (col + maxDc) >> shift
-      const cLo = ncChordLo > nc0 ? ncChordLo : nc0
-      const cHi = ncChordHi < nc1 ? ncChordHi : nc1
-      if (stats !== undefined) {
-        if (cLo > nc0) stats.prunedNodes += (cLo - 1 < nc1 ? cLo - 1 : nc1) - nc0 + 1
-        if (cHi < nc1) stats.prunedNodes += nc1 - (cHi + 1 > nc0 ? cHi + 1 : nc0) + 1
-      }
-      if (cLo > cHi) continue
-
-      const yLo = originY + (rStart + 0.5) * cellSize
-      const yHi = originY + (rEnd + 0.5) * cellSize
-      const rowOff = nr * lCols
-
-      for (let nc = cLo; nc <= cHi; nc += 1) {
-        const nodeMax = lMaxZ[rowOff + nc]
-        const epsScale = Number.isFinite(pruneFloor)
-          ? slackFactor * (1 + (pruneFloor > 0 ? pruneFloor : -pruneFloor))
-          : 0
-        if (!Number.isFinite(nodeMax) || (trackShank ? nodeMax <= pruneFloor - epsScale : nodeMax <= pruneFloor)) {
-          if (stats !== undefined) stats.prunedNodes += 1
-          continue
+  if (!(hasSeedFloor && isFlatNoShank) && row >= minR && row <= maxR && col >= minC && col <= maxC) {
+    const idx = row * width + col
+    let centerZ = data[idx]
+    if (!hasSeedFloor || trackShank || (pad > 0 && wallCoverage !== undefined) || (Number.isFinite(centerZ) && centerZ >= pruneFloor)) {
+      const cx = originX + (col + 0.5) * cellSize
+      const cy = originY + (row + 0.5) * cellSize
+      const dx = cx - x
+      const dy = cy - y
+      const dSq = dx * dx + dy * dy
+      if (pad > 0 && wallCoverage !== undefined) {
+        const coverage = wallCoverage[idx]
+        if ((coverage & 2) !== 0 && dSq > outerRadiusSq) {
+          centerZ = modelOnly?.[idx] ?? Number.NEGATIVE_INFINITY
         }
-
-        const cStart = (nc << shift) > minC ? (nc << shift) : minC
-        const cEndRaw = (nc << shift) + blockSpan - 1
-        const cEnd = cEndRaw < maxC ? cEndRaw : maxC
-        const xLo = originX + (cStart + 0.5) * cellSize
-        const xHi = originX + (cEnd + 0.5) * cellSize
-        const dMin = minDistToNodeBoxXY(x, y, xLo, xHi, yLo, yHi)
-
-        if (pad === 0) {
-          if (dMin * dMin > outerRadiusSq + eps * outerRadiusSq) {
-            if (stats !== undefined) stats.prunedNodes += 1
-            continue
-          }
-        } else if (dMin - pad > outerRadius + eps) {
-          if (stats !== undefined) stats.prunedNodes += 1
-          continue
-        }
-
-        const reachMin = pad > 0 ? (dMin > pad ? dMin - pad : 0) : dMin
-        const minOffset = cutterMinOffset(reachMin, cutter)
-        const upperBound = nodeMax - minOffset
-        if (cutter.kind === 'flat' && !trackShank ? upperBound <= pruneFloor : upperBound <= pruneFloor - epsScale) {
-          if (stats !== undefined) stats.prunedNodes += 1
-          continue
-        }
-
-        scratchNodeRows[baseOff + childCount] = nr
-        scratchNodeCols[baseOff + childCount] = nc
-        scratchNodeUpper[baseOff + childCount] = upperBound
-        childCount += 1
       }
-    }
-
-    if (childCount === 0) return
-    if (childCount > 1) sortLevelChildrenDesc(baseOff, childCount)
-
-    for (let i = 0; i < childCount; i += 1) {
-      const epsScale = Number.isFinite(pruneFloor)
-        ? slackFactor * (1 + (pruneFloor > 0 ? pruneFloor : -pruneFloor))
-        : 0
-      if (cutter.kind === 'flat' && !trackShank ? scratchNodeUpper[baseOff + i] <= pruneFloor : scratchNodeUpper[baseOff + i] <= pruneFloor - epsScale) {
-        if (stats !== undefined) stats.prunedNodes += childCount - i
-        break
-      }
-      if (stats !== undefined) stats.visitedNodes += 1
-      const nr = scratchNodeRows[baseOff + i]
-      const nc = scratchNodeCols[baseOff + i]
-
-      if (levelIdx > 0) {
-        const prevLevel = levels[levelIdx - 1]
-        const prevShift = prevLevel.shift
-        const stepShift = shift - prevShift
-        const spanMask = (1 << stepShift) - 1
-        const crMin = minR >> prevShift
-        const crMax = maxR >> prevShift
-        const ccMin = minC >> prevShift
-        const ccMax = maxC >> prevShift
-        const cr0 = (nr << stepShift) > crMin ? (nr << stepShift) : crMin
-        const cr1 = (nr << stepShift) + spanMask < crMax ? (nr << stepShift) + spanMask : crMax
-        const cc0 = (nc << stepShift) > ccMin ? (nc << stepShift) : ccMin
-        const cc1 = (nc << stepShift) + spanMask < ccMax ? (nc << stepShift) + spanMask : ccMax
-        if (cr0 <= cr1 && cc0 <= cc1) {
-          descend(levelIdx - 1, cr0, cr1, cc0, cc1)
-        }
-      } else {
-        const rStart = (nr << 1) > minR ? (nr << 1) : minR
-        const rEnd = (nr << 1) + 1 < maxR ? (nr << 1) + 1 : maxR
-        const cStart = (nc << 1) > minC ? (nc << 1) : minC
-        const cEnd = (nc << 1) + 1 < maxC ? (nc << 1) + 1 : maxC
-        for (let r = rStart; r <= rEnd; r += 1) {
-          const dr = r >= row ? r - row : row - r
-          const dcMax = dr < rowChords.length ? rowChords[dr] : -1
-          if (dcMax < 0) continue
-          const ncLo = col - dcMax > cStart ? col - dcMax : cStart
-          const ncHi = col + dcMax < cEnd ? col + dcMax : cEnd
-          if (ncLo > ncHi) continue
-          const cy = originY + (r + 0.5) * cellSize
-          const dy = cy - y
-          const dySq = dy * dy
-          const rowOff = r * width
-          for (let c = ncLo; c <= ncHi; c += 1) {
-            if (seededCenter && r === row && c === col) continue
-            if (stats !== undefined) stats.visitedCells += 1
-            const idx = rowOff + c
-            let cellZ = data[idx]
-            const cx = originX + (c + 0.5) * cellSize
-            const dx = cx - x
-            const dSq = dx * dx + dySq
-            const coverage = wallCoverage?.[idx]
-            if (pad > 0 && coverage !== undefined && (coverage & 2) !== 0 && dSq > outerRadiusSq) {
-              cellZ = modelOnly?.[idx] ?? Number.NEGATIVE_INFINITY
-            }
-            const leafEps = Number.isFinite(pruneFloor)
-              ? slackFactor * (1 + (pruneFloor > 0 ? pruneFloor : -pruneFloor))
-              : 0
-            if (!Number.isFinite(cellZ) || (trackShank ? cellZ <= pruneFloor - leafEps : cellZ <= pruneFloor)) continue
-            const z = evaluateCutterCell(cellZ, dSq, pad, outerRadius, outerRadiusSq, cutter)
-            if (z > Number.NEGATIVE_INFINITY) {
-              if (cutter.kind === 'tapered_ball' && checkShank) {
-                const d = pad > 0 ? Math.max(0, Math.sqrt(dSq) - pad) : Math.sqrt(dSq)
+      if (!hasSeedFloor || trackShank || (Number.isFinite(centerZ) && centerZ >= pruneFloor)) {
+        seededCenter = true
+        if (stats !== undefined) stats.visitedCells += 1
+        if (Number.isFinite(centerZ)) {
+          let z = Number.NEGATIVE_INFINITY
+          if (cutter.kind === 'tapered_ball') {
+            const d = pad > 0 ? Math.max(0, Math.sqrt(dSq) - pad) : Math.sqrt(dSq)
+            if (d <= outerRadius) {
+              z = centerZ - evaluateTaperedBallOffset(d, cutter)
+              if (checkShank) {
                 if (d <= cutter.fluteTopRadius) {
                   if (z > bestFluteZ) bestFluteZ = z
                 } else if (z > bestShankZ) {
                   bestShankZ = z
                 }
               }
-              if (z > safeZ) {
-                safeZ = z
-                if (safeZ > pruneFloor) pruneFloor = safeZ
-              }
             }
+          } else {
+            const reachSq = pad > 0 ? Math.pow(Math.max(0, Math.sqrt(dSq) - pad), 2) : dSq
+            if (reachSq <= outerRadiusSq) {
+              z = evaluateCutterCellNoTaper(centerZ, reachSq, outerRadiusSq, cutter)
+            }
+          }
+          if (z > Number.NEGATIVE_INFINITY) {
+            if (z > safeZ) safeZ = z
+            if (safeZ > pruneFloor) pruneFloor = safeZ
           }
         }
       }
     }
   }
 
+  const levels = pyramid.levels
+  const startLevel = selectStartLevel(levels, minR, maxR, minC, maxC)
   const rootShift = levels[startLevel].shift
-  const rootR0 = minR >> rootShift
-  const rootR1 = maxR >> rootShift
-  const rootC0 = minC >> rootShift
-  const rootC1 = maxC >> rootShift
-  descend(startLevel, rootR0, rootR1, rootC0, rootC1)
+  let sp = pushFilteredToolTipNodes(
+    0,
+    startLevel,
+    levels[startLevel],
+    minR >> rootShift,
+    maxR >> rootShift,
+    minC >> rootShift,
+    maxC >> rootShift,
+    x,
+    y,
+    row,
+    col,
+    minR,
+    maxR,
+    minC,
+    maxC,
+    originX,
+    originY,
+    cellSize,
+    rowChords,
+    cutter,
+    pad,
+    outerRadius,
+    outerRadiusSq,
+    pruneFloor,
+    slackFactor,
+    trackShank,
+    isFlatNoShank,
+    stats,
+  )
+
+  while (sp > 0) {
+    sp -= 1
+    const lvl = stackLevel[sp]
+    const nr = stackNr[sp]
+    const nc = stackNc[sp]
+    const upper = stackUpper[sp]
+
+    const epsScale = Number.isFinite(pruneFloor)
+      ? slackFactor * (1 + (pruneFloor > 0 ? pruneFloor : -pruneFloor))
+      : 0
+    if (isFlatNoShank ? upper <= pruneFloor : upper <= pruneFloor - epsScale) {
+      if (stats !== undefined) stats.prunedNodes += 1
+      continue
+    }
+    if (stats !== undefined) stats.visitedNodes += 1
+
+    if (lvl > 0) {
+      const prevLevel = levels[lvl - 1]
+      const prevShift = prevLevel.shift
+      const stepShift = levels[lvl].shift - prevShift
+      const spanMask = (1 << stepShift) - 1
+      const crMin = minR >> prevShift
+      const crMax = maxR >> prevShift
+      const ccMin = minC >> prevShift
+      const ccMax = maxC >> prevShift
+      const cr0 = (nr << stepShift) > crMin ? (nr << stepShift) : crMin
+      const cr1 = (nr << stepShift) + spanMask < crMax ? (nr << stepShift) + spanMask : crMax
+      const cc0 = (nc << stepShift) > ccMin ? (nc << stepShift) : ccMin
+      const cc1 = (nc << stepShift) + spanMask < ccMax ? (nc << stepShift) + spanMask : ccMax
+      if (cr0 <= cr1 && cc0 <= cc1) {
+        sp = pushFilteredToolTipNodes(
+          sp,
+          lvl - 1,
+          prevLevel,
+          cr0,
+          cr1,
+          cc0,
+          cc1,
+          x,
+          y,
+          row,
+          col,
+          minR,
+          maxR,
+          minC,
+          maxC,
+          originX,
+          originY,
+          cellSize,
+          rowChords,
+          cutter,
+          pad,
+          outerRadius,
+          outerRadiusSq,
+          pruneFloor,
+          slackFactor,
+          trackShank,
+          isFlatNoShank,
+          stats,
+        )
+      }
+      continue
+    }
+
+    // Leaf level (levels[0] = 4x4 block summary)
+    const rStart = (nr << 2) > minR ? (nr << 2) : minR
+    const rEnd = (nr << 2) + 3 < maxR ? (nr << 2) + 3 : maxR
+    const cStart = (nc << 2) > minC ? (nc << 2) : minC
+    const cEnd = (nc << 2) + 3 < maxC ? (nc << 2) + 3 : maxC
+    let leafEps = Number.isFinite(pruneFloor)
+      ? slackFactor * (1 + (pruneFloor > 0 ? pruneFloor : -pruneFloor))
+      : 0
+    let cellThreshold = trackShank ? pruneFloor - leafEps : pruneFloor
+
+    for (let r = rStart; r <= rEnd; r += 1) {
+      const dr = r >= row ? r - row : row - r
+      const dcMax = dr < rowChords.length ? rowChords[dr] : -1
+      if (dcMax < 0) continue
+      const ncLo = col - dcMax > cStart ? col - dcMax : cStart
+      const ncHi = col + dcMax < cEnd ? col + dcMax : cEnd
+      if (ncLo > ncHi) continue
+      const cy = originY + (r + 0.5) * cellSize
+      const dy = cy - y
+      const dySq = dy * dy
+      const rowOff = r * width
+
+      if (pad === 0) {
+        for (let c = ncLo; c <= ncHi; c += 1) {
+          if (seededCenter && r === row && c === col) continue
+          if (stats !== undefined) stats.visitedCells += 1
+          const cellZ = data[rowOff + c]
+          if (!Number.isFinite(cellZ) || cellZ <= cellThreshold) continue
+          const cx = originX + (c + 0.5) * cellSize
+          const dx = cx - x
+          const dSq = dx * dx + dySq
+          if (dSq > outerRadiusSq) continue
+          let z: number
+          if (cutter.kind === 'tapered_ball') {
+            const d = Math.sqrt(dSq)
+            z = cellZ - evaluateTaperedBallOffset(d, cutter)
+            if (checkShank) {
+              if (d <= cutter.fluteTopRadius) {
+                if (z > bestFluteZ) bestFluteZ = z
+              } else if (z > bestShankZ) {
+                bestShankZ = z
+              }
+            }
+          } else {
+            z = evaluateCutterCellNoTaper(cellZ, dSq, outerRadiusSq, cutter)
+          }
+          if (z > safeZ) {
+            safeZ = z
+            if (safeZ > pruneFloor) {
+              pruneFloor = safeZ
+              leafEps = slackFactor * (1 + (pruneFloor > 0 ? pruneFloor : -pruneFloor))
+              cellThreshold = trackShank ? pruneFloor - leafEps : pruneFloor
+            }
+          }
+        }
+      } else {
+        for (let c = ncLo; c <= ncHi; c += 1) {
+          if (seededCenter && r === row && c === col) continue
+          if (stats !== undefined) stats.visitedCells += 1
+          const idx = rowOff + c
+          let cellZ = data[idx]
+          const cx = originX + (c + 0.5) * cellSize
+          const dx = cx - x
+          const dSq = dx * dx + dySq
+          if (wallCoverage !== undefined) {
+            const coverage = wallCoverage[idx]
+            if ((coverage & 2) !== 0 && dSq > outerRadiusSq) {
+              cellZ = modelOnly?.[idx] ?? Number.NEGATIVE_INFINITY
+            }
+          }
+          if (!Number.isFinite(cellZ) || cellZ <= cellThreshold) continue
+          let z = Number.NEGATIVE_INFINITY
+          if (cutter.kind === 'tapered_ball') {
+            const d = Math.max(0, Math.sqrt(dSq) - pad)
+            if (d <= outerRadius) {
+              z = cellZ - evaluateTaperedBallOffset(d, cutter)
+              if (checkShank) {
+                if (d <= cutter.fluteTopRadius) {
+                  if (z > bestFluteZ) bestFluteZ = z
+                } else if (z > bestShankZ) {
+                  bestShankZ = z
+                }
+              }
+            }
+          } else {
+            const reachSq = Math.pow(Math.max(0, Math.sqrt(dSq) - pad), 2)
+            if (reachSq <= outerRadiusSq) {
+              z = evaluateCutterCellNoTaper(cellZ, reachSq, outerRadiusSq, cutter)
+            }
+          }
+          if (z > safeZ) {
+            safeZ = z
+            if (safeZ > pruneFloor) {
+              pruneFloor = safeZ
+              leafEps = slackFactor * (1 + (pruneFloor > 0 ? pruneFloor : -pruneFloor))
+              cellThreshold = trackShank ? pruneFloor - leafEps : pruneFloor
+            }
+          }
+        }
+      }
+    }
+  }
 
   if (shankTracker && bestShankZ > bestFluteZ + 1e-9) {
     shankTracker.hit = true
@@ -729,8 +1060,7 @@ export function queryPyramidSmoothContact(
   const checkShank = cutter.kind === 'tapered_ball' && cutter.fluteTopRadius < cutter.shankRadius - 1e-12
   const trackShank = shankTracker !== undefined && checkShank
   const fluteTopSq = cutter.kind === 'tapered_ball' ? cutter.fluteTopRadius * cutter.fluteTopRadius : 0
-  const eps = 1e-11
-  const slackFactor = trackShank ? 1e-9 : eps
+  const slackFactor = trackShank ? 1e-9 : 1e-11
 
   let direct = Number.NEGATIVE_INFINITY
   let bestFluteDirect = Number.NEGATIVE_INFINITY
@@ -739,7 +1069,7 @@ export function queryPyramidSmoothContact(
   let contactRow = -1
   let seededCenter = false
 
-  const rowChords = getCachedCircularRowChords(outerRadius, cellSize)
+  const rowChords = fastCircularRowChords(outerRadius, cellSize)
 
   if (row >= minR && row <= maxR && col >= minC && col <= maxC) {
     seededCenter = true
@@ -767,154 +1097,141 @@ export function queryPyramidSmoothContact(
 
   const levels = pyramid.levels
   const startLevel = selectStartLevel(levels, minR, maxR, minC, maxC)
+  const rootShift = levels[startLevel].shift
+  let sp = pushFilteredSmoothNodes(
+    0,
+    startLevel,
+    levels[startLevel],
+    minR >> rootShift,
+    maxR >> rootShift,
+    minC >> rootShift,
+    maxC >> rootShift,
+    x,
+    y,
+    row,
+    col,
+    minR,
+    maxR,
+    minC,
+    maxC,
+    originX,
+    originY,
+    cellSize,
+    rowChords,
+    cutter,
+    outerRadiusSq,
+    direct,
+    slackFactor,
+    stats,
+  )
 
-  const descend = (levelIdx: number, nr0: number, nr1: number, nc0: number, nc1: number): void => {
-    const level = levels[levelIdx]
-    const lCols = level.cols
-    const lMaxZ = level.maxZ
-    const shift = level.shift
-    const blockSpan = level.blockSize
-    const baseOff = levelIdx * MAX_CHILDREN_PER_LEVEL
-    let childCount = 0
+  while (sp > 0) {
+    sp -= 1
+    const lvl = stackLevel[sp]
+    const nr = stackNr[sp]
+    const nc = stackNc[sp]
+    const upper = stackUpper[sp]
 
-    for (let nr = nr0; nr <= nr1; nr += 1) {
-      const rStart = (nr << shift) > minR ? (nr << shift) : minR
-      const rEndRaw = (nr << shift) + blockSpan - 1
-      const rEnd = rEndRaw < maxR ? rEndRaw : maxR
-      const minDr = row < rStart ? rStart - row : row > rEnd ? row - rEnd : 0
-      const maxDc = minDr < rowChords.length ? rowChords[minDr] : -1
-      if (maxDc < 0) {
-        if (stats !== undefined) stats.prunedNodes += nc1 - nc0 + 1
-        continue
+    const epsScale = Number.isFinite(direct)
+      ? slackFactor * (1 + (direct > 0 ? direct : -direct))
+      : 0
+    if (upper < direct - epsScale) {
+      if (stats !== undefined) stats.prunedNodes += 1
+      continue
+    }
+    if (stats !== undefined) stats.visitedNodes += 1
+
+    if (lvl > 0) {
+      const prevLevel = levels[lvl - 1]
+      const prevShift = prevLevel.shift
+      const stepShift = levels[lvl].shift - prevShift
+      const spanMask = (1 << stepShift) - 1
+      const crMin = minR >> prevShift
+      const crMax = maxR >> prevShift
+      const ccMin = minC >> prevShift
+      const ccMax = maxC >> prevShift
+      const cr0 = (nr << stepShift) > crMin ? (nr << stepShift) : crMin
+      const cr1 = (nr << stepShift) + spanMask < crMax ? (nr << stepShift) + spanMask : crMax
+      const cc0 = (nc << stepShift) > ccMin ? (nc << stepShift) : ccMin
+      const cc1 = (nc << stepShift) + spanMask < ccMax ? (nc << stepShift) + spanMask : ccMax
+      if (cr0 <= cr1 && cc0 <= cc1) {
+        sp = pushFilteredSmoothNodes(
+          sp,
+          lvl - 1,
+          prevLevel,
+          cr0,
+          cr1,
+          cc0,
+          cc1,
+          x,
+          y,
+          row,
+          col,
+          minR,
+          maxR,
+          minC,
+          maxC,
+          originX,
+          originY,
+          cellSize,
+          rowChords,
+          cutter,
+          outerRadiusSq,
+          direct,
+          slackFactor,
+          stats,
+        )
       }
-
-      const ncChordLo = (col - maxDc) >> shift
-      const ncChordHi = (col + maxDc) >> shift
-      const cLo = ncChordLo > nc0 ? ncChordLo : nc0
-      const cHi = ncChordHi < nc1 ? ncChordHi : nc1
-      if (stats !== undefined) {
-        if (cLo > nc0) stats.prunedNodes += (cLo - 1 < nc1 ? cLo - 1 : nc1) - nc0 + 1
-        if (cHi < nc1) stats.prunedNodes += nc1 - (cHi + 1 > nc0 ? cHi + 1 : nc0) + 1
-      }
-      if (cLo > cHi) continue
-
-      const yLo = originY + (rStart + 0.5) * cellSize
-      const yHi = originY + (rEnd + 0.5) * cellSize
-      const rowOff = nr * lCols
-
-      for (let nc = cLo; nc <= cHi; nc += 1) {
-        const nodeMax = lMaxZ[rowOff + nc]
-        const epsScale = Number.isFinite(direct)
-          ? slackFactor * (1 + (direct > 0 ? direct : -direct))
-          : 0
-        if (!Number.isFinite(nodeMax) || nodeMax < direct - epsScale) {
-          if (stats !== undefined) stats.prunedNodes += 1
-          continue
-        }
-
-        const cStart = (nc << shift) > minC ? (nc << shift) : minC
-        const cEndRaw = (nc << shift) + blockSpan - 1
-        const cEnd = cEndRaw < maxC ? cEndRaw : maxC
-        const xLo = originX + (cStart + 0.5) * cellSize
-        const xHi = originX + (cEnd + 0.5) * cellSize
-        const dMin = minDistToNodeBoxXY(x, y, xLo, xHi, yLo, yHi)
-        if (dMin * dMin > outerRadiusSq + eps * outerRadiusSq) {
-          if (stats !== undefined) stats.prunedNodes += 1
-          continue
-        }
-
-        const minOffset = cutterMinOffset(dMin, cutter)
-        const upperBound = nodeMax - minOffset
-        if (upperBound < direct - epsScale) {
-          if (stats !== undefined) stats.prunedNodes += 1
-          continue
-        }
-
-        scratchNodeRows[baseOff + childCount] = nr
-        scratchNodeCols[baseOff + childCount] = nc
-        scratchNodeUpper[baseOff + childCount] = upperBound
-        childCount += 1
-      }
+      continue
     }
 
-    if (childCount === 0) return
-    if (childCount > 1) sortLevelChildrenDesc(baseOff, childCount)
+    // Leaf level (levels[0] = 4x4 block summary)
+    const rStart = (nr << 2) > minR ? (nr << 2) : minR
+    const rEnd = (nr << 2) + 3 < maxR ? (nr << 2) + 3 : maxR
+    const cStart = (nc << 2) > minC ? (nc << 2) : minC
+    const cEnd = (nc << 2) + 3 < maxC ? (nc << 2) + 3 : maxC
+    let leafEps = Number.isFinite(direct)
+      ? slackFactor * (1 + (direct > 0 ? direct : -direct))
+      : 0
+    let cellFloor = direct - leafEps
 
-    for (let i = 0; i < childCount; i += 1) {
-      const epsScale = Number.isFinite(direct)
-        ? slackFactor * (1 + (direct > 0 ? direct : -direct))
-        : 0
-      if (scratchNodeUpper[baseOff + i] < direct - epsScale) {
-        if (stats !== undefined) stats.prunedNodes += childCount - i
-        break
-      }
-      if (stats !== undefined) stats.visitedNodes += 1
-      const nr = scratchNodeRows[baseOff + i]
-      const nc = scratchNodeCols[baseOff + i]
+    for (let r = rStart; r <= rEnd; r += 1) {
+      const dr = r >= row ? r - row : row - r
+      const dcMax = dr < rowChords.length ? rowChords[dr] : -1
+      if (dcMax < 0) continue
+      const ncLo = col - dcMax > cStart ? col - dcMax : cStart
+      const ncHi = col + dcMax < cEnd ? col + dcMax : cEnd
+      if (ncLo > ncHi) continue
+      const dy = originY + (r + 0.5) * cellSize - y
+      const dySq = dy * dy
+      const rowOff = r * width
 
-      if (levelIdx > 0) {
-        const prevLevel = levels[levelIdx - 1]
-        const prevShift = prevLevel.shift
-        const stepShift = shift - prevShift
-        const spanMask = (1 << stepShift) - 1
-        const crMin = minR >> prevShift
-        const crMax = maxR >> prevShift
-        const ccMin = minC >> prevShift
-        const ccMax = maxC >> prevShift
-        const cr0 = (nr << stepShift) > crMin ? (nr << stepShift) : crMin
-        const cr1 = (nr << stepShift) + spanMask < crMax ? (nr << stepShift) + spanMask : crMax
-        const cc0 = (nc << stepShift) > ccMin ? (nc << stepShift) : ccMin
-        const cc1 = (nc << stepShift) + spanMask < ccMax ? (nc << stepShift) + spanMask : ccMax
-        if (cr0 <= cr1 && cc0 <= cc1) {
-          descend(levelIdx - 1, cr0, cr1, cc0, cc1)
-        }
-      } else {
-        const rStart = (nr << 1) > minR ? (nr << 1) : minR
-        const rEnd = (nr << 1) + 1 < maxR ? (nr << 1) + 1 : maxR
-        const cStart = (nc << 1) > minC ? (nc << 1) : minC
-        const cEnd = (nc << 1) + 1 < maxC ? (nc << 1) + 1 : maxC
-        for (let r = rStart; r <= rEnd; r += 1) {
-          const dr = r >= row ? r - row : row - r
-          const dcMax = dr < rowChords.length ? rowChords[dr] : -1
-          if (dcMax < 0) continue
-          const ncLo = col - dcMax > cStart ? col - dcMax : cStart
-          const ncHi = col + dcMax < cEnd ? col + dcMax : cEnd
-          if (ncLo > ncHi) continue
-          const dy = originY + (r + 0.5) * cellSize - y
-          const dySq = dy * dy
-          const rowOff = r * width
-          for (let c = ncLo; c <= ncHi; c += 1) {
-            if (seededCenter && r === row && c === col) continue
-            if (stats !== undefined) stats.visitedCells += 1
-            const cellZ = data[rowOff + c]
-            const leafEps = Number.isFinite(direct)
-              ? slackFactor * (1 + (direct > 0 ? direct : -direct))
-              : 0
-            if (!Number.isFinite(cellZ) || cellZ < direct - leafEps) continue
-            const dx = originX + (c + 0.5) * cellSize - x
-            const dSq = dx * dx + dySq
-            if (dSq > outerRadiusSq) continue
-            const z = evaluateSmoothCutterCell(cellZ, dSq, outerRadiusSq, cutter)
-            if (checkShank) {
-              if (dSq > fluteTopSq) {
-                if (z > bestShankDirect) bestShankDirect = z
-              } else if (z > bestFluteDirect) {
-                bestFluteDirect = z
-              }
-            }
-            if (z > direct || (z === direct && (r < contactRow || (r === contactRow && c < contactCol)))) {
-              direct = z
-              contactCol = c
-              contactRow = r
-            }
+      for (let c = ncLo; c <= ncHi; c += 1) {
+        if (seededCenter && r === row && c === col) continue
+        if (stats !== undefined) stats.visitedCells += 1
+        const cellZ = data[rowOff + c]
+        if (!Number.isFinite(cellZ) || cellZ < cellFloor) continue
+        const dx = originX + (c + 0.5) * cellSize - x
+        const dSq = dx * dx + dySq
+        if (dSq > outerRadiusSq) continue
+        const z = evaluateSmoothCutterCell(cellZ, dSq, outerRadiusSq, cutter)
+        if (checkShank) {
+          if (dSq > fluteTopSq) {
+            if (z > bestShankDirect) bestShankDirect = z
+          } else if (z > bestFluteDirect) {
+            bestFluteDirect = z
           }
+        }
+        if (z > direct || (z === direct && (r < contactRow || (r === contactRow && c < contactCol)))) {
+          direct = z
+          contactCol = c
+          contactRow = r
+          leafEps = slackFactor * (1 + (direct > 0 ? direct : -direct))
+          cellFloor = direct - leafEps
         }
       }
     }
   }
-
-  const rootShift = levels[startLevel].shift
-  descend(startLevel, minR >> rootShift, maxR >> rootShift, minC >> rootShift, maxC >> rootShift)
 
   return {
     direct,
@@ -1153,6 +1470,86 @@ function parabolaEnvelope1D(
   }
 }
 
+function getPooledGridBuffer(
+  kind: 'src' | 'tmp' | 'flatTmp' | 'flatMax',
+  cellCount: number,
+): Float64Array {
+  if (cellCount > MAX_POOLED_SEED_CELLS) return new Float64Array(cellCount)
+  if (kind === 'src') {
+    if (pooledSrcF64.length < cellCount) pooledSrcF64 = new Float64Array(cellCount)
+    return pooledSrcF64
+  }
+  if (kind === 'tmp') {
+    if (pooledTmpGrid.length < cellCount) pooledTmpGrid = new Float64Array(cellCount)
+    return pooledTmpGrid
+  }
+  if (kind === 'flatTmp') {
+    if (pooledFlatTmp.length < cellCount) pooledFlatTmp = new Float64Array(cellCount)
+    return pooledFlatTmp
+  }
+  if (pooledFlatMax.length < cellCount) pooledFlatMax = new Float64Array(cellCount)
+  return pooledFlatMax
+}
+
+function ensureDimScratch(maxDim: number): {
+  qIdx: Int32Array
+  qKey: Float64Array
+  leftOut: Float64Array
+  prefix: Float64Array
+  suffix: Float64Array
+} {
+  if (maxDim > MAX_POOLED_DIM) {
+    return {
+      qIdx: new Int32Array(maxDim),
+      qKey: new Float64Array(maxDim),
+      leftOut: new Float64Array(maxDim),
+      prefix: new Float64Array(maxDim),
+      suffix: new Float64Array(maxDim),
+    }
+  }
+  if (pooledQIdx.length < maxDim) {
+    pooledQIdx = new Int32Array(maxDim)
+    pooledQKey = new Float64Array(maxDim)
+    pooledLeftOut = new Float64Array(maxDim)
+    pooledPrefix = new Float64Array(maxDim)
+    pooledSuffix = new Float64Array(maxDim)
+  }
+  return {
+    qIdx: pooledQIdx,
+    qKey: pooledQKey,
+    leftOut: pooledLeftOut,
+    prefix: pooledPrefix,
+    suffix: pooledSuffix,
+  }
+}
+
+function fillInscribedSquareFlatMax(
+  data: Float32Array,
+  width: number,
+  height: number,
+  k: number,
+  dst: Float64Array,
+): void {
+  const cellCount = width * height
+  const srcF64 = getPooledGridBuffer('src', cellCount)
+  for (let i = 0; i < cellCount; i += 1) {
+    const v = data[i]
+    srcF64[i] = Number.isFinite(v) ? v : Number.NEGATIVE_INFINITY
+  }
+  if (k <= 0) {
+    dst.set(srcF64.subarray(0, cellCount))
+    return
+  }
+  const tmpGrid = getPooledGridBuffer('tmp', cellCount)
+  const { prefix, suffix } = ensureDimScratch(width > height ? width : height)
+  for (let r = 0; r < height; r += 1) {
+    vanHerk1D(srcF64, r * width, 1, width, k, prefix, suffix, tmpGrid, r * width, 1)
+  }
+  for (let c = 0; c < width; c += 1) {
+    vanHerk1D(tmpGrid, c, width, height, k, prefix, suffix, dst, c, width)
+  }
+}
+
 function computeSeparableLowerBoundSeed(
   data: Float32Array,
   width: number,
@@ -1162,7 +1559,7 @@ function computeSeparableLowerBoundSeed(
 ): Float64Array {
   const cellCount = width * height
   const seedTipZ = new Float64Array(cellCount)
-  const srcF64 = new Float64Array(cellCount)
+  const srcF64 = getPooledGridBuffer('src', cellCount)
   for (let i = 0; i < cellCount; i += 1) {
     const v = data[i]
     srcF64[i] = Number.isFinite(v) ? v : Number.NEGATIVE_INFINITY
@@ -1171,16 +1568,15 @@ function computeSeparableLowerBoundSeed(
   const outerRadius = cutterOuterRadius(cutter)
   const k = Math.max(0, Math.floor((outerRadius / cellSize) * Math.SQRT1_2 * (1 - 1e-12)))
   if (k === 0 || !(outerRadius > 0)) {
-    seedTipZ.set(srcF64)
+    seedTipZ.set(srcF64.subarray(0, cellCount))
     return seedTipZ
   }
 
   const maxDim = width > height ? width : height
-  const tmpGrid = new Float64Array(cellCount)
+  const tmpGrid = getPooledGridBuffer('tmp', cellCount)
+  const { qIdx, qKey, leftOut, prefix, suffix } = ensureDimScratch(maxDim)
 
   if (cutter.kind === 'flat') {
-    const prefix = new Float64Array(maxDim)
-    const suffix = new Float64Array(maxDim)
     for (let r = 0; r < height; r += 1) {
       vanHerk1D(srcF64, r * width, 1, width, k, prefix, suffix, tmpGrid, r * width, 1)
     }
@@ -1192,8 +1588,6 @@ function computeSeparableLowerBoundSeed(
 
   if (cutter.kind === 'ball') {
     const alpha = ((cellSize * cellSize) / cutter.radius) * (1 + 1e-12)
-    const qIdx = new Int32Array(maxDim)
-    const leftOut = new Float64Array(maxDim)
     for (let r = 0; r < height; r += 1) {
       parabolaEnvelope1D(srcF64, r * width, 1, width, k, alpha, qIdx, leftOut, tmpGrid, r * width, 1)
     }
@@ -1205,9 +1599,6 @@ function computeSeparableLowerBoundSeed(
 
   if (cutter.kind === 'v_bit') {
     const stepCost = cellSize * cutter.cotHalfAngle * (1 + 1e-12)
-    const qIdx = new Int32Array(maxDim)
-    const qKey = new Float64Array(maxDim)
-    const leftOut = new Float64Array(maxDim)
     for (let r = 0; r < height; r += 1) {
       coneEnvelope1D(srcF64, r * width, 1, width, k, stepCost, qIdx, qKey, leftOut, tmpGrid, r * width, 1)
     }
@@ -1219,9 +1610,6 @@ function computeSeparableLowerBoundSeed(
 
   // tapered_ball: conservative cone envelope (cotTaperAngle) + short-flute flat cap.
   const stepCost = cellSize * cutter.cotTaperAngle * (1 + 1e-12)
-  const qIdx = new Int32Array(maxDim)
-  const qKey = new Float64Array(maxDim)
-  const leftOut = new Float64Array(maxDim)
   for (let r = 0; r < height; r += 1) {
     coneEnvelope1D(srcF64, r * width, 1, width, k, stepCost, qIdx, qKey, leftOut, tmpGrid, r * width, 1)
   }
@@ -1230,10 +1618,8 @@ function computeSeparableLowerBoundSeed(
   }
 
   if (cutter.fluteTopRadius < cutter.shankRadius - 1e-12) {
-    const prefix = new Float64Array(maxDim)
-    const suffix = new Float64Array(maxDim)
-    const flatTmp = new Float64Array(cellCount)
-    const flatMax = new Float64Array(cellCount)
+    const flatTmp = getPooledGridBuffer('flatTmp', cellCount)
+    const flatMax = getPooledGridBuffer('flatMax', cellCount)
     for (let r = 0; r < height; r += 1) {
       vanHerk1D(srcF64, r * width, 1, width, k, prefix, suffix, flatTmp, r * width, 1)
     }
@@ -1252,10 +1638,125 @@ function computeSeparableLowerBoundSeed(
   return seedTipZ
 }
 
+function verifyFlatCornersAt(
+  row: number,
+  col: number,
+  x: number,
+  y: number,
+  best: number,
+  k: number,
+  neighborCells: number,
+  outerRadiusSq: number,
+  heightMap: PyramidHeightGrid,
+  blockPyramid: BlockSummaryPyramid,
+  rowChords: Int32Array,
+  stats: PyramidQueryStats | undefined,
+): number {
+  const { width, height, originX, originY, cellSize, data } = heightMap
+  const minC = col - neighborCells > 0 ? col - neighborCells : 0
+  const maxC = col + neighborCells < width - 1 ? col + neighborCells : width - 1
+  const minR = row - neighborCells > 0 ? row - neighborCells : 0
+  const maxR = row + neighborCells < height - 1 ? row + neighborCells : height - 1
+  if (minC > maxC || minR > maxR) return best
+
+  const sqR0 = row - k
+  const sqR1 = row + k
+  const sqC0 = col - k
+  const sqC1 = col + k
+  const br0 = minR >> 2
+  const br1 = maxR >> 2
+  const bc0 = minC >> 2
+  const bc1 = maxC >> 2
+  const bCols = blockPyramid.cols
+  const blockMaxZ = blockPyramid.maxZ
+  const maxDSq = outerRadiusSq + 1e-11 * outerRadiusSq
+
+  for (let br = br0; br <= br1; br += 1) {
+    const rStart = (br << 2) < minR ? minR : (br << 2)
+    const rEnd = (br << 2) + 3 > maxR ? maxR : (br << 2) + 3
+    const minDr = row < rStart ? rStart - row : row > rEnd ? row - rEnd : 0
+    const maxDcInBlockRow = minDr < rowChords.length ? rowChords[minDr] : -1
+    if (maxDcInBlockRow < 0) {
+      if (stats !== undefined) stats.prunedNodes += bc1 - bc0 + 1
+      continue
+    }
+
+    const bcRowMin = (col - maxDcInBlockRow) >> 2
+    const bcRowMax = (col + maxDcInBlockRow) >> 2
+    const bcStart = bcRowMin > bc0 ? bcRowMin : bc0
+    const bcEnd = bcRowMax < bc1 ? bcRowMax : bc1
+    if (stats !== undefined) {
+      if (bcStart > bc0) stats.prunedNodes += Math.min(bcStart - 1, bc1) - bc0 + 1
+      if (bcEnd < bc1) stats.prunedNodes += bc1 - Math.max(bcEnd + 1, bc0) + 1
+    }
+    if (bcStart > bcEnd) continue
+
+    const yLo = originY + (rStart + 0.5) * cellSize
+    const yHi = originY + (rEnd + 0.5) * cellSize
+    const dyMin = y < yLo ? yLo - y : y > yHi ? y - yHi : 0
+    const dyMinSq = dyMin * dyMin
+    const bOff = br * bCols
+    const rowInsideSq = rStart >= sqR0 && rEnd <= sqR1
+
+    for (let bc = bcStart; bc <= bcEnd; bc += 1) {
+      const bm = blockMaxZ[bOff + bc]
+      if (!Number.isFinite(bm) || bm <= best) {
+        if (stats !== undefined) stats.prunedNodes += 1
+        continue
+      }
+
+      const cStart = (bc << 2) < minC ? minC : (bc << 2)
+      const cEnd = (bc << 2) + 3 > maxC ? maxC : (bc << 2) + 3
+      if (rowInsideSq && cStart >= sqC0 && cEnd <= sqC1) {
+        if (stats !== undefined) stats.prunedNodes += 1
+        continue
+      }
+
+      const xLo = originX + (cStart + 0.5) * cellSize
+      const xHi = originX + (cEnd + 0.5) * cellSize
+      const dxMin = x < xLo ? xLo - x : x > xHi ? x - xHi : 0
+      if (dxMin * dxMin + dyMinSq > maxDSq) {
+        if (stats !== undefined) stats.prunedNodes += 1
+        continue
+      }
+
+      if (stats !== undefined) stats.visitedNodes += 1
+      for (let nr = rStart; nr <= rEnd; nr += 1) {
+        const dr = nr >= row ? nr - row : row - nr
+        const dcMax = dr < rowChords.length ? rowChords[dr] : -1
+        if (dcMax < 0) continue
+        const ncLo = col - dcMax > cStart ? col - dcMax : cStart
+        const ncHi = col + dcMax < cEnd ? col + dcMax : cEnd
+        if (ncLo > ncHi) continue
+        const nrInside = nr >= sqR0 && nr <= sqR1
+        const cy = originY + (nr + 0.5) * cellSize
+        const dy = cy - y
+        const dySq = dy * dy
+        const rowOff = nr * width
+        for (let nc = ncLo; nc <= ncHi; nc += 1) {
+          if (nrInside && nc >= sqC0 && nc <= sqC1) continue
+          if (stats !== undefined) stats.visitedCells += 1
+          const cellZ = data[rowOff + nc]
+          if (!Number.isFinite(cellZ) || cellZ <= best) continue
+          const cx = originX + (nc + 0.5) * cellSize
+          const dx = cx - x
+          if (dx * dx + dySq <= outerRadiusSq) {
+            best = cellZ
+          }
+        }
+      }
+    }
+  }
+
+  return best
+}
+
 /**
  * Compute the exact cutter-location Z grid over `heightMap` using a two-pass
- * `O(W·H)` separable lower-bound seed followed by hierarchical pyramid
- * verification (`0-ULP` bit-exact `Float64` matching `safeToolTipZAtBruteForce`).
+ * `O(W·H)` separable lower-bound seed (or direct `4x4` block queries for small
+ * footprints and `vanHerk1D` + corner chords for flat endmills) followed by
+ * hierarchical verification (`0-ULP` bit-exact `Float64` matching
+ * `safeToolTipZAtBruteForce`).
  */
 export function buildCutterLocationGrid(
   heightMap: PyramidHeightGrid,
@@ -1274,9 +1775,11 @@ export function buildCutterLocationGrid(
   }
 
   const cutter = toPyramidCutterProfile(tool)
-  const pyramid = getCachedHeightMapPyramid(heightMap)
+  const outerRadius = cutterOuterRadius(cutter)
   const axialLeave = options?.axialLeave ?? 0
   const pad = options?.cellPad && options.cellPad > 0 ? options.cellPad : 0
+  const neighbourRadius = outerRadius + pad
+  const neighborCells = Math.ceil(neighbourRadius / cellSize)
   const onlyFinite = options?.onlyFiniteDataCells ?? false
   const mask = options?.validMask
   const valid = mask ? new Uint8Array(mask) : new Uint8Array(cellCount)
@@ -1286,11 +1789,121 @@ export function buildCutterLocationGrid(
     }
   }
 
-  const seedTipZ = computeSeparableLowerBoundSeed(data, width, height, cellSize, cutter)
   const cutterLocationZ = new Float64Array(cellCount)
   cutterLocationZ.fill(Number.NaN)
   const stats = options?.stats
   let validCells = 0
+
+  if (
+    cutter.kind === 'flat'
+    && neighborCells >= 6
+    && pad === 0
+    && heightMap.wallCoverage === undefined
+  ) {
+    const k = Math.max(0, Math.floor((outerRadius / cellSize) * Math.SQRT1_2 * (1 - 1e-12)))
+    const seedTipZ = new Float64Array(cellCount)
+    fillInscribedSquareFlatMax(data, width, height, k, seedTipZ)
+    const blockPyramid = getCachedHeightBlockPyramid(heightMap)
+    const rowChords = fastCircularRowChords(outerRadius, cellSize)
+    const outerRadiusSq = outerRadius * outerRadius
+
+    for (let row = 0; row < height; row += 1) {
+      const y = originY + (row + 0.5) * cellSize
+      const rowOff = row * width
+      for (let col = 0; col < width; col += 1) {
+        const at = rowOff + col
+        if (valid[at] === 0) continue
+        if (onlyFinite && !Number.isFinite(data[at])) {
+          valid[at] = 0
+          continue
+        }
+        const x = originX + (col + 0.5) * cellSize
+        const z = verifyFlatCornersAt(
+          row,
+          col,
+          x,
+          y,
+          seedTipZ[at],
+          k,
+          neighborCells,
+          outerRadiusSq,
+          heightMap,
+          blockPyramid,
+          rowChords,
+          stats,
+        )
+        if (!Number.isFinite(z)) {
+          valid[at] = 0
+          continue
+        }
+        cutterLocationZ[at] = axialLeave !== 0 ? z + axialLeave : z
+        validCells += 1
+      }
+    }
+
+    return {
+      cutterLocationZ,
+      valid,
+      validCells,
+      seedTipZ,
+    }
+  }
+
+  if (neighborCells < 24) {
+    const seedTipZ = new Float64Array(cellCount)
+    seedTipZ.fill(Number.NEGATIVE_INFINITY)
+    const blockPyramid = getCachedHeightBlockPyramid(heightMap)
+    const rowChords = fastCircularRowChords(neighbourRadius, cellSize)
+    const blockStats: BlockQueryStats | undefined = stats !== undefined
+      ? { visitedCells: 0, visitedBlocks: 0, prunedBlocks: 0 }
+      : undefined
+
+    for (let row = 0; row < height; row += 1) {
+      const y = originY + (row + 0.5) * cellSize
+      const rowOff = row * width
+      for (let col = 0; col < width; col += 1) {
+        const at = rowOff + col
+        if (valid[at] === 0) continue
+        if (onlyFinite && !Number.isFinite(data[at])) {
+          valid[at] = 0
+          continue
+        }
+        const x = originX + (col + 0.5) * cellSize
+        const z = safeToolTipZAtWithPyramid(
+          x,
+          y,
+          heightMap,
+          blockPyramid,
+          cutter,
+          pad,
+          rowChords,
+          blockStats,
+        )
+        if (!Number.isFinite(z)) {
+          valid[at] = 0
+          continue
+        }
+        cutterLocationZ[at] = axialLeave !== 0 ? z + axialLeave : z
+        validCells += 1
+      }
+    }
+
+    if (stats !== undefined && blockStats !== undefined) {
+      stats.visitedCells += blockStats.visitedCells
+      stats.visitedNodes += blockStats.visitedBlocks
+      stats.prunedNodes += blockStats.prunedBlocks
+    }
+
+    return {
+      cutterLocationZ,
+      valid,
+      validCells,
+      seedTipZ,
+    }
+  }
+
+  const pyramid = getCachedHeightMapPyramid(heightMap)
+  const seedTipZ = computeSeparableLowerBoundSeed(data, width, height, cellSize, cutter)
 
   for (let row = 0; row < height; row += 1) {
     const y = originY + (row + 0.5) * cellSize
@@ -1386,15 +1999,34 @@ export function segmentClearsPyramid(
   if (minC <= maxC && minR <= maxR) {
     const dipPlusLeave = latticeDipBound(cellSize, tool) + axialLeave
     const levels = pyramid.levels
+    const startLevel = selectStartLevel(levels, minR, maxR, minC, maxC)
+    const rootShift = levels[startLevel].shift
+    const r0 = minR >> rootShift
+    const r1 = maxR >> rootShift
+    const c0 = minC >> rootShift
+    const c1 = maxC >> rootShift
 
-    const checkNode = (levelIdx: number, nr: number, nc: number): boolean => {
-      const level = levels[levelIdx]
+    let sp = 0
+    for (let nr = r0; nr <= r1; nr += 1) {
+      for (let nc = c0; nc <= c1; nc += 1) {
+        stackLevel[sp] = startLevel
+        stackNr[sp] = nr
+        stackNc[sp] = nc
+        sp += 1
+      }
+    }
+
+    while (sp > 0) {
+      sp -= 1
+      const lvl = stackLevel[sp]
+      const nr = stackNr[sp]
+      const nc = stackNc[sp]
+      const level = levels[lvl]
       const nodeMax = level.maxZ[nr * level.cols + nc]
-      if (!Number.isFinite(nodeMax)) return true
-      if (minSegZ >= nodeMax + dipPlusLeave) return true
+      if (!Number.isFinite(nodeMax) || minSegZ >= nodeMax + dipPlusLeave) continue
 
-      if (levelIdx > 0) {
-        const prevLevel = levels[levelIdx - 1]
+      if (lvl > 0) {
+        const prevLevel = levels[lvl - 1]
         const prevShift = prevLevel.shift
         const stepShift = level.shift - prevShift
         const spanMask = (1 << stepShift) - 1
@@ -1408,16 +2040,19 @@ export function segmentClearsPyramid(
         const cc1 = (nc << stepShift) + spanMask < ccMax ? (nc << stepShift) + spanMask : ccMax
         for (let cr = cr0; cr <= cr1; cr += 1) {
           for (let cc = cc0; cc <= cc1; cc += 1) {
-            if (!checkNode(levelIdx - 1, cr, cc)) return false
+            stackLevel[sp] = lvl - 1
+            stackNr[sp] = cr
+            stackNc[sp] = cc
+            sp += 1
           }
         }
-        return true
+        continue
       }
 
-      const rStart = (nr << 1) > minR ? (nr << 1) : minR
-      const rEnd = (nr << 1) + 1 < maxR ? (nr << 1) + 1 : maxR
-      const cStart = (nc << 1) > minC ? (nc << 1) : minC
-      const cEnd = (nc << 1) + 1 < maxC ? (nc << 1) + 1 : maxC
+      const rStart = (nr << 2) > minR ? (nr << 2) : minR
+      const rEnd = (nr << 2) + 3 < maxR ? (nr << 2) + 3 : maxR
+      const cStart = (nc << 2) > minC ? (nc << 2) : minC
+      const cEnd = (nc << 2) + 3 < maxC ? (nc << 2) + 3 : maxC
       for (let r = rStart; r <= rEnd; r += 1) {
         const rowOff = r * width
         for (let c = cStart; c <= cEnd; c += 1) {
@@ -1426,19 +2061,6 @@ export function segmentClearsPyramid(
             return false
           }
         }
-      }
-      return true
-    }
-
-    const startLevel = selectStartLevel(levels, minR, maxR, minC, maxC)
-    const rootShift = levels[startLevel].shift
-    const r0 = minR >> rootShift
-    const r1 = maxR >> rootShift
-    const c0 = minC >> rootShift
-    const c1 = maxC >> rootShift
-    for (let nr = r0; nr <= r1; nr += 1) {
-      for (let nc = c0; nc <= c1; nc += 1) {
-        if (!checkNode(startLevel, nr, nc)) return false
       }
     }
   }
