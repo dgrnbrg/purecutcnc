@@ -26,6 +26,7 @@ import type { ToolpathMove, ToolpathResult } from '../toolpaths/types'
 import { cutterProfileCode, outlineMasks, refineEdgeCrossings, stampEdgeCrossings, SweptCutter } from './edgeCrossings'
 import { createSimulationGrid } from './grid'
 import { appendMoveTableEntry, moveTableDistanceSq, moveTableRadius, moveTableReach, moveTableToolSlot, reserveMoveTable, WINNER_UNKNOWN } from './moveTable'
+import { createTileSegmentArena } from './tileSegmentArena'
 import { cutterRayIntervalInPlace } from './tools'
 import type { DirtyRegion, SimulationBuildOptions, SimulationGrid, SimulationReplayItem, SimulationResult, SimulationStats } from './types'
 
@@ -1627,6 +1628,7 @@ export function replayItemsIntoGrid(
   const warnings: ToolpathWarning[] = []
   let processedMoveCount = 0
   reserveReplayMoves(grid, items)
+  ensureTileArena(grid)
   DEFERRING_CROSSINGS.add(grid)
   try {
     for (const item of items) {
@@ -1674,9 +1676,20 @@ function replayToolSlot(grid: SimulationGrid, item: SimulationReplayItem): numbe
   return grid.moveTable ? moveTableToolSlot(grid.moveTable, item) : -1
 }
 
+/** Ensure a flat block grid with `moveTable` carries its coarse-tile arena. */
+function ensureTileArena(grid: SimulationGrid): void {
+  if (!grid.moveTable || grid.tileArena) return
+  grid.tileArena = createTileSegmentArena(grid, grid.moveTable)
+}
+
 /** Add a replayed move to the grid's table: its winner index, or undefined. */
-function replayWinnerIndex(grid: SimulationGrid, slot: number, move: ToolpathMove): number | undefined {
-  return slot >= 0 && grid.moveTable ? appendMoveTableEntry(grid.moveTable, move, slot) : undefined
+function replayWinnerIndex(grid: SimulationGrid, slot: number, move: ToolpathMove, bowlTray?: BowlTrayGeometry): number | undefined {
+  if (slot < 0 || !grid.moveTable) return undefined
+  const index = appendMoveTableEntry(grid.moveTable, move, slot)
+  if (grid.tileArena) {
+    grid.tileArena.appendMove(index, bowlTray, move)
+  }
+  return index
 }
 
 function replayItemIntoGrid(grid: SimulationGrid, item: SimulationReplayItem): { processedMoveCount: number; warnings: ToolpathWarning[] } {
@@ -1688,7 +1701,7 @@ function replayItemIntoGrid(grid: SimulationGrid, item: SimulationReplayItem): {
       continue
     }
 
-    applyMoveToGrid(grid, move, item.toolRadius, item.toolType, item.vBitAngle, move, 1, replayWinnerIndex(grid, slot, move), item.bowlTray, item.taperedBall)
+    applyMoveToGrid(grid, move, item.toolRadius, item.toolType, item.vBitAngle, move, 1, replayWinnerIndex(grid, slot, move, item.bowlTray), item.bowlTray, item.taperedBall)
     processedMoveCount += 1
   }
 
@@ -1815,6 +1828,7 @@ export async function replayItemsIntoGridChunked(
   // Crossings are recorded once the heights are final (see CrossingFinalizer).
   const crossings = grid.edgeCrossings
   reserveReplayMoves(grid, items)
+  ensureTileArena(grid)
   DEFERRING_CROSSINGS.add(grid)
   try {
     for (const [itemIndex, item] of items.entries()) {
@@ -1824,7 +1838,7 @@ export async function replayItemsIntoGridChunked(
           continue
         }
         if (options.signal?.aborted) return null
-        applyMoveToGrid(grid, move, item.toolRadius, item.toolType, item.vBitAngle, move, 1, replayWinnerIndex(grid, slot, move), item.bowlTray, item.taperedBall)
+        applyMoveToGrid(grid, move, item.toolRadius, item.toolType, item.vBitAngle, move, 1, replayWinnerIndex(grid, slot, move, item.bowlTray), item.bowlTray, item.taperedBall)
         processedMoveCount += 1
         if (Date.now() - sliceStart >= sliceMs) {
           await yieldToPaint()
