@@ -30,6 +30,8 @@ import {
   encodeLz4Frame,
 } from './lz4Codec'
 import {
+  LAN_CHUNK_HEADER_BYTES,
+  LAN_CHUNK_MAGIC,
   LAN_FRAME_MAGIC,
   LAN_OPCODES,
   LAN_PROTOCOL_BUILD_HASH,
@@ -88,6 +90,9 @@ function makeFakeLanPeer(options: {
   readonly cores?: number
   readonly failOnBatch?: boolean
   readonly hangOnBatch?: boolean
+  readonly shouldHang?: () => boolean
+  readonly onInstall?: (kernelId: string, epoch: number) => void
+  readonly onHangBatchCaptured?: (emitStaleReply: () => void) => void
 }): LanPeerPort<{ readonly mesh: Float32Array; readonly scale: number }, { readonly x: number }, number> {
   let replyHandler: ((reply: ComputeWorkerReply<number>) => void) | null = null
   let failureHandler: ((err: Error) => void) | null = null
@@ -141,6 +146,7 @@ function makeFakeLanPeer(options: {
     },
     post(message) {
       if (message.kind === 'install') {
+        options.onInstall?.(message.kernelId, message.epoch)
         const hydrated = hydrateSetupBlobs(message.setup, blobCache) as {
           readonly mesh: Float32Array
           readonly scale: number
@@ -154,7 +160,20 @@ function makeFakeLanPeer(options: {
           })
         })
       } else if (message.kind === 'batch') {
-        if (options.hangOnBatch) return
+        if (options.hangOnBatch || options.shouldHang?.()) {
+          options.onHangBatchCaptured?.(() => {
+            replyHandler?.({
+              kind: 'result',
+              epoch: message.epoch,
+              batchId: message.batchId,
+              results: message.jobs.map((job) => ({
+                jobIndex: job.jobIndex,
+                payload: -999,
+              })),
+            })
+          })
+          return
+        }
         if (options.failOnBatch) {
           connected = false
           queueMicrotask(() => {
@@ -536,6 +555,238 @@ async function run(): Promise<void> {
     const telemetry = router.getPeerTelemetry('flaky-peer')!
     assert.equal(telemetry.healthy, false)
     assert.ok(telemetry.circuitOpenUntilMs > Date.now())
+  })
+
+  await test('LanChunkReassembler rejects spoofed totalChunks without heap amplification or evicting pending entries', () => {
+    let nowMs = 1_000
+    const reassembler = new LanChunkReassembler(1024, 2, 30_000, undefined, () => nowMs)
+    const msg1 = new Uint8Array(90).fill(0x11)
+    const msg2 = new Uint8Array(90).fill(0x22)
+    const chunks1 = chunkLanFrame(msg1, 10, 66)
+    const chunks2 = chunkLanFrame(msg2, 11, 66)
+    assert.equal(chunks1.length, 2)
+    assert.equal(chunks2.length, 2)
+
+    assert.equal(reassembler.push(chunks1[0]), null)
+    assert.equal(reassembler.push(chunks2[0]), null)
+    assert.equal(reassembler.getPendingCount(), 2)
+
+    const makeRawChunk = (msgId: number, idx: number, total: number, payloadLen: number): Uint8Array => {
+      const pkt = new Uint8Array(LAN_CHUNK_HEADER_BYTES + payloadLen)
+      const view = new DataView(pkt.buffer)
+      view.setUint32(0, LAN_CHUNK_MAGIC, false)
+      view.setUint32(4, msgId, true)
+      view.setUint32(8, idx, true)
+      view.setUint32(12, total, true)
+      return pkt
+    }
+
+    assert.throws(
+      () => reassembler.push(makeRawChunk(999, 0, 2_097_153, 1)),
+      RangeError,
+      'oversized totalChunks must be rejected before touching pending map',
+    )
+    assert.throws(
+      () => reassembler.push(makeRawChunk(998, 0, 2, 0)),
+      /empty chunk payload/,
+      'empty multi-chunk frame must be rejected before touching pending map',
+    )
+    assert.throws(
+      () => reassembler.push(makeRawChunk(997, 0, 0, 4)),
+      /invalid chunk index/,
+    )
+    assert.equal(reassembler.getPendingCount(), 2, 'malformed chunks must NOT evict valid pending messages')
+
+    assert.deepEqual(reassembler.push(chunks1[1]), msg1)
+    assert.deepEqual(reassembler.push(chunks2[1]), msg2)
+    assert.equal(reassembler.getPendingCount(), 0)
+    assert.equal(reassembler.getBufferedBytes(), 0)
+
+    // Verify sparse Map handles large-but-in-bound totalChunks with O(1) memory & TTL pruning.
+    const defaultCap = new LanChunkReassembler(undefined, 2, 30_000, undefined, () => nowMs)
+    assert.equal(defaultCap.push(makeRawChunk(777, 0, 2_097_153, 1)), null)
+    assert.equal(defaultCap.getPendingCount(), 1)
+    assert.equal(defaultCap.getBufferedBytes(), 1)
+    nowMs += 31_000
+    assert.deepEqual(defaultCap.push(makeRawChunk(778, 0, 1, 2)), new Uint8Array([0, 0]))
+    // Trigger TTL prune via a valid multi-chunk packet.
+    assert.equal(defaultCap.push(makeRawChunk(779, 0, 2, 3)), null)
+    assert.equal(defaultCap.getPendingCount(), 1)
+    assert.equal(defaultCap.getBufferedBytes(), 3)
+  })
+
+  await test('Hung peer trips hedgeTimer, increments consecutiveFailures & circuit breaker without corrupting subsequent batches', async () => {
+    let hangMode = true
+    let nowMs = 1_000_000
+    const staleReplyEmitters: Array<() => void> = []
+
+    const peer = makeFakeLanPeer({
+      peerId: 'hung-peer',
+      rttMs: 1,
+      bandwidthBytesPerSec: 50 * 1024 * 1024,
+      shouldHang: () => hangMode,
+      onHangBatchCaptured: (emit) => {
+        staleReplyEmitters.push(emit)
+      },
+    })
+    const router = new LanCostModelRouter({ circuitCooldownMs: 5_000, now: () => nowMs })
+    router.registerPeer(peer as unknown as LanPeerPort)
+
+    const kernel: ComputeKernel<{ readonly mesh: Float32Array; readonly scale: number }, { readonly x: number }, number> = {
+      kernelId: 'test:hung-hedge',
+      create(setup) {
+        return {
+          run(jobs) {
+            return jobs.map((j) => ({ jobIndex: j.jobIndex, payload: j.payload.x * setup.scale }))
+          },
+        }
+      },
+    }
+    const jobs = [
+      { jobIndex: 0, payload: { x: 2 } },
+      { jobIndex: 1, payload: { x: 4 } },
+      { jobIndex: 2, payload: { x: 6 } },
+    ]
+    const setup1 = { mesh: new Float32Array(16), scale: 3 }
+    const out1 = await router.executeBatch({
+      kernel,
+      setup: setup1,
+      contextKey: 'hung-op-1',
+      jobs,
+      estimatedLocalComputeMs: 2000,
+      inputBytes: 1024,
+      outputBytes: 512,
+      minHedgeDelayMs: 25,
+    })
+    assert.equal(out1.routing.fallbackToLocal, true)
+    assert.ok(out1.routing.hedgedCompleted > 0)
+    assert.deepEqual(out1.results.map((r) => r.payload), [6, 12, 18])
+
+    const telAfterTimeout = router.getPeerTelemetry('hung-peer')!
+    assert.equal(telAfterTimeout.consecutiveFailures, 1, 'hedge timeout must increment consecutiveFailures')
+    assert.equal(telAfterTimeout.healthy, false)
+    assert.equal(telAfterTimeout.circuitOpenUntilMs, 1_005_000)
+
+    // Batch 2 during cooldown must stay local instead of hammering hung peer.
+    nowMs = 1_001_000
+    const out2 = await router.executeBatch({
+      kernel,
+      setup: setup1,
+      contextKey: 'hung-op-2',
+      jobs,
+      estimatedLocalComputeMs: 2000,
+      inputBytes: 1024,
+      outputBytes: 512,
+      minHedgeDelayMs: 25,
+    })
+    assert.equal(out2.routing.remoteDispatched, 0, 'open circuit breaker must keep batch 2 local')
+    assert.deepEqual(out2.results.map((r) => r.payload), [6, 12, 18])
+
+    // Recover after cooldown; emit stale reply from batch 1 while batch 3 executes.
+    assert.ok(staleReplyEmitters.length >= 1, 'hung batch 1 reply emitter must be captured')
+    nowMs = 1_010_000
+    hangMode = false
+    router.recordPeerRecovered('hung-peer')
+    for (const emit of staleReplyEmitters) emit()
+    const out3 = await router.executeBatch({
+      kernel,
+      setup: { mesh: new Float32Array(16), scale: 7 },
+      contextKey: 'recovered-op-3',
+      jobs,
+      estimatedLocalComputeMs: 2000,
+      inputBytes: 1024,
+      outputBytes: 512,
+      minHedgeDelayMs: 200,
+    })
+    for (const emit of staleReplyEmitters) emit()
+    assert.ok(out3.routing.remoteCompleted > 0, 'recovered peer must execute batch 3 remotely')
+    assert.deepEqual(out3.results.map((r) => r.payload), [14, 28, 42])
+  })
+
+  await test('AbortSignal cancels in-flight routed batch promptly without blaming peer', async () => {
+    const peer = makeFakeLanPeer({
+      peerId: 'abort-peer',
+      rttMs: 1,
+      bandwidthBytesPerSec: 50 * 1024 * 1024,
+      hangOnBatch: true,
+    })
+    const router = new LanCostModelRouter()
+    router.registerPeer(peer as unknown as LanPeerPort)
+    const kernel: ComputeKernel<{ readonly mesh: Float32Array; readonly scale: number }, { readonly x: number }, number> = {
+      kernelId: 'test:abort',
+      create(setup) {
+        return {
+          run(jobs) {
+            return jobs.map((j) => ({ jobIndex: j.jobIndex, payload: j.payload.x * setup.scale }))
+          },
+        }
+      },
+    }
+    const ac = new AbortController()
+    setTimeout(() => ac.abort(), 15)
+    const t0 = Date.now()
+    await assert.rejects(
+      router.executeBatch({
+        kernel,
+        setup: { mesh: new Float32Array(16), scale: 2 },
+        contextKey: 'abort-ctx',
+        jobs: [{ jobIndex: 0, payload: { x: 1 } }, { jobIndex: 1, payload: { x: 2 } }],
+        estimatedLocalComputeMs: 2000,
+        inputBytes: 1024,
+        outputBytes: 512,
+        minHedgeDelayMs: 5_000,
+        signal: ac.signal,
+      }),
+      (err: unknown) => err instanceof Error && err.name === 'AbortError',
+    )
+    const elapsedMs = Date.now() - t0
+    assert.ok(elapsedMs < 1000, `abort took ${elapsedMs}ms instead of cancelling promptly`)
+    assert.equal(router.getPeerTelemetry('abort-peer')!.consecutiveFailures, 0)
+  })
+
+  await test('Kernel switches re-install setup even when contextKey matches', async () => {
+    const installedKernels: string[] = []
+    const peer = makeFakeLanPeer({
+      peerId: 'kernel-switch-peer',
+      rttMs: 1,
+      bandwidthBytesPerSec: 50 * 1024 * 1024,
+      onInstall: (kernelId) => installedKernels.push(kernelId),
+    })
+    const router = new LanCostModelRouter()
+    router.registerPeer(peer as unknown as LanPeerPort)
+    const kernelA: ComputeKernel<{ readonly mesh: Float32Array; readonly scale: number }, { readonly x: number }, number> = {
+      kernelId: 'test:kernel-a',
+      create(setup) {
+        return { run: (jobs) => jobs.map((j) => ({ jobIndex: j.jobIndex, payload: j.payload.x * setup.scale })) }
+      },
+    }
+    const kernelB: ComputeKernel<{ readonly mesh: Float32Array; readonly scale: number }, { readonly x: number }, number> = {
+      kernelId: 'test:kernel-b',
+      create(setup) {
+        return { run: (jobs) => jobs.map((j) => ({ jobIndex: j.jobIndex, payload: j.payload.x * setup.scale })) }
+      },
+    }
+    const sharedSetup = { mesh: new Float32Array(16), scale: 5 }
+    const jobs = [{ jobIndex: 0, payload: { x: 2 } }, { jobIndex: 1, payload: { x: 3 } }]
+    await router.executeBatch({
+      kernel: kernelA,
+      setup: sharedSetup,
+      contextKey: 'same-ctx',
+      jobs,
+      estimatedLocalComputeMs: 2000,
+      inputBytes: 1024,
+      outputBytes: 512,
+    })
+    await router.executeBatch({
+      kernel: kernelB,
+      setup: sharedSetup,
+      contextKey: 'same-ctx',
+      jobs,
+      estimatedLocalComputeMs: 2000,
+      inputBytes: 1024,
+      outputBytes: 512,
+    })
+    assert.deepEqual(installedKernels, ['test:kernel-a', 'test:kernel-b'])
   })
 
   console.log(`\n${passed} passed, ${failed} failed`)

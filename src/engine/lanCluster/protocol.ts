@@ -884,24 +884,49 @@ export function chunkLanFrame(
   return chunks
 }
 
+export const LAN_CHUNK_DEFAULT_TTL_MS = 30_000
+
 interface PendingChunkAssembly {
   readonly totalChunks: number
-  readonly chunks: Array<Uint8Array | null>
-  receivedChunks: number
+  readonly chunks: Map<number, Uint8Array>
   totalBytes: number
+  updatedAtMs: number
 }
 
 export class LanChunkReassembler {
   private readonly pending = new Map<number, PendingChunkAssembly>()
   private readonly maxFrameBytes: number
   private readonly maxConcurrentMessages: number
+  private readonly entryTtlMs: number
+  private readonly maxBufferedBytes: number
+  private readonly now: () => number
+  private totalBufferedBytes = 0
 
   constructor(
     maxFrameBytes: number = LAN_MAX_FRAME_BYTES,
     maxConcurrentMessages: number = 64,
+    entryTtlMs: number = LAN_CHUNK_DEFAULT_TTL_MS,
+    maxBufferedBytes?: number,
+    now: () => number = Date.now,
   ) {
     this.maxFrameBytes = maxFrameBytes
     this.maxConcurrentMessages = maxConcurrentMessages
+    this.entryTtlMs = entryTtlMs
+    this.maxBufferedBytes = maxBufferedBytes ?? Math.min(2 * LAN_MAX_FRAME_BYTES, Math.max(maxFrameBytes, maxFrameBytes * 4))
+    this.now = now
+  }
+
+  private deletePending(messageId: number, entry: PendingChunkAssembly): void {
+    this.pending.delete(messageId)
+    this.totalBufferedBytes = Math.max(0, this.totalBufferedBytes - entry.totalBytes)
+  }
+
+  private pruneExpired(nowMs: number): void {
+    for (const [id, entry] of this.pending) {
+      if (nowMs - entry.updatedAtMs > this.entryTtlMs) {
+        this.deletePending(id, entry)
+      }
+    }
   }
 
   push(packet: Uint8Array): Uint8Array | null {
@@ -916,67 +941,95 @@ export class LanChunkReassembler {
     const messageId = view.getUint32(4, true)
     const chunkIndex = view.getUint32(8, true)
     const totalChunks = view.getUint32(12, true)
+    const payloadBytes = packet.byteLength - LAN_CHUNK_HEADER_BYTES
     if (totalChunks === 0 || chunkIndex >= totalChunks) {
       throw new Error(`lanCluster: invalid chunk index ${chunkIndex}/${totalChunks}`)
     }
+    if (payloadBytes > this.maxFrameBytes) {
+      throw new RangeError(`lanCluster: chunk payload ${payloadBytes} exceeds maxFrameBytes ${this.maxFrameBytes}`)
+    }
     if (totalChunks === 1) {
-      const payload = packet.slice(LAN_CHUNK_HEADER_BYTES)
-      if (payload.byteLength > this.maxFrameBytes) {
-        throw new RangeError(`lanCluster: single chunk ${payload.byteLength} exceeds maxFrameBytes`)
-      }
-      return payload
+      return packet.slice(LAN_CHUNK_HEADER_BYTES)
+    }
+    if (payloadBytes === 0) {
+      throw new Error(`lanCluster: empty chunk payload in multi-chunk frame ${messageId}`)
+    }
+    const maxAllowedChunks = Math.ceil(this.maxFrameBytes / 16) + 1
+    if (totalChunks > maxAllowedChunks) {
+      throw new RangeError(`lanCluster: excessive totalChunks ${totalChunks}`)
     }
 
+    const nowMs = this.now()
+    this.pruneExpired(nowMs)
+
     let entry = this.pending.get(messageId)
-    if (!entry) {
-      if (this.pending.size >= this.maxConcurrentMessages) {
-        const oldestKey = this.pending.keys().next().value
-        if (oldestKey !== undefined) this.pending.delete(oldestKey)
+    if (entry !== undefined) {
+      if (entry.totalChunks !== totalChunks) {
+        this.deletePending(messageId, entry)
+        throw new Error(`lanCluster: mismatched totalChunks for message ${messageId}`)
       }
-      if (totalChunks > Math.ceil(this.maxFrameBytes / 16) + 1) {
-        throw new RangeError(`lanCluster: excessive totalChunks ${totalChunks}`)
+      if (entry.chunks.has(chunkIndex)) {
+        throw new Error(`lanCluster: duplicate chunk ${chunkIndex} for message ${messageId}`)
+      }
+      if (entry.totalBytes + payloadBytes > this.maxFrameBytes) {
+        this.deletePending(messageId, entry)
+        throw new RangeError(
+          `lanCluster: assembled message ${messageId} exceeds maxFrameBytes ${this.maxFrameBytes}`,
+        )
+      }
+    } else {
+      if (payloadBytes > this.maxBufferedBytes) {
+        throw new RangeError(`lanCluster: chunk payload ${payloadBytes} exceeds maxBufferedBytes ${this.maxBufferedBytes}`)
+      }
+      while (
+        (this.pending.size >= this.maxConcurrentMessages
+          || this.totalBufferedBytes + payloadBytes > this.maxBufferedBytes)
+        && this.pending.size > 0
+      ) {
+        const oldestKey = this.pending.keys().next().value
+        if (oldestKey === undefined) break
+        const oldest = this.pending.get(oldestKey)!
+        this.deletePending(oldestKey, oldest)
       }
       entry = {
         totalChunks,
-        chunks: new Array<Uint8Array | null>(totalChunks).fill(null),
-        receivedChunks: 0,
+        chunks: new Map<number, Uint8Array>(),
         totalBytes: 0,
+        updatedAtMs: nowMs,
       }
       this.pending.set(messageId, entry)
-    } else if (entry.totalChunks !== totalChunks) {
-      this.pending.delete(messageId)
-      throw new Error(`lanCluster: mismatched totalChunks for message ${messageId}`)
     }
 
-    if (entry.chunks[chunkIndex] !== null) {
-      throw new Error(`lanCluster: duplicate chunk ${chunkIndex} for message ${messageId}`)
-    }
     const payload = packet.slice(LAN_CHUNK_HEADER_BYTES)
-    if (entry.totalBytes + payload.byteLength > this.maxFrameBytes) {
-      this.pending.delete(messageId)
-      throw new RangeError(
-        `lanCluster: assembled message ${messageId} exceeds maxFrameBytes ${this.maxFrameBytes}`,
-      )
-    }
-    entry.chunks[chunkIndex] = payload
-    entry.receivedChunks += 1
+    entry.chunks.set(chunkIndex, payload)
     entry.totalBytes += payload.byteLength
+    entry.updatedAtMs = nowMs
+    this.totalBufferedBytes += payload.byteLength
 
-    if (entry.receivedChunks < entry.totalChunks) return null
+    if (entry.chunks.size < entry.totalChunks) return null
 
-    this.pending.delete(messageId)
+    this.deletePending(messageId, entry)
     const assembled = new Uint8Array(entry.totalBytes)
     let offset = 0
     for (let i = 0; i < entry.totalChunks; i += 1) {
-      const part = entry.chunks[i]!
+      const part = entry.chunks.get(i)!
       assembled.set(part, offset)
       offset += part.byteLength
     }
     return assembled
   }
 
+  getPendingCount(): number {
+    return this.pending.size
+  }
+
+  getBufferedBytes(): number {
+    return this.totalBufferedBytes
+  }
+
   clear(): void {
     this.pending.clear()
+    this.totalBufferedBytes = 0
   }
 }
 

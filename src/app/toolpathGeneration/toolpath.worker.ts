@@ -148,6 +148,14 @@ interface GenerationResources {
 let current: GenerationResources | null = null
 let nestedTransport: NestedWorkerTransport | null = null
 let lanBridge: LanWorkerRouterBridge | null = null
+let activeBatchAbort: AbortController | null = null
+
+function resetLanBatchAbort(next: AbortController | null = null): void {
+  if (activeBatchAbort !== null) {
+    activeBatchAbort.abort()
+  }
+  activeBatchAbort = next
+}
 
 function ensureLanBridge(): LanWorkerRouterBridge {
   if (lanBridge === null) {
@@ -226,6 +234,8 @@ function handleLoadSnapshot(message: MainToWorker & { kind: 'loadSnapshot' }): v
   // A new snapshot ends whatever the old one was computing: the pool's operation
   // data describes the previous project and must not be sampled again.
   generation += 1
+  resetLanBatchAbort(null)
+  lanBridge?.resetInstalledContexts()
   void releaseResources(takeCurrent())
   nestedTransport?.evictContext()
   // Model assets decode into a module-level cache in this realm. The main
@@ -379,6 +389,8 @@ async function handleGenerate(
 
   generation += 1
   const seq = generation
+  const batchAbort = new AbortController()
+  resetLanBatchAbort(batchAbort)
   // A request that arrives while the previous one is waiting on angle workers
   // ends it here: the pool is disposed, which rejects its batch, and the late
   // result is dropped by the counter rather than posted.
@@ -405,6 +417,7 @@ async function handleGenerate(
           kernelId: string,
         ) => ComputeKernel<TSetup, TJob, TResult> | undefined,
         resolveParallelism(availableParallelism),
+        batchAbort.signal,
       )
     : transport.supported
       ? {
@@ -414,7 +427,7 @@ async function handleGenerate(
             jobs: readonly ComputeJob<TJob>[],
             batchOptions?: { readonly contextKey?: string },
           ): Promise<readonly ComputeJobResult<TResult>[] | null> {
-            if (seq !== generation) throw new Error('generation superseded')
+            if (seq !== generation || batchAbort.signal.aborted) throw new Error('generation superseded')
             const kernel = getRegisteredComputeKernel(kernelId) as ComputeKernel<TSetup, TJob, TResult> | undefined
             if (!kernel) return null
             const pool = transport.getOrCreatePool(kernel)
@@ -438,6 +451,8 @@ async function handleGenerate(
       detail: error instanceof Error ? error.stack : undefined,
     })
     return
+  } finally {
+    if (activeBatchAbort === batchAbort) activeBatchAbort = null
   }
 
   if (seq !== generation) return

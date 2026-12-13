@@ -146,6 +146,8 @@ export interface LanWorkerRouterBridge {
   attachRtcPort(peerId: string, label: string, cores: number, port: LanPortLike): void
   releaseRtcPort(peerId: string): void
   hasActivePeers(): boolean
+  abortActiveBatches(): void
+  resetInstalledContexts(): void
   createSurfacePoolProvider(
     getLocalPool: <TSetup, TJob, TResult>(
       kernel: ComputeKernel<TSetup, TJob, TResult>,
@@ -154,6 +156,7 @@ export interface LanWorkerRouterBridge {
       kernelId: string,
     ) => ComputeKernel<TSetup, TJob, TResult> | undefined,
     localParallelism: number | undefined,
+    signal?: AbortSignal,
   ): SurfaceComputePoolProvider
   dispose(): void
 }
@@ -230,14 +233,29 @@ export function createLanWorkerRouterBridge(): LanWorkerRouterBridge {
     releaseRtcPort,
     hasActivePeers,
 
-    createSurfacePoolProvider(getLocalPool, getKernel, localParallelism) {
+    abortActiveBatches() {
+      router.abortActiveBatches()
+    },
+
+    resetInstalledContexts() {
+      router.abortActiveBatches()
+      router.resetInstalledContexts()
+    },
+
+    createSurfacePoolProvider(getLocalPool, getKernel, localParallelism, signal) {
       return {
         async runKernelBatch<TSetup, TJob, TResult>(
           kernelId: string,
           setup: TSetup,
           jobs: readonly ComputeJob<TJob>[],
-          batchOptions?: { readonly contextKey?: string },
+          batchOptions?: { readonly contextKey?: string; readonly signal?: AbortSignal },
         ): Promise<readonly ComputeJobResult<TResult>[] | null> {
+          const effectiveSignal = batchOptions?.signal ?? signal
+          if (effectiveSignal?.aborted) {
+            const abortErr = new Error('lanCluster: batch aborted')
+            abortErr.name = 'AbortError'
+            throw abortErr
+          }
           const kernel = getKernel<TSetup, TJob, TResult>(kernelId)
           if (!kernel) return null
           const localPool = getLocalPool(kernel)
@@ -265,6 +283,7 @@ export function createLanWorkerRouterBridge(): LanWorkerRouterBridge {
             inputBytes,
             outputBytes: Math.max(1024, jobs.length * 4096),
             localCores: localParallelism ?? 2,
+            signal: effectiveSignal,
           })
           return outcome.results
         },
@@ -272,6 +291,8 @@ export function createLanWorkerRouterBridge(): LanWorkerRouterBridge {
     },
 
     dispose() {
+      router.abortActiveBatches()
+      router.resetInstalledContexts()
       for (const [id, entry] of wsClients) {
         router.unregisterPeer(id)
         entry.client.terminate()
