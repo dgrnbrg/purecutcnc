@@ -16,6 +16,7 @@
 
 import type { MachineDefinition, PlasmaTouchOff, RotaryDefinition } from '../../engine/gcode/types'
 import { resolveMachineKind, resolveOutputDialect, validateMachineDefinition } from '../../engine/gcode/types'
+import { convertLength, formatLength, type Units } from '../../utils/units'
 
 /**
  * Focused-form representation of a MachineDefinition. Only the fields most
@@ -48,6 +49,8 @@ export interface MachineFormData {
   rotaryAngleScalesWithUnits: boolean
   name: string
   fileExtension: string
+  /** Optional max cutting feed rate displayed in the active unit (`mm/min` or `in/min`). */
+  maxFeedRate: string
   mmCommand: string
   inchCommand: string
   header: string
@@ -91,8 +94,15 @@ function parseFormNumber(text: string): number {
   return text.trim() ? Number(text) : Number.NaN
 }
 
+/** Format a canonical mm/min maxFeedRate into the requested display units. */
+export function formatMaxFeedRate(maxFeedRateMm: number | undefined, units: Units): string {
+  if (maxFeedRateMm === undefined || !Number.isFinite(maxFeedRateMm)) return ''
+  const value = convertLength(maxFeedRateMm, 'mm', units)
+  return formatLength(value, units, { maximumFractionDigits: units === 'inch' ? 4 : 3 })
+}
+
 /** Extract focused form fields from a full MachineDefinition. */
-export function toFormData(def: MachineDefinition): MachineFormData {
+export function toFormData(def: MachineDefinition, units: Units = 'mm'): MachineFormData {
   // Prefilled so switching a machine to G-code piercing starts from values
   // that run, not blanks; they only reach the definition in that mode.
   const touchOff = def.plasma?.touchOff ?? DEFAULT_TOUCH_OFF
@@ -118,6 +128,7 @@ export function toFormData(def: MachineDefinition): MachineFormData {
     rotaryAngleScalesWithUnits: def.rotary?.angleScalesWithUnits === true,
     name: def.name,
     fileExtension: def.fileExtension,
+    maxFeedRate: formatMaxFeedRate(def.feedSpeed.maxFeedRate, units),
     mmCommand: def.units.mmCommand ?? '',
     inchCommand: def.units.inchCommand ?? '',
     header: joinLines(def.program.header),
@@ -137,6 +148,7 @@ export function toFormData(def: MachineDefinition): MachineFormData {
 export function mergeFormData(
   def: MachineDefinition,
   form: MachineFormData,
+  units: Units = 'mm',
 ): MachineDefinition {
   const { machineKind, plasma: _plasma, rotary: _rotary, ...base } = def
   // Empty arrays and a single blank line look alike in the form; an
@@ -168,6 +180,18 @@ export function mergeFormData(
           : {}),
       }
     : null
+  const mergeFeedSpeed = (): MachineDefinition['feedSpeed'] => {
+    if (form.maxFeedRate === formatMaxFeedRate(def.feedSpeed.maxFeedRate, units)) {
+      return def.feedSpeed
+    }
+    const { maxFeedRate: _omitted, ...rest } = def.feedSpeed
+    if (form.maxFeedRate.trim() === '') {
+      return rest
+    }
+    const parsed = parseFormNumber(form.maxFeedRate)
+    const maxFeedRate = Number.isFinite(parsed) ? convertLength(parsed, units, 'mm') : parsed
+    return { ...rest, maxFeedRate }
+  }
   return {
     ...base,
     ...(rotary ? { rotary } : {}),
@@ -220,6 +244,7 @@ export function mergeFormData(
       ...def.toolChange,
       commands: mergeLines(form.toolChangeCommands, def.toolChange.commands),
     },
+    feedSpeed: mergeFeedSpeed(),
     coolant:
       def.coolant || form.floodOnCommand || form.mistOnCommand || form.coolantOffCommand
         ? {

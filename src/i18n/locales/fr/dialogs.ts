@@ -365,6 +365,11 @@ export const dialogsFr: Record<keyof typeof dialogsEn, string> = {
   'dialogs.machineEditor.rotaryBorrowedMmOnly': "Un moteur emprunté lit l'angle comme une longueur : les programmes rotatifs sont exportés en mm uniquement.",
   'dialogs.machineEditor.rotaryZeroA': 'Ligne de mise à zéro de A (facultative)',
   'dialogs.machineEditor.rotaryZeroAHint': 'Exécutée avant chaque opération rotative ; laisser vide pour s’arrêter et mettre A à zéro à la main.',
+  'dialogs.machineEditor.maxFeedRate': 'Avance de coupe max.',
+  'dialogs.machineEditor.maxFeedRateUnitMm': 'mm/min',
+  'dialogs.machineEditor.maxFeedRateUnitInch': 'in/min',
+  'dialogs.machineEditor.maxFeedRatePlaceholder': 'Aucune limite',
+  'dialogs.machineEditor.maxFeedRateHint': 'Plafond maximal facultatif pour les vitesses d’avance de coupe (l’avance en plongée reste inchangée).',
   // ── Machine template diagnostics (#1119) ──
   'dialogs.machineDiagnostics.line': 'ligne {line}',
   'dialogs.machineDiagnostics.rule': 'règle : {rule}',

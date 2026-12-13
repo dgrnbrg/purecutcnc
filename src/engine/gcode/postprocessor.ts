@@ -25,7 +25,7 @@ import type {
   PostProcessorResult,
   OperationMotionTrace,
 } from './types'
-import { pinRotaryAxis, resolveMachineKind, resolveOutputDialect, rotaryBorrowedAxis, rotaryDirection, rotaryWord, machineCoordinateRapidCommand, machineExportDiagnostics } from './types'
+import { clampCuttingFeed, pinRotaryAxis, resolveMachineKind, resolveOutputDialect, rotaryBorrowedAxis, rotaryDirection, rotaryWord, machineCoordinateRapidCommand, machineExportDiagnostics } from './types'
 import { warningSeverity, type ToolpathWarning } from '../toolpaths/warningCodes'
 import { formatGCodeNumber, projectToMachinePoint } from './utils'
 import type { ToolpathPoint } from '../toolpaths/types'
@@ -456,6 +456,7 @@ function emitGcodeProgram(input: PostProcessorInput, linkedComments: string[]): 
 
   const formatValue = createEmittedValueFormatter(definition, outputUnits)
   const arcEmitOptions = createArcEmitOptions(definition, outputUnits, definition.motion.arcFormat)
+  const clampCutFeed = (feed: number): number => clampCuttingFeed(feed, definition, outputUnits)
 
   // #1016 C2 correction M1 — the square blank's turning clearance, in the
   // emitted machine frame. A square blank turns only at the generators' travel
@@ -1288,7 +1289,7 @@ function emitGcodeProgram(input: PostProcessorInput, linkedComments: string[]): 
       // not be saved, so both feeds are raised as errors here, where the
       // effective values and the emitted-precision formatter are both in scope.
       for (const [code, feed] of [
-        ['postPlasmaCutFeedMissing', step.cutFeed],
+        ['postPlasmaCutFeedMissing', clampCutFeed(step.cutFeed)],
         ['postPlasmaPlungeFeedMissing', step.plungeFeed],
       ] as const) {
         if (!Number.isFinite(feed) || feed <= 0 || formatValue(feed) <= 0) {
@@ -1351,9 +1352,9 @@ function emitGcodeProgram(input: PostProcessorInput, linkedComments: string[]): 
           emitMotionLine(definition.motion.linearCommand, { z: heights.cutHeight }, step.plungeFeed)
           for (const move of item.moves) {
             if (move.kind === 'linear') {
-              emitMotionLine(definition.motion.linearCommand, { x: move.point.x, y: move.point.y }, step.cutFeed)
+              emitMotionLine(definition.motion.linearCommand, { x: move.point.x, y: move.point.y }, clampCutFeed(step.cutFeed))
             } else {
-              emitArcLine(move, step.cutFeed)
+              emitArcLine(move, clampCutFeed(step.cutFeed))
             }
           }
           emitTemplateLine(block.torchOffCommand)
@@ -1400,7 +1401,7 @@ function emitGcodeProgram(input: PostProcessorInput, linkedComments: string[]): 
       operationTarget: operationTargetSummary(operation.target),
       toolNumber: step.toolNumber,
       toolName: safeCommentText(tool.name, definition),
-      feed: formatGCodeNumber(step.cutFeed, definition, outputUnits),
+      feed: formatGCodeNumber(clampCutFeed(step.cutFeed), definition, outputUnits),
       plungeFeed: formatGCodeNumber(step.plungeFeed, definition, outputUnits),
       rpm: formatGCodeNumber(rpm, definition, outputUnits),
     }
@@ -1727,7 +1728,7 @@ function emitGcodeProgram(input: PostProcessorInput, linkedComments: string[]): 
         direction: rotaryDirection(definition),
         effectiveFeed: (planned) => planned.kind === 'linear' && planned.moveKind === 'plunge'
           ? effectiveFeed('plunge', planned.feedScale, step.cutFeed, step.plungeFeed)
-          : effectiveFeed('cut', planned.feedScale, step.cutFeed, step.plungeFeed),
+          : clampCutFeed(effectiveFeed('cut', planned.feedScale, step.cutFeed, step.plungeFeed)),
       })
 
       plan.steps.forEach((d, index) => {
@@ -1739,7 +1740,7 @@ function emitGcodeProgram(input: PostProcessorInput, linkedComments: string[]): 
           leaveInverseTime()
           const feed = directive.mode === 'normal'
             ? directive.feed
-            : effectiveFeed('cut', d.feedScale, step.cutFeed, step.plungeFeed)
+            : clampCutFeed(effectiveFeed('cut', d.feedScale, step.cutFeed, step.plungeFeed))
           emitArcLine(d, feed)
         } else if (d.moveKind === 'rapid') {
           emitRapid(d.point)
