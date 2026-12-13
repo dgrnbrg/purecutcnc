@@ -72,9 +72,21 @@ import {
   WINNER_CUT_GLSL,
   WINNER_NO_CUT,
 } from './winnerShader'
+import {
+  acquireCachedGlProgram,
+  disposeCachedGpuReplayResources,
+  getCachedGpuReplayProgramCount,
+  hasVerifiedFboConfig,
+  markVerifiedFboConfig,
+  type CachedGlProgram,
+} from './gpuProgramCache'
 import { packMoveToolUniformTuple } from './winnerShading'
 
-export { MOVE_TABLE_MAX_MOVES }
+export {
+  MOVE_TABLE_MAX_MOVES,
+  disposeCachedGpuReplayResources,
+  getCachedGpuReplayProgramCount,
+}
 
 /** Maximum instanced move quads submitted in one `drawArraysInstanced` call. */
 export const GPU_REPLAY_CHUNK_SIZE = 65_536
@@ -730,37 +742,6 @@ class TrackedGlResources {
     }
   }
 
-  compileProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string): WebGLProgram | null {
-    const vs = gl.createShader(gl.VERTEX_SHADER)
-    const fs = gl.createShader(gl.FRAGMENT_SHADER)
-    if (!vs || !fs) {
-      if (vs) gl.deleteShader(vs)
-      if (fs) gl.deleteShader(fs)
-      return null
-    }
-    this.shaders.push(vs, fs)
-    gl.shaderSource(vs, vsSrc)
-    gl.compileShader(vs)
-    if (!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) {
-      return null
-    }
-    gl.shaderSource(fs, fsSrc)
-    gl.compileShader(fs)
-    if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) {
-      return null
-    }
-    const program = gl.createProgram()
-    if (!program) return null
-    this.programs.push(program)
-    gl.attachShader(program, vs)
-    gl.attachShader(program, fs)
-    gl.linkProgram(program)
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-      return null
-    }
-    return program
-  }
-
   createTexture2D(
     gl: WebGL2RenderingContext,
     width: number,
@@ -971,19 +952,19 @@ export function createGpuReplaySession(
   const { cols, rows } = grid
 
   try {
-    const pass1Program = res.compileProgram(
+    const pass1Program = acquireCachedGlProgram(
       gl,
       MOVE_QUAD_VS_GLSL,
       elig.hasFloatBlend ? PASS1_CUT_BLEND_FS_GLSL : PASS1_CUT_DEPTH_FS_GLSL,
     )
     const pass1DepthSeedProgram = elig.hasFloatBlend
       ? null
-      : res.compileProgram(gl, FULLSCREEN_QUAD_VS_GLSL, PASS1_DEPTH_SEED_FS_GLSL)
-    const pass2Program = hasWinners ? res.compileProgram(gl, MOVE_QUAD_VS_GLSL, PASS2_WINNERS_FS_GLSL) : null
-    const pass2SeedProgram = hasWinners ? res.compileProgram(gl, FULLSCREEN_QUAD_VS_GLSL, PASS2_SEED_DEPTH_FS_GLSL) : null
-    const pass3Program = res.compileProgram(gl, MOVE_QUAD_VS_GLSL, PASS3_CROSSINGS_FS_GLSL)
+      : acquireCachedGlProgram(gl, FULLSCREEN_QUAD_VS_GLSL, PASS1_DEPTH_SEED_FS_GLSL)
+    const pass2Program = hasWinners ? acquireCachedGlProgram(gl, MOVE_QUAD_VS_GLSL, PASS2_WINNERS_FS_GLSL) : null
+    const pass2SeedProgram = hasWinners ? acquireCachedGlProgram(gl, FULLSCREEN_QUAD_VS_GLSL, PASS2_SEED_DEPTH_FS_GLSL) : null
+    const pass3Program = acquireCachedGlProgram(gl, MOVE_QUAD_VS_GLSL, PASS3_CROSSINGS_FS_GLSL)
     const outlineProgram = options.outlinePassFragmentGlsl
-      ? res.compileProgram(
+      ? acquireCachedGlProgram(
           gl,
           FULLSCREEN_QUAD_VS_GLSL,
           `#version 300 es\nprecision highp float;\nprecision highp int;\n${options.outlinePassFragmentGlsl}`,
@@ -1098,12 +1079,15 @@ export function createGpuReplaySession(
     gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT32F, cols, rows)
     gl.bindRenderbuffer(gl.RENDERBUFFER, null)
 
+    const fboConfigKey = `${elig.hasFloatBlend}:${hasWinners}:${Boolean(outlineProgram)}`
+    const needFboCheck = !hasVerifiedFboConfig(gl, fboConfigKey)
+
     gl.bindFramebuffer(gl.FRAMEBUFFER, fboPass1)
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, topZTex, 0)
     if (!elig.hasFloatBlend) {
       gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRbo)
     }
-    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+    if (needFboCheck && gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
       res.disposeAll(gl)
       restoreDefaultGlState(gl, options.onResetGlState)
       return null
@@ -1112,7 +1096,7 @@ export function createGpuReplaySession(
     gl.bindFramebuffer(gl.FRAMEBUFFER, fboDepthSeed)
     gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRbo)
     gl.drawBuffers([gl.NONE])
-    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+    if (needFboCheck && gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
       res.disposeAll(gl)
       restoreDefaultGlState(gl, options.onResetGlState)
       return null
@@ -1122,7 +1106,7 @@ export function createGpuReplaySession(
       gl.bindFramebuffer(gl.FRAMEBUFFER, fboPass2)
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, winnersTex, 0)
       gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRbo)
-      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      if (needFboCheck && gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
         res.disposeAll(gl)
         restoreDefaultGlState(gl, options.onResetGlState)
         return null
@@ -1132,7 +1116,7 @@ export function createGpuReplaySession(
     gl.bindFramebuffer(gl.FRAMEBUFFER, fboPass3)
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, edgeCrossingsTex, 0)
     gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRbo)
-    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+    if (needFboCheck && gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
       res.disposeAll(gl)
       restoreDefaultGlState(gl, options.onResetGlState)
       return null
@@ -1141,11 +1125,15 @@ export function createGpuReplaySession(
     if (fboOutline && outlineCornersTex) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, fboOutline)
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, outlineCornersTex, 0)
-      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      if (needFboCheck && gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
         res.disposeAll(gl)
         restoreDefaultGlState(gl, options.onResetGlState)
         return null
       }
+    }
+
+    if (needFboCheck) {
+      markVerifiedFboConfig(gl, fboConfigKey)
     }
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, null)
@@ -1182,25 +1170,25 @@ export function createGpuReplaySession(
     }
 
     const bindMoveQuadUniforms = (
-      program: WebGLProgram,
+      prog: CachedGlProgram,
       moveStart: number,
       moveCurrent: number,
       moveElapsed: number,
       padCells: number,
     ): void => {
-      gl.uniform1i(gl.getUniformLocation(program, 'uMoveTable'), 0)
-      gl.uniform4fv(gl.getUniformLocation(program, 'uMoveTools'), toolsState.flat)
-      gl.uniform1i(gl.getUniformLocation(program, 'uMoveStart'), moveStart)
-      gl.uniform1i(gl.getUniformLocation(program, 'uMoveCurrent'), moveCurrent)
-      gl.uniform1f(gl.getUniformLocation(program, 'uMoveElapsed'), moveElapsed)
-      gl.uniform2f(gl.getUniformLocation(program, 'uOrigin'), grid.originX, grid.originY)
-      gl.uniform1f(gl.getUniformLocation(program, 'uCellSize'), grid.cellSize)
-      gl.uniform2i(gl.getUniformLocation(program, 'uGridSize'), cols, rows)
-      gl.uniform1i(gl.getUniformLocation(program, 'uPadCells'), padCells)
+      gl.uniform1i(prog.getUniformLocation('uMoveTable'), 0)
+      gl.uniform4fv(prog.getUniformLocation('uMoveTools'), toolsState.flat)
+      gl.uniform1i(prog.getUniformLocation('uMoveStart'), moveStart)
+      gl.uniform1i(prog.getUniformLocation('uMoveCurrent'), moveCurrent)
+      gl.uniform1f(prog.getUniformLocation('uMoveElapsed'), moveElapsed)
+      gl.uniform2f(prog.getUniformLocation('uOrigin'), grid.originX, grid.originY)
+      gl.uniform1f(prog.getUniformLocation('uCellSize'), grid.cellSize)
+      gl.uniform2i(prog.getUniformLocation('uGridSize'), cols, rows)
+      gl.uniform1i(prog.getUniformLocation('uPadCells'), padCells)
     }
 
     const drawMoveRange = (
-      program: WebGLProgram,
+      prog: CachedGlProgram,
       startIdx: number,
       endIdx: number,
       moveCurrent: number,
@@ -1208,8 +1196,8 @@ export function createGpuReplaySession(
       padCells: number,
     ): void => {
       if (endIdx < startIdx) return
-      const uStartLoc = gl.getUniformLocation(program, 'uMoveStart')
-      bindMoveQuadUniforms(program, startIdx, moveCurrent, moveElapsed, padCells)
+      const uStartLoc = prog.getUniformLocation('uMoveStart')
+      bindMoveQuadUniforms(prog, startIdx, moveCurrent, moveElapsed, padCells)
       gl.bindVertexArray(vao)
       for (let chunkStart = startIdx; chunkStart <= endIdx; chunkStart += GPU_REPLAY_CHUNK_SIZE) {
         const count = Math.min(GPU_REPLAY_CHUNK_SIZE, endIdx - chunkStart + 1)
@@ -1227,15 +1215,15 @@ export function createGpuReplaySession(
       gl.disable(gl.DEPTH_TEST)
       gl.disable(gl.SCISSOR_TEST)
       gl.colorMask(true, true, true, true)
-      gl.useProgram(outlineProgram)
+      gl.useProgram(outlineProgram.program)
       gl.activeTexture(gl.TEXTURE0)
       gl.bindTexture(gl.TEXTURE_2D, topZTex)
-      gl.uniform1i(gl.getUniformLocation(outlineProgram, 'uHeightfield'), 0)
+      gl.uniform1i(outlineProgram.getUniformLocation('uHeightfield'), 0)
       gl.activeTexture(gl.TEXTURE1)
       gl.bindTexture(gl.TEXTURE_2D, edgeCrossingsTex)
-      gl.uniform1i(gl.getUniformLocation(outlineProgram, 'uEdgeCrossings'), 1)
-      gl.uniform1f(gl.getUniformLocation(outlineProgram, 'uStockBottomZ'), grid.stockBottomZ)
-      gl.uniform1f(gl.getUniformLocation(outlineProgram, 'uCellSize'), grid.cellSize)
+      gl.uniform1i(outlineProgram.getUniformLocation('uEdgeCrossings'), 1)
+      gl.uniform1f(outlineProgram.getUniformLocation('uStockBottomZ'), grid.stockBottomZ)
+      gl.uniform1f(outlineProgram.getUniformLocation('uCellSize'), grid.cellSize)
       gl.bindVertexArray(vao)
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
       gl.bindVertexArray(null)
@@ -1303,13 +1291,13 @@ export function createGpuReplaySession(
         gl.depthMask(true)
         gl.depthFunc(gl.ALWAYS)
         gl.colorMask(false, false, false, false)
-        gl.useProgram(pass1DepthSeedProgram!)
+        gl.useProgram(pass1DepthSeedProgram!.program)
         gl.activeTexture(gl.TEXTURE0)
         gl.bindTexture(gl.TEXTURE_2D, topZTex)
-        gl.uniform1i(gl.getUniformLocation(pass1DepthSeedProgram!, 'uTopZ'), 0)
-        gl.uniform2i(gl.getUniformLocation(pass1DepthSeedProgram!, 'uGridSize'), cols, rows)
-        gl.uniform1f(gl.getUniformLocation(pass1DepthSeedProgram!, 'uZMin'), zBounds.zMin)
-        gl.uniform1f(gl.getUniformLocation(pass1DepthSeedProgram!, 'uInvZSpan'), zBounds.invZSpan)
+        gl.uniform1i(pass1DepthSeedProgram!.getUniformLocation('uTopZ'), 0)
+        gl.uniform2i(pass1DepthSeedProgram!.getUniformLocation('uGridSize'), cols, rows)
+        gl.uniform1f(pass1DepthSeedProgram!.getUniformLocation('uZMin'), zBounds.zMin)
+        gl.uniform1f(pass1DepthSeedProgram!.getUniformLocation('uInvZSpan'), zBounds.invZSpan)
         gl.bindVertexArray(vao)
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
         gl.bindVertexArray(null)
@@ -1320,13 +1308,13 @@ export function createGpuReplaySession(
         gl.depthFunc(gl.LESS)
       }
 
-      gl.useProgram(pass1Program)
+      gl.useProgram(pass1Program.program)
       gl.activeTexture(gl.TEXTURE0)
       gl.bindTexture(gl.TEXTURE_2D, moveTableTex)
-      gl.uniform1f(gl.getUniformLocation(pass1Program, 'uStockBottomZ'), grid.stockBottomZ)
+      gl.uniform1f(pass1Program.getUniformLocation('uStockBottomZ'), grid.stockBottomZ)
       if (!elig.hasFloatBlend) {
-        gl.uniform1f(gl.getUniformLocation(pass1Program, 'uZMin'), zBounds.zMin)
-        gl.uniform1f(gl.getUniformLocation(pass1Program, 'uInvZSpan'), zBounds.invZSpan)
+        gl.uniform1f(pass1Program.getUniformLocation('uZMin'), zBounds.zMin)
+        gl.uniform1f(pass1Program.getUniformLocation('uInvZSpan'), zBounds.invZSpan)
       }
       drawMoveRange(pass1Program, startIdx, clampedTarget, clampedTarget, clampedFrac, 1)
 
@@ -1340,26 +1328,26 @@ export function createGpuReplaySession(
           gl.bindFramebuffer(gl.FRAMEBUFFER, fboDepthSeed)
           gl.colorMask(false, false, false, false)
           gl.depthFunc(gl.ALWAYS)
-          gl.useProgram(pass2SeedProgram)
+          gl.useProgram(pass2SeedProgram.program)
           gl.activeTexture(gl.TEXTURE0)
           gl.bindTexture(gl.TEXTURE_2D, prevTopZTex)
-          gl.uniform1i(gl.getUniformLocation(pass2SeedProgram, 'uPrevTopZ'), 0)
+          gl.uniform1i(pass2SeedProgram.getUniformLocation('uPrevTopZ'), 0)
           gl.activeTexture(gl.TEXTURE1)
           gl.bindTexture(gl.TEXTURE_2D, topZTex)
-          gl.uniform1i(gl.getUniformLocation(pass2SeedProgram, 'uTopZ'), 1)
+          gl.uniform1i(pass2SeedProgram.getUniformLocation('uTopZ'), 1)
           gl.activeTexture(gl.TEXTURE2)
           gl.bindTexture(gl.TEXTURE_2D, winnersTex)
-          gl.uniform1i(gl.getUniformLocation(pass2SeedProgram, 'uWinners'), 2)
+          gl.uniform1i(pass2SeedProgram.getUniformLocation('uWinners'), 2)
           gl.activeTexture(gl.TEXTURE3)
           gl.bindTexture(gl.TEXTURE_2D, moveTableTex)
-          gl.uniform1i(gl.getUniformLocation(pass2SeedProgram, 'uMoveTable'), 3)
-          gl.uniform4fv(gl.getUniformLocation(pass2SeedProgram, 'uMoveTools'), toolsState.flat)
-          gl.uniform1i(gl.getUniformLocation(pass2SeedProgram, 'uPrevMoveCurrent'), currentMoveIndex)
-          gl.uniform1f(gl.getUniformLocation(pass2SeedProgram, 'uPrevMoveElapsed'), currentMoveFraction)
-          gl.uniform2f(gl.getUniformLocation(pass2SeedProgram, 'uOrigin'), grid.originX, grid.originY)
-          gl.uniform1f(gl.getUniformLocation(pass2SeedProgram, 'uCellSize'), grid.cellSize)
-          gl.uniform2i(gl.getUniformLocation(pass2SeedProgram, 'uGridSize'), cols, rows)
-          gl.uniform1f(gl.getUniformLocation(pass2SeedProgram, 'uMaxToolRadius'), toolsState.maxRadius)
+          gl.uniform1i(pass2SeedProgram.getUniformLocation('uMoveTable'), 3)
+          gl.uniform4fv(pass2SeedProgram.getUniformLocation('uMoveTools'), toolsState.flat)
+          gl.uniform1i(pass2SeedProgram.getUniformLocation('uPrevMoveCurrent'), currentMoveIndex)
+          gl.uniform1f(pass2SeedProgram.getUniformLocation('uPrevMoveElapsed'), currentMoveFraction)
+          gl.uniform2f(pass2SeedProgram.getUniformLocation('uOrigin'), grid.originX, grid.originY)
+          gl.uniform1f(pass2SeedProgram.getUniformLocation('uCellSize'), grid.cellSize)
+          gl.uniform2i(pass2SeedProgram.getUniformLocation('uGridSize'), cols, rows)
+          gl.uniform1f(pass2SeedProgram.getUniformLocation('uMaxToolRadius'), toolsState.maxRadius)
           gl.bindVertexArray(vao)
           gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
           gl.bindVertexArray(null)
@@ -1375,17 +1363,17 @@ export function createGpuReplaySession(
         }
 
         gl.depthFunc(gl.LESS)
-        gl.useProgram(pass2Program)
+        gl.useProgram(pass2Program.program)
         gl.activeTexture(gl.TEXTURE0)
         gl.bindTexture(gl.TEXTURE_2D, moveTableTex)
         gl.activeTexture(gl.TEXTURE1)
         gl.bindTexture(gl.TEXTURE_2D, topZTex)
-        gl.uniform1i(gl.getUniformLocation(pass2Program, 'uTopZ'), 1)
+        gl.uniform1i(pass2Program.getUniformLocation('uTopZ'), 1)
         gl.activeTexture(gl.TEXTURE2)
         gl.bindTexture(gl.TEXTURE_2D, initialTopZTex)
-        gl.uniform1i(gl.getUniformLocation(pass2Program, 'uInitialTopZ'), 2)
-        gl.uniform1f(gl.getUniformLocation(pass2Program, 'uStockBottomZ'), grid.stockBottomZ)
-        gl.uniform1f(gl.getUniformLocation(pass2Program, 'uMaxToolRadius'), toolsState.maxRadius)
+        gl.uniform1i(pass2Program.getUniformLocation('uInitialTopZ'), 2)
+        gl.uniform1f(pass2Program.getUniformLocation('uStockBottomZ'), grid.stockBottomZ)
+        gl.uniform1f(pass2Program.getUniformLocation('uMaxToolRadius'), toolsState.maxRadius)
         drawMoveRange(pass2Program, startIdx, clampedTarget, clampedTarget, clampedFrac, 1)
       }
 
@@ -1401,24 +1389,24 @@ export function createGpuReplaySession(
         gl.clearBufferfv(gl.COLOR, 0, new Float32Array([0, 0, 0, 0]))
       }
 
-      gl.useProgram(pass3Program)
+      gl.useProgram(pass3Program.program)
       gl.activeTexture(gl.TEXTURE0)
       gl.bindTexture(gl.TEXTURE_2D, moveTableTex)
       gl.activeTexture(gl.TEXTURE1)
       gl.bindTexture(gl.TEXTURE_2D, topZTex)
-      gl.uniform1i(gl.getUniformLocation(pass3Program, 'uTopZ'), 1)
-      gl.uniform1f(gl.getUniformLocation(pass3Program, 'uStockBottomZ'), grid.stockBottomZ)
+      gl.uniform1i(pass3Program.getUniformLocation('uTopZ'), 1)
+      gl.uniform1f(pass3Program.getUniformLocation('uStockBottomZ'), grid.stockBottomZ)
 
       // East edges (R, G)
       gl.clearBufferfv(gl.DEPTH, 0, new Float32Array([1.0]))
       gl.colorMask(true, true, false, false)
-      gl.uniform1i(gl.getUniformLocation(pass3Program, 'uAxis'), 0)
+      gl.uniform1i(pass3Program.getUniformLocation('uAxis'), 0)
       drawMoveRange(pass3Program, 0, clampedTarget, clampedTarget, clampedFrac, 1)
 
       // South edges (B, A)
       gl.clearBufferfv(gl.DEPTH, 0, new Float32Array([1.0]))
       gl.colorMask(false, false, true, true)
-      gl.uniform1i(gl.getUniformLocation(pass3Program, 'uAxis'), 1)
+      gl.uniform1i(pass3Program.getUniformLocation('uAxis'), 1)
       drawMoveRange(pass3Program, 0, clampedTarget, clampedTarget, clampedFrac, 1)
 
       gl.colorMask(true, true, true, true)

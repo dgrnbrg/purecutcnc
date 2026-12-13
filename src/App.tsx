@@ -258,7 +258,7 @@ function App() {
     simulationDetailCells,
     selectedOperation,
     selectedToolpath,
-    requestToolpath,
+    requestToolpath, getGpuReplayContext: () => simulationViewportRef.current?.getGpuVerifyContext?.()?.gl ?? null,
   })
 
   // The simulation viewport's Verify mode (issue #1269): runs only on demand.
