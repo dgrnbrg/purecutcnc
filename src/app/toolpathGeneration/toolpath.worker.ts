@@ -65,6 +65,12 @@ import {
   type ComputeKernel,
 } from '../../engine/computePool/protocol'
 import type { SurfaceComputePoolProvider } from '../../engine/toolpaths/surfaceParallelKernels'
+import {
+  createLanWorkerRouterBridge,
+  type LanEndpointDescriptor,
+  type LanPortLike,
+  type LanWorkerRouterBridge,
+} from '../../engine/lanCluster/workerRouterBridge'
 import { clearImportedModelCaches } from '../../engine/importedMesh'
 import { createRotaryAnglePool } from '../../engine/toolpaths/rotaryAnglePool'
 import type { RotaryAnglePool, RotaryAnglePoolStats } from '../../engine/toolpaths/rotaryAnglePool'
@@ -141,6 +147,14 @@ interface GenerationResources {
 
 let current: GenerationResources | null = null
 let nestedTransport: NestedWorkerTransport | null = null
+let lanBridge: LanWorkerRouterBridge | null = null
+
+function ensureLanBridge(): LanWorkerRouterBridge {
+  if (lanBridge === null) {
+    lanBridge = createLanWorkerRouterBridge()
+  }
+  return lanBridge
+}
 
 function resolveParallelism(explicit: number | undefined): number | undefined {
   if (explicit !== undefined) return explicit
@@ -332,7 +346,11 @@ function postResult(
   }
 }
 
-async function handleGenerate(identity: RequestIdentity, availableParallelism: number | undefined): Promise<void> {
+async function handleGenerate(
+  identity: RequestIdentity,
+  availableParallelism: number | undefined,
+  lanPeers?: readonly LanEndpointDescriptor[],
+): Promise<void> {
   if (!installed) {
     fail(identity, { category: 'protocol', message: 'generate arrived with no snapshot installed' })
     return
@@ -376,22 +394,34 @@ async function handleGenerate(identity: RequestIdentity, availableParallelism: n
   }
 
   const transport = ensureNestedTransport(availableParallelism)
-  const surfaceBatchPool: SurfaceComputePoolProvider | undefined = transport.supported
-    ? {
-        async runKernelBatch<TSetup, TJob, TResult>(
+  if (lanPeers !== undefined || lanBridge !== null) {
+    ensureLanBridge().syncWsEndpoints(lanPeers)
+  }
+  const hasLanPeers = lanBridge !== null && lanBridge.hasActivePeers()
+  const surfaceBatchPool: SurfaceComputePoolProvider | undefined = hasLanPeers
+    ? lanBridge!.createSurfacePoolProvider(
+        (kernel) => transport.getOrCreatePool(kernel),
+        getRegisteredComputeKernel as <TSetup, TJob, TResult>(
           kernelId: string,
-          setup: TSetup,
-          jobs: readonly ComputeJob<TJob>[],
-          batchOptions?: { readonly contextKey?: string },
-        ): Promise<readonly ComputeJobResult<TResult>[] | null> {
-          if (seq !== generation) throw new Error('generation superseded')
-          const kernel = getRegisteredComputeKernel(kernelId) as ComputeKernel<TSetup, TJob, TResult> | undefined
-          if (!kernel) return null
-          const pool = transport.getOrCreatePool(kernel)
-          return pool.runBatch(jobs, { setup, contextKey: batchOptions?.contextKey })
-        },
-      }
-    : undefined
+        ) => ComputeKernel<TSetup, TJob, TResult> | undefined,
+        resolveParallelism(availableParallelism),
+      )
+    : transport.supported
+      ? {
+          async runKernelBatch<TSetup, TJob, TResult>(
+            kernelId: string,
+            setup: TSetup,
+            jobs: readonly ComputeJob<TJob>[],
+            batchOptions?: { readonly contextKey?: string },
+          ): Promise<readonly ComputeJobResult<TResult>[] | null> {
+            if (seq !== generation) throw new Error('generation superseded')
+            const kernel = getRegisteredComputeKernel(kernelId) as ComputeKernel<TSetup, TJob, TResult> | undefined
+            if (!kernel) return null
+            const pool = transport.getOrCreatePool(kernel)
+            return pool.runBatch(jobs, { setup, contextKey: batchOptions?.contextKey })
+          },
+        }
+      : undefined
 
   let envelope: OperationToolpathEnvelope | null
   try {
@@ -432,7 +462,20 @@ self.onmessage = (event: MessageEvent<unknown>): void => {
   if (message.kind === 'generate') {
     // The async body never rejects: every path either posts an outcome or
     // deliberately drops a superseded one.
-    void handleGenerate(message.identity, message.rotary?.availableParallelism)
+    void handleGenerate(message.identity, message.rotary?.availableParallelism, message.lanPeers)
+    return
+  }
+  if (message.kind === 'lanRtcPeer') {
+    ensureLanBridge().attachRtcPort(
+      message.peerId,
+      message.label,
+      message.cores,
+      message.port as unknown as LanPortLike,
+    )
+    return
+  }
+  if (message.kind === 'lanRtcRelease') {
+    lanBridge?.releaseRtcPort(message.peerId)
     return
   }
   if (message.kind === 'rotaryWorkerFailed') {

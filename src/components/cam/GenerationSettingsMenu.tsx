@@ -42,6 +42,7 @@ import { usePortalPosition } from '../../hooks/usePortalPosition'
 import { useI18n } from '../../i18n/i18nContext'
 import { Icon } from '../Icon'
 import { useToolpathRendererStore } from '../../store/toolpathRendererStore'
+import { LanComputeDialog } from '../settings/LanComputeDialog'
 import { gearFlagged, rendererNotice } from './generationGearState'
 import type { GenerationStatusSnapshot } from '../../app/toolpathGeneration/types'
 
@@ -63,6 +64,7 @@ export function GenerationSettingsMenu({
 }: GenerationSettingsMenuProps) {
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
+  const [lanDialogOpen, setLanDialogOpen] = useState(false)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
   const menuId = useId()
@@ -222,6 +224,14 @@ export function GenerationSettingsMenu({
                 {t('appShell.generation.retry')}
               </button>
             )}
+            <button
+              className="cam-header-action"
+              type="button"
+              data-testid="lan-compute-menu-btn"
+              onClick={() => { setOpen(false); setLanDialogOpen(true) }}
+            >
+              {t('lanCompute.menuAction')}
+            </button>
           </div>
 
           {/*
@@ -272,6 +282,7 @@ export function GenerationSettingsMenu({
         </div>,
         document.body,
       )}
+      <LanComputeDialog open={lanDialogOpen} onClose={() => setLanDialogOpen(false)} />
     </>
   )
 }

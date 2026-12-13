@@ -30,6 +30,7 @@ import {
   type GenerationContext,
   type ToolpathGenerationService,
 } from './service'
+import { getLanComputeSnapshot, subscribeLanComputeState } from './lanComputePreference'
 import type { ExecutorKind, GenerationStatusSnapshot } from './types'
 
 export interface GenerationServiceBinding {
@@ -92,6 +93,14 @@ export function useGenerationService(
   useEffect(() => {
     service.setExecutorKind(executor)
   }, [service, executor])
+
+  useEffect(() => {
+    const sync = (): void => {
+      service.setLanPeers?.(getLanComputeSnapshot().activeWsEndpoints)
+    }
+    sync()
+    return subscribeLanComputeState(sync)
+  }, [service])
 
   // Disposal covers unmount and HMR alike: a replaced module leaves a service
   // holding a worker and a cache that nothing will ever read again.

@@ -124,3 +124,10 @@ export interface GenerationStatusSnapshot {
 }
 
 export type ExecutorKind = 'inline' | 'worker'
+
+export interface LanPeerEndpoint {
+  readonly id: string
+  readonly name: string
+  readonly url: string
+  readonly token: string
+}

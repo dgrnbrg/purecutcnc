@@ -45,8 +45,11 @@ import {
   completedMatchesTraceMode,
   type LoadSnapshotMessage,
   type GenerateMessage,
+  type LanRtcPeerMessage,
+  type LanRtcReleaseMessage,
   type RotaryWorkerFailedMessage,
 } from './protocol'
+import { createActiveRtcAttachments, subscribeLanRtcBridgeEvents } from './lanComputePreference'
 import { unpackResult } from './moveTransport'
 import { createRotaryAnglePoolHost } from './rotaryAngleBrowserTransport'
 import type { RotaryAnglePoolHost } from './rotaryAngleBrowserTransport'
@@ -62,7 +65,7 @@ const HANDSHAKE_TIMEOUT_MS = 10_000
  * constructor below; nothing else may substitute one.
  */
 export interface WorkerLike {
-  postMessage(message: unknown): void
+  postMessage(message: unknown, transfer?: Transferable[]): void
   terminate(): void
   addEventListener(type: 'message', handler: (event: MessageEvent<unknown>) => void): void
   addEventListener(type: 'error', handler: (event: unknown) => void): void
@@ -103,6 +106,7 @@ export function createWorkerExecutor(epoch: number, factory: WorkerFactory = cre
   let installedSnapshotId: number | null = null
   let installedDocumentKey: number | null = null
   let handshake: Promise<GenerationFailure | null> | null = null
+  let unsubscribeRtc: (() => void) | null = null
 
   /**
    * The angle workers this executor created (#1115 p-d3). They talk to the
@@ -128,6 +132,8 @@ export function createWorkerExecutor(epoch: number, factory: WorkerFactory = cre
   }
 
   function destroyWorker(): void {
+    unsubscribeRtc?.()
+    unsubscribeRtc = null
     // The angle workers exist only for the generation worker's requests, so
     // they go with it. A pool left alive here would sample a request nobody is
     // waiting for, and keep its geometry for the life of the page.
@@ -223,6 +229,40 @@ export function createWorkerExecutor(epoch: number, factory: WorkerFactory = cre
     })
   }
 
+  function attachLanRtcPorts(active: WorkerLike): void {
+    const sendAttachment = (att: { peerId: string; label: string; cores: number; port: MessagePort }): void => {
+      const msg: LanRtcPeerMessage = {
+        kind: 'lanRtcPeer',
+        peerId: att.peerId,
+        label: att.label,
+        cores: att.cores,
+        port: att.port,
+      }
+      try {
+        active.postMessage(msg, [att.port])
+      } catch {
+        // Worker terminated.
+      }
+    }
+    for (const att of createActiveRtcAttachments()) {
+      sendAttachment(att)
+    }
+    unsubscribeRtc?.()
+    unsubscribeRtc = subscribeLanRtcBridgeEvents((event) => {
+      if (worker !== active) return
+      if (event.kind === 'attach') {
+        sendAttachment(event.attachment)
+      } else {
+        const msg: LanRtcReleaseMessage = { kind: 'lanRtcRelease', peerId: event.peerId }
+        try {
+          active.postMessage(msg)
+        } catch {
+          // Worker terminated.
+        }
+      }
+    })
+  }
+
   /** Build the worker and wait for its handshake. Resolves to a failure, or null on success. */
   function ensureWorker(): Promise<GenerationFailure | null> {
     if (handshake) return handshake
@@ -305,6 +345,7 @@ export function createWorkerExecutor(epoch: number, factory: WorkerFactory = cre
       if (failure) return { status: 'failed', failure }
       const active = worker
       if (!active) return { status: 'cancelled' }
+      if (unsubscribeRtc === null) attachLanRtcPorts(active)
 
       return new Promise<GenerationOutcome>((resolve) => {
         pending = { identity: request.identity, settle: resolve, onStage }
@@ -329,6 +370,7 @@ export function createWorkerExecutor(epoch: number, factory: WorkerFactory = cre
             kind: 'generate',
             identity: request.identity,
             ...(parallelism !== undefined ? { rotary: { availableParallelism: parallelism } } : {}),
+            ...(request.lanPeers && request.lanPeers.length > 0 ? { lanPeers: request.lanPeers } : {}),
           }
           active.postMessage(generate)
         } catch (error: unknown) {
