@@ -503,24 +503,42 @@ test('oversized > 128 MiB ExactCutterSupport does not leak WASM handles and fall
   setMeshSimdTierForTest('relaxed')
   const baselineBytes = getMeshSimdMemoryStats().allocatedBytes
 
-  // Build a 30,000-triangle mesh on [-30, 30]^2 whose long spanning triangles push
-  // TriBlock4 allocation > 128 MiB for radius=1 (bucket = 60/256 ~= 0.234 mm).
-  const triCount = 30_000
-  const pos: number[] = []
-  const idx: number[] = []
-  for (let t = 0; t < triCount; t += 1) {
-    const vOff = pos.length / 3
-    if (t < 40) {
-      const zMid = 8 + (t % 5) * 0.1
-      pos.push(-30, -30, 2, 30, 30, 5, -30, 30, zMid)
-    } else {
-      const gx = ((t % 120) / 120) * 58 - 29
-      const gy = (Math.floor(t / 120) / 250) * 58 - 29
-      pos.push(gx, gy, 1, gx + 0.4, gy, 1.5, gx, gy + 0.4, 2)
-    }
-    idx.push(vOff, vOff + 1, vOff + 2)
+  // First verify wide spanning triangles stay compact via wide_blocks (< 16 MiB).
+  const wideTriPos: number[] = []
+  const wideTriIdx: number[] = []
+  for (let t = 0; t < 600; t += 1) {
+    const vOff = wideTriPos.length / 3
+    wideTriPos.push(-30, -30, -2, 30, 30, -2, -30, 30, -2)
+    wideTriIdx.push(vOff, vOff + 1, vOff + 2)
   }
-  const bigMesh = { positions: new Float32Array(pos), index: new Uint32Array(idx) }
+  const wideMesh = { positions: new Float32Array(wideTriPos), index: new Uint32Array(wideTriIdx) }
+  const wideHandle = uploadSoaMeshHandle(wideMesh.positions, wideMesh.index, { supportBucketRadius: 1 })
+  assert.ok(getSoaMeshHandleBytes(wideHandle) < 16 * 1024 * 1024, 'wide spanning triangles must stay compact')
+  freeSoaMeshHandle(wideHandle)
+
+  // Build a 120,000-triangle mesh on [-30, 30]^2 where each triangle spans ~7x7=49
+  // buckets (<= 64 wide threshold) to push TriBlock4 allocation > 128 MiB for radius=1.
+  const triCount = 120_000
+  const pos = new Float32Array(triCount * 9)
+  const idx = new Uint32Array(triCount * 3)
+  for (let t = 0; t < triCount; t += 1) {
+    const pOff = t * 9
+    const iOff = t * 3
+    if (t === 0) {
+      pos[pOff] = -0.5; pos[pOff + 1] = -0.5; pos[pOff + 2] = 6
+      pos[pOff + 3] = 0.5; pos[pOff + 4] = -0.5; pos[pOff + 5] = 6
+      pos[pOff + 6] = 0; pos[pOff + 7] = 0.5; pos[pOff + 8] = 8
+    } else {
+      const gx = ((t % 350) / 350) * 56 - 29
+      const gy = (Math.floor(t / 350) / 350) * 56 - 29
+      const z = 1 + (t % 5) * 0.2
+      pos[pOff] = gx; pos[pOff + 1] = gy; pos[pOff + 2] = z
+      pos[pOff + 3] = gx + 1.4; pos[pOff + 4] = gy; pos[pOff + 5] = z + 0.3
+      pos[pOff + 6] = gx; pos[pOff + 7] = gy + 1.4; pos[pOff + 8] = z + 0.5
+    }
+    idx[iOff] = iOff; idx[iOff + 1] = iOff + 1; idx[iOff + 2] = iOff + 2
+  }
+  const bigMesh = { positions: pos, index: idx }
   const probeHandle = uploadSoaMeshHandle(bigMesh.positions, bigMesh.index, { supportBucketRadius: 1 })
   const probeBytes = getSoaMeshHandleBytes(probeHandle)
   freeSoaMeshHandle(probeHandle)
