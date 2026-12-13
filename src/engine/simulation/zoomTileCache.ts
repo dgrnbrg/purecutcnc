@@ -33,6 +33,11 @@
  */
 
 import * as THREE from 'three'
+import {
+  acquireCachedGlProgram,
+  getCachedZoomDepthFormat,
+  setCachedZoomDepthFormat,
+} from './gpuProgramCache'
 import { MOVE_TABLE_MAX_TOOLS, MOVE_TABLE_STRIDE, WINNER_NONE } from './moveTable'
 import type { TileSegmentArena } from './tileSegmentArena'
 import type { DirtyRegion, SimulationGrid } from './types'
@@ -422,50 +427,6 @@ export function probeZoomTileSupport(
   return { gl, arena, tableRows }
 }
 
-function compileShaderProgram(
-  gl: WebGL2RenderingContext,
-  vertexSrc: string,
-  fragmentSrc: string,
-): WebGLProgram | null {
-  const vs = gl.createShader(gl.VERTEX_SHADER)
-  const fs = gl.createShader(gl.FRAGMENT_SHADER)
-  if (!vs || !fs) {
-    if (vs) gl.deleteShader(vs)
-    if (fs) gl.deleteShader(fs)
-    return null
-  }
-  gl.shaderSource(vs, vertexSrc)
-  gl.compileShader(vs)
-  if (!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) {
-    gl.deleteShader(vs)
-    gl.deleteShader(fs)
-    return null
-  }
-  gl.shaderSource(fs, fragmentSrc)
-  gl.compileShader(fs)
-  if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) {
-    gl.deleteShader(vs)
-    gl.deleteShader(fs)
-    return null
-  }
-  const program = gl.createProgram()
-  if (!program) {
-    gl.deleteShader(vs)
-    gl.deleteShader(fs)
-    return null
-  }
-  gl.attachShader(program, vs)
-  gl.attachShader(program, fs)
-  gl.linkProgram(program)
-  gl.deleteShader(vs)
-  gl.deleteShader(fs)
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-    gl.deleteProgram(program)
-    return null
-  }
-  return program
-}
-
 interface TileGpuSlot {
   heightTex: WebGLTexture
   winnerTex: WebGLTexture
@@ -537,13 +498,13 @@ export function createZoomTileCache(
     Math.min(ZOOM_TILE_MAX_RESIDENT, Math.floor(options.maxResidentTiles ?? DEFAULT_ZOOM_TILE_CACHE_CAPACITY)),
   )
 
-  const stampProgram = compileShaderProgram(gl, ZOOM_TILE_STAMP_VERTEX_GLSL, ZOOM_TILE_STAMP_FRAGMENT_GLSL)
-  const seedProgram = compileShaderProgram(gl, ZOOM_TILE_DEPTH_SEED_VERTEX_GLSL, ZOOM_TILE_DEPTH_SEED_FRAGMENT_GLSL)
-  if (!stampProgram || !seedProgram) {
-    if (stampProgram) gl.deleteProgram(stampProgram)
-    if (seedProgram) gl.deleteProgram(seedProgram)
+  const stampProg = acquireCachedGlProgram(gl, ZOOM_TILE_STAMP_VERTEX_GLSL, ZOOM_TILE_STAMP_FRAGMENT_GLSL)
+  const seedProg = acquireCachedGlProgram(gl, ZOOM_TILE_DEPTH_SEED_VERTEX_GLSL, ZOOM_TILE_DEPTH_SEED_FRAGMENT_GLSL)
+  if (!stampProg || !seedProg) {
     return null
   }
+  const stampProgram = stampProg.program
+  const seedProgram = seedProg.program
 
   const fbo = gl.createFramebuffer()
   const sharedDepthRbo = gl.createRenderbuffer()
@@ -561,8 +522,6 @@ export function createZoomTileCache(
     if (stampVao) gl.deleteVertexArray(stampVao)
     if (seedVao) gl.deleteVertexArray(seedVao)
     if (moveTableGlTex) gl.deleteTexture(moveTableGlTex)
-    gl.deleteProgram(stampProgram)
-    gl.deleteProgram(seedProgram)
     return null
   }
 
@@ -578,8 +537,6 @@ export function createZoomTileCache(
     gl.deleteVertexArray(stampVao)
     gl.deleteVertexArray(seedVao)
     gl.deleteTexture(moveTableGlTex)
-    gl.deleteProgram(stampProgram)
-    gl.deleteProgram(seedProgram)
     renderer.resetState()
   }
 
@@ -660,16 +617,31 @@ export function createZoomTileCache(
 
   gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
   gl.bindRenderbuffer(gl.RENDERBUFFER, sharedDepthRbo)
-  gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT32F, ZOOM_TILE_RESOLUTION, ZOOM_TILE_RESOLUTION)
-  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, probeTex.heightTex, 0)
-  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, probeTex.winnerTex, 0)
-  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, sharedDepthRbo)
-  gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1])
+  const cachedDepthFormat = getCachedZoomDepthFormat(gl)
+  let fboStatus: number = gl.FRAMEBUFFER_COMPLETE
+  if (cachedDepthFormat !== null) {
+    gl.renderbufferStorage(gl.RENDERBUFFER, cachedDepthFormat, ZOOM_TILE_RESOLUTION, ZOOM_TILE_RESOLUTION)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, probeTex.heightTex, 0)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, probeTex.winnerTex, 0)
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, sharedDepthRbo)
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1])
+  } else {
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT32F, ZOOM_TILE_RESOLUTION, ZOOM_TILE_RESOLUTION)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, probeTex.heightTex, 0)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, probeTex.winnerTex, 0)
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, sharedDepthRbo)
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1])
 
-  let fboStatus = gl.checkFramebufferStatus(gl.FRAMEBUFFER)
-  if (fboStatus !== gl.FRAMEBUFFER_COMPLETE) {
-    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, ZOOM_TILE_RESOLUTION, ZOOM_TILE_RESOLUTION)
     fboStatus = gl.checkFramebufferStatus(gl.FRAMEBUFFER)
+    if (fboStatus === gl.FRAMEBUFFER_COMPLETE) {
+      setCachedZoomDepthFormat(gl, gl.DEPTH_COMPONENT32F)
+    } else {
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, ZOOM_TILE_RESOLUTION, ZOOM_TILE_RESOLUTION)
+      fboStatus = gl.checkFramebufferStatus(gl.FRAMEBUFFER)
+      if (fboStatus === gl.FRAMEBUFFER_COMPLETE) {
+        setCachedZoomDepthFormat(gl, gl.DEPTH_COMPONENT24)
+      }
+    }
   }
   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0)
   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, null, 0)
@@ -716,21 +688,21 @@ export function createZoomTileCache(
 
   // Uniform locations for stamper & seed shaders.
   const stampLocs = {
-    uMoveTable: gl.getUniformLocation(stampProgram, 'uMoveTable'),
-    uMoveTools: gl.getUniformLocation(stampProgram, 'uMoveTools'),
-    uMoveCurrent: gl.getUniformLocation(stampProgram, 'uMoveCurrent'),
-    uMoveElapsed: gl.getUniformLocation(stampProgram, 'uMoveElapsed'),
-    uTileOrigin: gl.getUniformLocation(stampProgram, 'uTileOrigin'),
-    uTileActiveSize: gl.getUniformLocation(stampProgram, 'uTileActiveSize'),
-    uTileResolution: gl.getUniformLocation(stampProgram, 'uTileResolution'),
-    uStockBottomZ: gl.getUniformLocation(stampProgram, 'uStockBottomZ'),
-    uStockTopZ: gl.getUniformLocation(stampProgram, 'uStockTopZ'),
+    uMoveTable: stampProg.getUniformLocation('uMoveTable'),
+    uMoveTools: stampProg.getUniformLocation('uMoveTools'),
+    uMoveCurrent: stampProg.getUniformLocation('uMoveCurrent'),
+    uMoveElapsed: stampProg.getUniformLocation('uMoveElapsed'),
+    uTileOrigin: stampProg.getUniformLocation('uTileOrigin'),
+    uTileActiveSize: stampProg.getUniformLocation('uTileActiveSize'),
+    uTileResolution: stampProg.getUniformLocation('uTileResolution'),
+    uStockBottomZ: stampProg.getUniformLocation('uStockBottomZ'),
+    uStockTopZ: stampProg.getUniformLocation('uStockTopZ'),
   }
   const seedLocs = {
-    uTileHeight: gl.getUniformLocation(seedProgram, 'uTileHeight'),
-    uTileResolution: gl.getUniformLocation(seedProgram, 'uTileResolution'),
-    uStockBottomZ: gl.getUniformLocation(seedProgram, 'uStockBottomZ'),
-    uStockTopZ: gl.getUniformLocation(seedProgram, 'uStockTopZ'),
+    uTileHeight: seedProg.getUniformLocation('uTileHeight'),
+    uTileResolution: seedProg.getUniformLocation('uTileResolution'),
+    uStockBottomZ: seedProg.getUniformLocation('uStockBottomZ'),
+    uStockTopZ: seedProg.getUniformLocation('uStockTopZ'),
   }
 
   const sharedGeometry = createZoomTileGeometry(ZOOM_TILE_RESOLUTION)
@@ -1041,8 +1013,6 @@ export function createZoomTileCache(
       gl.deleteVertexArray(stampVao)
       gl.deleteVertexArray(seedVao)
       gl.deleteTexture(moveTableGlTex)
-      gl.deleteProgram(stampProgram)
-      gl.deleteProgram(seedProgram)
       renderer.resetState()
     },
   }

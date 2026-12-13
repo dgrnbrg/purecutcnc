@@ -31,16 +31,32 @@ import {
   buildFlatRoundBarSeedTopZ,
   canUseGpuSimulation,
   computeMoveCellBBox,
+  createGpuReplaySession,
+  disposeCachedGpuReplayResources,
   encodeMoveToolVec4,
   encodeWinnerDepth,
   encodeWinnerDepthBits,
   evaluateGpuSimulationEligibility,
+  getCachedGpuReplayProgramCount,
   GPU_REPLAY_MAX_MOVE_INDEX,
   MOVE_TABLE_MAX_MOVES,
 } from './gpuReplay'
-import { getStockBounds, newProject, roundStock } from '../../types/project'
+import {
+  acquireCachedGlProgram,
+  hasVerifiedFboConfig,
+  markVerifiedFboConfig,
+} from './gpuProgramCache'
+import {
+  buildGpuDeferredSimulationResult,
+  canDeferSimulationToGpu,
+  materializeGpuDeferredGrid,
+} from './gpuDeferredReplay'
+import { appendMoveTableEntry, createMoveTable, moveTableToolSlot } from './moveTable'
+import { replayItemsIntoGrid } from './replay'
+import { computeSimulationStats } from './tiledReplay'
+import { getStockBounds, newProject, rectProfile, roundStock } from '../../types/project'
 import { createSimulationGrid } from './grid'
-import type { FlatRoundBarDescriptor } from './types'
+import type { FlatRoundBarDescriptor, SimulationReplayItem } from './types'
 
 function mockWebgl2Context(options: {
   colorBufferFloat?: boolean
@@ -255,6 +271,420 @@ function mockWebgl2Context(options: {
     }).eligible,
     false,
   )
+}
+
+// 6. `gpuProgramCache` & `createGpuReplaySession` caching, FBO verification cache, and invalidation.
+{
+  interface MockCanvas {
+    addEventListener(type: string, cb: () => void, options?: { once?: boolean }): void
+    dispatchLost(): void
+  }
+  const createMockGl = (options: { floatBlend?: boolean } = {}) => {
+    const floatBlend = options.floatBlend ?? true
+    let contextLost = false
+    let nextId = 1
+    const livePrograms = new Set<object>()
+    const liveShaders = new Set<object>()
+    const lostListeners: Array<() => void> = []
+    const counters = {
+      compileShader: 0,
+      linkProgram: 0,
+      linkStatusChecks: 0,
+      deleteProgram: 0,
+      deleteShader: 0,
+      checkFramebufferStatus: 0,
+      getUniformLocation: 0,
+    }
+    const canvas: MockCanvas = {
+      addEventListener(type: string, cb: () => void) {
+        if (type === 'webglcontextlost') lostListeners.push(cb)
+      },
+      dispatchLost() {
+        contextLost = true
+        const cbs = lostListeners.splice(0, lostListeners.length)
+        for (const cb of cbs) cb()
+      },
+    }
+    const gl = {
+      VERTEX_SHADER: 0x8b31,
+      FRAGMENT_SHADER: 0x8b30,
+      COMPILE_STATUS: 0x8b81,
+      LINK_STATUS: 0x8b82,
+      RENDERER: 0x1f01,
+      MAX_TEXTURE_SIZE: 0x0d33,
+      TEXTURE_2D: 0x0de1,
+      TEXTURE0: 0x84c0,
+      TEXTURE_MIN_FILTER: 0x2801,
+      TEXTURE_MAG_FILTER: 0x2800,
+      TEXTURE_WRAP_S: 0x2802,
+      TEXTURE_WRAP_T: 0x2803,
+      NEAREST: 0x2600,
+      CLAMP_TO_EDGE: 0x812f,
+      UNPACK_FLIP_Y_WEBGL: 0x9240,
+      UNPACK_ALIGNMENT: 0x0cf5,
+      R32F: 0x822e,
+      RED: 0x1903,
+      FLOAT: 0x1406,
+      R32UI: 0x8236,
+      RED_INTEGER: 0x8d94,
+      UNSIGNED_INT: 0x1405,
+      RGBA8: 0x8058,
+      RGBA: 0x1908,
+      UNSIGNED_BYTE: 0x1401,
+      RGBA32F: 0x8814,
+      FRAMEBUFFER: 0x8d40,
+      RENDERBUFFER: 0x8d41,
+      ARRAY_BUFFER: 0x8892,
+      PIXEL_PACK_BUFFER: 0x88eb,
+      STATIC_DRAW: 0x88e4,
+      DEPTH_COMPONENT32F: 0x8cac,
+      COLOR_ATTACHMENT0: 0x8ce0,
+      DEPTH_ATTACHMENT: 0x8d00,
+      NONE: 0,
+      FRAMEBUFFER_COMPLETE: 0x8cd5,
+      BLEND: 0x0be2,
+      DEPTH_TEST: 0x0b71,
+      CULL_FACE: 0x0b44,
+      SCISSOR_TEST: 0x0c11,
+      canvas,
+      isContextLost: () => contextLost,
+      setContextLost(lost: boolean) {
+        contextLost = lost
+      },
+      getExtension(name: string): unknown {
+        if (name === 'EXT_color_buffer_float') return {}
+        if (name === 'EXT_blend_minmax') return { MIN_EXT: 0x8007, MAX_EXT: 0x8008 }
+        if (name === 'EXT_float_blend') return floatBlend ? {} : null
+        if (name === 'WEBGL_debug_renderer_info') return { UNMASKED_RENDERER_WEBGL: 0x9246 }
+        return null
+      },
+      getParameter(pname: number): unknown {
+        if (pname === 0x9246 || pname === 0x1f01) return 'Apple M2 Pro'
+        if (pname === 0x0d33) return 4096
+        return null
+      },
+      createShader() {
+        const s = { id: nextId++ }
+        liveShaders.add(s)
+        return s
+      },
+      shaderSource() {},
+      compileShader() {
+        counters.compileShader += 1
+      },
+      getShaderParameter(_s: object, pname: number) {
+        return pname === 0x8b81 ? true : null
+      },
+      deleteShader(s: object) {
+        if (liveShaders.delete(s)) counters.deleteShader += 1
+      },
+      createProgram() {
+        const p = { id: nextId++ }
+        livePrograms.add(p)
+        return p
+      },
+      attachShader() {},
+      detachShader() {},
+      linkProgram() {
+        counters.linkProgram += 1
+      },
+      getProgramParameter(_p: object, pname: number) {
+        if (pname === 0x8b82) {
+          counters.linkStatusChecks += 1
+          return true
+        }
+        return null
+      },
+      isProgram(p: object) {
+        return livePrograms.has(p)
+      },
+      deleteProgram(p: object) {
+        if (livePrograms.delete(p)) counters.deleteProgram += 1
+      },
+      getUniformLocation(_p: object, name: string) {
+        counters.getUniformLocation += 1
+        return { name }
+      },
+      createTexture: () => ({ id: nextId++ }),
+      bindTexture() {},
+      activeTexture() {},
+      texParameteri() {},
+      pixelStorei() {},
+      texImage2D() {},
+      deleteTexture() {},
+      createFramebuffer: () => ({ id: nextId++ }),
+      bindFramebuffer() {},
+      framebufferTexture2D() {},
+      framebufferRenderbuffer() {},
+      drawBuffers() {},
+      checkFramebufferStatus() {
+        counters.checkFramebufferStatus += 1
+        return 0x8cd5
+      },
+      deleteFramebuffer() {},
+      createRenderbuffer: () => ({ id: nextId++ }),
+      bindRenderbuffer() {},
+      renderbufferStorage() {},
+      deleteRenderbuffer() {},
+      createBuffer: () => ({ id: nextId++ }),
+      bindBuffer() {},
+      bufferData() {},
+      deleteBuffer() {},
+      createVertexArray: () => ({ id: nextId++ }),
+      bindVertexArray() {},
+      enableVertexAttribArray() {},
+      vertexAttribPointer() {},
+      deleteVertexArray() {},
+      disable() {},
+      colorMask() {},
+      depthMask() {},
+      counters,
+      livePrograms,
+      liveShaders,
+      canvasCtrl: canvas,
+    }
+    return gl
+  }
+
+  // 6a. `acquireCachedGlProgram` caches programs & uniform locations and cleans up shaders immediately.
+  {
+    const mock = createMockGl()
+    const gl = mock as unknown as WebGL2RenderingContext
+    const p1 = acquireCachedGlProgram(gl, 'vs-1', 'fs-1')
+    assert.ok(p1 !== null)
+    assert.equal(mock.counters.compileShader, 2)
+    assert.equal(mock.counters.linkProgram, 1)
+    assert.equal(mock.counters.linkStatusChecks, 1)
+    assert.equal(mock.liveShaders.size, 0, 'shaders must be detached and deleted immediately')
+    assert.equal(getCachedGpuReplayProgramCount(gl), 1)
+
+    const p2 = acquireCachedGlProgram(gl, 'vs-1', 'fs-1')
+    assert.equal(p2, p1)
+    assert.equal(mock.counters.compileShader, 2)
+    assert.equal(mock.counters.linkProgram, 1)
+    assert.equal(mock.counters.linkStatusChecks, 1)
+
+    const u1 = p1!.getUniformLocation('uMoveTable')
+    const u2 = p1!.getUniformLocation('uMoveTable')
+    assert.equal(u1, u2)
+    assert.equal(mock.counters.getUniformLocation, 1)
+
+    // `!isProgram()` invalidates stale cache entry and recompiles cleanly
+    mock.livePrograms.delete(p1!.program)
+    const p3 = acquireCachedGlProgram(gl, 'vs-1', 'fs-1')
+    assert.ok(p3 !== null && p3 !== p1)
+    assert.equal(mock.counters.linkProgram, 2)
+
+    // `isContextLost()` returns null and clears cache
+    mock.setContextLost(true)
+    assert.equal(acquireCachedGlProgram(gl, 'vs-1', 'fs-1'), null)
+    assert.equal(getCachedGpuReplayProgramCount(gl), 0)
+    mock.setContextLost(false)
+
+    // `webglcontextlost` event invalidates and deletes programs
+    assert.ok(acquireCachedGlProgram(gl, 'vs-2', 'fs-2') !== null)
+    assert.equal(getCachedGpuReplayProgramCount(gl), 1)
+    mock.canvasCtrl.dispatchLost()
+    assert.equal(getCachedGpuReplayProgramCount(gl), 0)
+    assert.equal(mock.livePrograms.size, 0)
+  }
+
+  // 6b. `createGpuReplaySession` caches programs & FBO checks across sessions, and `.dispose()` keeps 0 leaks.
+  {
+    const mock = createMockGl()
+    const gl = mock as unknown as WebGL2RenderingContext
+    const proj = newProject('cache-session-test', 'mm')
+    const grid = createSimulationGrid(proj, { targetLongAxisCells: 40 })
+    const table = createMoveTable(4)
+    const slot = moveTableToolSlot(table, { toolType: 'flat_endmill', toolRadius: 3, vBitAngle: null })
+    appendMoveTableEntry(table, { kind: 'cut', from: { x: 5, y: 5, z: 8 }, to: { x: 20, y: 5, z: 8 } }, slot)
+
+    const s1 = createGpuReplaySession(gl, grid, { moveTable: table, recordWinners: true })
+    assert.ok(s1 !== null)
+    const afterFirstCompile = mock.counters.compileShader
+    const afterFirstLink = mock.counters.linkProgram
+    const afterFirstFboChecks = mock.counters.checkFramebufferStatus
+    const cachedAfterFirst = getCachedGpuReplayProgramCount(gl)
+    assert.ok(cachedAfterFirst > 0 && afterFirstFboChecks > 0)
+    s1!.dispose()
+    assert.deepEqual(s1!.getLiveResourceCounts(), {
+      textures: 0,
+      framebuffers: 0,
+      renderbuffers: 0,
+      buffers: 0,
+      vertexArrays: 0,
+      programs: 0,
+      shaders: 0,
+      syncs: 0,
+    })
+    assert.equal(getCachedGpuReplayProgramCount(gl), cachedAfterFirst, 'session.dispose() must keep cached programs')
+
+    // Second session with same fboConfigKey reuses programs AND skips redundant checkFramebufferStatus
+    const s2 = createGpuReplaySession(gl, grid, { moveTable: table, recordWinners: true })
+    assert.ok(s2 !== null)
+    assert.equal(mock.counters.compileShader, afterFirstCompile)
+    assert.equal(mock.counters.linkProgram, afterFirstLink)
+    assert.equal(mock.counters.checkFramebufferStatus, afterFirstFboChecks)
+    s2!.dispose()
+
+    // Different fboConfigKey (`recordWinners: false`) runs FBO completeness verification for that config once
+    assert.equal(hasVerifiedFboConfig(gl, 'true:false:false'), false)
+    const s3 = createGpuReplaySession(gl, grid, { moveTable: table, recordWinners: false })
+    assert.ok(s3 !== null)
+    assert.equal(hasVerifiedFboConfig(gl, 'true:false:false'), true)
+    assert.ok(mock.counters.checkFramebufferStatus > afterFirstFboChecks)
+    s3!.dispose()
+    markVerifiedFboConfig(gl, 'custom-key')
+    assert.equal(hasVerifiedFboConfig(gl, 'custom-key'), true)
+
+    disposeCachedGpuReplayResources(gl)
+    assert.equal(getCachedGpuReplayProgramCount(gl), 0)
+    assert.equal(mock.livePrograms.size, 0)
+  }
+}
+
+// 7. `gpuDeferredReplay`: `canDeferSimulationToGpu`, `buildGpuDeferredSimulationResult`, & `materializeGpuDeferredGrid`.
+{
+  const hardwareGl = mockWebgl2Context()
+  const blockProj = newProject('deferred-block', 'mm')
+  blockProj.stock.profile = rectProfile(0, 0, 60, 40)
+  blockProj.stock.thickness = 10
+  const item: SimulationReplayItem = {
+    operationId: 'op-pocket',
+    operationName: 'Pocket',
+    toolRef: 't1',
+    toolType: 'flat_endmill',
+    toolRadius: 3,
+    vBitAngle: null,
+    toolpath: {
+      operationId: 'op-pocket',
+      moves: [
+        { kind: 'plunge', from: { x: 15, y: 15, z: 10 }, to: { x: 15, y: 15, z: 6 } },
+        { kind: 'cut', from: { x: 15, y: 15, z: 6 }, to: { x: 45, y: 15, z: 6 } },
+        { kind: 'cut', from: { x: 45, y: 15, z: 6 }, to: { x: 45, y: 25, z: 6 } },
+      ],
+      warnings: [],
+      bounds: null,
+    },
+  }
+
+  assert.equal(canDeferSimulationToGpu(hardwareGl, blockProj, [item], { targetLongAxisCells: 80 }), true)
+
+  const deferred = buildGpuDeferredSimulationResult(blockProj, [item], { targetLongAxisCells: 80 })
+  assert.ok(deferred.grid.moveTable && deferred.grid.moveTable.count === 3)
+  assert.ok(deferred.grid.tileArena && deferred.grid.tileArena.moveCount === 3)
+  assert.equal(deferred.stats.removedCellCount, 0)
+  assert.equal(deferred.grid.topZ[0], 10)
+
+  const cpuRefGrid = createSimulationGrid(blockProj, { targetLongAxisCells: 80 })
+  const { processedMoveCount } = replayItemsIntoGrid(cpuRefGrid, [item])
+  const cpuRefStats = computeSimulationStats(cpuRefGrid, processedMoveCount)
+
+  const matStats = materializeGpuDeferredGrid(deferred.grid)
+  assert.deepEqual(matStats, cpuRefStats)
+  assert.equal(deferred.grid.moveTable!.count, 3, 'materializeGpuDeferredGrid must not double-append moveTable')
+  for (let i = 0; i < cpuRefGrid.topZ.length; i += 1) {
+    assert.equal(deferred.grid.topZ[i], cpuRefGrid.topZ[i])
+  }
+
+  // Idempotent second call returns cached stats without replaying
+  const matStats2 = materializeGpuDeferredGrid(deferred.grid)
+  assert.equal(matStats2, matStats)
+  assert.equal(materializeGpuDeferredGrid(cpuRefGrid), null)
+
+  // Flat round bar (`!grid.winners`): populates moveTable without tileArena, and materializing clears moveTable
+  const barProj = newProject('deferred-bar', 'mm')
+  barProj.stock = roundStock(24, 60, 'x', { x: 0, y: 0 })
+  const barBounds = getStockBounds(barProj.stock)
+  const flatRoundBar: FlatRoundBarDescriptor = {
+    axis: 'x',
+    radius: 12,
+    pivot: 12,
+    centre: (barBounds.minY + barBounds.maxY) / 2,
+    length: 60,
+  }
+  assert.equal(canDeferSimulationToGpu(hardwareGl, barProj, [item], { targetLongAxisCells: 64, flatRoundBar }), true)
+  const deferredBar = buildGpuDeferredSimulationResult(barProj, [item], { targetLongAxisCells: 64, flatRoundBar })
+  assert.ok(deferredBar.grid.moveTable && deferredBar.grid.moveTable.count === 3)
+  assert.equal(deferredBar.grid.tileArena, undefined)
+  const barMatStats = materializeGpuDeferredGrid(deferredBar.grid)
+  assert.ok(barMatStats !== null)
+  assert.equal(deferredBar.grid.moveTable, undefined)
+
+  // Rejections on `canDeferSimulationToGpu`
+  assert.equal(canDeferSimulationToGpu(null, blockProj, [item], { targetLongAxisCells: 80 }), false)
+  assert.equal(canDeferSimulationToGpu(hardwareGl, blockProj, [], { targetLongAxisCells: 80 }), false)
+  assert.equal(
+    canDeferSimulationToGpu(hardwareGl, blockProj, [{
+      ...item,
+      toolpath: {
+        operationId: 'op-rapid',
+        moves: [{ kind: 'rapid', from: { x: 0, y: 0, z: 10 }, to: { x: 10, y: 10, z: 10 } }],
+        warnings: [],
+        bounds: null,
+      },
+    }], { targetLongAxisCells: 80 }),
+    false,
+  )
+  assert.equal(
+    canDeferSimulationToGpu(hardwareGl, blockProj, [item], {
+      targetLongAxisCells: 80,
+      wrap: { axis: 'x', period: 40 },
+    }),
+    false,
+  )
+  assert.equal(
+    canDeferSimulationToGpu(hardwareGl, blockProj, [item], {
+      targetLongAxisCells: 80,
+      squareBar: {
+        side: 20,
+        frame: { axis: 'x', centre: 0, radius: 10, zero: 0, sheetStart: -Math.PI * 10, circumference: Math.PI * 20 },
+      },
+    }),
+    false,
+  )
+  assert.equal(
+    canDeferSimulationToGpu(hardwareGl, blockProj, [{ ...item, toolType: 'bowl_tray' }], { targetLongAxisCells: 80 }),
+    false,
+  )
+  assert.equal(
+    canDeferSimulationToGpu(hardwareGl, blockProj, [{ ...item, toolType: 'point_roundover' }], { targetLongAxisCells: 80 }),
+    false,
+  )
+  const nineToolItems: SimulationReplayItem[] = Array.from({ length: 9 }, (_, i) => ({
+    ...item,
+    operationId: `op-${i}`,
+    toolRef: `tool-${i}`,
+    toolRadius: 1 + i * 0.5,
+  }))
+  assert.equal(canDeferSimulationToGpu(hardwareGl, blockProj, nineToolItems, { targetLongAxisCells: 80 }), false)
+
+  const hugeMoveItem: SimulationReplayItem = {
+    ...item,
+    toolpath: {
+      operationId: 'op-huge',
+      moves: new Array(MOVE_TABLE_MAX_MOVES + 1).fill(item.toolpath.moves[1]),
+      warnings: [],
+      bounds: null,
+    },
+  }
+  assert.equal(canDeferSimulationToGpu(hardwareGl, blockProj, [hugeMoveItem], { targetLongAxisCells: 80 }), false)
+
+  const importedProj = { ...blockProj, stock: { ...blockProj.stock, sourceFeatureId: 'imported-1' } }
+  assert.equal(canDeferSimulationToGpu(hardwareGl, importedProj, [item], { targetLongAxisCells: 80 }), false)
+
+  const swiftGl = mockWebgl2Context({ renderer: 'ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero)))' })
+  assert.equal(canDeferSimulationToGpu(swiftGl, blockProj, [item], { targetLongAxisCells: 80 }), false)
+
+  const g = globalThis as Record<string, unknown>
+  const prevDisable = g.__pcDisableGpuCompute
+  try {
+    g.__pcDisableGpuCompute = true
+    assert.equal(canDeferSimulationToGpu(hardwareGl, blockProj, [item], { targetLongAxisCells: 80 }), false)
+  } finally {
+    if (prevDisable === undefined) delete g.__pcDisableGpuCompute
+    else g.__pcDisableGpuCompute = prevDisable
+  }
 }
 
 console.log('gpuReplayMath.test.ts: PASS')
