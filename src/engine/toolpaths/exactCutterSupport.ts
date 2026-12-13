@@ -84,21 +84,54 @@ interface SupportMesh {
 
 const IDENTITY_SUPPORT_MATRIX = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 } as const
 
-function fingerprintHeightMap(heightMap: HeightMap): string {
+const HM_F64_SCRATCH = new Float64Array(1)
+const HM_U32_SCRATCH = new Uint32Array(HM_F64_SCRATCH.buffer)
+
+function mixFloat64Bits(h1: number, h2: number, value: number): [number, number] {
+  HM_F64_SCRATCH[0] = value
+  h1 = Math.imul(h1 ^ HM_U32_SCRATCH[0], 0x01000193)
+  h2 = Math.imul(h2 ^ HM_U32_SCRATCH[1], 0x01000193)
+  return [h1, h2]
+}
+
+export function fingerprintHeightMap(heightMap: HeightMap): string {
   const { data, cellRise, wallCoverage, modelOnly, width, height, originX, originY, cellSize } = heightMap
   let h1 = 0x811c9dc5 | 0
   let h2 = 0x811c9dc5 | 0
   h1 = Math.imul(h1 ^ width, 0x01000193)
   h2 = Math.imul(h2 ^ height, 0x01000193)
-  h1 = Math.imul(h1 ^ (Math.round(originX * 1000) | 0), 0x01000193)
-  h2 = Math.imul(h2 ^ (Math.round(originY * 1000) | 0), 0x01000193)
-  h1 = Math.imul(h1 ^ (Math.round(cellSize * 100000) | 0), 0x01000193)
-  const stride = Math.max(1, Math.floor(data.length / 64))
-  for (let i = 0; i < data.length; i += stride) {
-    const v = Number.isFinite(data[i]) ? (Math.round(data[i] * 1000) | 0) : 0x7f800000
-    h1 = Math.imul(h1 ^ v, 0x01000193)
-    h2 = Math.imul(h2 ^ (i + v), 0x01000193)
+  ;[h1, h2] = mixFloat64Bits(h1, h2, originX)
+  ;[h1, h2] = mixFloat64Bits(h1, h2, originY)
+  ;[h1, h2] = mixFloat64Bits(h1, h2, cellSize)
+
+  const dataBits = new Uint32Array(data.buffer, data.byteOffset, data.length)
+  for (let i = 0; i < dataBits.length; i += 1) {
+    const bits = dataBits[i]
+    h1 = Math.imul(h1 ^ bits, 0x01000193)
+    h2 = Math.imul(h2 ^ (i + bits), 0x01000193)
   }
+
+  if (wallCoverage) {
+    h1 = Math.imul(h1 ^ (0x9e3779b9 | 0), 0x01000193)
+    h2 = Math.imul(h2 ^ wallCoverage.length, 0x01000193)
+    for (let i = 0; i < wallCoverage.length; i += 1) {
+      const b = wallCoverage[i]
+      h1 = Math.imul(h1 ^ b, 0x01000193)
+      h2 = Math.imul(h2 ^ (i + b), 0x01000193)
+    }
+  }
+
+  if (modelOnly) {
+    h1 = Math.imul(h1 ^ (0x85ebca6b | 0), 0x01000193)
+    h2 = Math.imul(h2 ^ modelOnly.length, 0x01000193)
+    const modelBits = new Uint32Array(modelOnly.buffer, modelOnly.byteOffset, modelOnly.length)
+    for (let i = 0; i < modelBits.length; i += 1) {
+      const bits = modelBits[i]
+      h1 = Math.imul(h1 ^ bits, 0x01000193)
+      h2 = Math.imul(h2 ^ (i + bits), 0x01000193)
+    }
+  }
+
   const riseFlag = cellRise !== undefined ? Math.round(cellRise * 1e6) : 0
   const wallFlag = wallCoverage ? wallCoverage.length : 0
   const modelFlag = modelOnly ? modelOnly.length : 0

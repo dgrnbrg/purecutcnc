@@ -332,8 +332,8 @@ export function registerAllSurfaceParallelKernels(): void {
 
   registerComputeKernel<WaterlineOffsetWorkerSetup, WaterlineOffsetWorkerJob, WaterlineOffsetWorkerResult>({
     kernelId: SURFACE_KERNEL_IDS.waterlineOffsets,
-    estimateSetupBytes(setup) {
-      return 256 + estimateClipperPathsBytes(setup.contourClipEnvelope)
+    estimateSetupBytes() {
+      return 64
     },
     estimatePerWorkerBytes() {
       return 4 * 1024 * 1024

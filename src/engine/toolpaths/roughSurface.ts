@@ -49,7 +49,13 @@ import {
 } from './pocket'
 import { cornerSmoothingRadius } from './offsetSmoothing'
 import { offsetClipperPaths, segmentInsideClipperPaths } from './modelProtection'
-import { resolve3DSurfaceStepdown, resolve3DSurfaceStepdownAsync, type Resolved3DSurfaceStepdown } from './surfaceStepdown3d'
+import {
+  collectPocketRegionContours,
+  resolve3DSurfaceStepdown,
+  resolve3DSurfaceStepdownAsync,
+  type Resolved3DSurfaceStepdown,
+} from './surfaceStepdown3d'
+import { restoreCurveChords, serializeCurveChords, type SerializedCurveChord } from './curveChordEvidence'
 import type { ComputeJob, ComputeKernelInstance } from '../computePool/protocol'
 import {
   SURFACE_KERNEL_IDS,
@@ -120,7 +126,9 @@ export interface RoughLevelWorkerSetup {
 export interface RoughLevelWorkerItem {
   readonly levelIndex: number
   readonly clearablePaths: ClipperPath[]
+  readonly clearableChords?: SerializedCurveChord[]
   readonly insetRegions: ResolvedPocketRegion[]
+  readonly insetRegionChords?: SerializedCurveChord[]
 }
 
 export interface RoughLevelWorkerJob {
@@ -129,16 +137,20 @@ export interface RoughLevelWorkerJob {
 
 export interface RoughRegionOffsetPlan {
   readonly baseTree: OffsetRegionNode | null
+  readonly baseTreeChords?: SerializedCurveChord[]
   readonly seedStacks: Array<{
     readonly island: Point[]
     readonly circles: Point[][]
   }>
+  readonly seedStackChords?: SerializedCurveChord[]
   readonly seededChildren: OffsetRegionNode['children'] | null
+  readonly seededChildrenChords?: SerializedCurveChord[]
 }
 
 export interface RoughLevelPlanOutput {
   readonly levelIndex: number
   readonly safeLinkPaths: ClipperPath[]
+  readonly safeLinkChords?: SerializedCurveChord[]
   readonly regionPlans: RoughRegionOffsetPlan[]
 }
 
@@ -146,9 +158,31 @@ export interface RoughLevelWorkerResult {
   readonly items: RoughLevelPlanOutput[]
 }
 
+function collectOffsetTreeContours(nodes: readonly OffsetRegionNode[], out: object[][] = []): object[][] {
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i]
+    out.push(node.region.outer)
+    appendAll(out, node.region.islands)
+    if (node.children.length > 0) collectOffsetTreeContours(node.children, out)
+  }
+  return out
+}
+
+function collectSeedStacksContours(
+  stacks: readonly { readonly island: Point[]; readonly circles: Point[][] }[],
+): object[][] {
+  const out: object[][] = []
+  for (let i = 0; i < stacks.length; i += 1) {
+    out.push(stacks[i].island)
+    appendAll(out, stacks[i].circles)
+  }
+  return out
+}
+
 function computeRoughLevelPlan(
   item: RoughLevelWorkerItem,
   setup: RoughLevelWorkerSetup,
+  serializeChords = false,
 ): RoughLevelPlanOutput {
   const safeLinkPaths = offsetClipperPaths(item.clearablePaths, -setup.toolRadius)
   const regionPlans: RoughRegionOffsetPlan[] = []
@@ -159,8 +193,11 @@ function computeRoughLevelPlan(
         ? planSeedCircles(region, setup.seedStart, setup.effectiveStepover, setup.toolDiameter, setup.radialLeave)
         : []
       if (plans.length === 0) {
+        const baseTree = buildOffsetRegionTree(region, setup.effectiveStepover, setup.islandJoinType)
+        const baseTreeChords = serializeChords ? serializeCurveChords(collectOffsetTreeContours([baseTree])) : undefined
         regionPlans.push({
-          baseTree: buildOffsetRegionTree(region, setup.effectiveStepover, setup.islandJoinType),
+          baseTree,
+          ...(baseTreeChords && baseTreeChords.length > 0 ? { baseTreeChords } : {}),
           seedStacks: [],
           seededChildren: null,
         })
@@ -177,17 +214,25 @@ function computeRoughLevelPlan(
           setup.effectiveStepover,
           setup.islandJoinType,
         )
+        const seedStackChords = serializeChords ? serializeCurveChords(collectSeedStacksContours(seedStacks)) : undefined
+        const seededChildrenChords = serializeChords
+          ? serializeCurveChords(collectOffsetTreeContours(seededTree.children))
+          : undefined
         regionPlans.push({
           baseTree: null,
           seedStacks,
+          ...(seedStackChords && seedStackChords.length > 0 ? { seedStackChords } : {}),
           seededChildren: seededTree.children,
+          ...(seededChildrenChords && seededChildrenChords.length > 0 ? { seededChildrenChords } : {}),
         })
       }
     }
   }
+  const safeLinkChords = serializeChords ? serializeCurveChords(safeLinkPaths) : undefined
   return {
     levelIndex: item.levelIndex,
     safeLinkPaths,
+    ...(safeLinkChords && safeLinkChords.length > 0 ? { safeLinkChords } : {}),
     regionPlans,
   }
 }
@@ -200,7 +245,11 @@ export function createRoughLevelKernelInstance(
       return jobs.map((job) => ({
         jobIndex: job.jobIndex,
         payload: {
-          items: job.payload.items.map((item) => computeRoughLevelPlan(item, setup)),
+          items: job.payload.items.map((item) => {
+            restoreCurveChords(item.clearablePaths, item.clearableChords)
+            restoreCurveChords(collectPocketRegionContours(item.insetRegions), item.insetRegionChords)
+            return computeRoughLevelPlan(item, setup, true)
+          }),
         },
       }))
     },
@@ -388,11 +437,17 @@ function runRoughSurfaceSinglePipeline(
       trochoidal: coverage.trochoidal,
       direction: resolved.direction,
     }
-    const levelWorkItems: RoughLevelWorkerItem[] = resolved.levels.map((level, levelIndex) => ({
-      levelIndex,
-      clearablePaths: level.clearablePaths,
-      insetRegions: level.insetRegions,
-    }))
+    const levelWorkItems: RoughLevelWorkerItem[] = resolved.levels.map((level, levelIndex) => {
+      const clearableChords = serializeCurveChords(level.clearablePaths)
+      const insetRegionChords = serializeCurveChords(collectPocketRegionContours(level.insetRegions))
+      return {
+        levelIndex,
+        clearablePaths: level.clearablePaths,
+        ...(clearableChords.length > 0 ? { clearableChords } : {}),
+        insetRegions: level.insetRegions,
+        ...(insetRegionChords.length > 0 ? { insetRegionChords } : {}),
+      }
+    })
     if (runAsync && surfaceBatchPool && levelWorkItems.length > 0) {
       const jobs = batchRoughLevelJobs(levelWorkItems)
       return runSurfaceKernelBatch(
@@ -404,7 +459,21 @@ function runRoughSurfaceSinglePipeline(
       ).then((jobResults) => {
         const levelPlans: RoughLevelPlanOutput[] = []
         for (let i = 0; i < jobResults.length; i += 1) {
-          appendAll(levelPlans, jobResults[i].payload.items)
+          for (const plan of jobResults[i].payload.items) {
+            restoreCurveChords(plan.safeLinkPaths, plan.safeLinkChords)
+            for (const rp of plan.regionPlans) {
+              if (rp.baseTree && rp.baseTreeChords) {
+                restoreCurveChords(collectOffsetTreeContours([rp.baseTree]), rp.baseTreeChords)
+              }
+              if (rp.seedStacks.length > 0 && rp.seedStackChords) {
+                restoreCurveChords(collectSeedStacksContours(rp.seedStacks), rp.seedStackChords)
+              }
+              if (rp.seededChildren && rp.seededChildrenChords) {
+                restoreCurveChords(collectOffsetTreeContours(rp.seededChildren), rp.seededChildrenChords)
+              }
+            }
+            levelPlans.push(plan)
+          }
         }
         return emitRoughSurfaceFromPlans(project, operation, resolved, levelPlans, sharedTelemetry, trochoidalBudget)
       })

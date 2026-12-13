@@ -380,6 +380,7 @@ async function handleGenerate(identity: RequestIdentity, availableParallelism: n
           jobs: readonly ComputeJob<TJob>[],
           batchOptions?: { readonly contextKey?: string },
         ): Promise<readonly ComputeJobResult<TResult>[] | null> {
+          if (seq !== generation) throw new Error('generation superseded')
           const kernel = getRegisteredComputeKernel(kernelId) as ComputeKernel<TSetup, TJob, TResult> | undefined
           if (!kernel) return null
           const pool = transport.getOrCreatePool(kernel)

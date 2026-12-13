@@ -38,6 +38,7 @@ import { buildExactCutterSupport, type ExactCutterSupport } from './exactCutterS
 import { sliceMeshAtZ } from './meshSlicing'
 import { getCachedModelSliceIndex } from './modelSection'
 import { simplifyClosedRing } from './arcReconstruction'
+import { restoreCurveChords, serializeCurveChords, type SerializedCurveChord } from './curveChordEvidence'
 import {
   chooseHeightMapCellSize,
   computeXYBounds,
@@ -552,24 +553,27 @@ export interface WaterlineSliceWorkerResult {
   readonly z: number
   readonly clampedZ: number
   readonly meshPaths: ClipperPath[]
+  readonly meshPathChords?: SerializedCurveChord[]
   readonly sliceVerts: number
 }
 
 export interface WaterlineOffsetWorkerSetup {
   readonly toolOffset: number
-  readonly contourClipEnvelope: ClipperPath[] | null
 }
 
 export interface WaterlineOffsetWorkerJob {
   readonly shadow: ClipperPath[]
+  readonly shadowChords?: SerializedCurveChord[]
 }
 
 export interface WaterlineOffsetWorkerResult {
   readonly contourPaths: ClipperPath[]
+  readonly contourChords?: SerializedCurveChord[]
 }
 
 export interface IntersectingAddSpan {
   readonly paths: ClipperPath[]
+  readonly pathChords?: SerializedCurveChord[]
   readonly bottomZ: number
   readonly topZ: number
 }
@@ -597,6 +601,7 @@ export type WaterlineBandTask =
       readonly lowerPath: ClipperPath
       readonly matchedUpperPaths: ClipperPath[]
       readonly bandPaths: ClipperPath[]
+      readonly taskChords?: SerializedCurveChord[]
       readonly gap: number
       readonly source: 'projectedBand' | 'projectedCap'
     }
@@ -606,6 +611,7 @@ export type WaterlineBandTask =
       readonly path: ClipperPath
       readonly terminalCapPaths: ClipperPath[]
       readonly clippedTerminalPaths: ClipperPath[]
+      readonly taskChords?: SerializedCurveChord[]
     }
 
 export interface WaterlineBandWorkerJob {
@@ -615,6 +621,7 @@ export interface WaterlineBandWorkerJob {
 export interface WaterlineEmittedBandRing {
   readonly z: number
   readonly contourPaths: ClipperPath[]
+  readonly ringChords?: SerializedCurveChord[]
   readonly source: 'projectedBand' | 'projectedCap'
   readonly projectZMax: number
 }
@@ -623,6 +630,7 @@ export interface WaterlineBandTaskOutput {
   readonly kind: 'band' | 'capTerminal'
   readonly rings: WaterlineEmittedBandRing[]
   readonly hitPassLimit: boolean
+  readonly limitRingIndex?: number
 }
 
 export interface WaterlineBandWorkerResult {
@@ -710,9 +718,17 @@ export function createWaterlineSliceKernelInstance(
             payload: { z, clampedZ, meshPaths: [], sliceVerts },
           }
         }
+        const meshPaths = unionClipperPathsEvenOdd(paths)
+        const meshPathChords = serializeCurveChords(meshPaths)
         return {
           jobIndex: job.jobIndex,
-          payload: { z, clampedZ, meshPaths: unionClipperPathsEvenOdd(paths), sliceVerts },
+          payload: {
+            z,
+            clampedZ,
+            meshPaths,
+            ...(meshPathChords.length > 0 ? { meshPathChords } : {}),
+            sliceVerts,
+          },
         }
       })
     },
@@ -726,19 +742,38 @@ export function createWaterlineOffsetKernelInstance(
     run(jobs) {
       return jobs.map((job) => {
         const shadow = job.payload.shadow
+        restoreCurveChords(shadow, job.payload.shadowChords)
         const contourPaths = shadow.length > 0 ? offsetClipperPaths(shadow, setup.toolOffset) : []
+        const contourChords = serializeCurveChords(contourPaths)
         return {
           jobIndex: job.jobIndex,
-          payload: { contourPaths },
+          payload: {
+            contourPaths,
+            ...(contourChords.length > 0 ? { contourChords } : {}),
+          },
         }
       })
     },
   }
 }
 
+function collectWaterlineBandTaskContours(task: WaterlineBandTask): ClipperPath[] {
+  if (task.kind === 'capTerminal') {
+    return [task.path, ...task.terminalCapPaths, ...task.clippedTerminalPaths]
+  }
+  return [
+    ...task.upperContourPaths,
+    ...task.lowerContourPaths,
+    task.lowerPath,
+    ...task.matchedUpperPaths,
+    ...task.bandPaths,
+  ]
+}
+
 function evaluateWaterlineBandTask(
   task: WaterlineBandTask,
   setup: WaterlineBandWorkerSetup,
+  serializeChords = false,
 ): WaterlineBandTaskOutput {
   const {
     stepoverDistance,
@@ -749,15 +784,25 @@ function evaluateWaterlineBandTask(
     taperedBall,
   } = setup
   const rings: WaterlineEmittedBandRing[] = []
+  const pushRing = (
+    z: number,
+    contourPaths: ClipperPath[],
+    source: 'projectedBand' | 'projectedCap',
+    projectZMax: number,
+  ): void => {
+    const ringChords = serializeChords ? serializeCurveChords(contourPaths) : undefined
+    rings.push({
+      z,
+      contourPaths,
+      ...(ringChords && ringChords.length > 0 ? { ringChords } : {}),
+      source,
+      projectZMax,
+    })
+  }
   if (task.kind === 'capTerminal') {
-    let hitPassLimit = false
+    let limitRingIndex = -1
     if (projectTerminalCapsToTargetContact) {
-      rings.push({
-        z: task.z,
-        contourPaths: task.terminalCapPaths,
-        source: 'projectedCap',
-        projectZMax: task.z,
-      })
+      pushRing(task.z, task.terminalCapPaths, 'projectedCap', task.z)
       let stoppedByCollapse = false
       for (let step = 1; step <= maxRingsPerBand; step += 1) {
         const distance = step * stepoverDistance
@@ -776,24 +821,14 @@ function evaluateWaterlineBandTask(
           stoppedByCollapse = true
           break
         }
-        rings.push({
-          z: task.z,
-          contourPaths: inward,
-          source: 'projectedCap',
-          projectZMax: task.z,
-        })
+        pushRing(task.z, inward, 'projectedCap', task.z)
       }
-      if (!stoppedByCollapse) hitPassLimit = true
+      if (!stoppedByCollapse) limitRingIndex = rings.length - 1
     }
     if (task.clippedTerminalPaths.length > 0) {
-      rings.push({
-        z: task.z,
-        contourPaths: task.clippedTerminalPaths,
-        source: 'projectedCap',
-        projectZMax: task.z,
-      })
+      pushRing(task.z, task.clippedTerminalPaths, 'projectedCap', task.z)
     }
-    return { kind: 'capTerminal', rings, hitPassLimit }
+    return { kind: 'capTerminal', rings, hitPassLimit: limitRingIndex >= 0, limitRingIndex }
   }
 
   let stoppedByCollapse = false
@@ -820,12 +855,7 @@ function evaluateWaterlineBandTask(
       stoppedByCollapse = true
       break
     }
-    rings.push({
-      z,
-      contourPaths: clippedToBand,
-      source: task.source,
-      projectZMax: Math.max(task.upperZ, task.lowerZ),
-    })
+    pushRing(z, clippedToBand, task.source, Math.max(task.upperZ, task.lowerZ))
   }
   return { kind: 'band', rings, hitPassLimit: !stoppedByCollapse }
 }
@@ -833,12 +863,19 @@ function evaluateWaterlineBandTask(
 export function createWaterlineBandKernelInstance(
   setup: WaterlineBandWorkerSetup,
 ): ComputeKernelInstance<WaterlineBandWorkerJob, WaterlineBandWorkerResult> {
+  for (let i = 0; i < setup.intersectingAdds.length; i += 1) {
+    const add = setup.intersectingAdds[i]
+    restoreCurveChords(add.paths, add.pathChords)
+  }
   return {
     run(jobs) {
       return jobs.map((job) => ({
         jobIndex: job.jobIndex,
         payload: {
-          items: job.payload.tasks.map((task) => evaluateWaterlineBandTask(task, setup)),
+          items: job.payload.tasks.map((task) => {
+            restoreCurveChords(collectWaterlineBandTaskContours(task), task.taskChords)
+            return evaluateWaterlineBandTask(task, setup, true)
+          }),
         },
       }))
     },
@@ -2061,10 +2098,8 @@ function foldProjectedWaterlineBandOutputs(
     const output = taskOutputs[ti]
     if (task.kind === 'capTerminal') {
       const rings = output.rings
+      const limitIndex = output.limitRingIndex ?? (rings.length - 1)
       let emitted = true
-      if (output.hitPassLimit) {
-        // Check limit after emitting all inward rings unless capped mid-way
-      }
       for (let ri = 0; ri < rings.length; ri += 1) {
         const ring = rings[ri]
         if (!emitLevel({
@@ -2077,12 +2112,9 @@ function foldProjectedWaterlineBandOutputs(
           emitted = false
           break
         }
-        if (output.hitPassLimit && ri === rings.length - 2) {
+        if (output.hitPassLimit && ri === limitIndex) {
           hitPassLimit = true
         }
-      }
-      if (output.hitPassLimit && emitted && rings.length === 1) {
-        hitPassLimit = true
       }
       if (!emitted) break
     } else {
@@ -2219,12 +2251,24 @@ async function generateProjectedWaterlineLevelsAsync(
     stepoverDistance,
     maxRingsPerBand,
     waterlineLengthEpsilon,
-    intersectingAdds: intersectingAdds.map(({ paths, bottomZ, topZ }) => ({ paths, bottomZ, topZ })),
+    intersectingAdds: intersectingAdds.map(({ paths, bottomZ, topZ }) => {
+      const pathChords = serializeCurveChords(paths)
+      return {
+        paths,
+        ...(pathChords.length > 0 ? { pathChords } : {}),
+        bottomZ,
+        topZ,
+      }
+    }),
     toolOffset,
     projectTerminalCapsToTargetContact,
     ...(taperedBall ? { taperedBall: { profile: taperedBall.profile, radialLeave: taperedBall.radialLeave } } : {}),
   }
-  const jobs = batchWaterlineBandJobs(planned.tasks)
+  const serializedTasks = planned.tasks.map((task) => {
+    const taskChords = serializeCurveChords(collectWaterlineBandTaskContours(task))
+    return taskChords.length > 0 ? { ...task, taskChords } : task
+  })
+  const jobs = batchWaterlineBandJobs(serializedTasks)
   const results = await runSurfaceKernelBatch(
     pool,
     SURFACE_KERNEL_IDS.waterlineBands,
@@ -2234,7 +2278,13 @@ async function generateProjectedWaterlineLevelsAsync(
   )
   const taskOutputs: WaterlineBandTaskOutput[] = []
   for (let i = 0; i < results.length; i += 1) {
-    appendAll(taskOutputs, results[i].payload.items)
+    for (const item of results[i].payload.items) {
+      for (let ri = 0; ri < item.rings.length; ri += 1) {
+        const ring = item.rings[ri]
+        restoreCurveChords(ring.contourPaths, ring.ringChords)
+      }
+      taskOutputs.push(item)
+    }
   }
   return foldProjectedWaterlineBandOutputs(
     coarseBuild,
@@ -3310,6 +3360,9 @@ function runFinishSurfaceWaterlinePipeline(
           if (r.z <= meshTopZ + sliceSampleEpsilon) {
             chargeWaterlineSliceBudget(r.sliceVerts, sliceBudget, r.clampedZ)
           }
+          if (!sliceBudget.exceeded) {
+            restoreCurveChords(r.meshPaths, r.meshPathChords)
+          }
           preSlicedMeshByKey.set(waterlineZKey(r.z), sliceBudget.exceeded ? [] : r.meshPaths)
           if (sliceBudget.exceeded) break
         }
@@ -3343,6 +3396,9 @@ function runFinishSurfaceWaterlinePipeline(
               if (r.z <= meshTopZ + sliceSampleEpsilon) {
                 chargeWaterlineSliceBudget(r.sliceVerts, sliceBudget, r.clampedZ)
               }
+              if (!sliceBudget.exceeded) {
+                restoreCurveChords(r.meshPaths, r.meshPathChords)
+              }
               preSlicedMeshByKey.set(waterlineZKey(r.z), sliceBudget.exceeded ? [] : r.meshPaths)
               if (sliceBudget.exceeded) break
             }
@@ -3375,21 +3431,31 @@ function runFinishSurfaceWaterlinePipeline(
           sliceMaterialByZ.set(z, slice)
           shadowPerZ.push(shadow)
         }
-        const offsetJobs: ComputeJob<WaterlineOffsetWorkerJob>[] = shadowPerZ.map((s, idx) => ({
-          jobIndex: idx,
-          payload: { shadow: s },
-        }))
+        const offsetJobs: ComputeJob<WaterlineOffsetWorkerJob>[] = shadowPerZ.map((s, idx) => {
+          const shadowChords = serializeCurveChords(s)
+          return {
+            jobIndex: idx,
+            payload: {
+              shadow: s,
+              ...(shadowChords.length > 0 ? { shadowChords } : {}),
+            },
+          }
+        })
         const offsetResults = await runSurfaceKernelBatch(
           pool,
           SURFACE_KERNEL_IDS.waterlineOffsets,
-          { toolOffset, contourClipEnvelope },
+          { toolOffset },
           offsetJobs,
           createWaterlineOffsetKernelInstance,
         )
-        const levels: WaterlineLevel[] = sortedCoarseZs.map((z, idx) => ({
-          z,
-          contourPaths: offsetResults[idx].payload.contourPaths,
-        }))
+        const levels: WaterlineLevel[] = sortedCoarseZs.map((z, idx) => {
+          const res = offsetResults[idx].payload
+          restoreCurveChords(res.contourPaths, res.contourChords)
+          return {
+            z,
+            contourPaths: res.contourPaths,
+          }
+        })
         return { levels, sliceMaterialByZ }
       }
 

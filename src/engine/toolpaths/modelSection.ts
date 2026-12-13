@@ -137,22 +137,13 @@ export function exactMeshBufferFingerprint(positions: Float32Array, index: Uint3
   let h2 = 0x811c9dc5 | 0
   h1 = Math.imul(h1 ^ positions.length, 0x01000193)
   h2 = Math.imul(h2 ^ index.length, 0x01000193)
-  const vertexCount = Math.floor(positions.length / 3)
-  const vertexStride = vertexCount > 4096 ? Math.max(1, Math.floor(vertexCount / 4096) | 1) : 1
-  for (let v = 0; v < vertexCount; v += vertexStride) {
-    const base = v * 3
-    const qx = Math.round(positions[base] * 1000) | 0
-    const qy = Math.round(positions[base + 1] * 1000) | 0
-    const qz = Math.round(positions[base + 2] * 1000) | 0
-    h1 = Math.imul(h1 ^ qx, 0x01000193)
-    h1 = Math.imul(h1 ^ qy, 0x01000193)
-    h1 = Math.imul(h1 ^ qz, 0x01000193)
-    h2 = Math.imul(h2 ^ (v + qz), 0x01000193)
-    h2 = Math.imul(h2 ^ (qx ^ qy), 0x01000193)
+  const posBits = new Uint32Array(positions.buffer, positions.byteOffset, positions.length)
+  for (let i = 0; i < posBits.length; i += 1) {
+    const bits = posBits[i]
+    h1 = Math.imul(h1 ^ bits, 0x01000193)
+    h2 = Math.imul(h2 ^ (i + bits), 0x01000193)
   }
-  const idxCount = index.length
-  const idxStride = idxCount > 4096 ? Math.max(1, Math.floor(idxCount / 4096) | 1) : 1
-  for (let i = 0; i < idxCount; i += idxStride) {
+  for (let i = 0; i < index.length; i += 1) {
     const idx = index[i] | 0
     h1 = Math.imul(h1 ^ idx, 0x01000193)
     h2 = Math.imul(h2 ^ (i ^ idx), 0x01000193)

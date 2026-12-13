@@ -64,6 +64,7 @@ import { addFeatureTopZs, buildRetainedMaterial, containingAddFeatures, type Ret
 import { appendAll } from './appendAll'
 import { barSectionAtZ, clipPathsToBarSection, type BarSection } from './barSection'
 import { appendUniqueWarning } from './warningDedup'
+import { restoreCurveChords, serializeCurveChords, type SerializedCurveChord } from './curveChordEvidence'
 import type { ComputeJob, ComputeKernelInstance } from '../computePool/protocol'
 import {
   SURFACE_KERNEL_IDS,
@@ -140,9 +141,20 @@ export interface StepdownSliceWorkerJob {
   readonly levelIndex: number
 }
 
+export function collectPocketRegionContours(regions: readonly ResolvedPocketRegion[]): object[][] {
+  const out: object[][] = []
+  for (let i = 0; i < regions.length; i += 1) {
+    out.push(regions[i].outer)
+    appendAll(out, regions[i].islands)
+  }
+  return out
+}
+
 export interface StepdownModelSliceOutput {
   readonly section: ModelSection
+  readonly sectionChords?: SerializedCurveChord[]
   readonly undercutShadow: SlabUndercutShadow | null
+  readonly undercutShadowChords?: SerializedCurveChord[]
 }
 
 export interface StepdownSliceWorkerResult {
@@ -159,7 +171,9 @@ export interface StepdownLevelWorkItem {
   readonly z: number
   readonly protectionZ: number
   readonly levelOutlinePaths: ClipperPath[]
+  readonly levelOutlineChords?: SerializedCurveChord[]
   readonly protectedAtLevel: ClipperPath[]
+  readonly protectedAtLevelChords?: SerializedCurveChord[]
   readonly appliedDecimation: number
   readonly initialInset: number
   readonly barSection: BarSection | null
@@ -177,8 +191,11 @@ export interface StepdownLevelWorkerOutput {
   readonly z: number
   readonly protectionZ: number
   readonly clearablePaths: ClipperPath[]
+  readonly clearableChords?: SerializedCurveChord[]
   readonly baseRegions: ResolvedPocketRegion[]
+  readonly baseRegionChords?: SerializedCurveChord[]
   readonly insetRegions: ResolvedPocketRegion[]
+  readonly insetRegionChords?: SerializedCurveChord[]
   readonly isCriticalFloorLevel: boolean
   readonly sliceArea: number
   readonly protectedAboveCount: number
@@ -212,7 +229,16 @@ export function createStepdownSliceKernelInstance(
           const undercutShadow = mayUndercut
             ? modelSlabUndercutShadowPaths(geometry, z, zHigh, spec.decimationTolerance, scratch, spec.units)
             : null
-          outputs[m] = { section, undercutShadow }
+          const sectionChords = serializeCurveChords(section.paths)
+          const undercutShadowChords = undercutShadow && undercutShadow.shadow.length > 0
+            ? serializeCurveChords(undercutShadow.shadow)
+            : undefined
+          outputs[m] = {
+            section,
+            ...(sectionChords.length > 0 ? { sectionChords } : {}),
+            undercutShadow,
+            ...(undercutShadowChords && undercutShadowChords.length > 0 ? { undercutShadowChords } : {}),
+          }
         }
         return {
           jobIndex: job.jobIndex,
@@ -232,6 +258,8 @@ export function createStepdownLevelKernelInstance(
         const items: StepdownLevelWorkerOutput[] = []
         for (let idx = 0; idx < job.payload.items.length; idx += 1) {
           const item = job.payload.items[idx]
+          restoreCurveChords(item.levelOutlinePaths, item.levelOutlineChords)
+          restoreCurveChords(item.protectedAtLevel, item.protectedAtLevelChords)
           let clearablePaths = differenceClipperPaths(item.levelOutlinePaths, item.protectedAtLevel)
           if (clearablePaths.length > 0) {
             clearablePaths = offsetClipperPaths(
@@ -250,13 +278,19 @@ export function createStepdownLevelKernelInstance(
             baseRegions = polyTreeToRegions(executeDifference(clearablePaths, []), [], [])
             insetRegions = baseRegions.flatMap((baseRegion) => buildInsetRegions(baseRegion, item.initialInset))
           }
+          const clearableChords = serializeCurveChords(clearablePaths)
+          const baseRegionChords = serializeCurveChords(collectPocketRegionContours(baseRegions))
+          const insetRegionChords = serializeCurveChords(collectPocketRegionContours(insetRegions))
           items.push({
             levelIndex: item.levelIndex,
             z: item.z,
             protectionZ: item.protectionZ,
             clearablePaths,
+            ...(clearableChords.length > 0 ? { clearableChords } : {}),
             baseRegions,
+            ...(baseRegionChords.length > 0 ? { baseRegionChords } : {}),
             insetRegions,
+            ...(insetRegionChords.length > 0 ? { insetRegionChords } : {}),
             isCriticalFloorLevel: item.isCriticalFloorLevel,
             sliceArea: item.sliceArea,
             protectedAboveCount: item.protectedAboveCount,
@@ -1139,12 +1173,16 @@ function runResolve3DSurfaceStepdownPipeline(
 
       const sliceArea = calculateClipperArea(slicePaths)
       const isCriticalFloorLevel = criticalLevels.some((criticalLevel) => sameZ(criticalLevel, z))
+      const levelOutlineChords = serializeCurveChords(levelOutlinePaths)
+      const protectedAtLevelChords = serializeCurveChords(protectedAtLevel)
       workItems.push({
         levelIndex: li,
         z,
         protectionZ,
         levelOutlinePaths,
+        ...(levelOutlineChords.length > 0 ? { levelOutlineChords } : {}),
         protectedAtLevel,
+        ...(protectedAtLevelChords.length > 0 ? { protectedAtLevelChords } : {}),
         appliedDecimation,
         initialInset,
         barSection: barSectionAtZ(project, z),
@@ -1246,7 +1284,17 @@ function runResolve3DSurfaceStepdownPipeline(
         sliceJobs,
         createStepdownSliceKernelInstance,
       )
-      const sliceOutputs = sliceJobResults.map((res) => res.payload)
+      const sliceOutputs = sliceJobResults.map((res) => {
+        const payload = res.payload
+        for (let m = 0; m < payload.models.length; m += 1) {
+          const modelOut = payload.models[m]
+          restoreCurveChords(modelOut.section.paths, modelOut.sectionChords)
+          if (modelOut.undercutShadow) {
+            restoreCurveChords(modelOut.undercutShadow.shadow, modelOut.undercutShadowChords)
+          }
+        }
+        return payload
+      })
       const folded = foldSliceResultsAndBuildWork(sliceOutputs)
       if (folded.aborted) return folded.aborted
       const levelJobs = batchStepdownLevelJobs(folded.workItems)
@@ -1259,7 +1307,12 @@ function runResolve3DSurfaceStepdownPipeline(
       )
       const outputs: StepdownLevelWorkerOutput[] = []
       for (let i = 0; i < levelJobResults.length; i += 1) {
-        appendAll(outputs, levelJobResults[i].payload.items)
+        for (const item of levelJobResults[i].payload.items) {
+          restoreCurveChords(item.clearablePaths, item.clearableChords)
+          restoreCurveChords(collectPocketRegionContours(item.baseRegions), item.baseRegionChords)
+          restoreCurveChords(collectPocketRegionContours(item.insetRegions), item.insetRegionChords)
+          outputs.push(item)
+        }
       }
       return assembleResolvedStepdown(outputs, folded.finalDecimation)
     })()

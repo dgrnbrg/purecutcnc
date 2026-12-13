@@ -63,8 +63,13 @@ import {
   unionClipperPaths,
 } from './modelProtection'
 import { splitFeatureTargets } from './regions'
-import { resolve3DSurfaceStepdown, resolve3DSurfaceStepdownAsync } from './surfaceStepdown3d'
+import {
+  collectPocketRegionContours,
+  resolve3DSurfaceStepdown,
+  resolve3DSurfaceStepdownAsync,
+} from './surfaceStepdown3d'
 import type { Resolved3DSurfaceLevel } from './surfaceStepdown3d'
+import { restoreCurveChords, serializeCurveChords, type SerializedCurveChord } from './curveChordEvidence'
 import type { ClipperPath } from './types'
 import { appendAll } from './appendAll'
 import type { ComputeJob, ComputeKernelInstance } from '../computePool/protocol'
@@ -663,7 +668,9 @@ export interface CleanupWallSegmentInput {
 export interface CleanupLevelWorkerItem {
   readonly z: number
   readonly wallPaths: readonly CleanupWallSegmentInput[]
+  readonly wallChords?: SerializedCurveChord[]
   readonly floorRegions: ResolvedPocketRegion[]
+  readonly floorRegionChords?: SerializedCurveChord[]
 }
 
 export interface CleanupLevelWorkerJob {
@@ -673,9 +680,13 @@ export interface CleanupLevelWorkerJob {
 export interface CleanupLevelFloorPlan {
   readonly z: number
   readonly floorContours: Point[][]
+  readonly floorContourChords?: SerializedCurveChord[]
   readonly floorSegments: Point[][]
+  readonly floorSegmentChords?: SerializedCurveChord[]
   readonly seedStacks: Point[][][]
+  readonly seedStackChords?: SerializedCurveChord[]
   readonly seedLeftovers: SeedLeftoverExcursion[]
+  readonly seedLeftoverChords?: SerializedCurveChord[]
 }
 
 export interface CleanupLevelWorkerResult {
@@ -758,7 +769,22 @@ export function createCleanupLevelKernelInstance(
       return jobs.map((job) => ({
         jobIndex: job.jobIndex,
         payload: {
-          plans: job.payload.items.map((item) => computeCleanupLevelFloorPlan(item, setup)),
+          plans: job.payload.items.map((item) => {
+            restoreCurveChords(item.wallPaths.map((wp) => wp.points), item.wallChords)
+            restoreCurveChords(collectPocketRegionContours(item.floorRegions), item.floorRegionChords)
+            const plan = computeCleanupLevelFloorPlan(item, setup)
+            const floorContourChords = serializeCurveChords(plan.floorContours)
+            const floorSegmentChords = serializeCurveChords(plan.floorSegments)
+            const seedStackChords = serializeCurveChords(plan.seedStacks.flat())
+            const seedLeftoverChords = serializeCurveChords(plan.seedLeftovers.map((ex) => ex.points))
+            return {
+              ...plan,
+              ...(floorContourChords.length > 0 ? { floorContourChords } : {}),
+              ...(floorSegmentChords.length > 0 ? { floorSegmentChords } : {}),
+              ...(seedStackChords.length > 0 ? { seedStackChords } : {}),
+              ...(seedLeftoverChords.length > 0 ? { seedLeftoverChords } : {}),
+            }
+          }),
         },
       }))
     },
@@ -969,10 +995,15 @@ function runFinishSurfaceCleanupPipeline(
       const floorRegions = floorRegionsByZ.get(z) ?? []
       if (floorRegions.length === 0) continue
       const wallPaths = wallPathsByZ.get(z) ?? []
+      const wallInputs = wallPaths.map((wp) => ({ points: wp.points, closed: wp.closed }))
+      const wallChords = serializeCurveChords(wallInputs.map((wp) => wp.points))
+      const floorRegionChords = serializeCurveChords(collectPocketRegionContours(floorRegions))
       floorWorkItems.push({
         z,
-        wallPaths: wallPaths.map((wp) => ({ points: wp.points, closed: wp.closed })),
+        wallPaths: wallInputs,
+        ...(wallChords.length > 0 ? { wallChords } : {}),
         floorRegions,
+        ...(floorRegionChords.length > 0 ? { floorRegionChords } : {}),
       })
     }
 
@@ -1182,7 +1213,13 @@ function runFinishSurfaceCleanupPipeline(
       ).then((jobResults) => {
         const plans: CleanupLevelFloorPlan[] = []
         for (let i = 0; i < jobResults.length; i += 1) {
-          appendAll(plans, jobResults[i].payload.plans)
+          for (const plan of jobResults[i].payload.plans) {
+            restoreCurveChords(plan.floorContours, plan.floorContourChords)
+            restoreCurveChords(plan.floorSegments, plan.floorSegmentChords)
+            restoreCurveChords(plan.seedStacks.flat(), plan.seedStackChords)
+            restoreCurveChords(plan.seedLeftovers.map((ex) => ex.points), plan.seedLeftoverChords)
+            plans.push(plan)
+          }
         }
         return emitFromFloorPlans(plans)
       })

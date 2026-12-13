@@ -28,6 +28,7 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import {
   defaultTool,
+  IDENTITY_MATRIX,
   newProject,
   polygonProfile,
   rectProfile,
@@ -37,7 +38,10 @@ import {
   type Tool,
 } from '../../types/project'
 import { normalizeProject } from '../../store/projectStore'
-import { projectWithFeatures } from '../../test/projectFixtures'
+import { defaultOperationForTarget } from '../../store/helpers/operationDefaults'
+import { syncProjectSetups } from '../../store/helpers/setups'
+import { BOTTOM_SETUP_ID, projectWithFeatures, withBottomSetup } from '../../test/projectFixtures'
+import { computeMeshBounds, serializeImportedMesh } from '../importedMesh'
 import { hillsWaterlineProject } from '../../test/waterlineHillsFixture'
 import { slopeTestMesh, surfaceTestProject } from '../../test/surfaceSlopeFixtures'
 import { createComputePool, type ComputePool } from '../computePool/pool'
@@ -54,6 +58,9 @@ import { computeOperationToolpath, computeOperationToolpathAsync, type Operation
 import { buildParityCorpus, postParityCase } from './parityCorpus'
 import { canonicalize } from './parityRecord'
 import { DEFAULT_WATERLINE_SLICE_VERTEX_BUDGET } from './finishSurfaceWaterline'
+import { getCachedHeightMap, type FinishSurfaceParallelCacheHost } from './finishSurfaceParallel'
+import { fingerprintHeightMap } from './exactCutterSupport'
+import { exactMeshBufferFingerprint } from './modelSection'
 import {
   clearWorkerGeometryCache,
   getWorkerGeometryCacheStats,
@@ -407,6 +414,341 @@ function makeWaterlineRefusalProject(): { project: Project; operationId: string 
   return { project, operationId: 'wl-refuse' }
 }
 
+function buildAsymmetricBoxMesh(nx = 12, ny = 10): { positions: Float32Array; index: Uint32Array } {
+  const w = 40
+  const h = 30
+  const positions: number[] = []
+  const index: number[] = []
+  const topAt = (x: number, y: number): number =>
+    8 + 0.08 * x + 0.06 * y + (x > 16 && x < 24 && y > 10 && y < 20 ? 3 : 0)
+  const botAt = (x: number, y: number): number =>
+    1 + 0.05 * (w - x) + 0.04 * y + (x > 8 && x < 16 && y > 6 && y < 14 ? -0.8 : 0)
+
+  const gridCols = nx + 1
+  for (let r = 0; r <= ny; r += 1) {
+    for (let c = 0; c <= nx; c += 1) {
+      const x = (c / nx) * w
+      const y = (r / ny) * h
+      positions.push(x, y, topAt(x, y))
+    }
+  }
+  const botOffset = positions.length / 3
+  for (let r = 0; r <= ny; r += 1) {
+    for (let c = 0; c <= nx; c += 1) {
+      const x = (c / nx) * w
+      const y = (r / ny) * h
+      positions.push(x, y, botAt(x, y))
+    }
+  }
+  const idxTop = (c: number, r: number): number => r * gridCols + c
+  const idxBot = (c: number, r: number): number => botOffset + r * gridCols + c
+  for (let r = 0; r < ny; r += 1) {
+    for (let c = 0; c < nx; c += 1) {
+      const t00 = idxTop(c, r)
+      const t10 = idxTop(c + 1, r)
+      const t11 = idxTop(c + 1, r + 1)
+      const t01 = idxTop(c, r + 1)
+      index.push(t00, t10, t11, t00, t11, t01)
+      const b00 = idxBot(c, r)
+      const b10 = idxBot(c + 1, r)
+      const b11 = idxBot(c + 1, r + 1)
+      const b01 = idxBot(c, r + 1)
+      index.push(b00, b11, b10, b00, b01, b11)
+    }
+  }
+  const ring: Array<[number, number]> = []
+  for (let c = 0; c < nx; c += 1) ring.push([c, 0])
+  for (let r = 0; r < ny; r += 1) ring.push([nx, r])
+  for (let c = nx; c > 0; c -= 1) ring.push([c, ny])
+  for (let r = ny; r > 0; r -= 1) ring.push([0, r])
+  for (let i = 0; i < ring.length; i += 1) {
+    const [c0, r0] = ring[i]
+    const [c1, r1] = ring[(i + 1) % ring.length]
+    const t0 = idxTop(c0, r0)
+    const t1 = idxTop(c1, r1)
+    const b0 = idxBot(c0, r0)
+    const b1 = idxBot(c1, r1)
+    index.push(t0, b0, b1, t0, b1, t1)
+  }
+  return { positions: new Float32Array(positions), index: new Uint32Array(index) }
+}
+
+function makeTopBottomModelProject(
+  kind: Operation['kind'],
+  pattern: Operation['pocketPattern'],
+  isBottom: boolean,
+  axis: 'x' | 'y' = 'x',
+): Project {
+  const base = newProject('top-bottom-parity', 'mm')
+  base.meta = { ...base.meta, created: '2026-01-01T00:00:00.000Z', modified: '2026-01-01T00:00:00.000Z' }
+  base.stock = { ...base.stock, profile: rectProfile(0, 0, 100, 80), thickness: 20 }
+  base.origin = { name: 'Origin', x: 0, y: 80, z: 20, visible: true }
+  const tool: Tool = {
+    ...defaultTool('mm', 1),
+    id: 't1',
+    name: kind === 'finish_surface' ? 'Ball 4' : 'Flat 4',
+    type: kind === 'finish_surface' ? 'ball_endmill' : 'flat_endmill',
+    diameter: 4,
+    maxCutDepth: 30,
+  }
+  base.tools = [tool]
+  const mesh = buildAsymmetricBoxMesh()
+  const modelFeat: SketchFeature = {
+    id: 'model',
+    name: 'Model',
+    kind: 'stl',
+    folderId: null,
+    sketch: {
+      profile: rectProfile(0, 0, 40, 30),
+      origin: { x: 0, y: 0 },
+      orientationAngle: 0,
+      dimensions: [],
+      constraints: [],
+    },
+    operation: 'model',
+    z_top: 17,
+    z_bottom: 3,
+    authoringFace: 'top',
+    visible: true,
+    locked: false,
+    stl: {
+      format: 'stl',
+      scale: 1,
+      axisSwap: 'none',
+      meshAssetId: 'asset',
+      silhouettePaths: [[{ x: 0, y: 0 }, { x: 40, y: 0 }, { x: 40, y: 30 }, { x: 0, y: 30 }]],
+    },
+  }
+  const withFeat = projectWithFeatures(
+    { ...base, modelAssets: { asset: serializeImportedMesh({ ...mesh, bounds: computeMeshBounds(mesh.positions) }, 'stl') } },
+    [modelFeat],
+  )
+  withFeat.features[0] = {
+    ...withFeat.features[0],
+    transform: { ...IDENTITY_MATRIX, e: 25, f: 20 },
+  }
+  const pass = kind === 'rough_surface' ? 'rough' : 'finish'
+  const opBase = defaultOperationForTarget(withFeat, kind, pass, { source: 'features', featureIds: ['model'] }, 0)
+  const op: Operation = {
+    ...opBase,
+    id: 'op1',
+    toolRef: tool.id,
+    pocketPattern: pattern,
+    stepdown: 2.0,
+    stepover: 0.4,
+    finishScallopHeight: 0,
+  }
+  const proj = syncProjectSetups({ ...withFeat, operations: [op] })
+  if (!isBottom) return normalizeProject(proj)
+  return normalizeProject(withBottomSetup(proj, { axis, operationIds: ['op1'] }))
+}
+
+function makeSteepMesaTaperedProject(
+  cuttingLength: number,
+  cellFine: boolean,
+): { project: Project; opParallelId: string; opScallopId: string } {
+  const span = 24
+  const baseZ = 0
+  const topZ = 10
+  const topHalf = 4
+  const wallSlope = Math.tan((5 * Math.PI) / 180)
+  const cx = span / 2
+  const cy = span / 2
+  const footHalf = topHalf + wallSlope * (topZ - baseZ)
+  const lines: string[] = ['solid mesa']
+  const pushTri = (a: [number, number, number], b: [number, number, number], c: [number, number, number]): void => {
+    lines.push(
+      '  facet normal 0 0 0',
+      '    outer loop',
+      `      vertex ${a[0]} ${a[1]} ${a[2]}`,
+      `      vertex ${b[0]} ${b[1]} ${b[2]}`,
+      `      vertex ${c[0]} ${c[1]} ${c[2]}`,
+      '    endloop',
+      '  endfacet',
+    )
+  }
+  const pushQuad = (x0: number, y0: number, x1: number, y1: number, z: number): void => {
+    pushTri([x0, y0, z], [x1, y0, z], [x1, y1, z])
+    pushTri([x0, y0, z], [x1, y1, z], [x0, y1, z])
+  }
+  const ring = (h: number, z: number): [number, number, number][] => [
+    [cx - h, cy - h, z],
+    [cx + h, cy - h, z],
+    [cx + h, cy + h, z],
+    [cx - h, cy + h, z],
+  ]
+  pushQuad(0, 0, span, span, baseZ)
+  pushQuad(cx - topHalf, cy - topHalf, cx + topHalf, cy + topHalf, topZ)
+  const topR = ring(topHalf, topZ)
+  const footR = ring(footHalf, baseZ)
+  for (let k = 0; k < 4; k += 1) {
+    const n = (k + 1) % 4
+    pushTri(topR[k], footR[k], footR[n])
+    pushTri(topR[k], footR[n], topR[n])
+  }
+  lines.push('endsolid mesa')
+  const stlDataUrl = `data:model/stl;base64,${Buffer.from(lines.join('\n'), 'utf8').toString('base64')}`
+
+  const tool: Tool = {
+    ...defaultTool('mm', 1),
+    id: 'tool-tapered',
+    name: 'Tapered Ball',
+    type: 'tapered_ball_endmill',
+    diameter: 8,
+    tipRadius: 0.8,
+    taperAngle: 5,
+    cuttingLength,
+    vBitAngle: null,
+    defaultStepover: cellFine ? 0.12 : 0.35,
+    defaultStepdown: 1.0,
+  }
+  const modelFeature: SketchFeature = {
+    id: 'model-1',
+    name: 'Mesa',
+    kind: 'stl',
+    operation: 'model',
+    visible: true,
+    locked: false,
+    folderId: null,
+    sketch: {
+      profile: rectProfile(0, 0, span, span),
+      origin: { x: 0, y: 0 },
+      orientationAngle: 0,
+      constraints: [],
+      dimensions: [],
+    },
+    z_top: topZ,
+    z_bottom: baseZ,
+    authoringFace: 'top',
+    stl: {
+      format: 'stl',
+      fileData: stlDataUrl,
+      scale: 1,
+      axisSwap: 'none',
+      silhouettePaths: [[{ x: 0, y: 0 }, { x: span, y: 0 }, { x: span, y: span }, { x: 0, y: span }]],
+    },
+  }
+  const base = newProject('tapered-parity', 'mm')
+  const withFeatures = {
+    ...projectWithFeatures(
+      { ...base, stock: { ...base.stock, profile: rectProfile(0, 0, span, span), thickness: topZ }, tools: [tool] },
+      [modelFeature],
+    ),
+    tools: [tool],
+  }
+  const stepover = cellFine ? 0.12 : 0.35
+  const opParallel: Operation = {
+    ...defaultOperationForTarget(withFeatures, 'finish_surface', 'finish', { source: 'features', featureIds: ['model-1'] }, 0),
+    id: 'op-par',
+    pocketPattern: 'parallel',
+    finishScallopHeight: 0,
+    stepover,
+    stepdown: 1.0,
+  }
+  const opScallop: Operation = {
+    ...opParallel,
+    id: 'op-cs',
+    pocketPattern: 'constant_scallop',
+  }
+  return {
+    project: normalizeProject({ ...withFeatures, operations: [opParallel, opScallop] }),
+    opParallelId: 'op-par',
+    opScallopId: 'op-cs',
+  }
+}
+
+function makeRoundedSeededRoughAndCleanupProject(): { project: Project; cleanupId: string; roughId: string } {
+  const x0 = 30
+  const y0 = 30
+  const x1 = 50
+  const y1 = 50
+  const z0 = 0
+  const z1 = 6
+  const posArr = new Float32Array([
+    x0, y0, z0, x1, y0, z0, x1, y1, z0, x0, y1, z0,
+    x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1,
+  ])
+  const idxArr = new Uint32Array([
+    0, 2, 1, 0, 3, 2,
+    4, 5, 6, 4, 6, 7,
+    0, 1, 5, 0, 5, 4,
+    1, 2, 6, 1, 6, 5,
+    2, 3, 7, 2, 7, 6,
+    3, 0, 4, 3, 4, 7,
+  ])
+  const base = newProject('rounded-seeded-parity', 'mm')
+  const tool: Tool = {
+    ...defaultTool('mm', 1),
+    id: 't1',
+    name: 'Flat 4',
+    type: 'flat_endmill',
+    diameter: 4,
+    maxCutDepth: 20,
+  }
+  base.stock = { ...base.stock, profile: rectProfile(0, 0, 80, 80), thickness: 10 }
+  base.tools = [tool]
+  const pocketFeat: SketchFeature = {
+    id: 'pocket-1',
+    name: 'Pocket',
+    kind: 'rect',
+    folderId: null,
+    sketch: { profile: rectProfile(5, 5, 70, 70), origin: { x: 0, y: 0 }, orientationAngle: 0, dimensions: [], constraints: [] },
+    operation: 'subtract',
+    z_top: 10,
+    z_bottom: 1,
+    visible: true,
+    locked: false,
+  }
+  const modelFeat: SketchFeature = {
+    id: 'model-1',
+    name: 'Box',
+    kind: 'stl',
+    folderId: null,
+    sketch: { profile: rectProfile(x0, y0, 20, 20), origin: { x: 0, y: 0 }, orientationAngle: 0, dimensions: [], constraints: [] },
+    operation: 'model',
+    z_top: 6,
+    z_bottom: 0,
+    visible: true,
+    locked: false,
+    stl: {
+      format: 'stl',
+      scale: 1,
+      axisSwap: 'none',
+      meshAssetId: 'box',
+      silhouettePaths: [[{ x: x0, y: y0 }, { x: x1, y: y0 }, { x: x1, y: y1 }, { x: x0, y: y1 }]],
+    },
+  }
+  const withFeat = projectWithFeatures(
+    { ...base, modelAssets: { box: serializeImportedMesh({ positions: posArr, index: idxArr, bounds: computeMeshBounds(posArr) }, 'stl') } },
+    [pocketFeat, modelFeat],
+  )
+  const opCleanup: Operation = {
+    ...defaultOperationForTarget(withFeat, 'finish_surface_cleanup', 'finish', { source: 'features', featureIds: ['model-1'] }, 0),
+    id: 'op-cleanup',
+    toolRef: 't1',
+    pocketPattern: 'seeded_offset',
+    roundOutsideCorners: true,
+    stepdown: 1.5,
+    stepover: 0.4,
+    finishWalls: true,
+    finishFloor: true,
+  }
+  const opRough: Operation = {
+    ...defaultOperationForTarget(withFeat, 'rough_surface', 'rough', { source: 'features', featureIds: ['model-1'] }, 0),
+    id: 'op-rough',
+    toolRef: 't1',
+    pocketPattern: 'seeded_offset',
+    roundOutsideCorners: true,
+    stepdown: 1.5,
+    stepover: 0.4,
+  }
+  return {
+    project: normalizeProject({ ...withFeat, operations: [opCleanup, opRough] }),
+    cleanupId: 'op-cleanup',
+    roughId: 'op-rough',
+  }
+}
+
 async function assertFullParity(
   label: string,
   project: Project,
@@ -615,6 +957,117 @@ async function main(): Promise<void> {
     assert.ok(afterSecond.hits > afterFirst.hits, `expected cache hits after parameter edit, got ${afterSecond.hits} vs ${afterFirst.hits}`)
     assert.ok(afterSecond.residentBytes <= afterSecond.maxBytes, 'cache must remain bounded by 128 MiB cap')
     console.log(`   ✓ workerGeometryCache reuse verified (${afterSecond.hits} hits, ${Math.round(afterSecond.residentBytes / 1024)} KiB resident)`)
+
+    // 10. Tapered ball endmill parity (`shankTracker` + `taperedBallShankClearance` warning + moves)
+    for (const [label, cuttingLength, cellFine] of [
+      ['short-flute coarse (reach<8)', 2.0, false],
+      ['short-flute fine (reach>=8)', 2.0, true],
+    ] as const) {
+      const { project: tbProj, opParallelId, opScallopId } = makeSteepMesaTaperedProject(cuttingLength, cellFine)
+      const parEnv = await assertFullParity(`tapered_ball parallel [${label}]`, tbProj, opParallelId, nodePool.provider, reversePool)
+      assert.ok(parEnv.result.warnings.some((w) => w.code === 'taperedBallShankClearance'), 'expected shank clearance warning on parallel')
+      const csEnv = await assertFullParity(`tapered_ball constant_scallop [${label}]`, tbProj, opScallopId, nodePool.provider, reversePool)
+      assert.ok(csEnv.result.warnings.some((w) => w.code === 'taperedBallShankClearance'), 'expected shank clearance warning on constant_scallop')
+    }
+
+    // 11. Bottom-face setup (`modelDataTurnedOver`) parity & Top -> Bottom -> Top cache isolation
+    for (const [label, kind, pattern] of [
+      ['finish_surface/parallel', 'finish_surface', 'parallel'],
+      ['finish_surface/constant_scallop', 'finish_surface', 'constant_scallop'],
+      ['finish_surface/waterline', 'finish_surface', 'waterline'],
+      ['finish_surface_cleanup', 'finish_surface_cleanup', 'offset'],
+      ['rough_surface', 'rough_surface', 'offset'],
+    ] as const) {
+      const botProj = makeTopBottomModelProject(kind, pattern, true, 'x')
+      assert.equal(botProj.operations[0].setupId, BOTTOM_SETUP_ID)
+      await assertFullParity(`Bottom(x) ${label}`, botProj, 'op1', nodePool.provider, reversePool)
+
+      clearWorkerGeometryCache()
+      resetWorkerGeometryCacheStats()
+      const topProj = makeTopBottomModelProject(kind, pattern, false)
+      const top1 = await computeOperationToolpathAsync(topProj, topProj.operations[0], { trace: true, surfaceBatchPool: nodePool.provider })
+      const bot1 = await computeOperationToolpathAsync(botProj, botProj.operations[0], { trace: true, surfaceBatchPool: nodePool.provider })
+      const top2 = await computeOperationToolpathAsync(topProj, topProj.operations[0], { trace: true, surfaceBatchPool: nodePool.provider })
+      assert.ok(top1 && bot1 && top2)
+      assert.notEqual(sha256(canonicalize(bot1.result)), sha256(canonicalize(top1.result)), `${label}: Bottom must differ from Top`)
+      assert.equal(sha256(canonicalize(top2.result)), sha256(canonicalize(top1.result)), `${label}: Top->Bottom->Top cache poisoning`)
+    }
+
+    // 12. Regression: curve-chord `arcChordError` preservation across worker_threads boundary
+    const { project: roundedProj, cleanupId, roughId } = makeRoundedSeededRoughAndCleanupProject()
+    await assertFullParity('rough_surface seeded_offset + roundOutsideCorners (arcChordError)', roundedProj, roughId, nodePool.provider, reversePool)
+    await assertFullParity('finish_surface_cleanup seeded_offset + roundOutsideCorners (arcChordError)', roundedProj, cleanupId, nodePool.provider, reversePool)
+
+    // 13. Regression: exactMeshBufferFingerprint must not collide on interior Z perturbation (>4096 vertices)
+    {
+      const gridN = 100 // 10,201 vertices (> 4096 stride threshold)
+      const positionsA: number[] = []
+      const index: number[] = []
+      for (let r = 0; r <= gridN; r += 1) {
+        for (let c = 0; c <= gridN; c += 1) {
+          positionsA.push(c * 0.5, r * 0.5, 2.0)
+        }
+      }
+      for (let r = 0; r < gridN; r += 1) {
+        for (let c = 0; c < gridN; c += 1) {
+          const a = r * (gridN + 1) + c
+          const b = a + 1
+          const d = a + (gridN + 1)
+          const e = d + 1
+          index.push(a, b, e, a, e, d)
+        }
+      }
+      const posA = new Float32Array(positionsA)
+      const posB = new Float32Array(positionsA)
+      const idx = new Uint32Array(index)
+      const interiorV = Math.floor(gridN / 2) * (gridN + 1) + Math.floor(gridN / 2)
+      const targetV = interiorV % 3 === 0 ? interiorV + 1 : interiorV
+      posB[targetV * 3 + 2] += 0.5
+      assert.notEqual(
+        exactMeshBufferFingerprint(posB, idx),
+        exactMeshBufferFingerprint(posA, idx),
+        'exactMeshBufferFingerprint must detect single interior Z perturbation on >4096-vertex mesh',
+      )
+      clearWorkerGeometryCache()
+      const hostA: FinishSurfaceParallelCacheHost = {}
+      const hostB: FinishSurfaceParallelCacheHost = {}
+      const bbox = { minX: 0, maxX: gridN * 0.5, minY: 0, maxY: gridN * 0.5 }
+      const hmA = getCachedHeightMap(hostA, posA, idx, bbox, 0.5)
+      const hmB = getCachedHeightMap(hostB, posB, idx, bbox, 0.5)
+      assert.notEqual(hmB, hmA, 'getCachedHeightMap must not collide on single interior Z perturbation')
+      console.log('   ✓ exactMeshBufferFingerprint detects interior Z perturbation (>4096 vertices)')
+    }
+
+    // 14. Regression: fingerprintHeightMap detects single-cell data, wallCoverage, and modelOnly mutations
+    {
+      const width = 32
+      const height = 32
+      const cells = width * height
+      const makeHm = () => ({
+        width,
+        height,
+        originX: 0,
+        originY: 0,
+        cellSize: 0.5,
+        data: new Float32Array(cells).fill(2.0),
+        wallCoverage: new Uint8Array(cells).fill(1),
+        modelOnly: new Float32Array(cells).fill(1.5),
+      })
+      const baseHm = makeHm()
+      const baseFp = fingerprintHeightMap(baseHm)
+      // Pick interior index far from stride-64 multiples so full raw hashing is proven.
+      const cellIdx = 17 * width + 13
+      const diffData = makeHm()
+      diffData.data[cellIdx] = 2.0001
+      assert.notEqual(fingerprintHeightMap(diffData), baseFp, 'fingerprintHeightMap must detect single-cell data change')
+      const diffWall = makeHm()
+      diffWall.wallCoverage[cellIdx] = 3
+      assert.notEqual(fingerprintHeightMap(diffWall), baseFp, 'fingerprintHeightMap must detect single-cell wallCoverage change')
+      const diffModel = makeHm()
+      diffModel.modelOnly[cellIdx] = 1.6
+      assert.notEqual(fingerprintHeightMap(diffModel), baseFp, 'fingerprintHeightMap must detect single-cell modelOnly change')
+      console.log('   ✓ fingerprintHeightMap detects single-cell data / wallCoverage / modelOnly edits')
+    }
   } finally {
     await nodePool.dispose()
   }

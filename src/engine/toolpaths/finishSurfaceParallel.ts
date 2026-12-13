@@ -2166,6 +2166,105 @@ function buildParallelCliffCheckExtraFloor(
   }
 }
 
+interface ParallelScanlineRowEvaluatorContext {
+  readonly heightMap: HeightMap
+  readonly tool: NormalizedTool
+  readonly axialLeave: number
+  readonly topSurfaceSampleDistance: number
+  readonly heightMapCellSize: number
+  readonly cosPos: number
+  readonly sinPos: number
+  readonly support: ExactCutterSupport | null
+  readonly minCutZAtPoint: (point: Point) => number
+  readonly hasMachinableSurface: (point: Point, liftedSurfaceZ: number) => boolean
+  readonly retainedCheck: RetainedMaterialCheck | null
+  readonly scanPointZ: (x: number, y: number) => number
+  readonly parallelCliffOracle: ReturnType<typeof buildHeightMapCliffOracle> | undefined
+  readonly mode: 'full' | 'segment-protect'
+}
+
+function evaluateParallelScanlineRow(
+  row: ParallelScanlineRowInput,
+  ctx: ParallelScanlineRowEvaluatorContext,
+  onShankClearance: () => void,
+): ParallelScanlineRowOutput {
+  if (ctx.mode === 'full') {
+    const runs: ToolpathPoint[][] = []
+    const runIntervalIndices: number[] = []
+    const stepSet = new Set<number>()
+    for (let ii = 0; ii < row.intervals.length; ii += 1) {
+      const [x1, x2] = row.intervals[ii]
+      const segment = buildTopSurfaceSegment(
+        x1,
+        x2,
+        row.rotY,
+        ctx.cosPos,
+        ctx.sinPos,
+        ctx.heightMap,
+        ctx.topSurfaceSampleDistance,
+      )
+      if (segment.length < 2) continue
+      for (const floorSegment of splitSurfaceSegmentOnFloorChange(segment, ctx.minCutZAtPoint)) {
+        applyGougeProtection(floorSegment, ctx.heightMap, ctx.tool, ctx.axialLeave, ctx.support, onShankClearance)
+        for (const machinable of splitSegmentAtUnmachinableSurface(floorSegment, ctx.hasMachinableSurface)) {
+          const clampedPoints = refineSurfacePathAtCliffs(
+            clampSurfaceSegmentToMinZ(machinable, ctx.minCutZAtPoint),
+            ctx.scanPointZ,
+            ctx.heightMapCellSize,
+            false,
+            ctx.parallelCliffOracle,
+          )
+          const splitRuns = ctx.retainedCheck === null
+            ? [clampedPoints]
+            : ctx.retainedCheck
+              .splitPolyline(clampedPoints, false, (point) => point.z, (x, y, z) => ({ x, y, z }))
+              .map((run) => run.points)
+          for (const cutPoints3D of splitRuns) {
+            if (cutPoints3D.length >= 2) {
+              for (const sp of cutPoints3D) stepSet.add(sp.z)
+              runs.push(cutPoints3D)
+              runIntervalIndices.push(ii)
+            }
+          }
+        }
+      }
+    }
+    return {
+      rotY: row.rotY,
+      runs,
+      runIntervalIndices,
+      floorSegments: [],
+      stepLevels: [...stepSet],
+    }
+  }
+
+  const floorSegments: ParallelScanlineSegmentPoint[][] = []
+  for (let ii = 0; ii < row.intervals.length; ii += 1) {
+    const [x1, x2] = row.intervals[ii]
+    const segment = buildTopSurfaceSegment(
+      x1,
+      x2,
+      row.rotY,
+      ctx.cosPos,
+      ctx.sinPos,
+      ctx.heightMap,
+      ctx.topSurfaceSampleDistance,
+    )
+    if (segment.length < 2) continue
+    for (const floorSegment of splitSurfaceSegmentOnFloorChange(segment, ctx.minCutZAtPoint)) {
+      applyGougeProtection(floorSegment, ctx.heightMap, ctx.tool, ctx.axialLeave, ctx.support, onShankClearance)
+      floorSegments.push(floorSegment)
+    }
+  }
+  return {
+    rotY: row.rotY,
+    runs: [],
+    runIntervalIndices: [],
+    floorSegments,
+    stepLevels: [],
+  }
+}
+
 export function createParallelScanlineKernelInstance(
   setup: ParallelScanlineWorkerSetup,
 ): ComputeKernelInstance<ParallelScanlineWorkerJob, ParallelScanlineWorkerResult> {
@@ -2216,6 +2315,22 @@ export function createParallelScanlineKernelInstance(
         ),
       })
     : undefined
+  const rowCtx: ParallelScanlineRowEvaluatorContext = {
+    heightMap,
+    tool,
+    axialLeave,
+    topSurfaceSampleDistance,
+    heightMapCellSize,
+    cosPos,
+    sinPos,
+    support,
+    minCutZAtPoint: floorPredicates.minCutZAtPoint,
+    hasMachinableSurface: floorPredicates.hasMachinableSurface,
+    retainedCheck,
+    scanPointZ,
+    parallelCliffOracle,
+    mode,
+  }
 
   return {
     run(jobs) {
@@ -2226,88 +2341,7 @@ export function createParallelScanlineKernelInstance(
         }
         const rowsOut: ParallelScanlineRowOutput[] = []
         for (let ri = 0; ri < job.payload.rows.length; ri += 1) {
-          const row = job.payload.rows[ri]
-          if (mode === 'full') {
-            const runs: ToolpathPoint[][] = []
-            const runIntervalIndices: number[] = []
-            const stepSet = new Set<number>()
-            for (let ii = 0; ii < row.intervals.length; ii += 1) {
-              const [x1, x2] = row.intervals[ii]
-              const segment = buildTopSurfaceSegment(
-                x1,
-                x2,
-                row.rotY,
-                cosPos,
-                sinPos,
-                heightMap,
-                topSurfaceSampleDistance,
-              )
-              if (segment.length < 2) continue
-              for (const floorSegment of splitSurfaceSegmentOnFloorChange(segment, floorPredicates.minCutZAtPoint)) {
-                applyGougeProtection(floorSegment, heightMap, tool, axialLeave, support, onShank)
-                for (const machinable of splitSegmentAtUnmachinableSurface(
-                  floorSegment,
-                  floorPredicates.hasMachinableSurface,
-                )) {
-                  const clampedPoints = refineSurfacePathAtCliffs(
-                    clampSurfaceSegmentToMinZ(machinable, floorPredicates.minCutZAtPoint),
-                    scanPointZ,
-                    heightMapCellSize,
-                    false,
-                    parallelCliffOracle,
-                  )
-                  const splitRuns = retainedCheck === null
-                    ? [clampedPoints]
-                    : retainedCheck
-                      .splitPolyline(clampedPoints, false, (point) => point.z, (x, y, z) => ({ x, y, z }))
-                      .map((run) => run.points)
-                  for (const cutPoints3D of splitRuns) {
-                    if (cutPoints3D.length >= 2) {
-                      for (const sp of cutPoints3D) stepSet.add(sp.z)
-                      runs.push(cutPoints3D)
-                      runIntervalIndices.push(ii)
-                    }
-                  }
-                }
-              }
-            }
-            rowsOut.push({
-              rotY: row.rotY,
-              runs,
-              runIntervalIndices,
-              floorSegments: [],
-              stepLevels: [...stepSet],
-            })
-          } else {
-            const floorSegments: ParallelScanlineSegmentPoint[][] = []
-            for (let ii = 0; ii < row.intervals.length; ii += 1) {
-              const [x1, x2] = row.intervals[ii]
-              const segment = buildTopSurfaceSegment(
-                x1,
-                x2,
-                row.rotY,
-                cosPos,
-                sinPos,
-                heightMap,
-                topSurfaceSampleDistance,
-              )
-              if (segment.length < 2) continue
-              for (const floorSegment of splitSurfaceSegmentOnFloorChange(
-                segment,
-                floorPredicates.minCutZAtPoint,
-              )) {
-                applyGougeProtection(floorSegment, heightMap, tool, axialLeave, support, onShank)
-                floorSegments.push(floorSegment)
-              }
-            }
-            rowsOut.push({
-              rotY: row.rotY,
-              runs: [],
-              runIntervalIndices: [],
-              floorSegments,
-              stepLevels: [],
-            })
-          }
+          rowsOut.push(evaluateParallelScanlineRow(job.payload.rows[ri], rowCtx, onShank))
         }
         return {
           jobIndex: job.jobIndex,
@@ -2613,42 +2647,6 @@ function runFinishSurfaceParallelPipeline(
   const adaptiveStripRecords: AdaptiveStripRecord[] = []
   let adaptiveStripOriginY = 0
   const adaptiveRowSpacings: Array<{ rotY: number; spacing: number }> = []
-
-  const processSurfaceSegmentToRuns = (
-    x1: number,
-    x2: number,
-    rotY: number,
-    outStepLevels: Set<number>,
-    outRuns: ToolpathPoint[][],
-  ): void => {
-    const segment = buildTopSurfaceSegment(x1, x2, rotY, cosPos, sinPos, heightMap, topSurfaceSampleDistance)
-    if (segment.length < 2) return
-    for (const floorSegment of splitSurfaceSegmentOnFloorChange(segment, minCutZAtPoint)) {
-      applyGougeProtection(floorSegment, heightMap, tool, axialLeave, support, () => {
-        shankClearanceHit = true
-      })
-      for (const machinable of splitSegmentAtUnmachinableSurface(floorSegment, hasMachinableSurface)) {
-        const clampedPoints = refineSurfacePathAtCliffs(
-          clampSurfaceSegmentToMinZ(machinable, minCutZAtPoint),
-          scanPointZ,
-          heightMapCellSize,
-          false,
-          parallelCliffOracle,
-        )
-        const runs = retainedCheck === null
-          ? [clampedPoints]
-          : retainedCheck
-            .splitPolyline(clampedPoints, false, (point) => point.z, (x, y, z) => ({ x, y, z }))
-            .map((run) => run.points)
-        for (const cutPoints3D of runs) {
-          if (cutPoints3D.length >= 2) {
-            for (const sp of cutPoints3D) outStepLevels.add(sp.z)
-            outRuns.push(cutPoints3D)
-          }
-        }
-      }
-    }
-  }
 
   const emitPlannedScanlines = (
     scanlines: readonly ParallelScanlineRun[],
@@ -3441,52 +3439,26 @@ function runFinishSurfaceParallelPipeline(
     })
   }
 
-  const rowOutputs: ParallelScanlineRowOutput[] = []
-  if (planned.mode === 'full') {
-    for (let ri = 0; ri < planned.rows.length; ri += 1) {
-      const row = planned.rows[ri]
-      const runs: ToolpathPoint[][] = []
-      const runIntervalIndices: number[] = []
-      const stepSet = new Set<number>()
-      for (let ii = 0; ii < row.intervals.length; ii += 1) {
-        const [x1, x2] = row.intervals[ii]
-        const beforeLen = runs.length
-        processSurfaceSegmentToRuns(x1, x2, row.rotY, stepSet, runs)
-        for (let k = beforeLen; k < runs.length; k += 1) {
-          runIntervalIndices.push(ii)
-        }
-      }
-      rowOutputs.push({
-        rotY: row.rotY,
-        runs,
-        runIntervalIndices,
-        floorSegments: [],
-        stepLevels: [...stepSet],
-      })
-    }
-  } else {
-    for (let ri = 0; ri < planned.rows.length; ri += 1) {
-      const row = planned.rows[ri]
-      const floorSegments: ParallelScanlineSegmentPoint[][] = []
-      for (let ii = 0; ii < row.intervals.length; ii += 1) {
-        const [x1, x2] = row.intervals[ii]
-        const segment = buildTopSurfaceSegment(x1, x2, row.rotY, cosPos, sinPos, heightMap, topSurfaceSampleDistance)
-        if (segment.length < 2) continue
-        for (const floorSegment of splitSurfaceSegmentOnFloorChange(segment, minCutZAtPoint)) {
-          applyGougeProtection(floorSegment, heightMap, tool, axialLeave, support, () => {
-            shankClearanceHit = true
-          })
-          floorSegments.push(floorSegment)
-        }
-      }
-      rowOutputs.push({
-        rotY: row.rotY,
-        runs: [],
-        runIntervalIndices: [],
-        floorSegments,
-        stepLevels: [],
-      })
-    }
+  const rowCtx: ParallelScanlineRowEvaluatorContext = {
+    heightMap,
+    tool,
+    axialLeave,
+    topSurfaceSampleDistance,
+    heightMapCellSize,
+    cosPos,
+    sinPos,
+    support,
+    minCutZAtPoint,
+    hasMachinableSurface,
+    retainedCheck,
+    scanPointZ,
+    parallelCliffOracle,
+    mode: planned.mode,
   }
+  const onShank = (): void => {
+    shankClearanceHit = true
+  }
+  const rowOutputs: ParallelScanlineRowOutput[] = planned.rows.map((row) =>
+    evaluateParallelScanlineRow(row, rowCtx, onShank))
   return foldAndEmit(rowOutputs)
 }
