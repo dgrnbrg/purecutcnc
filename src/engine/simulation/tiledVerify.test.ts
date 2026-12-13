@@ -335,9 +335,55 @@ async function testEndToEndVerifyWithNodeWorkerPool(): Promise<void> {
   assertRegionsMatch(workerVerify.regions, reference.regions, 'verify-worker-regions')
 }
 
+async function testTiedMaxDeviationParity(): Promise<void> {
+  console.log('Testing tied maxDeviation worst-location & operationId parity across K = 1, 2, 3, 5, 7, 8...')
+  const cols = 16
+  const rows = 16
+  const grid: SimulationGrid = {
+    originX: 0,
+    originY: 0,
+    cellSize: 1,
+    cols,
+    rows,
+    stockBottomZ: 0,
+    stockTopZ: 10,
+    topZ: new Float32Array(cols * rows).fill(8),
+  }
+  const target = new Float32Array(cols * rows).fill(8)
+  const allowances: ModelCellAllowances = {
+    radial: new Float32Array(cols * rows),
+    axial: new Float32Array(cols * rows),
+  }
+  const cellOperation = new Int32Array(cols * rows).fill(-1)
+  const operationIds = ['op-A', 'op-B']
+
+  // 2x2 gouge where (row=2, col=2) is shallower than tied deepest cells (2,3) [op-A] and (3,2) [op-B].
+  grid.topZ[2 * cols + 2] = 7.0
+  cellOperation[2 * cols + 2] = 0
+  grid.topZ[2 * cols + 3] = 6.0
+  cellOperation[2 * cols + 3] = 0
+  grid.topZ[3 * cols + 2] = 6.0
+  cellOperation[3 * cols + 2] = 1
+  grid.topZ[3 * cols + 3] = 7.0
+  cellOperation[3 * cols + 3] = 1
+
+  const tolerance = { lateral: 1.5, vertical: 0.05 }
+  const refClass = classifyModelDeviation(grid, target, allowances, tolerance)
+  const refRegions = modelDeviationRegions(grid, target, refClass, cellOperation, operationIds)
+
+  for (const K of [1, 2, 3, 5, 7, 8] as const) {
+    const tiled = await computeModelDeviationTiled(
+      grid, target, allowances, tolerance, cellOperation, operationIds,
+      undefined, undefined, { stripCount: K, workerSource: null },
+    )
+    assertRegionsMatch(tiled.regions, refRegions, `tied-maxDeviation-K${K}`)
+  }
+}
+
 async function main(): Promise<void> {
   await testModelTargetHeightfieldParity()
   await testMultiSeamUnionFindAndDeviationParity()
+  await testTiedMaxDeviationParity()
   await testEndToEndVerifyWithNodeWorkerPool()
   console.log('All tiled Verify tests PASSED.')
 }

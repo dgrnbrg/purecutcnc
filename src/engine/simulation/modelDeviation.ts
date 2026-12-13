@@ -857,7 +857,7 @@ export function modelDeviationRegions(
       const size = code === MODEL_DEVIATION_GOUGE
         ? gougeDepth(target, topZ, cols, rows, cellSize, col, row)
         : Math.abs(deviation[cell])
-      if (size > maxDeviation) {
+      if (size > maxDeviation || (size === maxDeviation && cell < maxCell)) {
         maxDeviation = size
         maxCell = cell
       }
