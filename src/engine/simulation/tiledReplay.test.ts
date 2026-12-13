@@ -51,15 +51,30 @@ import type { ToolpathMove } from '../toolpaths/types'
 import { createSimulationGrid } from './grid'
 import { replayItemsIntoGrid } from './replay'
 import {
+  MODEL_DEVIATION_CLASSIFY_KERNEL,
+  MODEL_DEVIATION_CLASSIFY_KERNEL_ID,
+  MODEL_DEVIATION_REGIONS_KERNEL,
+  MODEL_DEVIATION_REGIONS_KERNEL_ID,
+  MODEL_TARGET_STRIP_KERNEL,
+  MODEL_TARGET_STRIP_KERNEL_ID,
+  REPLAY_STRIP_KERNEL,
+  SIMULATION_TILED_MULTIPLEX_KERNEL,
+  TILED_REPLAY_KERNEL_ID,
   binMovesToStrips,
   chooseStripSplitAxis,
   computeSimulationStats,
+  createSimulationWorkerSource,
+  disposeSimulationPools,
+  hasInFlightSimulationPoolBatch,
   planStripPartitions,
   readHaloCellHeight,
+  releaseSimulationPoolContexts,
+  setDefaultSimulationWorkerSource,
   tiledReplayItemsIntoGridAsync,
   tiledReplayItemsIntoGridSync,
   tiledSimulateReplayItemsAsync,
   wrapGridIndex,
+  type SimulationWorkerLike,
 } from './tiledReplay'
 import type { SimulationBuildOptions, SimulationGrid, SimulationReplayItem } from './types'
 
@@ -399,7 +414,7 @@ async function testWorkerPoolParityAndFallback(): Promise<void> {
   replayItemsIntoGrid(flatRef, flat.items)
 
   for (const K of [2, 3, 7, 8] as const) {
-    spawnCount = 0
+    const before = spawnCount
     const workerGrid = createSimulationGrid(flat.project, flat.options)
     const outcome = await tiledReplayItemsIntoGridAsync(workerGrid, flat.items, {
       stripCount: K,
@@ -407,22 +422,29 @@ async function testWorkerPoolParityAndFallback(): Promise<void> {
       workerSource: nodeWorkerSource,
     })
     assert(outcome !== null, `async outcome non-null for K=${K}`)
-    assert(spawnCount > 0, `K=${K} actually spawned worker_threads workers (spawnCount=${spawnCount})`)
+    const delta = spawnCount - before
+    if (K === 8) {
+      assert.equal(delta, 0, `K=8 reuses warm pool from K=7 without respawning (delta=${delta})`)
+    } else {
+      assert(delta > 0, `K=${K} spawned worker_threads workers (delta=${delta})`)
+    }
     assert.equal(outcome.stripCount, K)
     assertGridBitExact(workerGrid, flatRef, `node-worker-flat-K${K}`)
 
     if (K === 3) {
+      const simBefore = spawnCount
       const simRes = await tiledSimulateReplayItemsAsync(flat.project, flat.items, flat.options, {
         stripCount: K,
         poolOptions: { maxWorkers: 3 },
         workerSource: nodeWorkerSource,
       })
       assert(simRes !== null)
+      assert.equal(spawnCount - simBefore, 0, 'tiledSimulateReplayItemsAsync reuses warm K=3 pool')
       assertGridBitExact(simRes.grid, flatRef, `node-worker-simulate-K${K}`)
     }
   }
 
-  // Wrapped rotary seam under worker_threads
+  // Wrapped rotary seam under worker_threads (reuses K=3 warm pool)
   const circumference = 40
   const radius = circumference / (2 * Math.PI)
   const aroundProject = newProject('around-worker', 'mm')
@@ -437,14 +459,15 @@ async function testWorkerPoolParityAndFallback(): Promise<void> {
   const refAround = createSimulationGrid(aroundProject, aroundOpts)
   replayItemsIntoGrid(refAround, aroundItems)
   const aroundGrid = createSimulationGrid(aroundProject, aroundOpts)
-  spawnCount = 0
+  const aroundBefore = spawnCount
   const outcomeAround = await tiledReplayItemsIntoGridAsync(aroundGrid, aroundItems, {
     stripCount: 7,
     poolOptions: { maxWorkers: 3 },
     workerSource: nodeWorkerSource,
   })
-  assert(outcomeAround !== null && spawnCount > 0)
+  assert(outcomeAround !== null && spawnCount - aroundBefore === 0, 'wrapped around reuses warm pool')
   assertGridBitExact(aroundGrid, refAround, 'node-worker-around-K7')
+  await disposeSimulationPools(nodeWorkerSource)
 
   // Fallback when workerSource is null
   const nullFallbackGrid = createSimulationGrid(flat.project, flat.options)
@@ -471,14 +494,268 @@ async function testWorkerPoolParityAndFallback(): Promise<void> {
   assert(outcomeErr !== null)
   assert.equal(outcomeErr.stripCount, 4)
   assertGridBitExact(errFallbackGrid, flatRef, 'throwing-worker-fallback')
+  await disposeSimulationPools(failingSource)
+}
+
+function testMultiplexKernelDelegation(): void {
+  console.log('Testing SIMULATION_TILED_MULTIPLEX_KERNEL budget & Transferable delegation...')
+  const replaySetup = {
+    gridSpec: { originX: 0, originY: 0, cellSize: 1, cols: 4, rows: 4, stockBottomZ: 0, stockTopZ: 10 },
+    hasEdgeCrossings: true,
+    hasWinners: true,
+    hasAttribution: true,
+    coords: new Float64Array(12),
+    toolSlots: new Uint16Array(2),
+    winnerIndices: new Int32Array(2),
+    itemIndices: new Int32Array(2),
+    tools: [],
+    moveTableData: new Float32Array(16),
+  }
+  assert.equal(
+    SIMULATION_TILED_MULTIPLEX_KERNEL.estimateSetupBytes!({ subKernelId: TILED_REPLAY_KERNEL_ID, subSetup: replaySetup }),
+    REPLAY_STRIP_KERNEL.estimateSetupBytes!(replaySetup),
+  )
+  assert.equal(
+    SIMULATION_TILED_MULTIPLEX_KERNEL.estimatePerWorkerBytes!({ subKernelId: TILED_REPLAY_KERNEL_ID, subSetup: replaySetup }),
+    REPLAY_STRIP_KERNEL.estimateSetupBytes!(replaySetup),
+  )
+
+  const targetSetup = {
+    originX: 0, originY: 0, cellSize: 1, cols: 4, rows: 4, stockBottomZ: 0,
+    meshes: [{ positions: new Float32Array(9), stride: 3, index: new Uint32Array(3) }],
+  }
+  assert.equal(
+    SIMULATION_TILED_MULTIPLEX_KERNEL.estimateSetupBytes!({ subKernelId: MODEL_TARGET_STRIP_KERNEL_ID, subSetup: targetSetup }),
+    MODEL_TARGET_STRIP_KERNEL.estimateSetupBytes!(targetSetup),
+  )
+
+  const classifySetup = {
+    cols: 4, rows: 4, cellSize: 1, lat: 1, vert: 0.1,
+    topZ: new Float32Array(16),
+    target: new Float32Array(16),
+    radialAllowance: new Float32Array(16),
+    axialAllowance: new Float32Array(16),
+    intendedCeilings: new Float32Array(16),
+  }
+  assert.equal(
+    SIMULATION_TILED_MULTIPLEX_KERNEL.estimateSetupBytes!({ subKernelId: MODEL_DEVIATION_CLASSIFY_KERNEL_ID, subSetup: classifySetup }),
+    MODEL_DEVIATION_CLASSIFY_KERNEL.estimateSetupBytes!(classifySetup),
+  )
+
+  const regionsSetup = {
+    cols: 4, rows: 4, cellSize: 1,
+    topZ: new Float32Array(16),
+    target: new Float32Array(16),
+    cellClasses: new Uint8Array(16),
+    deviation: new Float32Array(16),
+    cellOperation: new Int32Array(16),
+  }
+  assert.equal(
+    SIMULATION_TILED_MULTIPLEX_KERNEL.estimateSetupBytes!({ subKernelId: MODEL_DEVIATION_REGIONS_KERNEL_ID, subSetup: regionsSetup }),
+    MODEL_DEVIATION_REGIONS_KERNEL.estimateSetupBytes!(regionsSetup),
+  )
+
+  const replayRes = [{
+    jobIndex: 0,
+    payload: {
+      stripIndex: 0, intColStart: 0, intColEnd: 1, intRowStart: 0, intRowEnd: 1,
+      interiorTopZ: new Float32Array(4),
+      interiorWinners: new Uint32Array(4),
+    },
+  }]
+  assert.deepEqual(
+    SIMULATION_TILED_MULTIPLEX_KERNEL.resultTransfer!(replayRes),
+    REPLAY_STRIP_KERNEL.resultTransfer!(replayRes),
+  )
+}
+
+async function testWarmPoolReuseLockAndConcurrentAbort(): Promise<void> {
+  console.log('Testing warm pool reuse, Web-Lock/ping lifecycle, and concurrent AbortSignal safety...')
+  const flat = makeFlatBlockFixture('x-dominant')
+  const flatRef = createSimulationGrid(flat.project, flat.options)
+  replayItemsIntoGrid(flatRef, flat.items)
+
+  // 1. Real Node worker_threads warm pool reuse across 4 consecutive Replay calls + release + dispose.
+  const kernelModuleUrl = new URL('./tiledReplay.ts', import.meta.url).href
+  const baseNode = createNodeComputeWorkerSource({
+    availableParallelism: 10,
+    kernelModules: [kernelModuleUrl],
+  })
+  let nodeSpawnCount = 0
+  const nodeSource: ComputeWorkerSource<unknown, unknown, unknown> = {
+    availableParallelism: 10,
+    create(index: number) {
+      nodeSpawnCount += 1
+      return baseNode.create(index)
+    },
+  }
+  for (let i = 0; i < 4; i += 1) {
+    const grid = createSimulationGrid(flat.project, flat.options)
+    const outcome = await tiledReplayItemsIntoGridAsync(grid, flat.items, {
+      stripCount: 8,
+      poolOptions: { maxWorkers: 4 },
+      workerSource: nodeSource,
+    })
+    assert(outcome !== null)
+    assertGridBitExact(grid, flatRef, `warm-node-replay-${i}`)
+  }
+  assert.equal(nodeSpawnCount, 4, `expected <= 4 workers across 4 consecutive Replay runs, got ${nodeSpawnCount}`)
+  assert.equal(hasInFlightSimulationPoolBatch(), false)
+
+  releaseSimulationPoolContexts(nodeSource)
+  const postReleaseGrid = createSimulationGrid(flat.project, flat.options)
+  await tiledReplayItemsIntoGridAsync(postReleaseGrid, flat.items, {
+    stripCount: 8,
+    poolOptions: { maxWorkers: 4 },
+    workerSource: nodeSource,
+  })
+  assert.equal(nodeSpawnCount, 4, 'releaseSimulationPoolContexts keeps workers warm (0 respawns)')
+
+  await disposeSimulationPools(nodeSource)
+  const postDisposeGrid = createSimulationGrid(flat.project, flat.options)
+  await tiledReplayItemsIntoGridAsync(postDisposeGrid, flat.items, {
+    stripCount: 8,
+    poolOptions: { maxWorkers: 4 },
+    workerSource: nodeSource,
+  })
+  assert.equal(nodeSpawnCount, 8, 'disposeSimulationPools tears down workers so next call respawns cleanly')
+
+  // 2. Concurrent AbortSignal safety: aborting one call must NOT call releaseContext() or abort sibling caller.
+  const controllerAbort = new AbortController()
+  const controllerKeep = new AbortController()
+  const gridAbort = createSimulationGrid(flat.project, flat.options)
+  const gridKeep = createSimulationGrid(flat.project, flat.options)
+  const pAbort = tiledReplayItemsIntoGridAsync(gridAbort, flat.items, {
+    stripCount: 8,
+    poolOptions: { maxWorkers: 4 },
+    workerSource: nodeSource,
+    signal: controllerAbort.signal,
+  })
+  const pKeep = tiledReplayItemsIntoGridAsync(gridKeep, flat.items, {
+    stripCount: 8,
+    poolOptions: { maxWorkers: 4 },
+    workerSource: nodeSource,
+    signal: controllerKeep.signal,
+  })
+  controllerAbort.abort()
+  const [resAbort, resKeep] = await Promise.all([pAbort, pKeep])
+  assert.equal(resAbort, null, 'aborted call ignores stale results and returns null')
+  assert(resKeep !== null, 'concurrent sibling call completes without releaseContext disruption')
+  assertGridBitExact(gridKeep, flatRef, 'concurrent-abort-sibling')
+  assert.equal(nodeSpawnCount, 8, 'concurrent abort kept warm pool intact without respawning')
+  await disposeSimulationPools()
+
+  // 3. createSimulationWorkerSource: Web-Lock parentLockName + ping fallback + setDefaultSimulationWorkerSource cleanup.
+  let lockRequests = 0
+  let lockHeld = false
+  let lastLockName = ''
+  const installLockNames: Array<string | undefined> = []
+  let factoryCalls = 0
+  let terminatedCount = 0
+
+  const makeMockWorker = (onInstall?: (msg: { parentLockName?: string }) => void, onPing?: () => void): SimulationWorkerLike => {
+    factoryCalls += 1
+    const worker: SimulationWorkerLike = {
+      onmessage: null,
+      onerror: null,
+      onmessageerror: null,
+      postMessage(raw: unknown) {
+        const msg = raw as { kind: string; epoch?: number; batchId?: number; parentLockName?: string; jobs?: Array<{ jobIndex: number; payload: unknown }> }
+        if (msg.kind === 'install') {
+          onInstall?.(msg)
+          setTimeout(() => {
+            worker.onmessage?.({ data: { kind: 'installed', protocolVersion: 1, epoch: msg.epoch } })
+          }, 0)
+        } else if (msg.kind === 'batch') {
+          const instance = SIMULATION_TILED_MULTIPLEX_KERNEL.create((lastSetupByWorker.get(worker) ?? {}) as never)
+          const results = instance.run((msg.jobs ?? []) as never)
+          setTimeout(() => {
+            worker.onmessage?.({ data: { kind: 'result', epoch: msg.epoch, batchId: msg.batchId, results } })
+          }, 0)
+        } else if (msg.kind === 'ping') {
+          onPing?.()
+        }
+      },
+      terminate() {
+        terminatedCount += 1
+      },
+    }
+    return worker
+  }
+  const lastSetupByWorker = new WeakMap<SimulationWorkerLike, unknown>()
+  const makeStatefulMockWorker = (onInstall?: (msg: { parentLockName?: string }) => void, onPing?: () => void): SimulationWorkerLike => {
+    const w = makeMockWorker(onInstall, onPing)
+    const origPost = w.postMessage.bind(w)
+    w.postMessage = (raw: unknown, transfer?: Transferable[]) => {
+      const msg = raw as { kind: string; setup?: unknown }
+      if (msg.kind === 'install') lastSetupByWorker.set(w, msg.setup)
+      origPost(raw, transfer)
+    }
+    return w
+  }
+
+  const lockSource = createSimulationWorkerSource(
+    () => makeStatefulMockWorker((msg) => installLockNames.push(msg.parentLockName)),
+    6,
+    {
+      locks: {
+        async request(name, cb) {
+          lockRequests += 1
+          lastLockName = name
+          lockHeld = true
+          try {
+            await cb()
+          } finally {
+            lockHeld = false
+          }
+        },
+      },
+    },
+  )
+  setDefaultSimulationWorkerSource(lockSource)
+  for (let i = 0; i < 3; i += 1) {
+    const grid = createSimulationGrid(flat.project, flat.options)
+    const out = await tiledReplayItemsIntoGridAsync(grid, flat.items, { stripCount: 4 })
+    assert(out !== null)
+    assertGridBitExact(grid, flatRef, `lock-warm-${i}`)
+  }
+  assert.equal(factoryCalls, 4, `workerFactory called once per worker (expected 4, got ${factoryCalls})`)
+  assert.equal(lockRequests, 1, 'one parent Web Lock held for source')
+  assert.equal(lockHeld, true, 'parent Web Lock remains held while pool is warm')
+  assert(lastLockName.startsWith('purecut-sim-parent-'), `unexpected lock name ${lastLockName}`)
+  assert(installLockNames.length >= 4 && installLockNames.every((n) => n === lastLockName), 'install attaches parentLockName')
+
+  // Replacing default source disposes previous source's pools and releases lock
+  setDefaultSimulationWorkerSource(null)
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(lockHeld, false, 'replacing default source releases parent Web Lock')
+  assert.equal(terminatedCount, 4, 'all 4 workers terminated on source replacement')
+
+  // Ping fallback when navigator.locks is unavailable
+  let pingCount = 0
+  const pingSource = createSimulationWorkerSource(
+    () => makeStatefulMockWorker(undefined, () => { pingCount += 1 }),
+    4,
+    { locks: null, leasePingIntervalMs: 15 },
+  )
+  const pingGrid = createSimulationGrid(flat.project, flat.options)
+  await tiledReplayItemsIntoGridAsync(pingGrid, flat.items, { stripCount: 2, workerSource: pingSource })
+  await new Promise((r) => setTimeout(r, 55))
+  assert(pingCount >= 2, `expected periodic ping fallback when locks absent (pingCount=${pingCount})`)
+  await disposeSimulationPools(pingSource)
+  const pingsAfterDispose = pingCount
+  await new Promise((r) => setTimeout(r, 40))
+  assert.equal(pingCount, pingsAfterDispose, 'ping timer stops on disposeSimulationPools')
 }
 
 async function main(): Promise<void> {
   testDominantAxisAndPeriodicWrapHelpers()
+  testMultiplexKernelDelegation()
   testFlatBlockParityAcrossStrips()
   testFlatRoundBarParityAcrossStrips()
   testWrappedAroundAndSquareParityAcrossStrips()
   await testWorkerPoolParityAndFallback()
+  await testWarmPoolReuseLockAndConcurrentAbort()
   console.log('All tiled simulation replay tests PASSED.')
 }
 

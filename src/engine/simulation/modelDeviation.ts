@@ -56,14 +56,22 @@ import { toolpathInSetupFrame } from '../setupFrameProject'
 import { isRotaryOperationKind, isRoundStock, type MachiningSetup, type Operation, type Project, type RoundStock, type Tab } from '../../types/project'
 import { barCentre, barInscribedRadius, barLength, barPivotZ } from '../../types/barStock'
 import { applyFlatBottomModelTarget } from './flatBottomModelTarget'
+import { rasterModelTargetHeightsGpuAsync, type GpuVerifyContext } from './gpuVerify'
 import { createSimulationGrid } from './grid'
-import { modelSetupView, modelTessellationTolerances, rasterModelTargetHeights, rasterModelTargetHeightsTiled } from './modelTarget'
+import {
+  collectModelTargetMeshes,
+  modelSetupView,
+  modelTessellationTolerances,
+  rasterModelTargetHeights,
+  rasterModelTargetHeightsTiled,
+} from './modelTarget'
 import { spacingToScallopHeight } from '../toolpaths/scallopHeight'
 import { finalizeEdgeCrossings, moveIsMaterialRemoving, replayItemsIntoGrid } from './replay'
 import {
   classifyModelDeviationTiledAsync,
   extractDeviationStripComponentsAsync,
   getDefaultSimulationWorkerSource,
+  rasterModelTargetMeshesTiledAsync,
   tiledReplayItemsIntoGridAsync,
   type ModelDeviationRegionsResult,
   type StripDeviationComponent,
@@ -250,6 +258,10 @@ export interface VerifyAgainstModelInput {
   detailCells?: number
   /** Optional tiled multi-worker execution override. */
   tiled?: ModelVerifyTiledOptions
+  /** Optional WebGL2 context for Pass 1 GPU model-target rasterization. */
+  gpuVerifyContext?: GpuVerifyContext | null
+  /** Optional abort signal for cancelling async GPU readback. */
+  signal?: AbortSignal
 }
 
 // ── Attribution replay ──────────────────────────────────────────────────────
@@ -1438,9 +1450,39 @@ export async function verifyAgainstModel(input: VerifyAgainstModelInput): Promis
   const useTiled = input.tiled !== undefined || (defaultSource !== null && grid.cols * grid.rows >= 4096)
   const tiledOptions: ModelVerifyTiledOptions = input.tiled ?? (defaultSource ? { workerSource: defaultSource } : {})
 
-  const target = useTiled
-    ? await rasterModelTargetHeightsTiled(module, grid, project, setup, tiledOptions)
-    : rasterModelTargetHeights(module, grid, project, setup)
+  const gpuCtx = input.gpuVerifyContext
+  let target: Float32Array | null = null
+  if (gpuCtx && !input.tiled) {
+    const meshes = collectModelTargetMeshes(module, project, setup)
+    if (!meshes) return unverified('noModel', warnings, operationIds)
+    target = await rasterModelTargetHeightsGpuAsync(gpuCtx.gl, grid, meshes, {
+      onResetGlState: gpuCtx.onResetGlState,
+      forceSoftwareGpu: gpuCtx.forceSoftwareGpu,
+      signal: input.signal,
+    })
+    if (!target) {
+      if (input.signal?.aborted) return unverified('noModel', warnings, operationIds)
+      target = useTiled
+        ? await rasterModelTargetMeshesTiledAsync(grid, meshes, tiledOptions)
+        : rasterModelTargetHeights(module, grid, project, setup)
+    }
+  } else {
+    target = useTiled
+      ? await rasterModelTargetHeightsTiled(module, grid, project, setup, {
+          ...tiledOptions,
+          ...(gpuCtx
+            ? {
+                gpuTargetRasterizer: (targetGrid, meshes) =>
+                  rasterModelTargetHeightsGpuAsync(gpuCtx.gl, targetGrid, meshes, {
+                    onResetGlState: gpuCtx.onResetGlState,
+                    forceSoftwareGpu: gpuCtx.forceSoftwareGpu,
+                    signal: input.signal,
+                  }),
+              }
+            : {}),
+        })
+      : rasterModelTargetHeights(module, grid, project, setup)
+  }
   if (!target) return unverified('noModel', warnings, operationIds)
   const flatBottomPasses = applyFlatBottomModelTarget(grid, target, view.localProject, view.face, operationIds)
 

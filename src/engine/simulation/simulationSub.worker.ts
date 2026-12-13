@@ -40,6 +40,7 @@ import {
   MODEL_DEVIATION_REGIONS_KERNEL,
   MODEL_TARGET_STRIP_KERNEL,
   REPLAY_STRIP_KERNEL,
+  SIMULATION_TILED_MULTIPLEX_KERNEL,
 } from './tiledReplay'
 
 export interface SimulationSubWorkerScope {
@@ -77,6 +78,7 @@ function registerSimulationSubKernels(): void {
   registerComputeKernel(MODEL_TARGET_STRIP_KERNEL)
   registerComputeKernel(MODEL_DEVIATION_CLASSIFY_KERNEL)
   registerComputeKernel(MODEL_DEVIATION_REGIONS_KERNEL)
+  registerComputeKernel(SIMULATION_TILED_MULTIPLEX_KERNEL)
 }
 
 registerSimulationSubKernels()
