@@ -25,13 +25,18 @@ import { MM_PER_INCH, type Units } from '../../utils/units'
 import {
   buildCumulativeModelKeepOutPlan,
   buildCumulativeModelKeepOuts,
+  finishModelSlabUndercutFromShadow,
   modelMayHaveUndercut,
   modelSlabUndercutPaths,
+  modelSlabUndercutShadowPaths,
   resolveClosedModelSection,
   sliceDecimationTolerance,
   type ImportedModelSection,
+  type UndercutRasterScratch,
 } from './modelSection'
 import { differenceClipperPaths, pointInClipperPaths } from './modelProtection'
+import { markCurveChord, serializeCurveChords } from './curveChordEvidence'
+import { setClipperWasmForcedOffForTest } from '../clipperWasm'
 import { DEFAULT_CLIPPER_SCALE } from './geometry'
 import type { ClipperPath } from './types'
 import type { ToolpathWarning } from './warningCodes'
@@ -325,6 +330,80 @@ function testLargeInchRasterCapNoPhantomRingsAndCoversOverhang(): void {
   assert(!pointInClipperPaths(keepOut, { x: 4.05, y: 1.5 }), 'keep-out stays tight outside the lip under raster cap')
 }
 
+function testShadowKeepOutFilteringAndInPlaceMutation(): void {
+  console.log('Testing modelSlabUndercutShadowPaths keepOut filtering & in-place Float32Array mutation safety...')
+  // A 1 x 1 box at TOLERANCE = 0.002 (cell = 0.001, ~1000x1000 cells, 16x16 tiles)
+  // skips interior tiles when keepOut is supplied, while keepOut=null marks all tiles.
+  const straight = mesh(box(0, 0, 0, 1, 1, 2))
+  const lower = resolveClosedModelSection(straight, 0.5, TOLERANCE).paths
+  const scratchWithKeepOut: UndercutRasterScratch = { buffers: null }
+  const filtered = modelSlabUndercutShadowPaths(straight, 0.5, 1.5, TOLERANCE, scratchWithKeepOut, 'mm', lower)
+  assert(
+    finishModelSlabUndercutFromShadow(filtered.shadow, lower, filtered.margin).length === 0,
+    'non-undercut slab finishes to empty undercut paths',
+  )
+  const filteredActive = scratchWithKeepOut.tileStats?.activeTiles ?? 0
+  const filteredSkipped = scratchWithKeepOut.tileStats?.skippedTiles ?? 0
+
+  const scratchNoKeepOut: UndercutRasterScratch = { buffers: null }
+  const full = modelSlabUndercutShadowPaths(straight, 0.5, 1.5, TOLERANCE, scratchNoKeepOut, 'mm', null)
+  const fullActive = scratchNoKeepOut.tileStats?.activeTiles ?? 0
+  assert(full.shadow.length > 0, 'same slab without keepOut extracts full interior shadow')
+  assert(filteredSkipped > 0, `keepOut must skip interior tiles, got skippedTiles=${filteredSkipped}`)
+  assert(
+    filteredActive < fullActive,
+    `keepOut must reduce activeTiles (${filteredActive} vs ${fullActive})`,
+  )
+
+  // In-place Float32Array mutation on a fresh host must not be poisoned by a global WeakMap hash.
+  const mutable = mesh(box(0, 0, 0, 2, 2, 1))
+  const before = resolveClosedModelSection(mutable, 0.5, TOLERANCE)
+  assert(before.paths.length > 0, 'initial box slice exists')
+  for (let i = 0; i < mutable.positions.length; i += 3) {
+    mutable.positions[i] += 10
+  }
+  const after = resolveClosedModelSection(mutable, 0.5, TOLERANCE)
+  assert(!pointInClipperPaths(after.paths, { x: 1, y: 1 }), 'in-place mutated mesh no longer covers (1, 1)')
+  assert(pointInClipperPaths(after.paths, { x: 11, y: 1 }), 'in-place mutated mesh covers shifted (11, 1)')
+}
+
+function testFinishSlabUndercutWasmParityAndCurveChords(): void {
+  console.log('Testing finishModelSlabUndercutFromShadow Seam 4 WASM parity & curve-chord fallback...')
+  const makePolygonCircle = (cx: number, cy: number, r: number, n: number): ClipperPath => {
+    const out: ClipperPath = []
+    for (let i = 0; i < n; i += 1) {
+      const a = (i / n) * Math.PI * 2
+      out.push({
+        X: Math.round((cx + Math.cos(a) * r) * DEFAULT_CLIPPER_SCALE),
+        Y: Math.round((cy + Math.sin(a) * r) * DEFAULT_CLIPPER_SCALE),
+      })
+    }
+    return out
+  }
+  const shadow = [makePolygonCircle(0, 0, 10, 96)]
+  const keepOut = [makePolygonCircle(-2, 0, 6, 96)]
+
+  setClipperWasmForcedOffForTest(false)
+  const wasmOut = finishModelSlabUndercutFromShadow(shadow, keepOut, 0.02)
+  setClipperWasmForcedOffForTest(true)
+  const jsOut = finishModelSlabUndercutFromShadow(shadow, keepOut, 0.02)
+  setClipperWasmForcedOffForTest(false)
+
+  assert(wasmOut.length > 0 && jsOut.length > 0, 'undercut crescent is non-empty')
+  const symDiff = areaOf(differenceClipperPaths(wasmOut, jsOut)) + areaOf(differenceClipperPaths(jsOut, wasmOut))
+  assert(symDiff < 1e-3, `WASM vs JS undercut finish symDiff=${symDiff} exceeds 1e-3`)
+
+  // Curve-chord evidence on shadow must survive via curve-chord fallback
+  const curvedShadow = [makePolygonCircle(0, 0, 10, 32)]
+  markCurveChord(curvedShadow[0][0], curvedShadow[0][1], { x: 0, y: 0 })
+  const curvedOut = finishModelSlabUndercutFromShadow(curvedShadow, keepOut, 0.02)
+  assert(curvedOut.length > 0, 'curved shadow undercut finish is non-empty')
+  assert(
+    serializeCurveChords(curvedOut).length > 0,
+    'curve-chord evidence must be preserved through finishModelSlabUndercutFromShadow',
+  )
+}
+
 testLipBetweenLevels()
 testUndercutCheck()
 testNoUndercutAddsNothing()
@@ -334,4 +413,6 @@ testSliceDecimationToleranceUnits()
 testInchNoUndercutAddsNothing()
 testInchOverhangKeepOutAreaParity()
 testLargeInchRasterCapNoPhantomRingsAndCoversOverhang()
+testShadowKeepOutFilteringAndInPlaceMutation()
+testFinishSlabUndercutWasmParityAndCurveChords()
 console.log('modelSection tests passed')

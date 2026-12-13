@@ -68,6 +68,26 @@ export type ClipperEndType = (typeof CLIPPER_WASM_END_TYPE)[keyof typeof CLIPPER
 /** Coordinates with `|v| <= 2e9` fit safely in signed 32-bit integer packing. */
 export const WASM_I32_SAFE_LIMIT = 2_000_000_000
 
+/**
+ * Single-call boolean/offset inputs with at most this many total vertices and
+ * at most 4 contours route directly to JS `clipper-lib` to avoid WASM
+ * marshaling overhead, unless `forceWasm` is set or coordinates exceed
+ * `WASM_I32_SAFE_LIMIT` (`needsI64`).
+ */
+export const WASM_MIN_TOTAL_VERTICES = 64
+const WASM_MIN_TOTAL_CONTOURS = 4
+
+export interface ClipperWasmCallOptions {
+  forceWasm?: boolean
+}
+
+export interface ClipperWasmDispatchStats {
+  wasmI32Calls: number
+  wasmI64Calls: number
+  jsSmallCutoffCalls: number
+  jsFallbackCalls: number
+}
+
 export interface ClipperPolyRegion {
   outer: ClipperPath
   islands: ClipperPath[]
@@ -170,6 +190,12 @@ let wasmExports: ClipperWasmExports | null = null
 let initPromise: Promise<boolean> | null = null
 let forcedOffForTest = false
 let autoInitDisabledForTest = false
+const dispatchStats: ClipperWasmDispatchStats = {
+  wasmI32Calls: 0,
+  wasmI64Calls: 0,
+  jsSmallCutoffCalls: 0,
+  jsFallbackCalls: 0,
+}
 
 function tryAutoInitNodeWasmSync(): void {
   if (wasmExports !== null || autoInitDisabledForTest || DEFAULT_WASM_URL.protocol !== 'file:') {
@@ -348,6 +374,18 @@ export function resetClipperWasmForTest(): void {
   initPromise = null
   forcedOffForTest = false
   autoInitDisabledForTest = true
+  resetClipperWasmDispatchStatsForTest()
+}
+
+export function getClipperWasmDispatchStatsForTest(): ClipperWasmDispatchStats {
+  return { ...dispatchStats }
+}
+
+export function resetClipperWasmDispatchStatsForTest(): void {
+  dispatchStats.wasmI32Calls = 0
+  dispatchStats.wasmI64Calls = 0
+  dispatchStats.jsSmallCutoffCalls = 0
+  dispatchStats.jsFallbackCalls = 0
 }
 
 export function getClipperWasmMemoryStats(): ClipperWasmMemoryStats | null {
@@ -401,6 +439,91 @@ function canUseWasmI64(paths: readonly ClipperPath[]): boolean {
       }
     }
   }
+  return true
+}
+
+export type PackedClipperPaths =
+  | { kind: 'i32'; data: Int32Array }
+  | { kind: 'i64'; data: BigInt64Array }
+  | { kind: 'js' }
+
+function promotePackedI32ToI64(buf: Int32Array): BigInt64Array {
+  const out = new BigInt64Array(buf.length)
+  for (let i = 0; i < buf.length; i += 1) {
+    out[i] = BigInt(buf[i])
+  }
+  return out
+}
+
+/**
+ * Single-pass contour packer that fuses `pathsExceedI32Limit` + `canUseWasmI64`
+ * bounds checking into the optimistic `Int32Array` write pass, promoting to
+ * `i64` (`BigInt64Array`) or JS fallback without scanning every vertex twice.
+ */
+export function packClipperPathsChecked(paths: readonly ClipperPath[]): PackedClipperPaths {
+  let words = 1
+  for (let i = 0; i < paths.length; i += 1) {
+    words += 1 + paths[i].length * 2
+  }
+  const out = new Int32Array(words)
+  let idx = 0
+  out[idx++] = paths.length
+  for (let i = 0; i < paths.length; i += 1) {
+    const path = paths[i]
+    out[idx++] = path.length
+    for (let j = 0; j < path.length; j += 1) {
+      const pt = path[j]
+      const x = pt.X
+      const y = pt.Y
+      if (
+        !Number.isSafeInteger(x)
+        || !Number.isSafeInteger(y)
+        || Math.abs(x) > WASM_I32_SAFE_LIMIT
+        || Math.abs(y) > WASM_I32_SAFE_LIMIT
+      ) {
+        if (!canUseWasmI64(paths)) {
+          return { kind: 'js' }
+        }
+        return { kind: 'i64', data: packClipperPathsI64(paths) }
+      }
+      out[idx++] = x | 0
+      out[idx++] = y | 0
+    }
+  }
+  return { kind: 'i32', data: out }
+}
+
+function isSmallInputWithinContourAndVertexCap(
+  pathsA: readonly ClipperPath[],
+  pathsB?: readonly ClipperPath[],
+): boolean {
+  const contours = pathsA.length + (pathsB ? pathsB.length : 0)
+  if (contours > WASM_MIN_TOTAL_CONTOURS) return false
+  let vertices = 0
+  for (let i = 0; i < pathsA.length; i += 1) {
+    vertices += pathsA[i].length
+    if (vertices > WASM_MIN_TOTAL_VERTICES) return false
+  }
+  if (pathsB) {
+    for (let i = 0; i < pathsB.length; i += 1) {
+      vertices += pathsB[i].length
+      if (vertices > WASM_MIN_TOTAL_VERTICES) return false
+    }
+  }
+  return true
+}
+
+function shouldUseJsSmallFastPath(
+  pathsA: readonly ClipperPath[],
+  pathsB?: readonly ClipperPath[],
+  options?: ClipperWasmCallOptions,
+): boolean {
+  if (options?.forceWasm === true) return false
+  if (!isSmallInputWithinContourAndVertexCap(pathsA, pathsB)) return false
+  // Never take the JS fast-path when any coordinate exceeds WASM_I32_SAFE_LIMIT
+  // so `needsI64` overflow protection always runs on WASM `i64`.
+  if (pathsExceedI32Limit(pathsA)) return false
+  if (pathsB && pathsExceedI32Limit(pathsB)) return false
   return true
 }
 
@@ -638,32 +761,45 @@ export function booleanOp(
   clipType: ClipperClipType,
   subjectFillType: ClipperPolyFillType = CLIPPER_WASM_FILL_TYPE.NonZero,
   clipFillType: ClipperPolyFillType = CLIPPER_WASM_FILL_TYPE.NonZero,
+  options?: ClipperWasmCallOptions,
 ): ClipperPath[] {
   if (subjectPaths.length === 0 && clipPaths.length === 0) return []
   const wasm = activeExports()
   if (!wasm) {
+    dispatchStats.jsFallbackCalls += 1
     return jsBooleanOp(subjectPaths, clipPaths, clipType, subjectFillType, clipFillType)
   }
-  const needsI64 = pathsExceedI32Limit(subjectPaths) || pathsExceedI32Limit(clipPaths)
-  if (needsI64 && (!canUseWasmI64(subjectPaths) || !canUseWasmI64(clipPaths))) {
+  if (shouldUseJsSmallFastPath(subjectPaths, clipPaths, options)) {
+    dispatchStats.jsSmallCutoffCalls += 1
     return jsBooleanOp(subjectPaths, clipPaths, clipType, subjectFillType, clipFillType)
   }
+  const sPacked = packClipperPathsChecked(subjectPaths)
+  if (sPacked.kind === 'js') {
+    dispatchStats.jsFallbackCalls += 1
+    return jsBooleanOp(subjectPaths, clipPaths, clipType, subjectFillType, clipFillType)
+  }
+  const cPacked = packClipperPathsChecked(clipPaths)
+  if (cPacked.kind === 'js') {
+    dispatchStats.jsFallbackCalls += 1
+    return jsBooleanOp(subjectPaths, clipPaths, clipType, subjectFillType, clipFillType)
+  }
+  const needsI64 = sPacked.kind === 'i64' || cPacked.kind === 'i64'
 
   wasm.wasm_arena_reset()
   try {
     if (needsI64) {
-      const sArr = packClipperPathsI64(subjectPaths)
-      const cArr = packClipperPathsI64(clipPaths)
+      dispatchStats.wasmI64Calls += 1
+      const sArr = sPacked.kind === 'i64' ? sPacked.data : promotePackedI32ToI64(sPacked.data)
+      const cArr = cPacked.kind === 'i64' ? cPacked.data : promotePackedI32ToI64(cPacked.data)
       const sPtr = writeI64ToArena(wasm, sArr)
       const cPtr = writeI64ToArena(wasm, cArr)
       const outPtr = wasm.wasm_boolean_i64(clipType, subjectFillType, clipFillType, sPtr, cPtr)
       const view = new BigInt64Array(wasm.memory.buffer, outPtr)
       return unpackClipperPathsI64(view, 0).paths
     }
-    const sArr = packClipperPathsI32(subjectPaths)
-    const cArr = packClipperPathsI32(clipPaths)
-    const sPtr = writeI32ToArena(wasm, sArr)
-    const cPtr = writeI32ToArena(wasm, cArr)
+    dispatchStats.wasmI32Calls += 1
+    const sPtr = writeI32ToArena(wasm, sPacked.data)
+    const cPtr = writeI32ToArena(wasm, cPacked.data)
     const outPtr = wasm.wasm_boolean_i32(clipType, subjectFillType, clipFillType, sPtr, cPtr)
     const view = new Int32Array(wasm.memory.buffer, outPtr)
     return unpackClipperPathsI32(view, 0).paths
@@ -678,19 +814,34 @@ export function booleanOpPolyTree(
   clipType: ClipperClipType,
   subjectFillType: ClipperPolyFillType = CLIPPER_WASM_FILL_TYPE.NonZero,
   clipFillType: ClipperPolyFillType = CLIPPER_WASM_FILL_TYPE.NonZero,
+  options?: ClipperWasmCallOptions,
 ): ClipperPolyRegion[] {
   if (subjectPaths.length === 0 && clipPaths.length === 0) return []
   const wasm = activeExports()
-  if (!wasm || pathsExceedI32Limit(subjectPaths) || pathsExceedI32Limit(clipPaths)) {
+  if (!wasm) {
+    dispatchStats.jsFallbackCalls += 1
+    return jsBooleanOpPolyTree(subjectPaths, clipPaths, clipType, subjectFillType, clipFillType)
+  }
+  if (options?.forceWasm !== true && isSmallInputWithinContourAndVertexCap(subjectPaths, clipPaths)) {
+    dispatchStats.jsSmallCutoffCalls += 1
+    return jsBooleanOpPolyTree(subjectPaths, clipPaths, clipType, subjectFillType, clipFillType)
+  }
+  const sPacked = packClipperPathsChecked(subjectPaths)
+  if (sPacked.kind !== 'i32') {
+    dispatchStats.jsFallbackCalls += 1
+    return jsBooleanOpPolyTree(subjectPaths, clipPaths, clipType, subjectFillType, clipFillType)
+  }
+  const cPacked = packClipperPathsChecked(clipPaths)
+  if (cPacked.kind !== 'i32') {
+    dispatchStats.jsFallbackCalls += 1
     return jsBooleanOpPolyTree(subjectPaths, clipPaths, clipType, subjectFillType, clipFillType)
   }
 
   wasm.wasm_arena_reset()
   try {
-    const sArr = packClipperPathsI32(subjectPaths)
-    const cArr = packClipperPathsI32(clipPaths)
-    const sPtr = writeI32ToArena(wasm, sArr)
-    const cPtr = writeI32ToArena(wasm, cArr)
+    dispatchStats.wasmI32Calls += 1
+    const sPtr = writeI32ToArena(wasm, sPacked.data)
+    const cPtr = writeI32ToArena(wasm, cPacked.data)
     const outPtr = wasm.wasm_boolean_polytree_i32(clipType, subjectFillType, clipFillType, sPtr, cPtr)
     const view = new Int32Array(wasm.memory.buffer, outPtr)
     return unpackPolyTreeRegionsI32(view, 0).regions
@@ -706,6 +857,7 @@ export function offsetPolygons(
   endType: ClipperEndType = CLIPPER_WASM_END_TYPE.ClosedPolygon,
   miterLimit = 2,
   arcTolerance = 0.25,
+  options?: ClipperWasmCallOptions,
 ): ClipperPath[] {
   if (paths.length === 0) return []
   if (Math.abs(delta) <= 1e-9 && endType === CLIPPER_WASM_END_TYPE.ClosedPolygon) {
@@ -713,24 +865,30 @@ export function offsetPolygons(
   }
   const wasm = activeExports()
   if (!wasm) {
+    dispatchStats.jsFallbackCalls += 1
     return jsOffsetPolygons(paths, delta, joinType, endType, miterLimit, arcTolerance)
   }
-  const needsI64 = pathsExceedI32Limit(paths)
-  if (needsI64 && !canUseWasmI64(paths)) {
+  if (shouldUseJsSmallFastPath(paths, undefined, options)) {
+    dispatchStats.jsSmallCutoffCalls += 1
+    return jsOffsetPolygons(paths, delta, joinType, endType, miterLimit, arcTolerance)
+  }
+  const packed = packClipperPathsChecked(paths)
+  if (packed.kind === 'js') {
+    dispatchStats.jsFallbackCalls += 1
     return jsOffsetPolygons(paths, delta, joinType, endType, miterLimit, arcTolerance)
   }
 
   wasm.wasm_arena_reset()
   try {
-    if (needsI64) {
-      const pArr = packClipperPathsI64(paths)
-      const pPtr = writeI64ToArena(wasm, pArr)
+    if (packed.kind === 'i64') {
+      dispatchStats.wasmI64Calls += 1
+      const pPtr = writeI64ToArena(wasm, packed.data)
       const outPtr = wasm.wasm_offset_i64(joinType, endType, delta, miterLimit, arcTolerance, pPtr)
       const view = new BigInt64Array(wasm.memory.buffer, outPtr)
       return unpackClipperPathsI64(view, 0).paths
     }
-    const pArr = packClipperPathsI32(paths)
-    const pPtr = writeI32ToArena(wasm, pArr)
+    dispatchStats.wasmI32Calls += 1
+    const pPtr = writeI32ToArena(wasm, packed.data)
     const outPtr = wasm.wasm_offset_i32(joinType, endType, delta, miterLimit, arcTolerance, pPtr)
     const view = new Int32Array(wasm.memory.buffer, outPtr)
     return unpackClipperPathsI32(view, 0).paths
@@ -742,43 +900,50 @@ export function offsetPolygons(
 export function unionPathsWasm(
   paths: readonly ClipperPath[],
   fillType: ClipperPolyFillType = CLIPPER_WASM_FILL_TYPE.NonZero,
+  options?: ClipperWasmCallOptions,
 ): ClipperPath[] {
   if (paths.length === 0) return []
-  return booleanOp(paths, [], CLIPPER_WASM_CLIP_TYPE.Union, fillType, fillType)
+  return booleanOp(paths, [], CLIPPER_WASM_CLIP_TYPE.Union, fillType, fillType, options)
 }
 
 export function differencePathsWasm(
   subjectPaths: readonly ClipperPath[],
   clipPaths: readonly ClipperPath[],
   fillType: ClipperPolyFillType = CLIPPER_WASM_FILL_TYPE.NonZero,
+  options?: ClipperWasmCallOptions,
 ): ClipperPath[] {
   if (subjectPaths.length === 0 || clipPaths.length === 0) {
     return subjectPaths.map((p) => p.map((pt) => ({ X: pt.X, Y: pt.Y })))
   }
-  return booleanOp(subjectPaths, clipPaths, CLIPPER_WASM_CLIP_TYPE.Difference, fillType, fillType)
+  return booleanOp(subjectPaths, clipPaths, CLIPPER_WASM_CLIP_TYPE.Difference, fillType, fillType, options)
 }
 
 export function intersectPathsWasm(
   subjectPaths: readonly ClipperPath[],
   clipPaths: readonly ClipperPath[],
   fillType: ClipperPolyFillType = CLIPPER_WASM_FILL_TYPE.NonZero,
+  options?: ClipperWasmCallOptions,
 ): ClipperPath[] {
   if (subjectPaths.length === 0 || clipPaths.length === 0) return []
-  return booleanOp(subjectPaths, clipPaths, CLIPPER_WASM_CLIP_TYPE.Intersection, fillType, fillType)
+  return booleanOp(subjectPaths, clipPaths, CLIPPER_WASM_CLIP_TYPE.Intersection, fillType, fillType, options)
 }
 
 export function xorPathsWasm(
   subjectPaths: readonly ClipperPath[],
   clipPaths: readonly ClipperPath[],
   fillType: ClipperPolyFillType = CLIPPER_WASM_FILL_TYPE.NonZero,
+  options?: ClipperWasmCallOptions,
 ): ClipperPath[] {
-  return booleanOp(subjectPaths, clipPaths, CLIPPER_WASM_CLIP_TYPE.Xor, fillType, fillType)
+  return booleanOp(subjectPaths, clipPaths, CLIPPER_WASM_CLIP_TYPE.Xor, fillType, fillType, options)
 }
 
 export function pointInPathsWasm(paths: readonly ClipperPath[], x: number, y: number): boolean {
   if (paths.length === 0) return false
   const wasm = activeExports()
-  if (!wasm || pathsExceedI32Limit(paths) || Math.abs(x) > WASM_I32_SAFE_LIMIT || Math.abs(y) > WASM_I32_SAFE_LIMIT) {
+  const packed = wasm && Math.abs(x) <= WASM_I32_SAFE_LIMIT && Math.abs(y) <= WASM_I32_SAFE_LIMIT
+    ? packClipperPathsChecked(paths)
+    : null
+  if (!wasm || !packed || packed.kind !== 'i32') {
     const pt = { X: Math.round(x), Y: Math.round(y) }
     let inside = false
     for (let i = 0; i < paths.length; i += 1) {
@@ -791,7 +956,7 @@ export function pointInPathsWasm(paths: readonly ClipperPath[], x: number, y: nu
   }
   wasm.wasm_arena_reset()
   try {
-    const pPtr = writeI32ToArena(wasm, packClipperPathsI32(paths))
+    const pPtr = writeI32ToArena(wasm, packed.data)
     return wasm.wasm_point_in_polygon_i32(Math.round(x) | 0, Math.round(y) | 0, pPtr) !== 0
   } finally {
     wasm.wasm_arena_reset()
@@ -818,8 +983,19 @@ export function runSweptUnionWasm(
 ): ClipperPath[] {
   if (groups.length === 0) return []
   const wasm = activeExports()
-  const needsFallback = !wasm || groups.some((g) => pathsExceedI32Limit(g.paths))
-  if (needsFallback || !wasm) {
+  let packedGroups: Int32Array[] | null = null
+  if (wasm) {
+    packedGroups = new Array(groups.length)
+    for (let i = 0; i < groups.length; i += 1) {
+      const packed = packClipperPathsChecked(groups[i].paths)
+      if (packed.kind !== 'i32') {
+        packedGroups = null
+        break
+      }
+      packedGroups[i] = packed.data
+    }
+  }
+  if (!packedGroups || !wasm) {
     const swept: ClipperPath[] = []
     for (let i = 0; i < groups.length; i += 1) {
       const g = groups[i]
@@ -849,7 +1025,7 @@ export function runSweptUnionWasm(
     const ptrs = new Int32Array(groups.length)
     for (let i = 0; i < groups.length; i += 1) {
       radii[i] = groups[i].radiusScaled
-      ptrs[i] = writeI32ToArena(wasm, packClipperPathsI32(groups[i].paths))
+      ptrs[i] = writeI32ToArena(wasm, packedGroups[i])
     }
     const radiiPtr = wasm.wasm_arena_alloc(radii.byteLength)
     new Float64Array(wasm.memory.buffer, radiiPtr, radii.length).set(radii)
@@ -890,11 +1066,14 @@ export function runRestCoveragePipelineWasm(
     return { allowed: [], remember: [], residual: [] }
   }
   const wasm = activeExports()
+  const prevPacked = wasm ? packClipperPathsChecked(prevSwept) : null
+  const eligPacked = wasm && prevPacked?.kind === 'i32' ? packClipperPathsChecked(eligible) : null
+  const cenPacked = wasm && eligPacked?.kind === 'i32' ? packClipperPathsChecked(centres) : null
   if (
     !wasm
-    || pathsExceedI32Limit(prevSwept)
-    || pathsExceedI32Limit(eligible)
-    || pathsExceedI32Limit(centres)
+    || !prevPacked || prevPacked.kind !== 'i32'
+    || !eligPacked || eligPacked.kind !== 'i32'
+    || !cenPacked || cenPacked.kind !== 'i32'
   ) {
     const coveredUnion = prevSwept.length > 0
       ? jsBooleanOp(prevSwept, [], CLIPPER_WASM_CLIP_TYPE.Union, CLIPPER_WASM_FILL_TYPE.NonZero, CLIPPER_WASM_FILL_TYPE.NonZero)
@@ -925,9 +1104,9 @@ export function runRestCoveragePipelineWasm(
 
   wasm.wasm_arena_reset()
   try {
-    const prevPtr = writeI32ToArena(wasm, packClipperPathsI32(prevSwept))
-    const eligPtr = writeI32ToArena(wasm, packClipperPathsI32(eligible))
-    const cenPtr = writeI32ToArena(wasm, packClipperPathsI32(centres))
+    const prevPtr = writeI32ToArena(wasm, prevPacked.data)
+    const eligPtr = writeI32ToArena(wasm, eligPacked.data)
+    const cenPtr = writeI32ToArena(wasm, cenPacked.data)
     const outPtr = wasm.wasm_rest_coverage_step_i32(
       prevPtr,
       eligPtr,
@@ -963,7 +1142,8 @@ export function runSplitRestRegionsWasm(
     return restPaths.map((p) => p.map((pt) => ({ X: pt.X, Y: pt.Y })))
   }
   const wasm = activeExports()
-  if (!wasm || pathsExceedI32Limit(restPaths)) {
+  const packed = wasm ? packClipperPathsChecked(restPaths) : null
+  if (!wasm || !packed || packed.kind !== 'i32') {
     let active = clearanceScaled
     let eroded: ClipperPath[] = []
     for (let attempt = 0; attempt < 6; attempt += 1) {
@@ -1037,7 +1217,7 @@ export function runSplitRestRegionsWasm(
 
   wasm.wasm_arena_reset()
   try {
-    const restPtr = writeI32ToArena(wasm, packClipperPathsI32(restPaths))
+    const restPtr = writeI32ToArena(wasm, packed.data)
     const outPtr = wasm.wasm_split_rest_regions_i32(restPtr, clearanceScaled, expansionScaled)
     const view = new Int32Array(wasm.memory.buffer, outPtr)
     return unpackClipperPathsI32(view, 0).paths
@@ -1148,13 +1328,14 @@ export function runInsetRingLoopWasm(input: InsetRingLoopInput): ClipperPolyRegi
   if (signedPaths.length === 0) return []
 
   const wasm = activeExports()
-  if (!wasm || pathsExceedI32Limit(signedPaths)) {
+  const packed = wasm ? packClipperPathsChecked(signedPaths) : null
+  if (!wasm || !packed || packed.kind !== 'i32') {
     return jsInsetRingLoop(baseRegions, initialInsetScaled, stepoverScaled, maxRings, outerJoinType, islandJoinType)
   }
 
   wasm.wasm_arena_reset()
   try {
-    const basePtr = writeI32ToArena(wasm, packClipperPathsI32(signedPaths))
+    const basePtr = writeI32ToArena(wasm, packed.data)
     const outPtr = wasm.wasm_inset_ring_loop_i32(
       basePtr,
       initialInsetScaled,
@@ -1206,7 +1387,9 @@ export function runLevelInsetTreeWasm(input: LevelInsetTreeInput): ClipperPolyRe
   } = input
   if (silhouette.length === 0 || maxRings <= 0 || stepoverScaled <= 0) return []
   const wasm = activeExports()
-  if (!wasm || pathsExceedI32Limit(silhouette) || pathsExceedI32Limit(keepOut)) {
+  const silPacked = wasm ? packClipperPathsChecked(silhouette) : null
+  const koPacked = wasm && silPacked?.kind === 'i32' ? packClipperPathsChecked(keepOut) : null
+  if (!wasm || !silPacked || silPacked.kind !== 'i32' || !koPacked || koPacked.kind !== 'i32') {
     const expandedKeepOut = keepOut.length > 0 && decimationMarginScaled > 1
       ? jsOffsetPolygons(keepOut, decimationMarginScaled, CLIPPER_WASM_JOIN_TYPE.Miter, CLIPPER_WASM_END_TYPE.ClosedPolygon, 2, 1)
       : keepOut
@@ -1218,8 +1401,8 @@ export function runLevelInsetTreeWasm(input: LevelInsetTreeInput): ClipperPolyRe
 
   wasm.wasm_arena_reset()
   try {
-    const silPtr = writeI32ToArena(wasm, packClipperPathsI32(silhouette))
-    const koPtr = writeI32ToArena(wasm, packClipperPathsI32(keepOut))
+    const silPtr = writeI32ToArena(wasm, silPacked.data)
+    const koPtr = writeI32ToArena(wasm, koPacked.data)
     const outPtr = wasm.wasm_level_inset_tree_i32(
       silPtr,
       koPtr,

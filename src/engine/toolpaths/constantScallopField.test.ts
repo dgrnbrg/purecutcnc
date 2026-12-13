@@ -348,6 +348,32 @@ function testZeroAllocationContourPerfGate(): void {
   })
 }
 
+function testLargeGridUsesDialWithLocalSpacingAndHeapWithout(): void {
+  const width = 500
+  const height = 500
+  const largeGrid = grid(width, height, (col, row) => 0.05 * (col + row))
+  const localSpacing = new Float32Array(width * height).fill(1.25)
+
+  const defaultStats = { pops: 0 }
+  const defaultField = buildGeodesicDistanceField(largeGrid, { stats: defaultStats })
+  assert(defaultField, 'default >=250k field without localSpacing')
+  assert(defaultStats.pops === width * height, `expected heap pops=${width * height}, got ${defaultStats.pops}`)
+  const explicitHeap = buildGeodesicDistanceField(largeGrid, { queueMode: 'heap' })
+  assert(explicitHeap, 'explicit heap >=250k field')
+  nodeAssert.deepEqual(defaultField.distance, explicitHeap.distance, '>=250k default without localSpacing must match heap')
+
+  const dialStats = { pops: 0 }
+  const defaultAdaptive = buildGeodesicDistanceField(largeGrid, { localSpacing, stats: dialStats })
+  assert(defaultAdaptive, 'default >=250k field with localSpacing')
+  assert(dialStats.pops === width * height, `expected dial pops=${width * height} (not fast-sweep), got ${dialStats.pops}`)
+  const explicitDial = buildGeodesicDistanceField(largeGrid, { localSpacing, queueMode: 'dial' })
+  assert(explicitDial, 'explicit dial >=250k field')
+  nodeAssert.deepEqual(defaultAdaptive.distance, explicitDial.distance, '>=250k default with localSpacing must match dial')
+
+  const explicitFastSweep = buildGeodesicDistanceField(largeGrid, { localSpacing, queueMode: 'fast-sweep' })
+  assert(explicitFastSweep, 'explicit fast-sweep remains selectable')
+}
+
 function run(): void {
   testFlatDistanceUsesNearestBoundary()
   testInclinedDistanceUsesTrue3DEdgeLength()
@@ -356,6 +382,7 @@ function run(): void {
   testAmbiguousCellProducesTwoDeterministicSegments()
   testByteIdenticalContoursAcrossFixtures()
   testOpenChainBeforeClosedTraversal()
+  testLargeGridUsesDialWithLocalSpacingAndHeapWithout()
   testZeroAllocationContourPerfGate()
   console.log('constantScallopField tests passed')
 }

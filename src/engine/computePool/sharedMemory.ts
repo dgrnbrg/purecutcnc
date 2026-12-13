@@ -72,8 +72,14 @@ export type SharedCopyableTypedArray =
   | Float64Array
   | Int32Array
   | Uint32Array
+  | Int16Array
   | Uint16Array
+  | Int8Array
   | Uint8Array
+  | Uint8ClampedArray
+  | BigInt64Array
+  | BigUint64Array
+  | DataView
 
 /**
  * Bump-allocator arena over a single `SharedArrayBuffer` (when isolated) or a
@@ -194,12 +200,175 @@ export function createSharedBufferArena(
   return new SharedBufferArena(capacityBytes, options)
 }
 
+function copyViewToSharedBuffer(view: ArrayBufferView, sab: SharedArrayBuffer): void {
+  if (view.byteLength === 0) return
+  new Uint8Array(sab).set(new Uint8Array(view.buffer, view.byteOffset, view.byteLength))
+}
+
+function wrapViewWithSharedBuffer<T extends ArrayBufferView>(view: T, sab: SharedArrayBuffer): T {
+  if (view instanceof Float32Array) return new Float32Array(sab) as unknown as T
+  if (view instanceof Float64Array) return new Float64Array(sab) as unknown as T
+  if (view instanceof Int32Array) return new Int32Array(sab) as unknown as T
+  if (view instanceof Uint32Array) return new Uint32Array(sab) as unknown as T
+  if (view instanceof Int16Array) return new Int16Array(sab) as unknown as T
+  if (view instanceof Uint16Array) return new Uint16Array(sab) as unknown as T
+  if (view instanceof Int8Array) return new Int8Array(sab) as unknown as T
+  if (view instanceof Uint8ClampedArray) return new Uint8ClampedArray(sab) as unknown as T
+  if (view instanceof Uint8Array) return new Uint8Array(sab) as unknown as T
+  if (view instanceof BigInt64Array) return new BigInt64Array(sab) as unknown as T
+  if (view instanceof BigUint64Array) return new BigUint64Array(sab) as unknown as T
+  return new DataView(sab) as unknown as T
+}
+
+export interface ShareSetupTypedArraysOptions extends SharedMemoryAvailabilityOptions {
+  /**
+   * Cache full-buffer (`byteOffset === 0 && byteLength === buffer.byteLength`)
+   * immutable typed arrays in a `WeakMap` across repeated calls. Mutable
+   * simulation/verify buffer keys (`topZ`, `target`, `cellClasses`, `deviation`,
+   * `cellOperation`, `allowances`, etc.) are never cached even when enabled.
+   */
+  readonly immutableCache?: boolean
+}
+
+const MUTABLE_SETUP_BUFFER_KEYS = new Set([
+  'topZ',
+  'target',
+  'cellClasses',
+  'deviation',
+  'cellOperation',
+  'allowances',
+  'radialAllowance',
+  'axialAllowance',
+  'intendedCeilings',
+  'edgeCrossings',
+])
+
+const immutableSharedBufferCache = new WeakMap<ArrayBufferLike, SharedArrayBuffer>()
+
+function isPlainShareableObject(value: object): boolean {
+  if (value instanceof Date || value instanceof RegExp || value instanceof Map || value instanceof Set) {
+    return false
+  }
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+function shareSetupValue<T>(
+  value: T,
+  propKey: string,
+  immutableCache: boolean,
+  cloned: WeakMap<object, unknown>,
+  ancestors: Set<object>,
+): T {
+  if (value === null || typeof value !== 'object') return value
+  if (isSharedArrayBufferLike(value)) return value
+
+  if (value instanceof ArrayBuffer) {
+    const canCache = immutableCache && !MUTABLE_SETUP_BUFFER_KEYS.has(propKey)
+    if (canCache) {
+      const cached = immutableSharedBufferCache.get(value)
+      if (cached !== undefined) return cached as unknown as T
+    }
+    const sab = new SharedArrayBuffer(value.byteLength)
+    if (value.byteLength > 0) {
+      new Uint8Array(sab).set(new Uint8Array(value))
+    }
+    if (canCache) {
+      immutableSharedBufferCache.set(value, sab)
+    }
+    return sab as unknown as T
+  }
+
+  if (ArrayBuffer.isView(value)) {
+    if (isSharedArrayBufferView(value)) return value
+    const existing = cloned.get(value)
+    if (existing !== undefined) return existing as T
+    const isFullBuffer = value.byteOffset === 0 && value.byteLength === value.buffer.byteLength
+    const canCache = immutableCache && isFullBuffer && !MUTABLE_SETUP_BUFFER_KEYS.has(propKey)
+    let sab: SharedArrayBuffer | undefined
+    if (canCache) {
+      sab = immutableSharedBufferCache.get(value.buffer)
+    }
+    if (sab === undefined) {
+      sab = new SharedArrayBuffer(value.byteLength)
+      copyViewToSharedBuffer(value, sab)
+      if (canCache) {
+        immutableSharedBufferCache.set(value.buffer, sab)
+      }
+    }
+    const wrapped = wrapViewWithSharedBuffer(value, sab)
+    cloned.set(value, wrapped)
+    return wrapped as unknown as T
+  }
+
+  const existing = cloned.get(value)
+  if (existing !== undefined) return existing as T
+  if (ancestors.has(value)) return value
+
+  if (Array.isArray(value)) {
+    ancestors.add(value)
+    let changed = false
+    const out: unknown[] = new Array(value.length)
+    for (let i = 0; i < value.length; i += 1) {
+      const child = value[i]
+      const next = shareSetupValue(child, propKey, immutableCache, cloned, ancestors)
+      if (next !== child) changed = true
+      out[i] = next
+    }
+    ancestors.delete(value)
+    const result = (changed ? out : value) as unknown as T
+    cloned.set(value, result)
+    return result
+  }
+
+  if (!isPlainShareableObject(value)) {
+    return value
+  }
+
+  ancestors.add(value)
+  let changed = false
+  const record = value as Record<string, unknown>
+  const out: Record<string, unknown> = {}
+  for (const key of Object.keys(record)) {
+    const child = record[key]
+    const next = shareSetupValue(child, key, immutableCache, cloned, ancestors)
+    if (next !== child) changed = true
+    out[key] = next
+  }
+  ancestors.delete(value)
+  const result = (changed ? out : value) as T
+  cloned.set(value, result)
+  return result
+}
+
+/**
+ * Recursively wrap `ArrayBuffer` / `ArrayBufferView` payloads inside `setup`
+ * into `SharedArrayBuffer`-backed views without mutating the caller's object
+ * tree or arrays in place. Returns `setup` untouched when shared memory is
+ * unavailable.
+ */
+export function shareSetupTypedArrays<T>(
+  setup: T,
+  options?: ShareSetupTypedArraysOptions,
+): T {
+  if (!isSharedMemoryAvailable(options?.crossOriginIsolated)) {
+    return setup
+  }
+  return shareSetupValue(
+    setup,
+    '',
+    options?.immutableCache === true,
+    new WeakMap<object, unknown>(),
+    new Set<object>(),
+  )
+}
+
 /**
  * Wrap a typed array into a `SharedArrayBuffer` view when shared memory is
  * available, or return a regular `ArrayBuffer` view with `shared: false` on
  * graceful fallback.
  */
-export function toSharedTypedArray<T extends SharedCopyableTypedArray>(
+export function toSharedTypedArray<T extends ArrayBufferView>(
   view: T,
   options?: SharedMemoryAvailabilityOptions,
 ): { readonly view: T; readonly shared: boolean } {
@@ -215,15 +384,8 @@ export function toSharedTypedArray<T extends SharedCopyableTypedArray>(
     return { view, shared: false }
   }
   const sab = new SharedArrayBuffer(view.byteLength)
-  let sharedView: SharedCopyableTypedArray
-  if (view instanceof Float32Array) sharedView = new Float32Array(sab)
-  else if (view instanceof Float64Array) sharedView = new Float64Array(sab)
-  else if (view instanceof Int32Array) sharedView = new Int32Array(sab)
-  else if (view instanceof Uint32Array) sharedView = new Uint32Array(sab)
-  else if (view instanceof Uint16Array) sharedView = new Uint16Array(sab)
-  else sharedView = new Uint8Array(sab)
-  sharedView.set(view as never)
-  return { view: sharedView as T, shared: true }
+  copyViewToSharedBuffer(view, sab)
+  return { view: wrapViewWithSharedBuffer(view, sab), shared: true }
 }
 
 /**

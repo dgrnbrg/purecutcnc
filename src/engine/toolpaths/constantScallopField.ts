@@ -55,8 +55,7 @@ export interface BuildGeodesicDistanceOptions {
    * - `'dial'`: 2-level Dial radix queue with `Δw = 0.005`-pass buckets
    * - `'heap'`: binary `DistanceHeap`
    * - `'fast-sweep'`: 4-sweep alternating Gauss-Seidel Fast-Sweeping solver
-   * Defaults to `'fast-sweep'` for grids with `>= 250,000` cells, `'dial'`
-   * when `localSpacing` is provided on smaller grids, and `'heap'` otherwise.
+   * Defaults to `'dial'` when `localSpacing` is provided, and `'heap'` otherwise.
    */
   queueMode?: 'dial' | 'heap' | 'fast-sweep'
   /** Override bucket width for `'dial'` mode (defaults to `0.005` pass units). */
@@ -68,7 +67,6 @@ export interface BuildGeodesicDistanceOptions {
 }
 
 const DEFAULT_DIAL_BUCKET_PASS = 0.005
-const FAST_SWEEP_CELL_THRESHOLD = 250_000
 const DIAL_FINE_BITS = 6
 const DIAL_FINE_COUNT = 1 << DIAL_FINE_BITS
 const DIAL_FINE_MASK = DIAL_FINE_COUNT - 1
@@ -923,10 +921,7 @@ export function buildGeodesicDistanceField(
   if (localSpacing && localSpacing.length !== cellCount) return null
   const distance = new Float64Array(cellCount)
   distance.fill(Infinity)
-  const queueMode = options?.queueMode
-    ?? (cellCount >= FAST_SWEEP_CELL_THRESHOLD
-      ? 'fast-sweep'
-      : (localSpacing ? 'dial' : 'heap'))
+  const queueMode = options?.queueMode ?? (localSpacing ? 'dial' : 'heap')
   if (queueMode === 'fast-sweep') {
     const solved = solveFastSweepingGeodesic(grid, {
       localSpacing,

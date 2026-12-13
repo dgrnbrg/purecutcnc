@@ -54,7 +54,7 @@ import {
   estimateSetupBytes,
   isComputeSetupFailure,
 } from './protocol'
-import { AtomicsWorkQueue, isSharedMemoryAvailable } from './sharedMemory'
+import { AtomicsWorkQueue, isSharedMemoryAvailable, shareSetupTypedArrays } from './sharedMemory'
 
 export {
   COMPUTE_POOL_BUDGET_BYTES,
@@ -211,11 +211,26 @@ export function createComputePool<TSetup, TJob, TResult>(
   let installedWorkers = 0
   let installedContextKey: string | null = null
   let installedSetup: TSetup | null = null
+  let installedSharedSetup: TSetup | null = null
   let serialMode = source === undefined || source === null
   let batchCounter = 0
   let active: ActiveBatch<TJob, TResult> | null = null
   let installWait: InstallWait | null = null
   let queueTail: Promise<void> = Promise.resolve()
+
+  const shouldShareSetup = (): boolean => (
+    source?.supportsSharedMemory === true
+    && isSharedMemoryAvailable()
+    && (kernel.kernelId.startsWith('surface:') || kernel.kernelId.startsWith('simulation:'))
+  )
+
+  const prepareWorkerSetup = (setup: TSetup): TSetup => (
+    shouldShareSetup()
+      ? shareSetupTypedArrays(setup, {
+          immutableCache: kernel.kernelId.startsWith('surface:'),
+        })
+      : setup
+  )
 
   const enqueue = <T>(fn: () => Promise<T>): Promise<T> => {
     const next = queueTail.then(fn, fn)
@@ -355,6 +370,7 @@ export function createComputePool<TSetup, TJob, TResult>(
     epoch += 1
     installed = false
     installedWorkers = 0
+    installedSharedSetup = null
     setupBytes = 0
     sharedSetupBytes = 0
     inflightBytes = 0
@@ -379,6 +395,7 @@ export function createComputePool<TSetup, TJob, TResult>(
     installedWorkers = 0
     installedContextKey = null
     installedSetup = null
+    installedSharedSetup = null
     setupBytes = 0
     sharedSetupBytes = 0
     inflightBytes = 0
@@ -559,7 +576,8 @@ export function createComputePool<TSetup, TJob, TResult>(
   }
 
   const installOnWorkers = async (
-    setup: TSetup,
+    rawSetup: TSetup,
+    workerSetup: TSetup,
     contextKey: string | undefined,
     workerCount: number,
   ): Promise<void> => {
@@ -567,6 +585,7 @@ export function createComputePool<TSetup, TJob, TResult>(
     installed = false
     installedWorkers = 0
     installedContextKey = null
+    installedSharedSetup = null
     const installEpoch = epoch
     let wait!: Promise<void>
     try {
@@ -581,7 +600,7 @@ export function createComputePool<TSetup, TJob, TResult>(
         }
       }))
       for (let index = 0; index < workerCount; index += 1) {
-        const copy = cloneSetup(setup)
+        const copy = cloneSetup(workerSetup)
         ports[index].post({
           kind: 'install',
           kernelId: kernel.kernelId,
@@ -605,9 +624,10 @@ export function createComputePool<TSetup, TJob, TResult>(
     installed = true
     installedWorkers = workerCount
     installedContextKey = contextKey ?? null
-    installedSetup = setup
-    setupBytes = measureSetupBytes(setup)
-    const workerPlan = planForSetup(setup, workerCount)
+    installedSetup = rawSetup
+    installedSharedSetup = workerSetup
+    setupBytes = measureSetupBytes(workerSetup)
+    const workerPlan = planForSetup(workerSetup, workerCount)
     sharedSetupBytes = workerPlan.sharedSetupBytes
     inflightBytes = estimateTotalPoolBytes({
       workerCount,
@@ -725,6 +745,7 @@ export function createComputePool<TSetup, TJob, TResult>(
         if (serialMode || !source) {
           invalidateWorkerContext()
           installedSetup = setup
+          installedSharedSetup = null
           installedContextKey = contextKey ?? null
           setupBytes = measureSetupBytes(setup)
           const serialPlan = planForSetup(setup, 1)
@@ -733,27 +754,35 @@ export function createComputePool<TSetup, TJob, TResult>(
           mode = 'serial'
           return
         }
-        const workerPlan = planForSetup(setup, jobCountHint)
+        const cachedMatch = matchesInstalledContext(setup, contextKey)
+        const workerSetup = cachedMatch && installedSharedSetup !== null
+          ? installedSharedSetup
+          : (jobCountHint > 1 ? prepareWorkerSetup(setup) : setup)
+        const workerPlan = planForSetup(workerSetup, jobCountHint)
         if (workerPlan.workers <= 1) {
           invalidateWorkerContext()
           installedSetup = setup
+          installedSharedSetup = null
           installedContextKey = contextKey ?? null
           setupBytes = measureSetupBytes(setup)
-          sharedSetupBytes = workerPlan.sharedSetupBytes
-          inflightBytes = workerPlan.inflightBytes
+          const serialPlan = workerSetup === setup ? workerPlan : planForSetup(setup, 1)
+          sharedSetupBytes = serialPlan.sharedSetupBytes
+          inflightBytes = serialPlan.inflightBytes
           mode = 'serial'
           return
         }
-        if (matchesInstalledContext(setup, contextKey) && allWorkersInstalled(workerPlan.workers)) {
+        if (cachedMatch && allWorkersInstalled(workerPlan.workers)) {
           return
         }
         installedSetup = setup
+        installedSharedSetup = workerSetup
         try {
-          await installOnWorkers(setup, contextKey, workerPlan.workers)
+          await installOnWorkers(setup, workerSetup, contextKey, workerPlan.workers)
         } catch (error) {
           if (disposed || !isComputeSetupFailure(error)) throw error
           degrade()
           installedSetup = setup
+          installedSharedSetup = null
           installedContextKey = contextKey ?? null
         }
       })
@@ -792,28 +821,30 @@ export function createComputePool<TSetup, TJob, TResult>(
         }
 
         try {
-          const workerPlan = planForSetup(setup, jobs.length)
+          const cachedMatch = matchesInstalledContext(setup, contextKey)
+          const workerSetup = cachedMatch && installedSharedSetup !== null
+            ? installedSharedSetup
+            : (jobs.length >= 2 ? prepareWorkerSetup(setup) : setup)
+          const workerPlan = planForSetup(workerSetup, jobs.length)
           if (workerPlan.workers <= 1) {
             mode = 'serial'
             setupBytes = measureSetupBytes(setup)
-            sharedSetupBytes = workerPlan.sharedSetupBytes
-            inflightBytes = workerPlan.inflightBytes
+            const serialPlan = workerSetup === setup ? workerPlan : planForSetup(setup, 1)
+            sharedSetupBytes = serialPlan.sharedSetupBytes
+            inflightBytes = serialPlan.inflightBytes
             return runSerial(setup, contextKey, jobs)
           }
-          const needsInstall = !matchesInstalledContext(setup, contextKey) || !allWorkersInstalled(workerPlan.workers)
+          const needsInstall = !cachedMatch || !allWorkersInstalled(workerPlan.workers)
           if (needsInstall) {
-            await installOnWorkers(setup, contextKey, workerPlan.workers)
+            await installOnWorkers(setup, workerSetup, contextKey, workerPlan.workers)
           }
           const workers = Math.min(ports.length, workerPlan.workers, jobs.length)
           if (workers <= 1) {
             mode = 'serial'
             setupBytes = measureSetupBytes(setup)
-            sharedSetupBytes = workerPlan.sharedSetupBytes
-            inflightBytes = estimateTotalPoolBytes({
-              workerCount: 1,
-              sharedSetupBytes: workerPlan.sharedSetupBytes,
-              perWorkerBytes: workerPlan.perWorkerBytes,
-            })
+            const serialPlan = planForSetup(setup, 1)
+            sharedSetupBytes = serialPlan.sharedSetupBytes
+            inflightBytes = serialPlan.inflightBytes
             return runSerial(setup, contextKey, jobs)
           }
           mode = 'parallel'
@@ -825,6 +856,7 @@ export function createComputePool<TSetup, TJob, TResult>(
           degrade()
           if (priorSetup !== null) {
             installedSetup = priorSetup
+            installedSharedSetup = null
             installedContextKey = priorContextKey
           }
           setupBytes = measureSetupBytes(setup)
@@ -844,6 +876,7 @@ export function createComputePool<TSetup, TJob, TResult>(
       installedWorkers = 0
       installedContextKey = null
       installedSetup = null
+      installedSharedSetup = null
       setupBytes = 0
       sharedSetupBytes = 0
       inflightBytes = 0
@@ -873,6 +906,7 @@ export function createComputePool<TSetup, TJob, TResult>(
       installedWorkers = 0
       installedContextKey = null
       installedSetup = null
+      installedSharedSetup = null
       setupBytes = 0
       sharedSetupBytes = 0
       inflightBytes = 0
