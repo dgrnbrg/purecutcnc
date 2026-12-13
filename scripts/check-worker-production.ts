@@ -103,7 +103,13 @@ async function main(): Promise<void> {
     subChunks.length === 1,
     `expected 1, found ${subChunks.length}`,
   )
-  if (workerChunks.length !== 1 || angleChunks.length !== 1 || subChunks.length !== 1) {
+  const simSubChunks = assets.filter((name) => /^simulationSub\.worker-.*\.js$/.test(name))
+  check(
+    `the build emits exactly one simulation sub-worker chunk (${simSubChunks.join(', ') || 'none'})`,
+    simSubChunks.length === 1,
+    `expected 1, found ${simSubChunks.length}`,
+  )
+  if (workerChunks.length !== 1 || angleChunks.length !== 1 || subChunks.length !== 1 || simSubChunks.length !== 1) {
     console.log(`\n${passed} passed, ${failed} failed`)
     process.exit(1)
   }
@@ -341,6 +347,117 @@ async function main(): Promise<void> {
       `the production compute sub-worker chunk starts and completes install/batch (${subHandshake.detail})`,
       subHandshake.ok,
       subHandshake.detail,
+    )
+
+    // The simulation sub-worker: ready handshake + simulation:replayStrip install/batch round-trip.
+    const simSubHandshake = await page.evaluate(async (workerFile: string) => {
+      return await new Promise<{ ok: boolean; detail: string }>((settle) => {
+        let worker: Worker
+        try {
+          worker = new Worker(new URL(`./assets/${workerFile}`, location.href), { type: 'module' })
+        } catch (error) {
+          settle({ ok: false, detail: `construction threw: ${String(error)}` })
+          return
+        }
+        const timer = setTimeout(() => {
+          worker.terminate()
+          settle({ ok: false, detail: 'no reply within 20s' })
+        }, 20_000)
+        let protoVersion = 0
+        worker.onerror = (event) => {
+          clearTimeout(timer)
+          worker.terminate()
+          settle({ ok: false, detail: `worker error: ${(event as ErrorEvent).message ?? 'unknown'}` })
+        }
+        worker.onmessage = (event: MessageEvent<unknown>) => {
+          const reply = event.data as {
+            kind?: string
+            protocolVersion?: number
+            results?: Array<{ jobIndex?: number; payload?: { interiorTopZ?: Float32Array } }>
+            phase?: string
+            message?: string
+          }
+          if (!reply || typeof reply.kind !== 'string') return
+          if (reply.kind === 'ready') {
+            protoVersion = Number(reply.protocolVersion ?? 0)
+            const coords = new Float64Array([1, 1, 5, 3, 1, 5])
+            const toolSlots = new Uint16Array([0])
+            const winnerIndices = new Int32Array([-1])
+            worker.postMessage({
+              kind: 'install',
+              kernelId: 'simulation:replayStrip',
+              protocolVersion: protoVersion,
+              epoch: 1,
+              setup: {
+                gridSpec: {
+                  originX: 0,
+                  originY: 0,
+                  cellSize: 1,
+                  cols: 4,
+                  rows: 4,
+                  stockBottomZ: 0,
+                  stockTopZ: 10,
+                },
+                hasEdgeCrossings: false,
+                hasWinners: false,
+                hasAttribution: false,
+                coords,
+                toolSlots,
+                winnerIndices,
+                tools: [{ toolType: 'flat_endmill', toolRadius: 1, vBitAngle: null, moveTableSlot: -1 }],
+              },
+            }, [coords.buffer, toolSlots.buffer, winnerIndices.buffer])
+            return
+          }
+          if (reply.kind === 'installed') {
+            const moveIndices = new Uint32Array([0])
+            worker.postMessage({
+              kind: 'batch',
+              epoch: 1,
+              batchId: 1,
+              jobs: [{
+                jobIndex: 0,
+                payload: {
+                  stripIndex: 0,
+                  intColStart: 0,
+                  intColEnd: 3,
+                  intRowStart: 0,
+                  intRowEnd: 3,
+                  winColStart: 0,
+                  winColEnd: 3,
+                  winRowStart: 0,
+                  winRowEnd: 3,
+                  moveIndices,
+                },
+              }],
+            }, [moveIndices.buffer])
+            return
+          }
+          if (reply.kind === 'result') {
+            clearTimeout(timer)
+            worker.postMessage({ kind: 'dispose' })
+            worker.terminate()
+            const topZ = reply.results?.[0]?.payload?.interiorTopZ
+            if (topZ instanceof Float32Array && topZ.length === 16 && topZ[5] === 5 && topZ[15] === 10) {
+              settle({ ok: true, detail: `protocol v${String(protoVersion)}` })
+            } else {
+              settle({ ok: false, detail: `unexpected simulation result` })
+            }
+            return
+          }
+          if (reply.kind === 'error') {
+            clearTimeout(timer)
+            worker.terminate()
+            settle({ ok: false, detail: `error (${String(reply.phase)}): ${String(reply.message).slice(0, 120)}` })
+          }
+        }
+      })
+    }, simSubChunks[0])
+
+    check(
+      `the production simulation sub-worker chunk starts and completes install/batch (${simSubHandshake.detail})`,
+      simSubHandshake.ok,
+      simSubHandshake.detail,
     )
 
     // Nested spawn from inside `toolpath.worker-*.js` under `/deep/nested/app/`:
