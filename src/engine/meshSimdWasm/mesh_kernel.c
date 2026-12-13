@@ -408,8 +408,8 @@ typedef struct {
 
   /* Optional spatial bucket index for ExactCutterSupport */
   int32_t has_support;
-  float bucket_radius;
-  float bucket_size;
+  double bucket_radius;
+  double bucket_size;
   int32_t bucket_cols;
   int32_t bucket_rows;
   int32_t *bucket_block_start; /* (cols * rows + 1) ints */
@@ -623,7 +623,7 @@ WASM_EXPORT("wasm_mesh_build_support")
 int32_t wasm_mesh_build_support(int32_t handle_ptr, double radius_in) {
   if (handle_ptr == 0 || !(radius_in > 0.0)) return 0;
   MeshHandle *h = (MeshHandle *)(uintptr_t)(uint32_t)handle_ptr;
-  if (h->has_support && k_fabs((double)h->bucket_radius - radius_in) <= 1e-12) {
+  if (h->has_support && k_fabs(h->bucket_radius - radius_in) <= 1e-12) {
     return 1;
   }
   free_support_buffers(h);
@@ -638,8 +638,8 @@ int32_t wasm_mesh_build_support(int32_t handle_ptr, double radius_in) {
     uint32_t b1 = 0, b2 = 0, b3 = 0, b4 = 0;
     h->bucket_cols = 1;
     h->bucket_rows = 1;
-    h->bucket_radius = (float)radius_in;
-    h->bucket_size = (float)radius_in;
+    h->bucket_radius = radius_in;
+    h->bucket_size = radius_in;
     h->bucket_block_start = (int32_t *)k_malloc(8u, &b1);
     h->bucket_top_z = (float *)k_malloc(4u, &b2);
     h->blocks = (TriBlock4 *)k_malloc((uint32_t)sizeof(TriBlock4), &b3);
@@ -813,8 +813,8 @@ int32_t wasm_mesh_build_support(int32_t handle_ptr, double radius_in) {
   k_free(order);
 
   h->has_support = 1;
-  h->bucket_radius = (float)radius_in;
-  h->bucket_size = (float)bucket;
+  h->bucket_radius = radius_in;
+  h->bucket_size = bucket;
   h->bucket_cols = cols;
   h->bucket_rows = rows;
   h->bucket_block_start = block_start;
@@ -1256,7 +1256,7 @@ static double query_single_point(
   double radius_sq = radius * radius;
   double minX = (double)h->mesh_min_x;
   double minY = (double)h->mesh_min_y;
-  double bucket = (double)h->bucket_size;
+  double bucket = h->bucket_size;
   int32_t cols = h->bucket_cols;
   int32_t rows = h->bucket_rows;
 

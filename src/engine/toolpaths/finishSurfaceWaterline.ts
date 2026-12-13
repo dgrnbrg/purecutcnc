@@ -3470,29 +3470,7 @@ function runFinishSurfaceWaterlinePipeline(
           }
         }
         if (sliceBudget.exceeded) return refuseMeshTooDense(sliceBudget, warnings)
-        const serialCoarseZs = uniqueDescendingZLevels(effectiveStepLevels)
-  const serialClampedZs: number[] = []
-  for (let i = 0; i < serialCoarseZs.length; i += 1) {
-    const clamped = clampWaterlineSliceZ(serialCoarseZs[i])
-    if (clamped !== null) serialClampedZs.push(clamped)
-  }
-  if (taperedBallCoarseConfig) {
-    const tb = taperedBallCoarseConfig
-    const dzEnv = Math.max(
-      (tb.topZ - tb.bottomZ) / 48,
-      Math.min(tb.profile.tipRadius * 0.5, tb.stepoverDistance),
-    )
-    const envZs = buildEnvelopeSliceZs(serialCoarseZs, tb.bottomZ, tb.topZ, dzEnv)
-    for (let i = 0; i < envZs.length; i += 1) {
-      const clamped = clampWaterlineSliceZ(envZs[i])
-      if (clamped !== null) serialClampedZs.push(clamped)
-    }
-  }
-  if (serialClampedZs.length > 0) {
-    sliceMeshAtLevelsBatch(sliceIndex, serialClampedZs)
-  }
-
-  coarseLevelBuild = buildWaterlineLevels(effectiveStepLevels, sliceAtZ, toolOffset, sliceBudget, taperedBallCoarseConfig)
+        coarseLevelBuild = buildWaterlineLevels(effectiveStepLevels, sliceAtZ, toolOffset, sliceBudget, taperedBallCoarseConfig)
         projectedInputBuild = intersectingAdds.length > 0
           ? buildWaterlineLevels(
               effectiveStepLevels,

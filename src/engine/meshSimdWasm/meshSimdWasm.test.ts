@@ -47,7 +47,12 @@ import { buildExactCutterSupport } from '../toolpaths/exactCutterSupport'
 import { buildHeightMap, smoothToolTipZAt } from '../toolpaths/finishSurfaceParallel'
 import { buildMeshSliceIndex, sliceMeshAtLevelsBatch, sliceMeshAtZDetailed } from '../toolpaths/meshSlicing'
 import type { NormalizedTool } from '../toolpaths/types'
-import { clearWorkerGeometryCache, getOrBuildCachedArtifact, getWorkerGeometryCacheStats } from '../toolpaths/workerGeometryCache'
+import {
+  WORKER_GEOMETRY_CACHE_MAX_BYTES,
+  clearWorkerGeometryCache,
+  getOrBuildCachedArtifact,
+  getWorkerGeometryCacheStats,
+} from '../toolpaths/workerGeometryCache'
 import { cpuRatio, runPerfGate } from '../../test/cpuRatio'
 
 const MAX_TOLERANCE_MM = 1e-6
@@ -479,6 +484,119 @@ test('workerGeometryCache 128 MiB LRU eviction and clearImportedModelCaches imme
   assert.equal(finalStats.allocatedBytes, baselineBytes, 'clearImportedModelCaches must free all cached WASM bytes')
   assert.equal(finalStats.activeHandleCount, 0)
   assert.equal(getWorkerGeometryCacheStats().residentBytes, 0)
+
+  // Also verify standalone buildMeshSliceIndex handles (not cached via getOrBuildCachedArtifact)
+  // are freed immediately by clearWorkerGeometryCache().
+  const standaloneIdx = buildMeshSliceIndex(mesh.positions, mesh.index)
+  sliceMeshAtLevelsBatch(standaloneIdx, [0.5, 1.5])
+  assert.ok(getMeshSimdMemoryStats().activeHandleCount >= 1)
+  clearWorkerGeometryCache()
+  assert.equal(getMeshSimdMemoryStats().activeHandleCount, 0)
+  assert.equal(getMeshSimdMemoryStats().allocatedBytes, baselineBytes)
+
+  setMeshSimdTierForTest(null)
+  clearWorkerGeometryCache()
+})
+
+test('oversized > 128 MiB ExactCutterSupport does not leak WASM handles and falls back accurately', () => {
+  clearWorkerGeometryCache()
+  setMeshSimdTierForTest('relaxed')
+  const baselineBytes = getMeshSimdMemoryStats().allocatedBytes
+
+  // Build a 30,000-triangle mesh on [-30, 30]^2 whose long spanning triangles push
+  // TriBlock4 allocation > 128 MiB for radius=1 (bucket = 60/256 ~= 0.234 mm).
+  const triCount = 30_000
+  const pos: number[] = []
+  const idx: number[] = []
+  for (let t = 0; t < triCount; t += 1) {
+    const vOff = pos.length / 3
+    if (t < 40) {
+      const zMid = 8 + (t % 5) * 0.1
+      pos.push(-30, -30, 2, 30, 30, 5, -30, 30, zMid)
+    } else {
+      const gx = ((t % 120) / 120) * 58 - 29
+      const gy = (Math.floor(t / 120) / 250) * 58 - 29
+      pos.push(gx, gy, 1, gx + 0.4, gy, 1.5, gx, gy + 0.4, 2)
+    }
+    idx.push(vOff, vOff + 1, vOff + 2)
+  }
+  const bigMesh = { positions: new Float32Array(pos), index: new Uint32Array(idx) }
+  const probeHandle = uploadSoaMeshHandle(bigMesh.positions, bigMesh.index, { supportBucketRadius: 1 })
+  const probeBytes = getSoaMeshHandleBytes(probeHandle)
+  freeSoaMeshHandle(probeHandle)
+  assert.ok(
+    probeBytes > WORKER_GEOMETRY_CACHE_MAX_BYTES,
+    `fixture must exceed 128 MiB cache cap (got ${probeBytes} bytes)`,
+  )
+
+  const map = buildHeightMap(bigMesh.positions, bigMesh.index, { minX: -30, maxX: 30, minY: -30, maxY: 30 }, 0.5)
+  setMeshSimdTierForTest('ts')
+  clearWorkerGeometryCache()
+  const tsSupport = buildExactCutterSupport(bigMesh, map, ball(1))!
+  const zTs = tsSupport.tipZAt(0, 0, Number.NEGATIVE_INFINITY)
+
+  setMeshSimdTierForTest('relaxed')
+  clearWorkerGeometryCache()
+  const support = buildExactCutterSupport(bigMesh, map, ball(1))
+  assert.ok(support !== null)
+
+  // Support must still produce exact heights matching TS fallback while holding zero leaked WASM handles
+  assert.equal(getMeshSimdMemoryStats().activeHandleCount, 0, 'oversized > 128 MiB support must release WASM handle before returning')
+  const zAtCenter = support.tipZAt(0, 0, Number.NEGATIVE_INFINITY)
+  assert.ok(Number.isFinite(zAtCenter) && Math.abs(zAtCenter - zTs) <= MAX_TOLERANCE_MM, `expected exact match to TS ${zTs}, got ${zAtCenter}`)
+
+  clearImportedModelCaches()
+  const afterClear = getMeshSimdMemoryStats()
+  assert.equal(afterClear.activeHandleCount, 0, 'oversized > 128 MiB support must leave zero active WASM handles')
+  assert.equal(afterClear.allocatedBytes, baselineBytes, 'oversized > 128 MiB support must leave zero leaked WASM bytes')
+
+  setMeshSimdTierForTest(null)
+  clearWorkerGeometryCache()
+})
+
+test('double-precision spatial bucket sizing matches TS across non-binary32 radii near multi-cell boundaries', () => {
+  clearWorkerGeometryCache()
+  // Use non-binary32 radii (1.2 and 0.9) with > 1000 triangles across a wide span so
+  // bucket = max(r / 8, min(r, maxSpan / 256)) exercises multi-cell arithmetic.
+  const grid = makeReliefMesh(30, 30, 72, (x, y) => (x > 36 && x < 38 ? 10 : Math.sin(x * 0.1) + Math.cos(y * 0.1)))
+  // Add a sharp vertical wall triangle sitting right near a fractional bucket boundary (~50 cells out)
+  const extraPos = new Float32Array(grid.positions.length + 9)
+  extraPos.set(grid.positions)
+  const baseV = grid.positions.length / 3
+  const wallX = 1.2 * 43 + 1e-7
+  extraPos.set([wallX, 20, 0, wallX, 30, 0, wallX, 25, 14], grid.positions.length)
+  const extraIdx = new Uint32Array(grid.index.length + 3)
+  extraIdx.set(grid.index)
+  extraIdx.set([baseV, baseV + 1, baseV + 2], grid.index.length)
+
+  const mesh = { positions: extraPos, index: extraIdx }
+  const map = buildHeightMap(mesh.positions, mesh.index, { minX: 0, maxX: 72, minY: 0, maxY: 72 }, 0.4)
+
+  for (const r of [1.2, 0.9]) {
+    const tool = ball(r)
+    setMeshSimdTierForTest('ts')
+    clearWorkerGeometryCache()
+    const tsSupport = buildExactCutterSupport(mesh, map, tool)!
+
+    const probeXs = [wallX - r + 1e-6, wallX - r * 0.5, wallX, wallX + r * 0.5, wallX + r - 1e-6]
+    const probeYs = [22, 25, 28]
+
+    for (const tier of ['simd128', 'relaxed'] as const) {
+      setMeshSimdTierForTest(tier)
+      clearWorkerGeometryCache()
+      const wasmSupport = buildExactCutterSupport(mesh, map, tool)!
+      for (const py of probeYs) {
+        for (const px of probeXs) {
+          const zWasm = wasmSupport.tipZAt(px, py, Number.NEGATIVE_INFINITY)
+          const zTs = tsSupport.tipZAt(px, py, Number.NEGATIVE_INFINITY)
+          assert.ok(
+            Math.abs(zWasm - zTs) <= MAX_TOLERANCE_MM,
+            `r=${r} tier=${tier} (${px}, ${py}): wasm=${zWasm} ts=${zTs}`,
+          )
+        }
+      }
+    }
+  }
 
   setMeshSimdTierForTest(null)
   clearWorkerGeometryCache()

@@ -50,10 +50,17 @@ import {
   type MeshSimdHandle,
 } from '../meshSimdWasm'
 import {
+  WORKER_GEOMETRY_CACHE_MAX_BYTES,
   buildWorkerGeometryCacheKey,
   getOrBuildCachedArtifact,
 } from './workerGeometryCache'
 import { exactMeshBufferFingerprint } from './modelSection'
+
+const supportHandleFinalizer = typeof FinalizationRegistry === 'function'
+  ? new FinalizationRegistry<MeshSimdHandle>((handle) => {
+      freeSoaMeshHandle(handle)
+    })
+  : null
 
 /**
  * A step between neighbouring cells taller than this many cells marks a cliff
@@ -218,6 +225,7 @@ export function buildExactCutterSupport(
       estimateBytes: (box) => box.byteSize,
       onEvict: (box) => {
         if (box.wasmHandle !== null) {
+          supportHandleFinalizer?.unregister(box.wasmHandle)
           freeSoaMeshHandle(box.wasmHandle)
         }
       },
@@ -322,6 +330,17 @@ function buildExactCutterSupportUncached(
         wasmHandle = null
       }
     } catch {
+      wasmHandle = null
+    }
+  }
+
+  if (wasmHandle !== null) {
+    const wasmBytes = getSoaMeshHandleBytes(wasmHandle)
+    const bucketTopZBytes = cols * rows * Float64Array.BYTES_PER_ELEMENT
+    const nearBlockBytes = nearBlockCols * ((hmHeight + 3) >> 2)
+    const byteSize = 256 + wasmBytes + bucketTopZBytes + nearBlockBytes
+    if (byteSize > WORKER_GEOMETRY_CACHE_MAX_BYTES) {
+      freeSoaMeshHandle(wasmHandle)
       wasmHandle = null
     }
   }
@@ -447,6 +466,7 @@ function buildExactCutterSupportUncached(
         return { tipZs, shankHits }
       },
     }
+    supportHandleFinalizer?.register(support, wasmHandle, wasmHandle)
     return { support, byteSize, wasmHandle }
   }
 

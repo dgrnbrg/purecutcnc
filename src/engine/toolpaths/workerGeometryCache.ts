@@ -81,6 +81,7 @@ interface CacheEntry {
 
 const entries = new Map<string, CacheEntry>()
 const evictHooks = new WeakMap<object, () => void>()
+const registeredHookTargets = new Set<WeakRef<object>>()
 let residentBytes = 0
 let hits = 0
 let misses = 0
@@ -214,6 +215,14 @@ export function getCachedArtifact<T>(key: string): Readonly<T> | undefined {
  * cleared via `clearWorkerGeometryCache()` (used to release WASM handles).
  */
 export function registerWorkerCacheEvictHook(artifact: object, onEvict: () => void): void {
+  if (!evictHooks.has(artifact)) {
+    if (registeredHookTargets.size > 256) {
+      for (const ref of registeredHookTargets) {
+        if (ref.deref() === undefined) registeredHookTargets.delete(ref)
+      }
+    }
+    registeredHookTargets.add(new WeakRef(artifact))
+  }
   evictHooks.set(artifact, onEvict)
 }
 
@@ -287,6 +296,17 @@ export function clearWorkerGeometryCache(): void {
   }
   entries.clear()
   residentBytes = 0
+  for (const ref of registeredHookTargets) {
+    const target = ref.deref()
+    if (target !== undefined) {
+      const hook = evictHooks.get(target)
+      if (hook) {
+        evictHooks.delete(target)
+        hook()
+      }
+    }
+  }
+  registeredHookTargets.clear()
 }
 
 /** Snapshot of cache hit/miss/eviction counters and resident memory usage. */

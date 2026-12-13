@@ -224,6 +224,7 @@ export function sliceMeshAtLevelsBatch(
       try {
         if (source.handle === null || source.handle.tier !== activeTier || source.handle.freed) {
           if (source.handle !== null) {
+            sliceHandleFinalizer?.unregister(source.handle)
             freeSoaMeshHandle(source.handle)
             source.handle = null
           }
