@@ -43,6 +43,7 @@ import type { ExportDeviationKind, ExportParityUnverifiedReason } from '../../en
 import type { ExportedMotionReason, ExportedMotionReasonCode, ExportedOperationMotion } from '../../engine/gcode/exportedMotion'
 import type { MachineDefinition } from '../../engine/gcode/types'
 import { canonicalToSetupPoint } from '../../engine/setupOrientation'
+import type { GpuVerifyContext } from '../../engine/simulation/gpuVerify'
 import { createSimulationGrid } from '../../engine/simulation/grid'
 import {
   MODEL_DEVIATION_CLASSES,
@@ -163,6 +164,7 @@ export interface VerifyRunOptions {
   /** Yield to the host between operations; a macrotask by default. */
   yieldNow?: () => Promise<void>
   onProgress?: (done: number, total: number) => void
+  gpuVerifyContext?: GpuVerifyContext | null
 }
 
 // ── Replay items ────────────────────────────────────────────────────────────
@@ -351,7 +353,7 @@ export async function runVerification(input: VerifyRunInput, options: VerifyRunO
       result = await internalStock(input, stage, view, yieldNow, cancelled)
       if (result && stockComparison) result.stockComparison = 'unavailable'
     } else {
-      result = await modelComparison(input, stage)
+      result = await modelComparison(input, stage, options)
     }
     if (result) options.onProgress?.(total, total)
     return result
@@ -413,7 +415,7 @@ export function modelFindings(regions: readonly ModelDeviationRegion[]): VerifyF
   return [...findings, ...intended.values()]
 }
 
-async function modelComparison(input: VerifyRunInput, stage: Stage): Promise<VerifyRunResult> {
+async function modelComparison(input: VerifyRunInput, stage: Stage, options: VerifyRunOptions): Promise<VerifyRunResult> {
   const { request, setup } = input
   if (stage.items.length === 0) return unverifiedRun(input, { code: 'noOperations' }, stage.reports)
   const model = await verifyAgainstModel({
@@ -422,6 +424,8 @@ async function modelComparison(input: VerifyRunInput, stage: Stage): Promise<Ver
     setup,
     detailCells: request.detailCells,
     ...(request.tolerance != null ? { tolerance: request.tolerance } : {}),
+    ...(options.gpuVerifyContext ? { gpuVerifyContext: options.gpuVerifyContext } : {}),
+    ...(options.signal ? { signal: options.signal } : {}),
   })
   if (model.status === 'unverified') return unverifiedRun(input, { code: model.reason }, stage.reports)
 
