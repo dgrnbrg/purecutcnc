@@ -753,6 +753,8 @@ export function createComputePool<TSetup, TJob, TResult>(
         } catch (error) {
           if (disposed || !isComputeSetupFailure(error)) throw error
           degrade()
+          installedSetup = setup
+          installedContextKey = contextKey ?? null
         }
       })
     },
