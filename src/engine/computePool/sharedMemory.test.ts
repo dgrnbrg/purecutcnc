@@ -283,6 +283,64 @@ async function runTests(): Promise<void> {
     assert.equal(sabStats.sharedSetupBytes, arena.capacityBytes)
     assert.equal(sabStats.inflightBytes, arena.capacityBytes, '1x shared bytes when privateBytes=0')
     await sabPool.dispose()
+    const disposedSabStats = sabPool.stats()
+    assert.equal(disposedSabStats.setupBytes, 0, 'dispose() must reset setupBytes to 0')
+    assert.equal(disposedSabStats.sharedSetupBytes, 0, 'dispose() must reset sharedSetupBytes to 0')
+    assert.equal(disposedSabStats.inflightBytes, 0, 'dispose() must reset inflightBytes to 0')
+    assert.equal(disposedSabStats.workers, 0)
+
+    // 6a-bis. Mixed SAB + private setup: verify 1x + Nx accounting, dispose() reset, and degrade() reset.
+    {
+      const mixedPrivate = new Float32Array(256)
+      const mixedSetup: StealSetup & { readonly privateScratch: Float32Array } = {
+        weights: sharedWeights,
+        delayJobZeroMs: 0,
+        privateScratch: mixedPrivate,
+      }
+      const mixedPool = createComputePool(STEAL_KERNEL, sabSource, { maxWorkers: 4 })
+      await mixedPool.runBatch(jobs.slice(0, 8), {
+        setup: mixedSetup,
+        contextKey: 'sab-mixed-1',
+      })
+      const mixedStats = mixedPool.stats()
+      assert.equal(mixedStats.sharedSetupBytes, arena.capacityBytes)
+      assert.equal(mixedStats.setupBytes, arena.capacityBytes + mixedPrivate.byteLength)
+      assert.equal(mixedStats.inflightBytes, arena.capacityBytes + 4 * mixedPrivate.byteLength)
+      await mixedPool.dispose()
+      assert.deepEqual(
+        {
+          setupBytes: mixedPool.stats().setupBytes,
+          sharedSetupBytes: mixedPool.stats().sharedSetupBytes,
+          inflightBytes: mixedPool.stats().inflightBytes,
+        },
+        { setupBytes: 0, sharedSetupBytes: 0, inflightBytes: 0 },
+      )
+
+      // Degrade via worker failure during installContext must also clear budget counters.
+      let failPortHandler: ((err: Error) => void) | null = null
+      const degradeSource = {
+        availableParallelism: 8,
+        create() {
+          return {
+            post() {
+              setTimeout(() => failPortHandler?.(new Error('boom during install')), 0)
+            },
+            onReply() {},
+            onFailure(handler: (err: Error) => void) {
+              failPortHandler = handler
+            },
+            terminate() {},
+          }
+        },
+      }
+      const degradePool = createComputePool(STEAL_KERNEL, degradeSource, { maxWorkers: 2 })
+      await degradePool.installContext(mixedSetup, 'degrade-ctx', 4)
+      assert.equal(degradePool.stats().fallback, 'startup')
+      assert.equal(degradePool.stats().setupBytes, 0)
+      assert.equal(degradePool.stats().sharedSetupBytes, 0)
+      assert.equal(degradePool.stats().inflightBytes, 0)
+      await degradePool.dispose()
+    }
 
     // 6b. Forced crossOriginIsolated = false graceful fallback.
     try {
@@ -307,6 +365,9 @@ async function runTests(): Promise<void> {
       assert.equal(fbStats.sharedSetupBytes, 0)
       assert.equal(fbStats.inflightBytes, 4 * clonedWeights.view.byteLength)
       await fallbackPool.dispose()
+      assert.equal(fallbackPool.stats().setupBytes, 0)
+      assert.equal(fallbackPool.stats().sharedSetupBytes, 0)
+      assert.equal(fallbackPool.stats().inflightBytes, 0)
     } finally {
       if (prevCoi === undefined) delete globalHost.crossOriginIsolated
       else globalHost.crossOriginIsolated = prevCoi

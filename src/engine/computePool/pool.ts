@@ -378,6 +378,10 @@ export function createComputePool<TSetup, TJob, TResult>(
     installed = false
     installedWorkers = 0
     installedContextKey = null
+    installedSetup = null
+    setupBytes = 0
+    sharedSetupBytes = 0
+    inflightBytes = 0
   }
 
   const onReply = (workerIndex: number, reply: ComputeWorkerReply<TResult>): void => {
@@ -861,6 +865,9 @@ export function createComputePool<TSetup, TJob, TResult>(
       installedWorkers = 0
       installedContextKey = null
       installedSetup = null
+      setupBytes = 0
+      sharedSetupBytes = 0
+      inflightBytes = 0
       portEpochs.length = 0
       serialKernel?.dispose?.()
       serialKernel = null
