@@ -383,6 +383,42 @@ test('GPU simulation matches CPU parity across flat tabs, ball finish, 60-deg V-
     const gougeRegions = verifyOutcome.regions.filter((r) => r.class === 'gouge')
     const cpuGougeRegions = cpuVerify.regions.filter((r) => r.class === 'gouge')
 
+    // 6b. Indexed Manifold-style stride > 3 mesh + explicit skipDeviationPass: false session parity + cache disposal
+    const stridedTargetMesh = {
+      stride: 5,
+      positions: new Float32Array([
+        0, 0, 10, 1, 2, 60, 0, 10, 3, 4, 60, 10, 10, 5, 6, 0, 10, 10, 7, 8,
+        0, 10, 6, 9, 10, 60, 10, 6, 11, 12, 60, 30, 6, 13, 14, 0, 30, 6, 15, 16,
+        0, 30, 10, 17, 18, 60, 30, 10, 19, 20, 60, 40, 10, 21, 22, 0, 40, 10, 23, 24,
+        20.10, 12, 10, 25, 26, 20.12, 12, 10, 27, 28, 20.12, 28, 10, 29, 30, 20.10, 28, 10, 31, 32,
+      ]),
+      index: targetMesh.index,
+    }
+    const devSession = gpuMesh.createGpuVerifySession(gl, verifyGrid, {
+      forceSoftwareGpu: true,
+      skipDeviationPass: false,
+    })
+    if (!devSession) throw new Error('createGpuVerifySession(skipDeviationPass: false) returned null')
+    let devPassMaxDiff = 0
+    try {
+      devSession.runTargetAndDeviation([stridedTargetMesh])
+      const syncReadback = devSession.readbackSync()
+      if (!syncReadback.deviation) throw new Error('expected non-null deviation when skipDeviationPass: false')
+      for (let i = 0; i < nCells; i += 1) {
+        const expectedDev = verifyGrid.topZ[i] - verifyOutcome.target[i]
+        const d = Math.abs(syncReadback.deviation[i] - expectedDev)
+        if (d > devPassMaxDiff) devPassMaxDiff = d
+      }
+    } finally {
+      devSession.dispose()
+      assertZeroResources(devSession.getLiveResourceCounts(), 'verify-dev-session')
+    }
+    gpuMesh.disposeCachedGpuVerifyResources(gl)
+    const cachedAfterDispose = gpuMesh.getCachedGpuVerifyResourceCounts(gl)
+    if (cachedAfterDispose !== null) {
+      throw new Error(`expected cached GPU verify resources to be null after dispose, got ${JSON.stringify(cachedAfterDispose)}`)
+    }
+
     return {
       flatRes,
       ballRes,
@@ -394,6 +430,7 @@ test('GPU simulation matches CPU parity across flat tabs, ball finish, 60-deg V-
       gougeCount: gougeRegions.length,
       cpuGougeCount: cpuGougeRegions.length,
       hybridUpdateCount: verifyOutcome.hybridUpdateCount,
+      devPassMaxDiff,
     }
   })
 
@@ -418,6 +455,7 @@ test('GPU simulation matches CPU parity across flat tabs, ball finish, 60-deg V-
   expect(report.gougeCount).toBeGreaterThanOrEqual(1)
   expect(report.gougeCount).toBe(report.cpuGougeCount)
   expect(report.hybridUpdateCount).toBeGreaterThan(0)
+  expect(report.devPassMaxDiff).toBeLessThanOrEqual(1e-4)
 })
 
 test('SimulationViewport UI runs WebGL2 GPU engine and leaks 0 textures/FBOs/RBOs across 10 detail & mode switches', async ({ app, ui }) => {
@@ -482,6 +520,16 @@ test('SimulationViewport UI runs WebGL2 GPU engine and leaks 0 textures/FBOs/RBO
   expect(afterSwitches!.rendererTextures).toBeLessThanOrEqual(baselineTextures + 1)
   expect(afterSwitches!.staticResources).not.toBeNull()
   expect(afterSwitches!.staticResources!.renderbuffers).toBeGreaterThanOrEqual(1)
+
+  // Live UI Verify uses the viewport's cached WebGL2 context and leaves 0 dangling verify resources
+  await ui.verify.modeButton(page).click()
+  await expect(ui.verify.panel(page)).toBeVisible()
+  await ui.verify.run(page).click()
+  await expect(ui.verify.panel(page)).toHaveAttribute('data-verify-status', 'done', { timeout: 60_000 })
+  await expect(viewport).toHaveAttribute('data-verify-overlay', 'cells')
+  await ui.verify.close(page).click()
+  const afterVerify = await readDebug()
+  expect(afterVerify!.verifyResources).toBeNull()
 })
 
 test('GPU replay supports tapered_ball_endmill, backward/partial scrub, and DEPTH_COMPONENT32F fallback without EXT_float_blend', async ({ app }) => {

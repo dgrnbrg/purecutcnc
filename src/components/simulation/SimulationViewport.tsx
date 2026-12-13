@@ -26,8 +26,10 @@ import {
   canUseGpuSimulation,
   createGpuPlaybackDriver,
   createGpuReplaySession,
+  disposeCachedGpuVerifyResources,
   registerSimulationViewportDebug,
   type GpuBoundStockTextures,
+  type GpuVerifyContext,
   updateHeightfieldTexture,
   uploadHeightfieldRegion,
 } from '../../engine/simulation/gpuMesh'
@@ -178,6 +180,7 @@ interface SimulationViewportProps {
 
 export interface SimulationViewportHandle {
   zoomToModel: () => void
+  getGpuVerifyContext?: () => GpuVerifyContext | null
 }
 
 const SIMULATION_DETAIL_MIN = 240
@@ -751,6 +754,8 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
         // frame, ahead of the state update.
         isPlayingRef.current = false
         setIsPlaying(false)
+        const gl = renderer.getContext()
+        if (gl instanceof WebGL2RenderingContext) disposeCachedGpuVerifyResources(gl)
         disposeCurrentMesh()
         disposePlaybackScene()
         setWebglStatus('context-lost')
@@ -802,6 +807,8 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       cancelAnimationFrame(frameRef.current)
       registerSimulationViewportDebug(null)
       detachContextGuard()
+      const gl = renderer.getContext()
+      if (gl instanceof WebGL2RenderingContext) disposeCachedGpuVerifyResources(gl)
       disposeCurrentMesh()
       disposePlaybackScene()
       disposeClampMeshes()
@@ -1559,6 +1566,12 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
 
   useImperativeHandle(ref, () => ({
     zoomToModel,
+    getGpuVerifyContext: () => {
+      const renderer = rendererRef.current
+      const gl = renderer?.getContext()
+      if (!renderer || !(gl instanceof WebGL2RenderingContext) || gl.isContextLost()) return null
+      return { gl, onResetGlState: () => renderer.state.reset() }
+    },
   }), [zoomToModel])
 
   useEffect(() => {

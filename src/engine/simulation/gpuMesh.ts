@@ -37,7 +37,11 @@ import {
 } from './gpuReplay'
 import {
   createGpuVerifySession,
+  disposeCachedGpuVerifyResources,
+  getCachedGpuVerifyResourceCounts,
+  rasterModelTargetHeightsGpuAsync,
   runGpuModelVerifyAsync,
+  type GpuVerifyContext,
   type GpuVerifySession,
 } from './gpuVerify'
 import type { OutlineCorners } from './outlineCorners'
@@ -49,7 +53,11 @@ export {
   createGpuPlaybackDriver,
   createGpuReplaySession,
   createGpuVerifySession,
+  disposeCachedGpuVerifyResources,
+  getCachedGpuVerifyResourceCounts,
+  rasterModelTargetHeightsGpuAsync,
   runGpuModelVerifyAsync,
+  type GpuVerifyContext,
 }
 
 export const gpuTestCreateSimulationGrid = createSimulationGrid

@@ -145,6 +145,8 @@ export interface SubCellTriangleRef {
 export interface SubCellHybridClassification {
   readonly noCentreTriangles: readonly SubCellTriangleRef[]
   readonly narrowCentreTriangles: readonly SubCellTriangleRef[]
+  readonly zMin: number
+  readonly zMax: number
 }
 
 function triangleCoversCellCenter(
@@ -159,7 +161,13 @@ function triangleCoversCellCenter(
 ): boolean {
   const e2x = e1x - e0x
   const e2y = e1y - e0y
-  const perim = Math.hypot(e0x, e0y) + Math.hypot(e1x, e1y) + Math.hypot(e2x, e2y)
+  const e0Sq = e0x * e0x + e0y * e0y
+  const e1Sq = e1x * e1x + e1y * e1y
+  const e2Sq = e2x * e2x + e2y * e2y
+  if (denom * denom > 3 * (e0Sq + e1Sq + e2Sq) * (0.5625 * cellSize * cellSize)) {
+    return true
+  }
+  const perim = Math.sqrt(e0Sq) + Math.sqrt(e1Sq) + Math.sqrt(e2Sq)
   const inradius = perim > 0 ? Math.abs(denom) / perim : 0
   if (inradius > 0.75 * cellSize) return true
   const eps = 1e-9
@@ -180,7 +188,8 @@ function triangleCoversCellCenter(
 /**
  * Identify sub-cell perimeter/ridge/sliver triangles (`#1268` / `#1307`) that
  * cover zero cell centers (`noCentreTriangles`) or have XY bbox narrower than
- * one cell while covering a cell center (`narrowCentreTriangles`).
+ * one cell while covering a cell center (`narrowCentreTriangles`), while also
+ * tracking triangle Z bounds in a single pass.
  */
 export function collectSubCellVerifyTriangles(
   grid: Pick<SimulationGrid, 'originX' | 'originY' | 'cellSize' | 'cols' | 'rows'>,
@@ -189,6 +198,8 @@ export function collectSubCellVerifyTriangles(
   const { originX, originY, cellSize, cols, rows } = grid
   const noCentreTriangles: SubCellTriangleRef[] = []
   const narrowCentreTriangles: SubCellTriangleRef[] = []
+  let zMin = Number.POSITIVE_INFINITY
+  let zMax = Number.NEGATIVE_INFINITY
 
   for (let meshIndex = 0; meshIndex < meshes.length; meshIndex += 1) {
     const { positions, stride, index } = meshes[meshIndex]
@@ -196,14 +207,21 @@ export function collectSubCellVerifyTriangles(
       const i0 = index[t] * stride
       const i1 = index[t + 1] * stride
       const i2 = index[t + 2] * stride
-      const x0 = positions[i0], y0 = positions[i0 + 1]
-      const x1 = positions[i1], y1 = positions[i1 + 1]
-      const x2 = positions[i2], y2 = positions[i2 + 1]
+      const x0 = positions[i0], y0 = positions[i0 + 1], z0 = positions[i0 + 2]
+      const x1 = positions[i1], y1 = positions[i1 + 1], z1 = positions[i1 + 2]
+      const x2 = positions[i2], y2 = positions[i2 + 1], z2 = positions[i2 + 2]
 
       const e0x = x1 - x0, e0y = y1 - y0
       const e1x = x2 - x0, e1y = y2 - y0
       const denom = e0x * e1y - e0y * e1x
       if (Math.abs(denom) <= 1e-12) continue
+
+      if (z0 < zMin) zMin = z0
+      if (z0 > zMax) zMax = z0
+      if (z1 < zMin) zMin = z1
+      if (z1 > zMax) zMax = z1
+      if (z2 < zMin) zMin = z2
+      if (z2 > zMax) zMax = z2
 
       const minX = Math.min(x0, x1, x2)
       const maxX = Math.max(x0, x1, x2)
@@ -230,7 +248,7 @@ export function collectSubCellVerifyTriangles(
     }
   }
 
-  return { noCentreTriangles, narrowCentreTriangles }
+  return { noCentreTriangles, narrowCentreTriangles, zMin, zMax }
 }
 
 export interface SubCellHybridCellUpdate {
@@ -365,10 +383,11 @@ const TARGET_RASTER_DEPTH_VS_GLSL = /* glsl */ `#version 300 es
 
 const TARGET_RASTER_FS_GLSL = /* glsl */ `#version 300 es
   precision highp float;
+  uniform float uStockBottomZ;
   in float vZ;
   out float outTargetZ;
   void main() {
-    outTargetZ = vZ;
+    outTargetZ = max(vZ, uStockBottomZ);
   }
 `
 
@@ -500,6 +519,7 @@ class VerifyResourceTracker {
       gl.bindRenderbuffer(gl.RENDERBUFFER, null)
       gl.bindVertexArray(null)
       gl.bindBuffer(gl.ARRAY_BUFFER, null)
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null)
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null)
       gl.bindTexture(gl.TEXTURE_2D, null)
     } catch {
@@ -540,27 +560,35 @@ class VerifyResourceTracker {
   }
 }
 
+export interface GpuVerifyContext {
+  readonly gl: WebGL2RenderingContext
+  readonly onResetGlState?: () => void
+  readonly forceSoftwareGpu?: boolean
+}
+
 export interface GpuVerifySessionOptions {
   readonly externalTopZTex?: WebGLTexture
   readonly forceSoftwareGpu?: boolean
   readonly onResetGlState?: () => void
+  readonly skipDeviationPass?: boolean
+  readonly reuseCachedResources?: boolean
 }
 
 export interface GpuVerifyReadbackResult {
   readonly target: Float32Array
-  readonly deviation: Float32Array
+  readonly deviation: Float32Array | null
 }
 
 export interface GpuVerifySession {
   readonly cols: number
   readonly rows: number
   readonly targetZTex: WebGLTexture
-  readonly deviationTex: WebGLTexture
-  /** Rasterize target meshes via `MAX_EXT` + `#1307` sub-cell hybrid pass, then compute `topZ - targetZ`. */
+  readonly deviationTex: WebGLTexture | null
+  /** Rasterize target meshes via `MAX_EXT` + `#1307` sub-cell hybrid pass, then optionally compute `topZ - targetZ`. */
   runTargetAndDeviation(meshes: readonly ModelTargetMeshBuffer[], topZTexOverride?: WebGLTexture): number
   /** Compute `topZ - targetZ` deviation when `target` heights were supplied by CPU/worker. */
   runDeviationFromTargetHeights(targetHeights: Float32Array, topZTexOverride?: WebGLTexture): void
-  /** Non-blocking async PBO readback of `targetZ` and `deviation`. */
+  /** Non-blocking async PBO readback of `targetZ` (and `deviation` when enabled). */
   readbackAsync(signal?: AbortSignal): Promise<GpuVerifyReadbackResult | null>
   /** Synchronous readback helper for deterministic tests. */
   readbackSync(): GpuVerifyReadbackResult
@@ -568,104 +596,220 @@ export interface GpuVerifySession {
   dispose(): void
 }
 
-/**
- * Create a WebGL2 Pass 4 `Verify` session computing orthographic `MAX_EXT`
- * target heightfields (`+ #1307` sub-cell hybrid) and `topZ - targetZ` deviation.
- */
-export function createGpuVerifySession(
+const CLEAR_DEPTH_ONE = new Float32Array([1.0])
+
+interface RasterUniformLocs {
+  readonly uOrigin: WebGLUniformLocation | null
+  readonly uSpan: WebGLUniformLocation | null
+  readonly uZMin: WebGLUniformLocation | null
+  readonly uInvZSpan: WebGLUniformLocation | null
+  readonly uStockBottomZ: WebGLUniformLocation | null
+}
+
+interface HybridUniformLocs {
+  readonly uGridSize: WebGLUniformLocation | null
+  readonly uZMin: WebGLUniformLocation | null
+  readonly uInvZSpan: WebGLUniformLocation | null
+  readonly uStockBottomZ: WebGLUniformLocation | null
+}
+
+interface DevUniformLocs {
+  readonly uTopZ: WebGLUniformLocation | null
+  readonly uTargetZ: WebGLUniformLocation | null
+  readonly uGridSize: WebGLUniformLocation | null
+}
+
+interface GpuVerifyResources {
+  readonly res: VerifyResourceTracker
+  readonly hasFloatBlend: boolean
+  cols: number
+  rows: number
+  readonly rasterProg: WebGLProgram
+  readonly hybridProg: WebGLProgram
+  devProg: WebGLProgram | null
+  readonly rasterLocs: RasterUniformLocs
+  readonly hybridLocs: HybridUniformLocs
+  devLocs: DevUniformLocs | null
+  readonly targetZTex: WebGLTexture
+  ownedTopZTex: WebGLTexture | null
+  deviationTex: WebGLTexture | null
+  readonly fboTarget: WebGLFramebuffer
+  fboDev: WebGLFramebuffer | null
+  readonly fboRead: WebGLFramebuffer
+  readonly depthRbo: WebGLRenderbuffer | null
+  readonly triVbo: WebGLBuffer
+  readonly triEbo: WebGLBuffer
+  readonly quadVbo: WebGLBuffer
+  readonly hybridVbo: WebGLBuffer
+  readonly pboTarget: WebGLBuffer
+  pboDev: WebGLBuffer | null
+  readonly triVao: WebGLVertexArrayObject
+  readonly quadVao: WebGLVertexArrayObject
+  readonly hybridVao: WebGLVertexArrayObject
+  rgbaScratch: Float32Array
+  hybridScratch: Float32Array
+  readonly clearColorBuf: Float32Array
+  inUse: boolean
+}
+
+const gpuVerifyCache = new WeakMap<WebGL2RenderingContext, GpuVerifyResources>()
+
+/** Dispose any cached GPU verify WebGL2 resources associated with `gl`. */
+export function disposeCachedGpuVerifyResources(gl: WebGL2RenderingContext | null | undefined): void {
+  if (!gl) return
+  const cached = gpuVerifyCache.get(gl)
+  if (!cached) return
+  gpuVerifyCache.delete(gl)
+  cached.inUse = false
+  cached.res.disposeAll(gl)
+}
+
+/** Inspect live cached GPU verify resource counts on `gl` (returns `null` when none cached). */
+export function getCachedGpuVerifyResourceCounts(gl: WebGL2RenderingContext | null | undefined): GpuReplayResourceCounts | null {
+  if (!gl) return null
+  const cached = gpuVerifyCache.get(gl)
+  return cached ? cached.res.counts() : null
+}
+
+function restoreVerifyGlState(gl: WebGL2RenderingContext, onResetGlState?: () => void): void {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+  gl.bindRenderbuffer(gl.RENDERBUFFER, null)
+  gl.bindVertexArray(null)
+  gl.bindBuffer(gl.ARRAY_BUFFER, null)
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null)
+  gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null)
+  gl.bindTexture(gl.TEXTURE_2D, null)
+  gl.disable(gl.BLEND)
+  gl.disable(gl.DEPTH_TEST)
+  gl.disable(gl.CULL_FACE)
+  gl.disable(gl.SCISSOR_TEST)
+  gl.colorMask(true, true, true, true)
+  gl.depthMask(true)
+  onResetGlState?.()
+}
+
+function ensureDeviationPipeline(
   gl: WebGL2RenderingContext,
-  grid: Pick<SimulationGrid, 'cols' | 'rows' | 'originX' | 'originY' | 'cellSize' | 'stockBottomZ' | 'stockTopZ' | 'topZ' | 'wrap' | 'profiledCutterReplay'>,
-  options: GpuVerifySessionOptions = {},
-): GpuVerifySession | null {
-  const elig = evaluateGpuSimulationEligibility(gl, grid, {
-    forceSoftwareGpu: options.forceSoftwareGpu,
-  })
-  if (!elig.eligible) return null
-
-  const { cols, rows } = grid
-  const res = new VerifyResourceTracker()
-
-  const restore = (): void => {
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
-    gl.bindRenderbuffer(gl.RENDERBUFFER, null)
-    gl.bindVertexArray(null)
-    gl.bindBuffer(gl.ARRAY_BUFFER, null)
-    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null)
-    gl.bindTexture(gl.TEXTURE_2D, null)
-    gl.disable(gl.BLEND)
-    gl.disable(gl.DEPTH_TEST)
-    gl.disable(gl.CULL_FACE)
-    gl.disable(gl.SCISSOR_TEST)
-    gl.colorMask(true, true, true, true)
-    gl.depthMask(true)
-    options.onResetGlState?.()
+  r: GpuVerifyResources,
+  cols: number,
+  rows: number,
+  needOwnedTopZ: boolean,
+  topZData: Float32Array,
+): boolean {
+  if (!r.devProg) {
+    const devProg = r.res.compile(gl, DEVIATION_QUAD_VS_GLSL, DEVIATION_PASS_FS_GLSL)
+    if (!devProg) return false
+    r.devProg = devProg
+    r.devLocs = {
+      uTopZ: gl.getUniformLocation(devProg, 'uTopZ'),
+      uTargetZ: gl.getUniformLocation(devProg, 'uTargetZ'),
+      uGridSize: gl.getUniformLocation(devProg, 'uGridSize'),
+    }
   }
+  if (!r.deviationTex) {
+    const deviationTex = r.res.createTexR32F(gl, cols, rows, null)
+    if (!deviationTex) return false
+    r.deviationTex = deviationTex
+  }
+  if (!r.fboDev) {
+    const fboDev = gl.createFramebuffer()
+    if (!fboDev) return false
+    r.res.framebuffers.push(fboDev)
+    r.fboDev = fboDev
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboDev)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, r.deviationTex, 0)
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+      return false
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+  }
+  if (!r.pboDev) {
+    const pboDev = gl.createBuffer()
+    if (!pboDev) return false
+    r.res.buffers.push(pboDev)
+    r.pboDev = pboDev
+  }
+  if (needOwnedTopZ) {
+    if (!r.ownedTopZTex) {
+      const owned = r.res.createTexR32F(gl, cols, rows, topZData)
+      if (!owned) return false
+      r.ownedTopZTex = owned
+    } else {
+      gl.bindTexture(gl.TEXTURE_2D, r.ownedTopZTex)
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4)
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, cols, rows, gl.RED, gl.FLOAT, topZData)
+      gl.bindTexture(gl.TEXTURE_2D, null)
+    }
+  }
+  return true
+}
 
+function allocateGpuVerifyResources(
+  gl: WebGL2RenderingContext,
+  cols: number,
+  rows: number,
+  hasFloatBlend: boolean,
+  skipDeviationPass: boolean,
+  needOwnedTopZ: boolean,
+  topZData: Float32Array,
+): GpuVerifyResources | null {
+  const res = new VerifyResourceTracker()
   try {
     const rasterProg = res.compile(
       gl,
-      elig.hasFloatBlend ? TARGET_RASTER_BLEND_VS_GLSL : TARGET_RASTER_DEPTH_VS_GLSL,
+      hasFloatBlend ? TARGET_RASTER_BLEND_VS_GLSL : TARGET_RASTER_DEPTH_VS_GLSL,
       TARGET_RASTER_FS_GLSL,
     )
     const hybridProg = res.compile(
       gl,
-      elig.hasFloatBlend ? HYBRID_CELL_VS_GLSL : HYBRID_CELL_DEPTH_VS_GLSL,
+      hasFloatBlend ? HYBRID_CELL_VS_GLSL : HYBRID_CELL_DEPTH_VS_GLSL,
       TARGET_RASTER_FS_GLSL,
     )
-    const devProg = res.compile(gl, DEVIATION_QUAD_VS_GLSL, DEVIATION_PASS_FS_GLSL)
-    if (!rasterProg || !hybridProg || !devProg) {
+    if (!rasterProg || !hybridProg) {
       res.disposeAll(gl)
-      restore()
       return null
     }
 
-    const ownedTopZTex = options.externalTopZTex
-      ? null
-      : res.createTexR32F(gl, cols, rows, grid.topZ)
-    const topZTex = options.externalTopZTex ?? ownedTopZTex
     const targetZTex = res.createTexR32F(gl, cols, rows, null)
-    const deviationTex = res.createTexR32F(gl, cols, rows, null)
-
     const fboTarget = gl.createFramebuffer()
-    const fboDev = gl.createFramebuffer()
     const fboRead = gl.createFramebuffer()
-    const depthRbo = elig.hasFloatBlend ? null : gl.createRenderbuffer()
+    const depthRbo = hasFloatBlend ? null : gl.createRenderbuffer()
     const triVbo = gl.createBuffer()
+    const triEbo = gl.createBuffer()
     const quadVbo = gl.createBuffer()
     const hybridVbo = gl.createBuffer()
     const pboTarget = gl.createBuffer()
-    const pboDev = gl.createBuffer()
     const triVao = gl.createVertexArray()
     const quadVao = gl.createVertexArray()
     const hybridVao = gl.createVertexArray()
 
     if (
-      !topZTex || !targetZTex || !deviationTex
-      || !fboTarget || !fboDev || !fboRead
-      || (!elig.hasFloatBlend && !depthRbo)
-      || !triVbo || !quadVbo || !hybridVbo || !pboTarget || !pboDev
+      !targetZTex
+      || !fboTarget || !fboRead
+      || (!hasFloatBlend && !depthRbo)
+      || !triVbo || !triEbo || !quadVbo || !hybridVbo || !pboTarget
       || !triVao || !quadVao || !hybridVao
     ) {
       if (fboTarget) res.framebuffers.push(fboTarget)
-      if (fboDev) res.framebuffers.push(fboDev)
       if (fboRead) res.framebuffers.push(fboRead)
       if (depthRbo) res.renderbuffers.push(depthRbo)
       if (triVbo) res.buffers.push(triVbo)
+      if (triEbo) res.buffers.push(triEbo)
       if (quadVbo) res.buffers.push(quadVbo)
       if (hybridVbo) res.buffers.push(hybridVbo)
       if (pboTarget) res.buffers.push(pboTarget)
-      if (pboDev) res.buffers.push(pboDev)
       if (triVao) res.vertexArrays.push(triVao)
       if (quadVao) res.vertexArrays.push(quadVao)
       if (hybridVao) res.vertexArrays.push(hybridVao)
       res.disposeAll(gl)
-      restore()
       return null
     }
 
-    res.framebuffers.push(fboTarget, fboDev, fboRead)
+    res.framebuffers.push(fboTarget, fboRead)
     if (depthRbo) res.renderbuffers.push(depthRbo)
-    res.buffers.push(triVbo, quadVbo, hybridVbo, pboTarget, pboDev)
+    res.buffers.push(triVbo, triEbo, quadVbo, hybridVbo, pboTarget)
     res.vertexArrays.push(triVao, quadVao, hybridVao)
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, fboTarget)
@@ -677,15 +821,6 @@ export function createGpuVerifySession(
     }
     if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
       res.disposeAll(gl)
-      restore()
-      return null
-    }
-
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fboDev)
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, deviationTex, 0)
-    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
-      res.disposeAll(gl)
-      restore()
       return null
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null)
@@ -699,6 +834,7 @@ export function createGpuVerifySession(
 
     gl.bindVertexArray(triVao)
     gl.bindBuffer(gl.ARRAY_BUFFER, triVbo)
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, triEbo)
     gl.enableVertexAttribArray(0)
     gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 12, 0)
 
@@ -713,266 +849,505 @@ export function createGpuVerifySession(
 
     gl.bindVertexArray(null)
     gl.bindBuffer(gl.ARRAY_BUFFER, null)
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null)
 
-    let disposed = false
-
-    const computeDeviationPass = (activeTopZTex: WebGLTexture): void => {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, fboDev)
-      gl.viewport(0, 0, cols, rows)
-      gl.disable(gl.BLEND)
-      gl.disable(gl.DEPTH_TEST)
-      gl.disable(gl.SCISSOR_TEST)
-      gl.colorMask(true, true, true, true)
-      gl.useProgram(devProg)
-      gl.activeTexture(gl.TEXTURE0)
-      gl.bindTexture(gl.TEXTURE_2D, activeTopZTex)
-      gl.uniform1i(gl.getUniformLocation(devProg, 'uTopZ'), 0)
-      gl.activeTexture(gl.TEXTURE1)
-      gl.bindTexture(gl.TEXTURE_2D, targetZTex)
-      gl.uniform1i(gl.getUniformLocation(devProg, 'uTargetZ'), 1)
-      gl.uniform2i(gl.getUniformLocation(devProg, 'uGridSize'), cols, rows)
-      gl.bindVertexArray(quadVao)
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
-      gl.bindVertexArray(null)
-    }
-
-    const waitSync = (sync: WebGLSync, signal?: AbortSignal): Promise<boolean> => {
-      return new Promise((resolve) => {
-        const poll = (): void => {
-          if (disposed || signal?.aborted || gl.isContextLost()) {
-            if (res.syncs.delete(sync)) {
-              try { gl.deleteSync(sync) } catch { /* ignore */ }
-            }
-            resolve(false)
-            return
-          }
-          const st = gl.clientWaitSync(sync, 0, 0)
-          if (st === gl.ALREADY_SIGNALED || st === gl.CONDITION_SATISFIED) {
-            if (res.syncs.delete(sync)) {
-              try { gl.deleteSync(sync) } catch { /* ignore */ }
-            }
-            resolve(true)
-            return
-          }
-          if (st === gl.WAIT_FAILED) {
-            if (res.syncs.delete(sync)) {
-              try { gl.deleteSync(sync) } catch { /* ignore */ }
-            }
-            resolve(false)
-            return
-          }
-          if (typeof requestAnimationFrame === 'function') requestAnimationFrame(poll)
-          else setTimeout(poll, 0)
-        }
-        poll()
-      })
-    }
-
-    const readR32FAsync = async (
-      tex: WebGLTexture,
-      pbo: WebGLBuffer,
-      signal?: AbortSignal,
-    ): Promise<Float32Array | null> => {
-      if (disposed || signal?.aborted || gl.isContextLost()) return null
-      const count = cols * rows
-      const rgba = new Float32Array(count * 4)
-      gl.bindFramebuffer(gl.FRAMEBUFFER, fboRead)
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0)
-      gl.readBuffer(gl.COLOR_ATTACHMENT0)
-      gl.pixelStorei(gl.PACK_ALIGNMENT, 4)
-      gl.pixelStorei(gl.PACK_ROW_LENGTH, 0)
-      gl.pixelStorei(gl.PACK_SKIP_PIXELS, 0)
-      gl.pixelStorei(gl.PACK_SKIP_ROWS, 0)
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo)
-      gl.bufferData(gl.PIXEL_PACK_BUFFER, rgba.byteLength, gl.STREAM_READ)
-      gl.readPixels(0, 0, cols, rows, gl.RGBA, gl.FLOAT, 0)
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null)
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0)
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null)
-
-      const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)
-      if (!sync) {
-        restore()
-        return null
-      }
-      res.syncs.add(sync)
-      gl.flush()
-      restore()
-
-      const ok = await waitSync(sync, signal)
-      if (!ok || disposed || signal?.aborted || gl.isContextLost()) return null
-
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo)
-      gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, rgba)
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null)
-
-      const out = new Float32Array(count)
-      for (let i = 0; i < count; i += 1) {
-        out[i] = rgba[i * 4]
-      }
-      return out
-    }
-
-    const readR32FSync = (tex: WebGLTexture): Float32Array => {
-      const count = cols * rows
-      const rgba = new Float32Array(count * 4)
-      gl.bindFramebuffer(gl.FRAMEBUFFER, fboRead)
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0)
-      gl.readBuffer(gl.COLOR_ATTACHMENT0)
-      gl.pixelStorei(gl.PACK_ALIGNMENT, 4)
-      gl.pixelStorei(gl.PACK_ROW_LENGTH, 0)
-      gl.pixelStorei(gl.PACK_SKIP_PIXELS, 0)
-      gl.pixelStorei(gl.PACK_SKIP_ROWS, 0)
-      gl.readPixels(0, 0, cols, rows, gl.RGBA, gl.FLOAT, rgba)
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0)
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null)
-      const out = new Float32Array(count)
-      for (let i = 0; i < count; i += 1) {
-        out[i] = rgba[i * 4]
-      }
-      return out
-    }
-
-    return {
+    const bundle: GpuVerifyResources = {
+      res,
+      hasFloatBlend,
       cols,
       rows,
+      rasterProg,
+      hybridProg,
+      devProg: null,
+      rasterLocs: {
+        uOrigin: gl.getUniformLocation(rasterProg, 'uOrigin'),
+        uSpan: gl.getUniformLocation(rasterProg, 'uSpan'),
+        uZMin: gl.getUniformLocation(rasterProg, 'uZMin'),
+        uInvZSpan: gl.getUniformLocation(rasterProg, 'uInvZSpan'),
+        uStockBottomZ: gl.getUniformLocation(rasterProg, 'uStockBottomZ'),
+      },
+      hybridLocs: {
+        uGridSize: gl.getUniformLocation(hybridProg, 'uGridSize'),
+        uZMin: gl.getUniformLocation(hybridProg, 'uZMin'),
+        uInvZSpan: gl.getUniformLocation(hybridProg, 'uInvZSpan'),
+        uStockBottomZ: gl.getUniformLocation(hybridProg, 'uStockBottomZ'),
+      },
+      devLocs: null,
       targetZTex,
-      deviationTex,
-      runTargetAndDeviation(meshes: readonly ModelTargetMeshBuffer[], topZTexOverride?: WebGLTexture): number {
-        if (disposed || gl.isContextLost()) return 0
-        const hybrid = collectSubCellVerifyTriangles(grid, meshes)
-        const hybridUpdates = evaluateSubCellHybridUpdates(grid, meshes, hybrid)
-
-        let zMin = grid.stockBottomZ
-        let zMax = grid.stockTopZ
-        for (let m = 0; m < meshes.length; m += 1) {
-          const { positions, stride } = meshes[m]
-          for (let v = 2; v < positions.length; v += stride) {
-            const z = positions[v]
-            if (z < zMin) zMin = z
-            if (z > zMax) zMax = z
-          }
-        }
-        for (let u = 0; u < hybridUpdates.length; u += 1) {
-          const z = hybridUpdates[u].z
-          if (z < zMin) zMin = z
-          if (z > zMax) zMax = z
-        }
-        const zSpan = Math.max(1e-4, zMax - zMin)
-        const zLo = zMin - zSpan * 0.01
-        const invZSpan = 1 / (zSpan * 1.02)
-
-        gl.bindFramebuffer(gl.FRAMEBUFFER, fboTarget)
-        gl.viewport(0, 0, cols, rows)
-        gl.disable(gl.CULL_FACE)
-        gl.disable(gl.SCISSOR_TEST)
-        gl.colorMask(true, true, true, true)
-        gl.clearBufferfv(gl.COLOR, 0, new Float32Array([grid.stockBottomZ, 0, 0, 1]))
-
-        if (elig.hasFloatBlend) {
-          gl.disable(gl.DEPTH_TEST)
-          gl.enable(gl.BLEND)
-          gl.blendEquation(elig.maxExt)
-          gl.blendFunc(gl.ONE, gl.ONE)
-        } else {
-          gl.disable(gl.BLEND)
-          gl.enable(gl.DEPTH_TEST)
-          gl.depthMask(true)
-          gl.clearBufferfv(gl.DEPTH, 0, new Float32Array([1.0]))
-          gl.depthFunc(gl.LESS)
-        }
-
-        const spanX = cols * grid.cellSize
-        const spanY = rows * grid.cellSize
-
-        gl.useProgram(rasterProg)
-        gl.uniform2f(gl.getUniformLocation(rasterProg, 'uOrigin'), grid.originX, grid.originY)
-        gl.uniform2f(gl.getUniformLocation(rasterProg, 'uSpan'), spanX, spanY)
-        if (!elig.hasFloatBlend) {
-          gl.uniform1f(gl.getUniformLocation(rasterProg, 'uZMin'), zLo)
-          gl.uniform1f(gl.getUniformLocation(rasterProg, 'uInvZSpan'), invZSpan)
-        }
-
-        gl.bindVertexArray(triVao)
-        for (let m = 0; m < meshes.length; m += 1) {
-          const { positions, stride, index } = meshes[m]
-          const triVertFloats = index.length * 3
-          if (triVertFloats === 0) continue
-          const packed = new Float32Array(triVertFloats)
-          for (let k = 0; k < index.length; k += 1) {
-            const pOff = index[k] * stride
-            const outOff = k * 3
-            packed[outOff] = positions[pOff]
-            packed[outOff + 1] = positions[pOff + 1]
-            packed[outOff + 2] = positions[pOff + 2]
-          }
-          gl.bindBuffer(gl.ARRAY_BUFFER, triVbo)
-          gl.bufferData(gl.ARRAY_BUFFER, packed, gl.STREAM_DRAW)
-          gl.drawArrays(gl.TRIANGLES, 0, index.length)
-        }
-        gl.bindVertexArray(null)
-
-        if (hybridUpdates.length > 0) {
-          const hybridData = new Float32Array(hybridUpdates.length * 3)
-          for (let i = 0; i < hybridUpdates.length; i += 1) {
-            hybridData[i * 3] = hybridUpdates[i].col
-            hybridData[i * 3 + 1] = hybridUpdates[i].row
-            hybridData[i * 3 + 2] = hybridUpdates[i].z
-          }
-          gl.useProgram(hybridProg)
-          gl.uniform2i(gl.getUniformLocation(hybridProg, 'uGridSize'), cols, rows)
-          if (!elig.hasFloatBlend) {
-            gl.uniform1f(gl.getUniformLocation(hybridProg, 'uZMin'), zLo)
-            gl.uniform1f(gl.getUniformLocation(hybridProg, 'uInvZSpan'), invZSpan)
-          }
-          gl.bindBuffer(gl.ARRAY_BUFFER, hybridVbo)
-          gl.bufferData(gl.ARRAY_BUFFER, hybridData, gl.STREAM_DRAW)
-          gl.bindVertexArray(hybridVao)
-          gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, hybridUpdates.length)
-          gl.bindVertexArray(null)
-        }
-
-        computeDeviationPass(topZTexOverride ?? topZTex)
-        restore()
-        return hybridUpdates.length
-      },
-      runDeviationFromTargetHeights(targetHeights: Float32Array, topZTexOverride?: WebGLTexture): void {
-        if (disposed || gl.isContextLost()) return
-        gl.bindTexture(gl.TEXTURE_2D, targetZTex)
-        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
-        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4)
-        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, cols, rows, gl.RED, gl.FLOAT, targetHeights)
-        gl.bindTexture(gl.TEXTURE_2D, null)
-        computeDeviationPass(topZTexOverride ?? topZTex)
-        restore()
-      },
-      async readbackAsync(signal?: AbortSignal): Promise<GpuVerifyReadbackResult | null> {
-        const target = await readR32FAsync(targetZTex, pboTarget, signal)
-        if (!target) return null
-        const deviation = await readR32FAsync(deviationTex, pboDev, signal)
-        if (!deviation) return null
-        return { target, deviation }
-      },
-      readbackSync(): GpuVerifyReadbackResult {
-        const target = readR32FSync(targetZTex)
-        const deviation = readR32FSync(deviationTex)
-        restore()
-        return { target, deviation }
-      },
-      getLiveResourceCounts(): GpuReplayResourceCounts {
-        return res.counts()
-      },
-      dispose() {
-        if (disposed) return
-        disposed = true
-        res.disposeAll(gl)
-        restore()
-      },
+      ownedTopZTex: null,
+      deviationTex: null,
+      fboTarget,
+      fboDev: null,
+      fboRead,
+      depthRbo,
+      triVbo,
+      triEbo,
+      quadVbo,
+      hybridVbo,
+      pboTarget,
+      pboDev: null,
+      triVao,
+      quadVao,
+      hybridVao,
+      rgbaScratch: new Float32Array(cols * rows * 4),
+      hybridScratch: new Float32Array(0),
+      clearColorBuf: new Float32Array([0, 0, 0, 1]),
+      inUse: false,
     }
+
+    if (!skipDeviationPass && !ensureDeviationPipeline(gl, bundle, cols, rows, needOwnedTopZ, topZData)) {
+      res.disposeAll(gl)
+      return null
+    }
+    return bundle
   } catch {
     res.disposeAll(gl)
-    restore()
     return null
+  }
+}
+
+function resizeCachedTextures(
+  gl: WebGL2RenderingContext,
+  r: GpuVerifyResources,
+  cols: number,
+  rows: number,
+): void {
+  const resizeTex = (tex: WebGLTexture | null): void => {
+    if (!tex) return
+    gl.bindTexture(gl.TEXTURE_2D, tex)
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4)
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, cols, rows, 0, gl.RED, gl.FLOAT, null)
+  }
+  resizeTex(r.targetZTex)
+  resizeTex(r.deviationTex)
+  resizeTex(r.ownedTopZTex)
+  gl.bindTexture(gl.TEXTURE_2D, null)
+  if (r.depthRbo) {
+    gl.bindRenderbuffer(gl.RENDERBUFFER, r.depthRbo)
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT32F, cols, rows)
+    gl.bindRenderbuffer(gl.RENDERBUFFER, null)
+  }
+  r.rgbaScratch = new Float32Array(cols * rows * 4)
+  r.cols = cols
+  r.rows = rows
+}
+
+/**
+ * Create a WebGL2 Pass 4 `Verify` session computing orthographic `MAX_EXT`
+ * target heightfields (`+ #1307` sub-cell hybrid) and optionally `topZ - targetZ` deviation.
+ */
+export function createGpuVerifySession(
+  gl: WebGL2RenderingContext,
+  grid: Pick<SimulationGrid, 'cols' | 'rows' | 'originX' | 'originY' | 'cellSize' | 'stockBottomZ' | 'stockTopZ' | 'topZ' | 'wrap' | 'profiledCutterReplay'>,
+  options: GpuVerifySessionOptions = {},
+): GpuVerifySession | null {
+  const elig = evaluateGpuSimulationEligibility(gl, grid, {
+    forceSoftwareGpu: options.forceSoftwareGpu,
+  })
+  if (!elig.eligible) return null
+
+  const { cols, rows } = grid
+  const skipDeviationPass = options.skipDeviationPass ?? false
+  const needOwnedTopZ = !skipDeviationPass && !options.externalTopZTex
+  const wantCached = options.reuseCachedResources === true
+
+  let resources: GpuVerifyResources | null = null
+  let ownsResources = true
+
+  if (wantCached) {
+    let cached = gpuVerifyCache.get(gl)
+    if (cached) {
+      const valid = !cached.res.disposed
+        && cached.hasFloatBlend === elig.hasFloatBlend
+        && gl.isProgram(cached.rasterProg)
+        && gl.isTexture(cached.targetZTex)
+      if (!valid) {
+        gpuVerifyCache.delete(gl)
+        cached.res.disposeAll(gl)
+        cached = undefined
+      }
+    }
+    if (cached && !cached.inUse) {
+      if (cached.cols !== cols || cached.rows !== rows) {
+        resizeCachedTextures(gl, cached, cols, rows)
+      }
+      if (!skipDeviationPass && !ensureDeviationPipeline(gl, cached, cols, rows, needOwnedTopZ, grid.topZ)) {
+        gpuVerifyCache.delete(gl)
+        cached.res.disposeAll(gl)
+        restoreVerifyGlState(gl, options.onResetGlState)
+        return null
+      }
+      cached.inUse = true
+      resources = cached
+      ownsResources = false
+    } else if (!cached) {
+      const created = allocateGpuVerifyResources(
+        gl, cols, rows, elig.hasFloatBlend, skipDeviationPass, needOwnedTopZ, grid.topZ,
+      )
+      if (!created) {
+        restoreVerifyGlState(gl, options.onResetGlState)
+        return null
+      }
+      created.inUse = true
+      gpuVerifyCache.set(gl, created)
+      resources = created
+      ownsResources = false
+    }
+  }
+
+  if (!resources) {
+    resources = allocateGpuVerifyResources(
+      gl, cols, rows, elig.hasFloatBlend, skipDeviationPass, needOwnedTopZ, grid.topZ,
+    )
+    if (!resources) {
+      restoreVerifyGlState(gl, options.onResetGlState)
+      return null
+    }
+    ownsResources = true
+  }
+
+  const r = resources
+  const res = r.res
+  const restore = (): void => restoreVerifyGlState(gl, options.onResetGlState)
+  const topZTex = options.externalTopZTex ?? r.ownedTopZTex
+
+  let disposed = false
+
+  const computeDeviationPass = (activeTopZTex: WebGLTexture): void => {
+    if (!r.devProg || !r.devLocs || !r.fboDev || !r.deviationTex) return
+    gl.bindFramebuffer(gl.FRAMEBUFFER, r.fboDev)
+    gl.viewport(0, 0, cols, rows)
+    gl.disable(gl.BLEND)
+    gl.disable(gl.DEPTH_TEST)
+    gl.disable(gl.SCISSOR_TEST)
+    gl.colorMask(true, true, true, true)
+    gl.useProgram(r.devProg)
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, activeTopZTex)
+    gl.uniform1i(r.devLocs.uTopZ, 0)
+    gl.activeTexture(gl.TEXTURE1)
+    gl.bindTexture(gl.TEXTURE_2D, r.targetZTex)
+    gl.uniform1i(r.devLocs.uTargetZ, 1)
+    gl.uniform2i(r.devLocs.uGridSize, cols, rows)
+    gl.bindVertexArray(r.quadVao)
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+    gl.bindVertexArray(null)
+  }
+
+  const waitSync = (sync: WebGLSync, signal?: AbortSignal): Promise<boolean> => {
+    const cleanup = (): void => {
+      if (res.syncs.delete(sync)) {
+        try { gl.deleteSync(sync) } catch { /* ignore */ }
+      }
+    }
+    if (disposed || res.disposed || signal?.aborted || gl.isContextLost()) {
+      cleanup()
+      return Promise.resolve(false)
+    }
+    const immediate = gl.clientWaitSync(sync, 0, 0)
+    if (immediate === gl.ALREADY_SIGNALED || immediate === gl.CONDITION_SATISFIED) {
+      cleanup()
+      return Promise.resolve(true)
+    }
+    if (immediate === gl.WAIT_FAILED) {
+      cleanup()
+      return Promise.resolve(false)
+    }
+    return new Promise((resolve) => {
+      let settled = false
+      let channel: MessageChannel | null = typeof MessageChannel === 'function' ? new MessageChannel() : null
+      let timerId: ReturnType<typeof setTimeout> | null = null
+      const finish = (ok: boolean): void => {
+        if (settled) return
+        settled = true
+        signal?.removeEventListener('abort', onAbort)
+        if (timerId !== null) {
+          clearTimeout(timerId)
+          timerId = null
+        }
+        if (channel) {
+          channel.port1.onmessage = null
+          channel.port1.close()
+          channel.port2.close()
+          channel = null
+        }
+        cleanup()
+        resolve(ok)
+      }
+      const onAbort = (): void => finish(false)
+      signal?.addEventListener('abort', onAbort, { once: true })
+      const schedule = (): void => {
+        if (settled) return
+        if (channel) channel.port2.postMessage(undefined)
+        else timerId = setTimeout(poll, 0)
+      }
+      const poll = (): void => {
+        if (settled) return
+        if (disposed || res.disposed || signal?.aborted || gl.isContextLost()) {
+          finish(false)
+          return
+        }
+        const st = gl.clientWaitSync(sync, 0, 0)
+        if (st === gl.ALREADY_SIGNALED || st === gl.CONDITION_SATISFIED) {
+          finish(true)
+          return
+        }
+        if (st === gl.WAIT_FAILED) {
+          finish(false)
+          return
+        }
+        schedule()
+      }
+      if (channel) {
+        channel.port1.onmessage = poll
+      }
+      schedule()
+    })
+  }
+
+  const readR32FAsync = async (
+    tex: WebGLTexture,
+    pbo: WebGLBuffer,
+    signal?: AbortSignal,
+  ): Promise<Float32Array | null> => {
+    if (disposed || res.disposed || signal?.aborted || gl.isContextLost()) return null
+    const count = cols * rows
+    const rgba = r.rgbaScratch
+    gl.bindFramebuffer(gl.FRAMEBUFFER, r.fboRead)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0)
+    gl.readBuffer(gl.COLOR_ATTACHMENT0)
+    gl.pixelStorei(gl.PACK_ALIGNMENT, 4)
+    gl.pixelStorei(gl.PACK_ROW_LENGTH, 0)
+    gl.pixelStorei(gl.PACK_SKIP_PIXELS, 0)
+    gl.pixelStorei(gl.PACK_SKIP_ROWS, 0)
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo)
+    gl.bufferData(gl.PIXEL_PACK_BUFFER, rgba.byteLength, gl.STREAM_READ)
+    gl.readPixels(0, 0, cols, rows, gl.RGBA, gl.FLOAT, 0)
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+
+    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)
+    if (!sync) {
+      restore()
+      return null
+    }
+    res.syncs.add(sync)
+    gl.flush()
+    restore()
+
+    const ok = await waitSync(sync, signal)
+    if (!ok || disposed || res.disposed || signal?.aborted || gl.isContextLost()) return null
+
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo)
+    gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, rgba)
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null)
+
+    const out = new Float32Array(count)
+    for (let i = 0; i < count; i += 1) {
+      out[i] = rgba[i * 4]
+    }
+    return out
+  }
+
+  const readR32FSync = (tex: WebGLTexture): Float32Array => {
+    const count = cols * rows
+    const rgba = r.rgbaScratch
+    gl.bindFramebuffer(gl.FRAMEBUFFER, r.fboRead)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0)
+    gl.readBuffer(gl.COLOR_ATTACHMENT0)
+    gl.pixelStorei(gl.PACK_ALIGNMENT, 4)
+    gl.pixelStorei(gl.PACK_ROW_LENGTH, 0)
+    gl.pixelStorei(gl.PACK_SKIP_PIXELS, 0)
+    gl.pixelStorei(gl.PACK_SKIP_ROWS, 0)
+    gl.readPixels(0, 0, cols, rows, gl.RGBA, gl.FLOAT, rgba)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    const out = new Float32Array(count)
+    for (let i = 0; i < count; i += 1) {
+      out[i] = rgba[i * 4]
+    }
+    return out
+  }
+
+  return {
+    cols,
+    rows,
+    targetZTex: r.targetZTex,
+    deviationTex: skipDeviationPass ? null : r.deviationTex,
+    runTargetAndDeviation(meshes: readonly ModelTargetMeshBuffer[], topZTexOverride?: WebGLTexture): number {
+      if (disposed || res.disposed || gl.isContextLost()) return 0
+      const hybrid = collectSubCellVerifyTriangles(grid, meshes)
+      const hybridUpdates = evaluateSubCellHybridUpdates(grid, meshes, hybrid)
+
+      let zMin = Number.isFinite(hybrid.zMin) ? Math.min(grid.stockBottomZ, hybrid.zMin) : grid.stockBottomZ
+      let zMax = Number.isFinite(hybrid.zMax) ? Math.max(grid.stockTopZ, hybrid.zMax) : grid.stockTopZ
+      for (let u = 0; u < hybridUpdates.length; u += 1) {
+        const z = hybridUpdates[u].z
+        if (z < zMin) zMin = z
+        if (z > zMax) zMax = z
+      }
+      const zSpan = Math.max(1e-4, zMax - zMin)
+      const zLo = zMin - zSpan * 0.01
+      const invZSpan = 1 / (zSpan * 1.02)
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, r.fboTarget)
+      gl.viewport(0, 0, cols, rows)
+      gl.disable(gl.CULL_FACE)
+      gl.disable(gl.SCISSOR_TEST)
+      gl.colorMask(true, true, true, true)
+      r.clearColorBuf[0] = grid.stockBottomZ
+      gl.clearBufferfv(gl.COLOR, 0, r.clearColorBuf)
+
+      if (elig.hasFloatBlend) {
+        gl.disable(gl.DEPTH_TEST)
+        gl.enable(gl.BLEND)
+        gl.blendEquation(elig.maxExt)
+        gl.blendFunc(gl.ONE, gl.ONE)
+      } else {
+        gl.disable(gl.BLEND)
+        gl.enable(gl.DEPTH_TEST)
+        gl.depthMask(true)
+        gl.clearBufferfv(gl.DEPTH, 0, CLEAR_DEPTH_ONE)
+        gl.depthFunc(gl.LESS)
+      }
+
+      const spanX = cols * grid.cellSize
+      const spanY = rows * grid.cellSize
+
+      gl.useProgram(r.rasterProg)
+      gl.uniform2f(r.rasterLocs.uOrigin, grid.originX, grid.originY)
+      gl.uniform2f(r.rasterLocs.uSpan, spanX, spanY)
+      gl.uniform1f(r.rasterLocs.uStockBottomZ, grid.stockBottomZ)
+      if (!elig.hasFloatBlend) {
+        gl.uniform1f(r.rasterLocs.uZMin, zLo)
+        gl.uniform1f(r.rasterLocs.uInvZSpan, invZSpan)
+      }
+
+      gl.bindVertexArray(r.triVao)
+      gl.bindBuffer(gl.ARRAY_BUFFER, r.triVbo)
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, r.triEbo)
+      let lastStride = 0
+      for (let m = 0; m < meshes.length; m += 1) {
+        const { positions, stride, index } = meshes[m]
+        if (index.length === 0 || positions.length === 0) continue
+        if (stride !== lastStride) {
+          gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride * 4, 0)
+          lastStride = stride
+        }
+        gl.bufferData(gl.ARRAY_BUFFER, positions, gl.STREAM_DRAW)
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, index, gl.STREAM_DRAW)
+        gl.drawElements(gl.TRIANGLES, index.length, gl.UNSIGNED_INT, 0)
+      }
+      gl.bindVertexArray(null)
+      gl.bindBuffer(gl.ARRAY_BUFFER, null)
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null)
+
+      if (hybridUpdates.length > 0) {
+        const needed = hybridUpdates.length * 3
+        if (r.hybridScratch.length < needed) {
+          r.hybridScratch = new Float32Array(needed)
+        }
+        const hybridData = r.hybridScratch.subarray(0, needed)
+        for (let i = 0; i < hybridUpdates.length; i += 1) {
+          hybridData[i * 3] = hybridUpdates[i].col
+          hybridData[i * 3 + 1] = hybridUpdates[i].row
+          hybridData[i * 3 + 2] = hybridUpdates[i].z
+        }
+        gl.useProgram(r.hybridProg)
+        gl.uniform2i(r.hybridLocs.uGridSize, cols, rows)
+        gl.uniform1f(r.hybridLocs.uStockBottomZ, grid.stockBottomZ)
+        if (!elig.hasFloatBlend) {
+          gl.uniform1f(r.hybridLocs.uZMin, zLo)
+          gl.uniform1f(r.hybridLocs.uInvZSpan, invZSpan)
+        }
+        gl.bindBuffer(gl.ARRAY_BUFFER, r.hybridVbo)
+        gl.bufferData(gl.ARRAY_BUFFER, hybridData, gl.STREAM_DRAW)
+        gl.bindVertexArray(r.hybridVao)
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, hybridUpdates.length)
+        gl.bindVertexArray(null)
+      }
+
+      if (!skipDeviationPass) {
+        const activeTopZ = topZTexOverride ?? topZTex
+        if (activeTopZ) computeDeviationPass(activeTopZ)
+      }
+      restore()
+      return hybridUpdates.length
+    },
+    runDeviationFromTargetHeights(targetHeights: Float32Array, topZTexOverride?: WebGLTexture): void {
+      if (disposed || res.disposed || gl.isContextLost() || skipDeviationPass) return
+      const activeTopZ = topZTexOverride ?? topZTex
+      if (!activeTopZ || !r.devProg || !r.fboDev || !r.deviationTex) return
+      gl.bindTexture(gl.TEXTURE_2D, r.targetZTex)
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4)
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, cols, rows, gl.RED, gl.FLOAT, targetHeights)
+      gl.bindTexture(gl.TEXTURE_2D, null)
+      computeDeviationPass(activeTopZ)
+      restore()
+    },
+    async readbackAsync(signal?: AbortSignal): Promise<GpuVerifyReadbackResult | null> {
+      const target = await readR32FAsync(r.targetZTex, r.pboTarget, signal)
+      if (!target) return null
+      if (skipDeviationPass || !r.deviationTex || !r.pboDev) {
+        return { target, deviation: null }
+      }
+      const deviation = await readR32FAsync(r.deviationTex, r.pboDev, signal)
+      if (!deviation) return null
+      return { target, deviation }
+    },
+    readbackSync(): GpuVerifyReadbackResult {
+      const target = readR32FSync(r.targetZTex)
+      const deviation = (!skipDeviationPass && r.deviationTex) ? readR32FSync(r.deviationTex) : null
+      restore()
+      return { target, deviation }
+    },
+    getLiveResourceCounts(): GpuReplayResourceCounts {
+      return res.counts()
+    },
+    dispose() {
+      if (disposed) return
+      disposed = true
+      if (ownsResources) {
+        res.disposeAll(gl)
+      } else {
+        r.inUse = false
+      }
+      restore()
+    },
+  }
+}
+
+/**
+ * GPU Pass 4A model-target rasterizer returning `Float32Array` cell heights
+ * (or `null` when GPU execution is unavailable, ineligible, or aborted).
+ */
+export async function rasterModelTargetHeightsGpuAsync(
+  gl: WebGL2RenderingContext,
+  grid: Pick<SimulationGrid, 'cols' | 'rows' | 'originX' | 'originY' | 'cellSize' | 'stockBottomZ' | 'stockTopZ' | 'topZ' | 'wrap' | 'profiledCutterReplay'>,
+  meshes: readonly ModelTargetMeshBuffer[],
+  options: {
+    readonly forceSoftwareGpu?: boolean
+    readonly signal?: AbortSignal
+    readonly onResetGlState?: () => void
+    readonly reuseCachedResources?: boolean
+  } = {},
+): Promise<Float32Array | null> {
+  const session = createGpuVerifySession(gl, grid, {
+    forceSoftwareGpu: options.forceSoftwareGpu,
+    onResetGlState: options.onResetGlState,
+    skipDeviationPass: true,
+    reuseCachedResources: options.reuseCachedResources ?? true,
+  })
+  if (!session) return null
+  try {
+    session.runTargetAndDeviation(meshes)
+    const readback = await session.readbackAsync(options.signal)
+    return readback ? readback.target : null
+  } finally {
+    session.dispose()
   }
 }
 
@@ -985,9 +1360,9 @@ export interface GpuModelDeviationOutcome {
 
 /**
  * End-to-end GPU Pass 4 verification: rasterizes `meshes` via `MAX_EXT` +
- * `#1307` sub-cell hybrid pass, computes per-cell `topZ - targetZ`, reads back
- * via async PBO, and runs `classifyModelDeviation`, `releaseScrap`, and
- * `modelDeviationRegions`.
+ * `#1307` sub-cell hybrid pass, skips unused deviation FBO/readback by default,
+ * reads back `targetZ` via async PBO, and runs `classifyModelDeviation`,
+ * `releaseScrap`, and `modelDeviationRegions`.
  */
 export async function runGpuModelVerifyAsync(
   gl: WebGL2RenderingContext,
@@ -1005,12 +1380,16 @@ export async function runGpuModelVerifyAsync(
     readonly forceSoftwareGpu?: boolean
     readonly signal?: AbortSignal
     readonly onResetGlState?: () => void
+    readonly skipDeviationPass?: boolean
+    readonly reuseCachedResources?: boolean
   } = {},
 ): Promise<GpuModelDeviationOutcome | null> {
   const session = createGpuVerifySession(gl, grid, {
     externalTopZTex: options.externalTopZTex,
     forceSoftwareGpu: options.forceSoftwareGpu,
     onResetGlState: options.onResetGlState,
+    skipDeviationPass: options.skipDeviationPass ?? true,
+    reuseCachedResources: options.reuseCachedResources ?? true,
   })
   if (!session) return null
   try {

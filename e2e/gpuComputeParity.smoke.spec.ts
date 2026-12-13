@@ -604,3 +604,74 @@ test('depth-buffer fallback without EXT_float_blend preserves finish_surface hei
     expect(Math.abs(gpuPlateauCuts[i].from.z - cpuPlateauCuts[i].from.z)).toBeLessThan(1e-3)
   }
 })
+
+test('single-tile >512 heightmap & diagonal #1050 0.02 mm thin fin preserve CPU vs GPU parity', async ({ app }) => {
+  const { page } = app
+
+  const pos: number[] = []
+  const idx: number[] = []
+  const pushQuadPrism = (vertsXY: ReadonlyArray<[number, number]>, z0: number, z1: number): void => {
+    const base = pos.length / 3
+    for (const [x, y] of vertsXY) pos.push(x, y, z0)
+    for (const [x, y] of vertsXY) pos.push(x, y, z1)
+    const faces: Array<[number, number, number]> = [
+      [0, 2, 1], [0, 3, 2],
+      [4, 5, 6], [4, 6, 7],
+      [0, 1, 5], [0, 5, 4],
+      [1, 2, 6], [1, 6, 5],
+      [2, 3, 7], [2, 7, 6],
+      [3, 0, 4], [3, 4, 7],
+    ]
+    for (const [a, b, c] of faces) idx.push(base + a, base + b, base + c)
+  }
+  // 90 x 90 base at Z=1, plus diagonal 0.02 mm thin fin along y = x + 0.05 (misses cell centers at 0.05 increments)
+  pushQuadPrism([[0, 0], [90, 0], [90, 90], [0, 90]], 0, 1)
+  pushQuadPrism([[10, 10.05], [40, 40.05], [40.014, 40.036], [9.986, 10.064]], 1, 10)
+
+  const posF32 = new Float32Array(pos)
+  const idxU32 = new Uint32Array(idx)
+  const diagMesh: PersistedImportedMesh = {
+    storage: 'mesh-v1',
+    sourceFormat: 'stl',
+    vertexCount: posF32.length / 3,
+    triangleCount: idxU32.length / 3,
+    positions: Buffer.from(posF32.buffer, posF32.byteOffset, posF32.byteLength).toString('base64'),
+    indices: Buffer.from(idxU32.buffer, idxU32.byteOffset, idxU32.byteLength).toString('base64'),
+    bounds: { minX: 0, maxX: 90, minY: 0, maxY: 90, minZ: 0, maxZ: 10 },
+  }
+
+  // 2 mm ball, stepover 0.1 -> stepoverDistance = 0.2 -> cellSize = 0.1 -> ~900 x 900 (> 512, <= 1024 single-tile)
+  const diagProject = buildModelProject(
+    'diag-fin-900',
+    90,
+    90,
+    10,
+    diagMesh,
+    { type: 'ball_endmill', diameter: 2 },
+    { kind: 'finish_surface', pocketPattern: 'parallel', stepover: 0.1 },
+  )
+
+  const cpu = await runOperationInBrowser(page, diagProject, 'cpu')
+  const gpu = await runOperationInBrowser(page, diagProject, 'gpu')
+
+  expect(gpu.telemetry!.gpuHeightMaps).toBeGreaterThanOrEqual(1)
+  expect(gpu.telemetry!.webgl2Acquires).toBe(gpu.telemetry!.webgl2Releases)
+
+  const cpuCuts = cpu.result.moves.filter((m) => m.kind === 'cut')
+  const gpuCuts = gpu.result.moves.filter((m) => m.kind === 'cut')
+  expect(gpuCuts.length).toBeGreaterThan(0)
+  expect(gpuCuts.length).toBe(cpuCuts.length)
+
+  let maxDz = 0
+  let maxFinZ = -Infinity
+  for (let i = 0; i < gpuCuts.length; i += 1) {
+    maxDz = Math.max(
+      maxDz,
+      Math.abs(gpuCuts[i].from.z - cpuCuts[i].from.z),
+      Math.abs(gpuCuts[i].to.z - cpuCuts[i].to.z),
+    )
+    maxFinZ = Math.max(maxFinZ, gpuCuts[i].from.z, gpuCuts[i].to.z)
+  }
+  expect(maxDz).toBeLessThan(1e-3)
+  expect(maxFinZ).toBeGreaterThanOrEqual(10 - 1e-5)
+})

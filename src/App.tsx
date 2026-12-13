@@ -262,7 +262,7 @@ function App() {
   })
 
   // The simulation viewport's Verify mode (issue #1269): runs only on demand.
-  const verifyModel = useVerifyModel({ project, selectedOperationId: selectedOperation?.id ?? null, detailCells: simulationDetailCells, requestToolpath })
+  const verifyModel = useVerifyModel({ project, selectedOperationId: selectedOperation?.id ?? null, detailCells: simulationDetailCells, requestToolpath, getGpuVerifyContext: () => simulationViewportRef.current?.getGpuVerifyContext?.() ?? null })
 
   // Surface a one-time warning when a loaded file is newer than this build supports.
   useEffect(() => {

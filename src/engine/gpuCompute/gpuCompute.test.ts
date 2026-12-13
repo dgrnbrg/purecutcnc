@@ -43,11 +43,24 @@ import {
   tryRasterizeUndercutSlabGpu,
   type UndercutSlabTriangle,
 } from './heightMapGpu'
-import type { GpuAdapterLike, GpuDeviceLike, GpuProviderLike, OffscreenCanvasLike } from './lease'
+import {
+  getGpuComputeTelemetry,
+  resetGpuComputeTelemetry,
+  withWebgl2GpuBatchScope,
+  withWebgl2GpuLease,
+  type GpuAdapterLike,
+  type GpuDeviceLike,
+  type GpuProviderLike,
+  type OffscreenCanvasLike,
+} from './lease'
 
 function makeSpyWebgl2Canvas(opts: {
   throwOnCheckFbo?: boolean
+  maxTextureSize?: number
   onLoseContext: () => void
+  onGetContext?: () => void
+  onCreateProgram?: () => void
+  onDrawElements?: (mode: number, count: number, type: number, offset: number) => void
   onReadPixelsHeightMap?: (w: number, h: number, out: Float32Array) => void
   onReadPixelsArgmax?: (w: number, h: number, out: Uint32Array) => void
   onReadPixelsUndercut?: (w: number, h: number, out: Uint8Array) => void
@@ -61,6 +74,8 @@ function makeSpyWebgl2Canvas(opts: {
       height: h,
       getContext(id: 'webgl2') {
         if (id !== 'webgl2') return null
+        opts.onGetContext?.()
+        let boundEbo: object | null = null
         const gl = {
         VERTEX_SHADER: 0x8b31,
         FRAGMENT_SHADER: 0x8b30,
@@ -89,6 +104,9 @@ function makeSpyWebgl2Canvas(opts: {
         DEPTH_ATTACHMENT: 0x8d00,
         FRAMEBUFFER_COMPLETE: 0x8cd5,
         ARRAY_BUFFER: 0x8892,
+        ELEMENT_ARRAY_BUFFER: 0x8893,
+        ELEMENT_ARRAY_BUFFER_BINDING: 0x8895,
+        STATIC_DRAW: 0x88e4,
         DYNAMIC_DRAW: 0x88e8,
         POINTS: 0x0000,
         LINES: 0x0001,
@@ -112,7 +130,8 @@ function makeSpyWebgl2Canvas(opts: {
           return null
         },
         getParameter(pname: number) {
-          if (pname === 0x0d33) return 4096
+          if (pname === 0x0d33) return opts.maxTextureSize ?? 4096
+          if (pname === 0x8895) return boundEbo
           if (pname === 0x9246 || pname === 0x1f01) return 'Apple M3 Pro'
           return 0
         },
@@ -121,7 +140,10 @@ function makeSpyWebgl2Canvas(opts: {
         compileShader() {},
         getShaderParameter() { return true },
         getShaderInfoLog() { return '' },
-        createProgram() { return {} },
+        createProgram() {
+          opts.onCreateProgram?.()
+          return {}
+        },
         attachShader() {},
         linkProgram() {},
         getProgramParameter() { return true },
@@ -131,7 +153,9 @@ function makeSpyWebgl2Canvas(opts: {
         createVertexArray() { return {} },
         createTexture() { return {} },
         bindFramebuffer() {},
-        bindBuffer() {},
+        bindBuffer(target: number, buf: object | null) {
+          if (target === 0x8893) boundEbo = buf
+        },
         bindVertexArray() {},
         bindTexture() {},
         activeTexture() {},
@@ -173,6 +197,9 @@ function makeSpyWebgl2Canvas(opts: {
         clear() {},
         bufferData() {},
         drawArrays() {},
+        drawElements(mode: number, count: number, type: number, offset: number) {
+          opts.onDrawElements?.(mode, count, type, offset)
+        },
         readPixels(_x: number, _y: number, rw: number, rh: number, _fmt: number, _type: number, dst: ArrayBufferView) {
           if (dst instanceof Float32Array && opts.onReadPixelsHeightMap) {
             opts.onReadPixelsHeightMap(rw, rh, dst)
@@ -528,10 +555,164 @@ function testWorkerGraphPurity(): void {
   console.log('gpuCompute worker purity & zero-any check: passed')
 }
 
+function testIndexedHeightMapAndMaxTextureTiling(): void {
+  const positions = new Float32Array([
+    0, 0, 1, 102.4, 0, 1, 102.4, 102.4, 1,
+    0, 0, 1, 102.4, 102.4, 1, 0, 102.4, 1,
+    // Diagonal 0.02 mm thin fin along y = x + 0.05 (misses every cell center,
+    // yet bbox spans 60x60 cells) standing at Z=10.
+    // Must NOT be falsely fast-accepted by Cauchy-Schwarz; must hit thin-fin hybrid clip!
+    2, 2.05, 10, 8, 8.05, 10, 8.014, 8.036, 10,
+    2, 2.05, 10, 8.014, 8.036, 10, 1.986, 2.064, 10,
+  ])
+  const index = new Uint32Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+  const bbox = { minX: 0, maxX: 102.4, minY: 0, maxY: 102.4 }
+
+  const drawCounts: number[] = []
+  let loseCalls = 0
+  const spy1024 = makeSpyWebgl2Canvas({
+    maxTextureSize: 4096,
+    onLoseContext: () => { loseCalls += 1 },
+    onDrawElements: (_mode, count) => { drawCounts.push(count) },
+    onReadPixelsHeightMap: (rw, rh, out) => {
+      for (let i = 0; i < rw * rh; i += 1) out[i * 4] = 1.0
+    },
+  })
+
+  // 1024 x 1024 grid on 4096 GPU -> single tile (tileCount === 1) + indexed drawElements(12).
+  const full1024 = tryRasterizeHeightMapGpu(positions, index, bbox, 0.1, {
+    forceGpu: true,
+    createCanvas: spy1024,
+    thinFinHooks: { buildPeakLimitMap, triangleMaxZInCell, thinFeaturePeakThreshold },
+  })
+  assert.ok(full1024 !== null)
+  assert.equal(full1024.tileCount, 1, '1024x1024 on maxTextureSize>=1024 must run as 1 tile')
+  assert.deepEqual(drawCounts, [12])
+  assert.ok(full1024.thinClipAppliedCount > 0, 'diagonal 0.02 mm fin must not be skipped by Cauchy-Schwarz')
+  assert.equal(loseCalls, 1)
+
+  // Subset via options.triangles -> drawElements must draw ONLY subset indices (6), never full 12.
+  drawCounts.length = 0
+  const subset1024 = tryRasterizeHeightMapGpu(positions, index, bbox, 0.1, {
+    forceGpu: true,
+    triangles: new Uint32Array([0, 3]),
+    createCanvas: spy1024,
+  })
+  assert.ok(subset1024 !== null)
+  assert.equal(subset1024.tileCount, 1)
+  assert.deepEqual(drawCounts, [6])
+
+  // Device with MAX_TEXTURE_SIZE = 512 must NOT be rejected; must fall back cleanly to 4 tiles.
+  const spy512 = makeSpyWebgl2Canvas({
+    maxTextureSize: 512,
+    onLoseContext: () => { loseCalls += 1 },
+    onReadPixelsHeightMap: (rw, rh, out) => {
+      for (let i = 0; i < rw * rh; i += 1) out[i * 4] = 1.0
+    },
+  })
+  const fallback512 = tryRasterizeHeightMapGpu(positions, index, bbox, 0.1, {
+    forceGpu: true,
+    createCanvas: spy512,
+  })
+  assert.ok(fallback512 !== null, 'MAX_TEXTURE_SIZE=512 device must succeed via 512x512 tiling')
+  assert.equal(fallback512.tileCount, 4)
+
+  console.log('indexed HeightMap, 1024 single-tile, subset EBO & Cauchy-Schwarz diagonal fin: passed')
+}
+
+function testBatchGpuScopeReuseAndThrowSafety(): void {
+  resetGpuComputeTelemetry()
+  let contextsCreated = 0
+  let loseCalls = 0
+  let programsCreated = 0
+
+  const spyCanvas = makeSpyWebgl2Canvas({
+    onGetContext: () => { contextsCreated += 1 },
+    onLoseContext: () => { loseCalls += 1 },
+    onCreateProgram: () => { programsCreated += 1 },
+    onReadPixelsHeightMap: (rw, rh, out) => {
+      for (let i = 0; i < rw * rh; i += 1) out[i * 4] = 2.0
+    },
+    onReadPixelsArgmax: (rw, rh, out) => {
+      const packed = packArgmaxColRow(5, 5)
+      for (let i = 0; i < rw * rh; i += 1) {
+        out[i * 4] = packed
+        out[i * 4 + 1] = 0
+      }
+    },
+  })
+
+  const positions = new Float32Array([0, 0, 2, 10, 0, 2, 10, 10, 2, 0, 10, 2])
+  const index = new Uint32Array([0, 1, 2, 0, 2, 3])
+  const bbox = { minX: 0, maxX: 10, minY: 0, maxY: 10 }
+  const project = newProject('batch-spy', 'mm')
+  const tool = normalizeToolForProject({ ...defaultTool('mm', 1), type: 'ball_endmill', diameter: 2 }, project)
+
+  const batchResult = withWebgl2GpuBatchScope((batch) => {
+    const hm1 = tryRasterizeHeightMapGpu(positions, index, bbox, 0.5, {
+      forceGpu: true,
+      batchScope: batch,
+      createCanvas: spyCanvas,
+    })
+    assert.ok(hm1 !== null)
+    const programsAfterHm1 = programsCreated
+
+    // Second HeightMap call in same batch must reuse compiled programs (0 extra program creations).
+    const hm2 = tryRasterizeHeightMapGpu(positions, index, bbox, 0.5, {
+      forceGpu: true,
+      batchScope: batch,
+      createCanvas: spyCanvas,
+    })
+    assert.ok(hm2 !== null)
+    assert.equal(programsCreated, programsAfterHm1, 'batchScope must cache compiled WebGLPrograms')
+
+    const cl = tryBuildCutterLocationGridGpu(
+      { data: hm2.data, width: hm2.width, height: hm2.height, originX: 0, originY: 0, cellSize: 0.5 },
+      tool,
+      { forceGpu: true, batchScope: batch, createCanvas: spyCanvas },
+    )
+    assert.ok(cl !== null)
+    assert.equal(contextsCreated, 1, 'batchScope must hold a single WebGL2 context')
+    assert.equal(loseCalls, 0, 'context must stay alive until batchScope exits')
+    return cl
+  })
+  assert.ok(batchResult !== null)
+  assert.equal(loseCalls, 1, 'batchScope exit must call loseContext() once')
+  const t1 = getGpuComputeTelemetry()
+  assert.equal(t1.webgl2Acquires, 1)
+  assert.equal(t1.webgl2Releases, 1)
+
+  // Throw mid-batch must unconditionally release & loseContext, keeping acquires === releases.
+  assert.throws(() => {
+    withWebgl2GpuBatchScope((batch) => {
+      const hm = tryRasterizeHeightMapGpu(positions, index, bbox, 0.5, {
+        forceGpu: true,
+        batchScope: batch,
+        createCanvas: spyCanvas,
+      })
+      assert.ok(hm !== null)
+      throw new Error('simulated mid-batch throw')
+    })
+  }, /simulated mid-batch throw/)
+  assert.equal(loseCalls, 2)
+  const t2 = getGpuComputeTelemetry()
+  assert.equal(t2.webgl2Acquires, 2)
+  assert.equal(t2.webgl2Releases, 2)
+
+  // Lock must be released cleanly so an ephemeral lease works immediately afterwards.
+  const postBatch = withWebgl2GpuLease({ createCanvas: spyCanvas }, () => 'ok')
+  assert.equal(postBatch, 'ok')
+  assert.equal(loseCalls, 3)
+
+  console.log('batch GPU scope reuse & throw safety: passed')
+}
+
 testSpyLoseContextOnMidTileThrow()
 testThinFinHybridPreservation()
 testUndercutAndArgmaxSpyWebgl2()
 testArgmaxTileBoundaryWallSpyWebgl2()
+testIndexedHeightMapAndMaxTextureTiling()
+testBatchGpuScopeReuseAndThrowSafety()
 await testWebgpuHeightMapDispatch()
 testWorkerGraphPurity()
 console.log('gpuCompute tests: all passed')
