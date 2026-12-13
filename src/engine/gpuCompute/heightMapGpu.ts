@@ -35,10 +35,12 @@ import {
   GPU_BUFFER_USAGE,
   GPU_MAP_MODE,
   recordGpuKernelDispatch,
-  withWebgl2GpuLease,
+  runWithWebgl2Scope,
   withWebgpuGpuLease,
+  type DisposableGpuScope,
   type GpuProviderLike,
   type OffscreenCanvasLike,
+  type Webgl2GpuBatchScope,
   type Webgl2Lease,
 } from './lease'
 import { planHaloTiles, stitchHaloTile } from './tiling'
@@ -99,6 +101,7 @@ export interface HeightMapGpuOptions {
   readonly forceGpu?: boolean
   readonly forceSoftwareGpu?: boolean
   readonly skipThinFinHybrid?: boolean
+  readonly batchScope?: Webgl2GpuBatchScope
   readonly createCanvas?: (width: number, height: number) => OffscreenCanvasLike
   readonly thinFinHooks?: ThinFinHybridHooks
   readonly gpu?: GpuProviderLike
@@ -117,6 +120,7 @@ export interface UndercutSlabGpuOptions {
   readonly tileInterior?: number
   readonly forceGpu?: boolean
   readonly forceSoftwareGpu?: boolean
+  readonly batchScope?: Webgl2GpuBatchScope
   readonly createCanvas?: (width: number, height: number) => OffscreenCanvasLike
 }
 
@@ -551,8 +555,9 @@ function createRenderTexture(
   internalFormat: number,
   format: number,
   type: number,
+  scope: DisposableGpuScope = lease.scope,
 ): WebGLTexture {
-  const { gl, scope } = lease
+  const { gl } = lease
   const tex = gl.createTexture()
   if (!tex) throw new Error('Failed to create WebGL2 texture')
   scope.trackTexture(tex)
@@ -574,12 +579,62 @@ function assertFboComplete(gl: WebGL2RenderingContext): void {
 
 // ── HeightMap Preparation & #1050 Hybrid Pass ───────────────────────────────
 
+const EDGE_BATCH_MAX_TRIS = 16_384
+const scratchEdgeBuf = new Float32Array(EDGE_BATCH_MAX_TRIS * 36)
+let scratchReadRgbaF32 = new Float32Array(0)
+let scratchTileFloatOut = new Float32Array(0)
+let scratchTileIndexBuf = new Uint32Array(0)
+let scratchActiveTris = new Int32Array(0)
+let scratchSubsetIndexBuf = new Uint32Array(0)
+
+function getReadRgbaF32Scratch(needed: number): Float32Array {
+  if (scratchReadRgbaF32.length < needed) scratchReadRgbaF32 = new Float32Array(needed)
+  return scratchReadRgbaF32
+}
+
+function getTileFloatOutScratch(needed: number): Float32Array {
+  if (scratchTileFloatOut.length < needed) scratchTileFloatOut = new Float32Array(needed)
+  return scratchTileFloatOut
+}
+
+function getTileIndexScratch(needed: number): Uint32Array {
+  if (scratchTileIndexBuf.length < needed) scratchTileIndexBuf = new Uint32Array(needed)
+  return scratchTileIndexBuf
+}
+
+function getActiveTrisScratch(needed: number): Int32Array {
+  if (scratchActiveTris.length < needed) scratchActiveTris = new Int32Array(needed)
+  return scratchActiveTris
+}
+
+function getSubsetIndexScratch(needed: number): Uint32Array {
+  if (scratchSubsetIndexBuf.length < needed) scratchSubsetIndexBuf = new Uint32Array(needed)
+  return scratchSubsetIndexBuf
+}
+
+function ensureUnsharedF32(arr: Float32Array): Float32Array {
+  if (typeof SharedArrayBuffer !== 'undefined' && arr.buffer instanceof SharedArrayBuffer) {
+    return new Float32Array(arr)
+  }
+  return arr
+}
+
+function ensureUnsharedU32(arr: Uint32Array, length = arr.length): Uint32Array {
+  const view = length === arr.length ? arr : arr.subarray(0, length)
+  if (typeof SharedArrayBuffer !== 'undefined' && view.buffer instanceof SharedArrayBuffer) {
+    return new Uint32Array(view)
+  }
+  return view
+}
+
 interface PreparedHeightMapMesh {
   readonly width: number
   readonly height: number
   readonly zMin: number
   readonly zMax: number
   readonly tileTris: number[][]
+  readonly activeTris: Int32Array
+  readonly activeTriCount: number
   readonly thinTriangles: number[]
   readonly cellRise: number
 }
@@ -602,10 +657,11 @@ function triangleCoversAnyCellCenter(
 ): boolean {
   const e2x = e1x - e0x
   const e2y = e1y - e0y
-  const perim = Math.hypot(e0x, e0y) + Math.hypot(e1x, e1y) + Math.hypot(e2x, e2y)
-  const inradius = perim > 0 ? Math.abs(denom) / perim : 0
-  // Any circle of radius > cellSize / sqrt(2) guarantees an enclosed cell center.
-  if (inradius > 0.75 * cellSize) {
+  const sumEdgeSq = e0x * e0x + e0y * e0y + e1x * e1x + e1y * e1y + e2x * e2x + e2y * e2y
+  // Sound Cauchy-Schwarz pre-sqrt bound: (|e0|+|e1|+|e2|)^2 <= 3 * (e0^2 + e1^2 + e2^2),
+  // so denom^2 > 3 * sumEdgeSq * (0.75 * cellSize)^2 guarantees inradius > 0.75 * cellSize
+  // (> cellSize / sqrt(2)) and therefore an enclosed cell center without any sqrt/hypot.
+  if (denom * denom > 3 * sumEdgeSq * (0.5625 * cellSize * cellSize)) {
     return true
   }
   for (let row = rowStart; row <= rowEnd; row += 1) {
@@ -629,22 +685,32 @@ function prepareHeightMapTiles(
   index: Uint32Array,
   bbox: { minX: number; maxX: number; minY: number; maxY: number },
   cellSize: number,
+  width: number,
+  height: number,
   tileInterior: number,
   options: HeightMapGpuOptions,
+  singleTile: boolean,
+  computeZRange: boolean,
 ): PreparedHeightMapMesh {
-  const width = Math.max(1, Math.ceil((bbox.maxX - bbox.minX) / cellSize))
-  const height = Math.max(1, Math.ceil((bbox.maxY - bbox.minY) / cellSize))
-  const tileCols = Math.ceil(width / tileInterior)
-  const tileRows = Math.ceil(height / tileInterior)
-  const tileTris: number[][] = Array.from({ length: tileCols * tileRows }, () => [])
+  const tileCols = singleTile ? 1 : Math.ceil(width / tileInterior)
+  const tileRows = singleTile ? 1 : Math.ceil(height / tileInterior)
+  const tileTris: number[][] = singleTile
+    ? []
+    : Array.from({ length: tileCols * tileRows }, () => [])
   const thinTriangles: number[] = []
 
   const triangles = options.triangles
   const triCount = triangles ? triangles.length : Math.floor(index.length / 3)
+  const activeTris = singleTile ? getActiveTrisScratch(triCount) : scratchActiveTris
+  let activeTriCount = 0
+
   const trackRise = options.trackCellRise === true
   let cellRise = 0
   let zMin = Number.POSITIVE_INFINITY
   let zMax = Number.NEGATIVE_INFINITY
+  const invCellSize = 1 / cellSize
+  const minX = bbox.minX
+  const minY = bbox.minY
 
   for (let t = 0; t < triCount; t += 1) {
     const i = triangles ? triangles[t] : t * 3
@@ -652,19 +718,19 @@ function prepareHeightMapTiles(
     const i1 = index[i + 1] * 3
     const i2 = index[i + 2] * 3
 
-    const v0x = positions[i0], v0y = positions[i0 + 1], v0z = positions[i0 + 2]
-    const v1x = positions[i1], v1y = positions[i1 + 1], v1z = positions[i1 + 2]
-    const v2x = positions[i2], v2y = positions[i2 + 1], v2z = positions[i2 + 2]
+    const v0x = positions[i0], v0y = positions[i0 + 1]
+    const v1x = positions[i1], v1y = positions[i1 + 1]
+    const v2x = positions[i2], v2y = positions[i2 + 1]
 
-    const tMinX = Math.min(v0x, v1x, v2x)
-    const tMaxX = Math.max(v0x, v1x, v2x)
-    const tMinY = Math.min(v0y, v1y, v2y)
-    const tMaxY = Math.max(v0y, v1y, v2y)
+    const tMinX = v0x < v1x ? (v0x < v2x ? v0x : v2x) : (v1x < v2x ? v1x : v2x)
+    const tMaxX = v0x > v1x ? (v0x > v2x ? v0x : v2x) : (v1x > v2x ? v1x : v2x)
+    const tMinY = v0y < v1y ? (v0y < v2y ? v0y : v2y) : (v1y < v2y ? v1y : v2y)
+    const tMaxY = v0y > v1y ? (v0y > v2y ? v0y : v2y) : (v1y > v2y ? v1y : v2y)
 
-    const colStart = Math.max(0, Math.floor((tMinX - bbox.minX) / cellSize))
-    const colEnd = Math.min(width - 1, Math.floor((tMaxX - bbox.minX) / cellSize))
-    const rowStart = Math.max(0, Math.floor((tMinY - bbox.minY) / cellSize))
-    const rowEnd = Math.min(height - 1, Math.floor((tMaxY - bbox.minY) / cellSize))
+    const colStart = Math.max(0, Math.floor((tMinX - minX) * invCellSize))
+    const colEnd = Math.min(width - 1, Math.floor((tMaxX - minX) * invCellSize))
+    const rowStart = Math.max(0, Math.floor((tMinY - minY) * invCellSize))
+    const rowEnd = Math.min(height - 1, Math.floor((tMaxY - minY) * invCellSize))
     if (colStart > colEnd || rowStart > rowEnd) continue
 
     const e0x = v1x - v0x, e0y = v1y - v0y
@@ -672,10 +738,13 @@ function prepareHeightMapTiles(
     const denom = e0x * e1y - e0y * e1x
     if (Math.abs(denom) < 1e-15) continue
 
-    const tMinZ = Math.min(v0z, v1z, v2z)
-    const tMaxZ = Math.max(v0z, v1z, v2z)
-    if (tMinZ < zMin) zMin = tMinZ
-    if (tMaxZ > zMax) zMax = tMaxZ
+    if (computeZRange) {
+      const v0z = positions[i0 + 2], v1z = positions[i1 + 2], v2z = positions[i2 + 2]
+      const tMinZ = Math.min(v0z, v1z, v2z)
+      const tMaxZ = Math.max(v0z, v1z, v2z)
+      if (tMinZ < zMin) zMin = tMinZ
+      if (tMaxZ > zMax) zMax = tMaxZ
+    }
 
     if (
       !triangleCoversAnyCellCenter(
@@ -690,13 +759,14 @@ function prepareHeightMapTiles(
         colEnd,
         rowStart,
         rowEnd,
-        bbox.minX,
-        bbox.minY,
+        minX,
+        minY,
         cellSize,
       )
     ) {
       thinTriangles.push(i)
     } else if (trackRise) {
+      const v0z = positions[i0 + 2], v1z = positions[i1 + 2], v2z = positions[i2 + 2]
       const dz0 = v1z - v0z
       const dz1 = v2z - v0z
       const dzdx = (dz0 * e1y - dz1 * e0y) / denom
@@ -705,19 +775,24 @@ function prepareHeightMapTiles(
       if (Number.isFinite(rise) && rise > cellRise) cellRise = rise
     }
 
-    const tc0 = Math.floor(colStart / tileInterior)
-    const tc1 = Math.floor(colEnd / tileInterior)
-    const tr0 = Math.floor(rowStart / tileInterior)
-    const tr1 = Math.floor(rowEnd / tileInterior)
-    for (let tr = tr0; tr <= tr1; tr += 1) {
-      const rowBase = tr * tileCols
-      for (let tc = tc0; tc <= tc1; tc += 1) {
-        tileTris[rowBase + tc].push(i)
+    if (singleTile) {
+      activeTris[activeTriCount] = i
+      activeTriCount += 1
+    } else {
+      const tc0 = Math.floor(colStart / tileInterior)
+      const tc1 = Math.floor(colEnd / tileInterior)
+      const tr0 = Math.floor(rowStart / tileInterior)
+      const tr1 = Math.floor(rowEnd / tileInterior)
+      for (let tr = tr0; tr <= tr1; tr += 1) {
+        const rowBase = tr * tileCols
+        for (let tc = tc0; tc <= tc1; tc += 1) {
+          tileTris[rowBase + tc].push(i)
+        }
       }
     }
   }
 
-  return { width, height, zMin, zMax, tileTris, thinTriangles, cellRise }
+  return { width, height, zMin, zMax, tileTris, activeTris, activeTriCount, thinTriangles, cellRise }
 }
 
 function runThinFeatureHybridPass(
@@ -889,57 +964,109 @@ export function tryRasterizeHeightMapGpu(
   options: HeightMapGpuOptions = {},
 ): HeightMapGpuResult | null {
   const minCells = options.minCells ?? GPU_HEIGHTMAP_MIN_CELLS
-  const tileInterior = Math.max(1, Math.floor(options.tileInterior ?? GPU_HEIGHTMAP_TILE_INTERIOR))
   const width = Math.max(1, Math.ceil((bbox.maxX - bbox.minX) / cellSize))
   const height = Math.max(1, Math.ceil((bbox.maxY - bbox.minY) / cellSize))
   if (width * height < minCells && options.forceGpu !== true) {
     return null
   }
 
-  const plan = planHaloTiles(width, height, tileInterior, 0)
-  const prepared = prepareHeightMapTiles(positions, index, bbox, cellSize, tileInterior, options)
-
-  let data: Float32Array | null = null
+  let leaseResult: {
+    data: Float32Array
+    tileCount: number
+    thinTriangles: number[]
+    cellRise: number
+  } | null = null
   try {
-    data = withWebgl2GpuLease(
+    leaseResult = runWithWebgl2Scope(
+      options.batchScope,
       {
-        width: plan.maxPaddedWidth,
-        height: plan.maxPaddedHeight,
-        minTextureSize: Math.max(plan.maxPaddedWidth, plan.maxPaddedHeight),
+        width: Math.min(512, width),
+        height: Math.min(512, height),
+        minTextureSize: Math.min(512, Math.max(width, height)),
         forceSoftwareGpu: options.forceSoftwareGpu,
         requireBlendMinMax: true,
         createCanvas: options.createCanvas,
       },
-      (lease) => {
-        const { gl, scope, capabilities, blendMinMaxExt } = lease
+      (lease, callScope, batch) => {
+        const { gl, capabilities, blendMinMaxExt } = lease
+        const effectiveTileInterior = Math.max(
+          1,
+          Math.floor(
+            options.tileInterior
+              ?? (width <= 1024 && height <= 1024 && capabilities.maxTextureSize >= 1024
+                ? 1024
+                : GPU_HEIGHTMAP_TILE_INTERIOR),
+          ),
+        )
+        const plan = planHaloTiles(width, height, effectiveTileInterior, 0)
+        if (
+          plan.maxPaddedWidth > capabilities.maxTextureSize
+          || plan.maxPaddedHeight > capabilities.maxTextureSize
+        ) {
+          throw new Error('HeightMap tile dimensions exceed MAX_TEXTURE_SIZE')
+        }
+
+        const singleTile = plan.tiles.length === 1
         const useFloatBlend = capabilities.hasFloatBlend
-        const program = compileWebgl2Program(
-          lease,
-          useFloatBlend ? HEIGHTMAP_BLEND_VS_GLSL : HEIGHTMAP_DEPTH_VS_GLSL,
-          HEIGHTMAP_BLEND_FS_GLSL,
+        const prepared = prepareHeightMapTiles(
+          positions,
+          index,
+          bbox,
+          cellSize,
+          width,
+          height,
+          effectiveTileInterior,
+          options,
+          singleTile,
+          !useFloatBlend,
         )
-        const edgeProgram = compileWebgl2Program(
-          lease,
-          useFloatBlend ? HEIGHTMAP_EDGE_BLEND_VS_GLSL : HEIGHTMAP_EDGE_DEPTH_VS_GLSL,
-          HEIGHTMAP_EDGE_FS_GLSL,
-        )
+
+        if (singleTile && prepared.activeTriCount === 0) {
+          const empty = new Float32Array(width * height)
+          empty.fill(Number.NEGATIVE_INFINITY)
+          return {
+            data: empty,
+            tileCount: 1,
+            thinTriangles: prepared.thinTriangles,
+            cellRise: prepared.cellRise,
+          }
+        }
+
+        const mainProgKey = useFloatBlend ? 'heightmap:main:blend' : 'heightmap:main:depth'
+        const edgeProgKey = useFloatBlend ? 'heightmap:edge:blend' : 'heightmap:edge:depth'
+        const mainVs = useFloatBlend ? HEIGHTMAP_BLEND_VS_GLSL : HEIGHTMAP_DEPTH_VS_GLSL
+        const edgeVs = useFloatBlend ? HEIGHTMAP_EDGE_BLEND_VS_GLSL : HEIGHTMAP_EDGE_DEPTH_VS_GLSL
+        const program = batch !== null
+          ? batch.getOrCreateProgram(mainProgKey, (l) =>
+              compileWebgl2Program(l, mainVs, HEIGHTMAP_BLEND_FS_GLSL))
+          : compileWebgl2Program(lease, mainVs, HEIGHTMAP_BLEND_FS_GLSL)
+        const edgeProgram = batch !== null
+          ? batch.getOrCreateProgram(edgeProgKey, (l) =>
+              compileWebgl2Program(l, edgeVs, HEIGHTMAP_EDGE_FS_GLSL))
+          : compileWebgl2Program(lease, edgeVs, HEIGHTMAP_EDGE_FS_GLSL)
+        if (!program || !edgeProgram) {
+          throw new Error('Failed to create WebGL2 HeightMap programs')
+        }
+
         const fbo = gl.createFramebuffer()
         const vbo = gl.createBuffer()
+        const ebo = gl.createBuffer()
         const edgeVbo = gl.createBuffer()
         const vao = gl.createVertexArray()
         const edgeVao = gl.createVertexArray()
-        if (!fbo || !vbo || !edgeVbo || !vao || !edgeVao) {
+        if (!fbo || !vbo || !ebo || !edgeVbo || !vao || !edgeVao) {
           throw new Error('Failed to create WebGL2 HeightMap objects')
         }
-        scope.trackFramebuffer(fbo)
-        scope.trackBuffer(vbo)
-        scope.trackBuffer(edgeVbo)
-        scope.trackVertexArray(vao)
-        scope.trackVertexArray(edgeVao)
+        callScope.trackFramebuffer(fbo)
+        callScope.trackBuffer(vbo)
+        callScope.trackBuffer(ebo)
+        callScope.trackBuffer(edgeVbo)
+        callScope.trackVertexArray(vao)
+        callScope.trackVertexArray(edgeVao)
 
         const texW = plan.maxPaddedWidth
         const texH = plan.maxPaddedHeight
-        const colorTex = createRenderTexture(lease, texW, texH, gl.R32F, gl.RED, gl.FLOAT)
+        const colorTex = createRenderTexture(lease, texW, texH, gl.R32F, gl.RED, gl.FLOAT, callScope)
         const depthTex = useFloatBlend
           ? null
           : createRenderTexture(
@@ -949,6 +1076,7 @@ export function tryRasterizeHeightMapGpu(
               gl.DEPTH_COMPONENT32F,
               gl.DEPTH_COMPONENT,
               gl.FLOAT,
+              callScope,
             )
 
         gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
@@ -974,8 +1102,38 @@ export function tryRasterizeHeightMapGpu(
         gl.useProgram(program)
         gl.bindVertexArray(vao)
         gl.bindBuffer(gl.ARRAY_BUFFER, vbo)
+        gl.bufferData(gl.ARRAY_BUFFER, ensureUnsharedF32(positions), gl.STATIC_DRAW)
         gl.enableVertexAttribArray(0)
         gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 12, 0)
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ebo)
+
+        let singleTileDrawCount = 0
+        if (singleTile) {
+          const subset = options.triangles
+          if (subset !== undefined) {
+            singleTileDrawCount = subset.length * 3
+            if (singleTileDrawCount > 0) {
+              const packed = getSubsetIndexScratch(singleTileDrawCount)
+              for (let k = 0; k < subset.length; k += 1) {
+                const i = subset[k]
+                const dst = k * 3
+                packed[dst] = index[i]
+                packed[dst + 1] = index[i + 1]
+                packed[dst + 2] = index[i + 2]
+              }
+              gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, packed.subarray(0, singleTileDrawCount), gl.STATIC_DRAW)
+            }
+          } else {
+            singleTileDrawCount = Math.floor(index.length / 3) * 3
+            if (singleTileDrawCount > 0) {
+              gl.bufferData(
+                gl.ELEMENT_ARRAY_BUFFER,
+                ensureUnsharedU32(index, singleTileDrawCount),
+                gl.STATIC_DRAW,
+              )
+            }
+          }
+        }
 
         const uTileOriginLoc = gl.getUniformLocation(program, 'uTileOrigin')
         const uTileSpanLoc = gl.getUniformLocation(program, 'uTileSpan')
@@ -1007,46 +1165,27 @@ export function tryRasterizeHeightMapGpu(
         }
 
         const outData = new Float32Array(width * height)
-        outData.fill(Number.NEGATIVE_INFINITY)
+        if (!singleTile) {
+          outData.fill(Number.NEGATIVE_INFINITY)
+        }
 
-        const readRgba = new Float32Array(texW * texH * 4)
-        const tileFloatOut = new Float32Array(texW * texH)
-        let vertexBuf = new Float32Array(0)
-        const edgeBatchMaxTris = 16_384
-        let edgeBuf = new Float32Array(0)
+        const readRgba = getReadRgbaF32Scratch(texW * texH * 4)
+        const tileFloatOut = singleTile ? outData : getTileFloatOutScratch(texW * texH)
         const invCellSize = 1 / cellSize
 
         for (let ti = 0; ti < plan.tiles.length; ti += 1) {
           const tile = plan.tiles[ti]
-          const tris = prepared.tileTris[ti]
-          if (tris.length === 0) continue
-
-          const vertFloats = tris.length * 9
-          if (vertexBuf.length < vertFloats) {
-            vertexBuf = new Float32Array(vertFloats)
+          const tris = singleTile ? null : prepared.tileTris[ti]
+          const triCountForTile = singleTile ? prepared.activeTriCount : tris!.length
+          if (triCountForTile === 0) {
+            if (singleTile) outData.fill(Number.NEGATIVE_INFINITY)
+            continue
           }
 
           const tileOriginX = bbox.minX + tile.col0 * cellSize
           const tileOriginY = bbox.minY + tile.row0 * cellSize
           const tileSpanX = tile.interiorWidth * cellSize
           const tileSpanY = tile.interiorHeight * cellSize
-
-          for (let k = 0; k < tris.length; k += 1) {
-            const idxStart = tris[k]
-            const i0 = index[idxStart] * 3
-            const i1 = index[idxStart + 1] * 3
-            const i2 = index[idxStart + 2] * 3
-            const outOff = k * 9
-            vertexBuf[outOff] = positions[i0] - tileOriginX
-            vertexBuf[outOff + 1] = positions[i0 + 1] - tileOriginY
-            vertexBuf[outOff + 2] = positions[i0 + 2]
-            vertexBuf[outOff + 3] = positions[i1] - tileOriginX
-            vertexBuf[outOff + 4] = positions[i1 + 1] - tileOriginY
-            vertexBuf[outOff + 5] = positions[i1 + 2]
-            vertexBuf[outOff + 6] = positions[i2] - tileOriginX
-            vertexBuf[outOff + 7] = positions[i2 + 1] - tileOriginY
-            vertexBuf[outOff + 8] = positions[i2 + 2]
-          }
 
           gl.viewport(0, 0, tile.interiorWidth, tile.interiorHeight)
           gl.clearColor(GPU_HEIGHTMAP_EMPTY_SENTINEL, 0, 0, 1)
@@ -1059,54 +1198,69 @@ export function tryRasterizeHeightMapGpu(
 
           gl.useProgram(program)
           gl.bindVertexArray(vao)
-          gl.bindBuffer(gl.ARRAY_BUFFER, vbo)
-          gl.uniform2f(uTileOriginLoc, 0, 0)
+          gl.uniform2f(uTileOriginLoc, tileOriginX, tileOriginY)
           gl.uniform2f(uTileSpanLoc, tileSpanX, tileSpanY)
-          gl.bufferData(gl.ARRAY_BUFFER, vertexBuf.subarray(0, vertFloats), gl.DYNAMIC_DRAW)
-          gl.drawArrays(gl.TRIANGLES, 0, tris.length * 3)
+          if (singleTile) {
+            if (singleTileDrawCount > 0) {
+              gl.drawElements(gl.TRIANGLES, singleTileDrawCount, gl.UNSIGNED_INT, 0)
+            }
+          } else {
+            const neededIndices = triCountForTile * 3
+            const tileIndexBuf = getTileIndexScratch(neededIndices)
+            const tileList = tris!
+            for (let k = 0; k < triCountForTile; k += 1) {
+              const idxStart = tileList[k]
+              const dst = k * 3
+              tileIndexBuf[dst] = index[idxStart]
+              tileIndexBuf[dst + 1] = index[idxStart + 1]
+              tileIndexBuf[dst + 2] = index[idxStart + 2]
+            }
+            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ebo)
+            gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, tileIndexBuf.subarray(0, neededIndices), gl.DYNAMIC_DRAW)
+            gl.drawElements(gl.TRIANGLES, neededIndices, gl.UNSIGNED_INT, 0)
+          }
 
           // Inclusion pass for exact cell-center boundary edges skipped by WebGL2 top-left fill.
-          const edgeBatchTris = Math.min(tris.length, edgeBatchMaxTris)
-          const edgeNeededFloats = edgeBatchTris * 36
-          if (edgeBuf.length < edgeNeededFloats) {
-            edgeBuf = new Float32Array(edgeNeededFloats)
-          }
           gl.useProgram(edgeProgram)
           gl.bindVertexArray(edgeVao)
           gl.bindBuffer(gl.ARRAY_BUFFER, edgeVbo)
           gl.uniform2f(uEdgeTilePixelsLoc, tile.interiorWidth, tile.interiorHeight)
-          for (let batchStart = 0; batchStart < tris.length; batchStart += edgeBatchMaxTris) {
-            const batchEnd = Math.min(tris.length, batchStart + edgeBatchMaxTris)
+          const activeList = singleTile ? prepared.activeTris : tris!
+          for (let batchStart = 0; batchStart < triCountForTile; batchStart += EDGE_BATCH_MAX_TRIS) {
+            const batchEnd = Math.min(triCountForTile, batchStart + EDGE_BATCH_MAX_TRIS)
             const batchCount = batchEnd - batchStart
             for (let b = 0; b < batchCount; b += 1) {
-              const vBase = (batchStart + b) * 9
-              const p0x = vertexBuf[vBase] * invCellSize
-              const p0y = vertexBuf[vBase + 1] * invCellSize
-              const p0z = vertexBuf[vBase + 2]
-              const p1x = vertexBuf[vBase + 3] * invCellSize
-              const p1y = vertexBuf[vBase + 4] * invCellSize
-              const p1z = vertexBuf[vBase + 5]
-              const p2x = vertexBuf[vBase + 6] * invCellSize
-              const p2y = vertexBuf[vBase + 7] * invCellSize
-              const p2z = vertexBuf[vBase + 8]
+              const idxStart = activeList[batchStart + b]
+              const i0 = index[idxStart] * 3
+              const i1 = index[idxStart + 1] * 3
+              const i2 = index[idxStart + 2] * 3
+              const p0x = (positions[i0] - tileOriginX) * invCellSize
+              const p0y = (positions[i0 + 1] - tileOriginY) * invCellSize
+              const p0z = positions[i0 + 2]
+              const p1x = (positions[i1] - tileOriginX) * invCellSize
+              const p1y = (positions[i1 + 1] - tileOriginY) * invCellSize
+              const p1z = positions[i1 + 2]
+              const p2x = (positions[i2] - tileOriginX) * invCellSize
+              const p2y = (positions[i2 + 1] - tileOriginY) * invCellSize
+              const p2z = positions[i2 + 2]
               const eOff = b * 36
               // Edge 0-1 (2 verts)
-              edgeBuf[eOff] = p0x; edgeBuf[eOff + 1] = p0y; edgeBuf[eOff + 2] = p0z
-              edgeBuf[eOff + 3] = p1x; edgeBuf[eOff + 4] = p1y; edgeBuf[eOff + 5] = p1z
-              edgeBuf[eOff + 6] = p1x; edgeBuf[eOff + 7] = p1y; edgeBuf[eOff + 8] = p1z
-              edgeBuf[eOff + 9] = p0x; edgeBuf[eOff + 10] = p0y; edgeBuf[eOff + 11] = p0z
+              scratchEdgeBuf[eOff] = p0x; scratchEdgeBuf[eOff + 1] = p0y; scratchEdgeBuf[eOff + 2] = p0z
+              scratchEdgeBuf[eOff + 3] = p1x; scratchEdgeBuf[eOff + 4] = p1y; scratchEdgeBuf[eOff + 5] = p1z
+              scratchEdgeBuf[eOff + 6] = p1x; scratchEdgeBuf[eOff + 7] = p1y; scratchEdgeBuf[eOff + 8] = p1z
+              scratchEdgeBuf[eOff + 9] = p0x; scratchEdgeBuf[eOff + 10] = p0y; scratchEdgeBuf[eOff + 11] = p0z
               // Edge 1-2 (2 verts)
-              edgeBuf[eOff + 12] = p1x; edgeBuf[eOff + 13] = p1y; edgeBuf[eOff + 14] = p1z
-              edgeBuf[eOff + 15] = p2x; edgeBuf[eOff + 16] = p2y; edgeBuf[eOff + 17] = p2z
-              edgeBuf[eOff + 18] = p2x; edgeBuf[eOff + 19] = p2y; edgeBuf[eOff + 20] = p2z
-              edgeBuf[eOff + 21] = p1x; edgeBuf[eOff + 22] = p1y; edgeBuf[eOff + 23] = p1z
+              scratchEdgeBuf[eOff + 12] = p1x; scratchEdgeBuf[eOff + 13] = p1y; scratchEdgeBuf[eOff + 14] = p1z
+              scratchEdgeBuf[eOff + 15] = p2x; scratchEdgeBuf[eOff + 16] = p2y; scratchEdgeBuf[eOff + 17] = p2z
+              scratchEdgeBuf[eOff + 18] = p2x; scratchEdgeBuf[eOff + 19] = p2y; scratchEdgeBuf[eOff + 20] = p2z
+              scratchEdgeBuf[eOff + 21] = p1x; scratchEdgeBuf[eOff + 22] = p1y; scratchEdgeBuf[eOff + 23] = p1z
               // Edge 2-0 (2 verts)
-              edgeBuf[eOff + 24] = p2x; edgeBuf[eOff + 25] = p2y; edgeBuf[eOff + 26] = p2z
-              edgeBuf[eOff + 27] = p0x; edgeBuf[eOff + 28] = p0y; edgeBuf[eOff + 29] = p0z
-              edgeBuf[eOff + 30] = p0x; edgeBuf[eOff + 31] = p0y; edgeBuf[eOff + 32] = p0z
-              edgeBuf[eOff + 33] = p2x; edgeBuf[eOff + 34] = p2y; edgeBuf[eOff + 35] = p2z
+              scratchEdgeBuf[eOff + 24] = p2x; scratchEdgeBuf[eOff + 25] = p2y; scratchEdgeBuf[eOff + 26] = p2z
+              scratchEdgeBuf[eOff + 27] = p0x; scratchEdgeBuf[eOff + 28] = p0y; scratchEdgeBuf[eOff + 29] = p0z
+              scratchEdgeBuf[eOff + 30] = p0x; scratchEdgeBuf[eOff + 31] = p0y; scratchEdgeBuf[eOff + 32] = p0z
+              scratchEdgeBuf[eOff + 33] = p2x; scratchEdgeBuf[eOff + 34] = p2y; scratchEdgeBuf[eOff + 35] = p2z
             }
-            gl.bufferData(gl.ARRAY_BUFFER, edgeBuf.subarray(0, batchCount * 36), gl.DYNAMIC_DRAW)
+            gl.bufferData(gl.ARRAY_BUFFER, scratchEdgeBuf.subarray(0, batchCount * 36), gl.DYNAMIC_DRAW)
             gl.drawArrays(gl.LINES, 0, batchCount * 6)
           }
 
@@ -1120,46 +1274,58 @@ export function tryRasterizeHeightMapGpu(
             gl.FLOAT,
             readRgba.subarray(0, pxCount * 4),
           )
-          for (let p = 0; p < pxCount; p += 1) {
-            const z = readRgba[p * 4]
-            tileFloatOut[p] = z > -1e37 && Number.isFinite(z) ? z : Number.NEGATIVE_INFINITY
+          if (singleTile) {
+            for (let p = 0; p < pxCount; p += 1) {
+              const z = readRgba[p * 4]
+              outData[p] = z > -1e37 && Number.isFinite(z) ? z : Number.NEGATIVE_INFINITY
+            }
+          } else {
+            for (let p = 0; p < pxCount; p += 1) {
+              const z = readRgba[p * 4]
+              tileFloatOut[p] = z > -1e37 && Number.isFinite(z) ? z : Number.NEGATIVE_INFINITY
+            }
+            stitchHaloTile(outData, width, height, tile, tileFloatOut, {
+              srcStride: tile.interiorWidth,
+              srcOffsetX: 0,
+              srcOffsetY: 0,
+            })
           }
-          stitchHaloTile(outData, width, height, tile, tileFloatOut, {
-            srcStride: tile.interiorWidth,
-            srcOffsetX: 0,
-            srcOffsetY: 0,
-          })
         }
 
-        return outData
+        return {
+          data: outData,
+          tileCount: plan.tiles.length,
+          thinTriangles: prepared.thinTriangles,
+          cellRise: prepared.cellRise,
+        }
       },
     )
   } catch {
     return null
   }
 
-  if (data === null) return null
+  if (leaseResult === null) return null
 
   const hybrid = options.skipThinFinHybrid === true
-    ? { cellRise: prepared.cellRise, thinClipAppliedCount: 0 }
+    ? { cellRise: leaseResult.cellRise, thinClipAppliedCount: 0 }
     : runThinFeatureHybridPass(
-        data,
+        leaseResult.data,
         positions,
         index,
         bbox,
         cellSize,
         width,
         height,
-        prepared.thinTriangles,
+        leaseResult.thinTriangles,
         options.trackCellRise === true,
-        prepared.cellRise,
+        leaseResult.cellRise,
         options.thinFinHooks,
       )
 
   recordGpuKernelDispatch('heightMap')
 
   return {
-    data,
+    data: leaseResult.data,
     width,
     height,
     originX: bbox.minX,
@@ -1167,8 +1333,8 @@ export function tryRasterizeHeightMapGpu(
     cellSize,
     ...(options.trackCellRise ? { cellRise: hybrid.cellRise } : null),
     backend: 'webgl2',
-    tileCount: plan.tiles.length,
-    thinCandidateCount: prepared.thinTriangles.length,
+    tileCount: leaseResult.tileCount,
+    thinCandidateCount: leaseResult.thinTriangles.length,
     thinClipAppliedCount: hybrid.thinClipAppliedCount,
   }
 }
@@ -1520,7 +1686,8 @@ export function tryRasterizeUndercutSlabGpu(
 
   let anyMarked: boolean | null = null
   try {
-    anyMarked = withWebgl2GpuLease(
+    anyMarked = runWithWebgl2Scope(
+      options.batchScope,
       {
         width: plan.maxPaddedWidth,
         height: plan.maxPaddedHeight,
@@ -1529,20 +1696,24 @@ export function tryRasterizeUndercutSlabGpu(
         requireBlendMinMax: false,
         createCanvas: options.createCanvas,
       },
-      (lease) => {
-        const { gl, scope } = lease
-        const program = compileWebgl2Program(lease, UNDERCUT_SLAB_VS_GLSL, UNDERCUT_SLAB_FS_GLSL)
+      (lease, callScope, batch) => {
+        const { gl } = lease
+        const program = batch !== null
+          ? batch.getOrCreateProgram('undercut:slab', (l) =>
+              compileWebgl2Program(l, UNDERCUT_SLAB_VS_GLSL, UNDERCUT_SLAB_FS_GLSL))
+          : compileWebgl2Program(lease, UNDERCUT_SLAB_VS_GLSL, UNDERCUT_SLAB_FS_GLSL)
+        if (!program) throw new Error('Failed to create WebGL2 Undercut program')
         const fbo = gl.createFramebuffer()
         const vbo = gl.createBuffer()
         const vao = gl.createVertexArray()
         if (!fbo || !vbo || !vao) throw new Error('Failed to create WebGL2 Undercut objects')
-        scope.trackFramebuffer(fbo)
-        scope.trackBuffer(vbo)
-        scope.trackVertexArray(vao)
+        callScope.trackFramebuffer(fbo)
+        callScope.trackBuffer(vbo)
+        callScope.trackVertexArray(vao)
 
         const texW = plan.maxPaddedWidth
         const texH = plan.maxPaddedHeight
-        const maskTex = createRenderTexture(lease, texW, texH, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE)
+        const maskTex = createRenderTexture(lease, texW, texH, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, callScope)
         gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, maskTex, 0)
         assertFboComplete(gl)

@@ -38,7 +38,9 @@ import { resolvedProjectFeatures } from '../../store/helpers/resolveFeatures'
 import { buildRegionMask, splitFeatureTargets } from './regions'
 import { resolveRegionDomainArea } from './regionDomain'
 import {
+  exactMeshBufferFingerprint,
   finishModelSlabUndercutFromShadow,
+  getCachedModelSliceIndex,
   modelMayHaveUndercut,
   modelSilhouetteClipperPaths,
   modelSlabUndercutShadowPaths,
@@ -127,9 +129,11 @@ export interface StepdownSliceModelSpec {
   readonly featureId: string
   readonly positions: Float32Array
   readonly index: Uint32Array
+  readonly meshHash?: string
   readonly decimationTolerance: number
   readonly units: Project['meta']['units']
   readonly computeUndercut: boolean
+  readonly role?: 'target' | 'neighbour'
 }
 
 export interface StepdownSliceWorkerSetup {
@@ -139,6 +143,10 @@ export interface StepdownSliceWorkerSetup {
 
 export interface StepdownSliceWorkerJob {
   readonly levelIndex: number
+  readonly phase?: 'sections' | 'undercuts'
+  readonly activeModelIndices?: readonly number[]
+  readonly targetKeepOut?: ClipperPath[] | null
+  readonly neighbourKeepOut?: ClipperPath[] | null
 }
 
 export function collectPocketRegionContours(regions: readonly ResolvedPocketRegion[]): object[][] {
@@ -205,29 +213,112 @@ export interface StepdownLevelWorkerResult {
   readonly items: StepdownLevelWorkerOutput[]
 }
 
+const EMPTY_STEPDOWN_SECTION: ModelSection = {
+  paths: [],
+  deviation: 0,
+  openChainCount: 0,
+}
+
 export function createStepdownSliceKernelInstance(
   setup: StepdownSliceWorkerSetup,
 ): ComputeKernelInstance<StepdownSliceWorkerJob, StepdownSliceWorkerResult> {
   const scratch: UndercutRasterScratch = { buffers: null }
+  const modelStates = setup.models.map((spec) => {
+    const meshHash = spec.meshHash ?? exactMeshBufferFingerprint(spec.positions, spec.index)
+    const geometry: MeshSliceIndexHost = {
+      positions: spec.positions,
+      index: spec.index,
+    }
+    geometry.sliceIndex = getCachedModelSliceIndex(geometry, meshHash)
+    return { spec, meshHash, geometry }
+  })
   return {
     run(jobs) {
       return jobs.map((job) => {
         const i = job.payload.levelIndex
+        const phase = job.payload.phase
         const z = setup.protectionLevels[i]
         const zHigh = i > 0 ? setup.protectionLevels[i - 1] : Number.POSITIVE_INFINITY
-        const outputs: StepdownModelSliceOutput[] = new Array(setup.models.length)
-        for (let m = 0; m < setup.models.length; m += 1) {
-          const spec = setup.models[m]
-          const geometry: MeshSliceIndexHost = {
-            positions: spec.positions,
-            index: spec.index,
+        if (phase === 'sections') {
+          const outputs: StepdownModelSliceOutput[] = new Array(modelStates.length)
+          for (let m = 0; m < modelStates.length; m += 1) {
+            const { spec, meshHash, geometry } = modelStates[m]
+            const section = resolveClosedModelSection(geometry, z, spec.decimationTolerance, meshHash)
+            const sectionChords = serializeCurveChords(section.paths)
+            outputs[m] = {
+              section,
+              ...(sectionChords.length > 0 ? { sectionChords } : {}),
+              undercutShadow: null,
+            }
           }
-          const section = resolveClosedModelSection(geometry, z, spec.decimationTolerance)
+          return {
+            jobIndex: job.jobIndex,
+            payload: { levelIndex: i, models: outputs },
+          }
+        }
+        if (phase === 'undercuts') {
+          const targetKeepOut = job.payload.targetKeepOut ?? null
+          const neighbourKeepOut = job.payload.neighbourKeepOut ?? null
+          const activeIndices = job.payload.activeModelIndices
+          const outputs: StepdownModelSliceOutput[] = new Array(modelStates.length)
+          for (let m = 0; m < modelStates.length; m += 1) {
+            const active = activeIndices
+              ? activeIndices.includes(m)
+              : modelStates[m].spec.computeUndercut
+            if (!active) {
+              outputs[m] = { section: EMPTY_STEPDOWN_SECTION, undercutShadow: null }
+              continue
+            }
+            const { spec, meshHash, geometry } = modelStates[m]
+            const keepOut = spec.role === 'neighbour' ? neighbourKeepOut : targetKeepOut
+            const mayUndercut = modelMayHaveUndercut(geometry, z, meshHash)
+            const undercutShadow = mayUndercut
+              ? modelSlabUndercutShadowPaths(
+                geometry,
+                z,
+                zHigh,
+                spec.decimationTolerance,
+                scratch,
+                spec.units,
+                keepOut,
+                meshHash,
+              )
+              : null
+            const undercutShadowChords = undercutShadow && undercutShadow.shadow.length > 0
+              ? serializeCurveChords(undercutShadow.shadow)
+              : undefined
+            outputs[m] = {
+              section: EMPTY_STEPDOWN_SECTION,
+              undercutShadow,
+              ...(undercutShadowChords && undercutShadowChords.length > 0 ? { undercutShadowChords } : {}),
+            }
+          }
+          return {
+            jobIndex: job.jobIndex,
+            payload: { levelIndex: i, models: outputs },
+          }
+        }
+        const outputs: StepdownModelSliceOutput[] = new Array(modelStates.length)
+        for (let m = 0; m < modelStates.length; m += 1) {
+          const { spec, meshHash, geometry } = modelStates[m]
+          const section = resolveClosedModelSection(geometry, z, spec.decimationTolerance, meshHash)
           const mayUndercut = spec.computeUndercut
             && !(section.paths.length === 0 && section.openChainCount > 0)
-            && modelMayHaveUndercut(geometry, z)
+            && modelMayHaveUndercut(geometry, z, meshHash)
+          const keepOut = spec.role === 'neighbour'
+            ? (job.payload.neighbourKeepOut ?? null)
+            : (job.payload.targetKeepOut ?? null)
           const undercutShadow = mayUndercut
-            ? modelSlabUndercutShadowPaths(geometry, z, zHigh, spec.decimationTolerance, scratch, spec.units)
+            ? modelSlabUndercutShadowPaths(
+              geometry,
+              z,
+              zHigh,
+              spec.decimationTolerance,
+              scratch,
+              spec.units,
+              keepOut,
+              meshHash,
+            )
             : null
           const sectionChords = serializeCurveChords(section.paths)
           const undercutShadowChords = undercutShadow && undercutShadow.shadow.length > 0
@@ -856,9 +947,22 @@ function runResolve3DSurfaceStepdownPipeline(
   // top. A model that cannot have one skips the plan and its slab raster, and
   // resolves exactly as before.
   const lowestProtectionZ = roughLevels[roughLevels.length - 1] - axialLeave
+  const targetModelHashes = targetModels.map(({ geometry }) =>
+    exactMeshBufferFingerprint(geometry.positions, geometry.index),
+  )
+  const targetModelMayUndercut = operation.kind === 'rough_surface'
+    ? targetModels.map(({ geometry }, t) => {
+      const host: MeshSliceIndexHost = {
+        positions: geometry.positions,
+        index: geometry.index,
+        sliceIndex: getCachedModelSliceIndex(geometry, targetModelHashes[t]),
+      }
+      return modelMayHaveUndercut(host, lowestProtectionZ, targetModelHashes[t])
+    })
+    : targetModels.map(() => false)
   const protectsTargetUndercuts = operation.kind === 'rough_surface' && (
     useModelFloorEnvelope
-    || targetModels.some(({ geometry }) => modelMayHaveUndercut(geometry, lowestProtectionZ))
+    || targetModelMayUndercut.some(Boolean)
   )
   const envelopeProtectionLevels = roughLevels.map((z) => z - axialLeave)
   const targetFeatureIdsSet = new Set(target.featureIds)
@@ -876,28 +980,152 @@ function runResolve3DSurfaceStepdownPipeline(
       featureId: feature.id,
       positions: geometry.positions,
       index: geometry.index,
+      meshHash: targetModelHashes[t],
       decimationTolerance,
       units: project.meta.units,
-      computeUndercut: protectsTargetUndercuts,
+      computeUndercut: protectsTargetUndercuts && targetModelMayUndercut[t],
+      role: 'target',
     })
   }
   const neighbourSliceIndex = new Map<string, number>()
   for (let n = 0; n < neighbourDescriptors.length; n += 1) {
     const desc = neighbourDescriptors[n]
     if (!desc.geometry) continue
+    const neighbourHash = exactMeshBufferFingerprint(desc.geometry.positions, desc.geometry.index)
+    const host: MeshSliceIndexHost = {
+      positions: desc.geometry.positions,
+      index: desc.geometry.index,
+      sliceIndex: getCachedModelSliceIndex(desc.geometry, neighbourHash),
+    }
+    const neighbourMayUndercut = modelMayHaveUndercut(host, lowestProtectionZ, neighbourHash)
     neighbourSliceIndex.set(desc.featureId, sliceModelSpecs.length)
     sliceModelSpecs.push({
       featureId: desc.featureId,
       positions: desc.geometry.positions,
       index: desc.geometry.index,
+      meshHash: neighbourHash,
       decimationTolerance: desc.decimationTolerance,
       units: desc.units,
-      computeUndercut: true,
+      computeUndercut: neighbourMayUndercut,
+      role: 'neighbour',
     })
+  }
+
+  const prepareUndercutPhaseJobs = (
+    sectionOutputs: readonly StepdownSliceWorkerResult[],
+  ): {
+    undercutJobs: ComputeJob<StepdownSliceWorkerJob>[]
+    targetSectionKeepOuts: ClipperPath[][]
+    neighbourSectionKeepOuts: ClipperPath[][]
+  } => {
+    const hasActiveUndercutModel = sliceModelSpecs.some((spec) => spec.computeUndercut)
+    const targetSectionKeepOuts: ClipperPath[][] = []
+    const neighbourSectionKeepOuts: ClipperPath[][] = []
+    if (!hasActiveUndercutModel) {
+      return { undercutJobs: [], targetSectionKeepOuts, neighbourSectionKeepOuts }
+    }
+
+    if (protectsTargetUndercuts) {
+      let cumulativeTargetSections: ClipperPath[] = []
+      for (let li = 0; li < envelopeProtectionLevels.length; li += 1) {
+        const levelResult = sectionOutputs[li]
+        const pathsAtLevel: ClipperPath[] = []
+        for (const { feature } of targetModels) {
+          const mIdx = targetModelSliceIndex.get(feature.id)!
+          const section = levelResult.models[mIdx].section
+          if (section.paths.length > 0) {
+            appendAll(pathsAtLevel, section.paths)
+          } else if (section.openChainCount > 0) {
+            const sil = modelSilhouetteClipperPaths(feature)
+            for (const p of sil) pathsAtLevel.push([...p].reverse())
+          }
+        }
+        if (pathsAtLevel.length > 0) {
+          cumulativeTargetSections = unionClipperPaths([...cumulativeTargetSections, ...pathsAtLevel])
+        }
+        targetSectionKeepOuts.push(cumulativeTargetSections)
+      }
+    }
+
+    if (neighbourDescriptors.length > 0) {
+      let cumulativeNeighbourSections: ClipperPath[] = []
+      for (let li = 0; li < envelopeProtectionLevels.length; li += 1) {
+        const levelResult = sectionOutputs[li]
+        const pathsAtLevel: ClipperPath[] = []
+        for (const desc of neighbourDescriptors) {
+          const cumSil = desc.silhouettePaths.map((p) => [...p].reverse())
+          const mIdx = neighbourSliceIndex.get(desc.featureId)
+          if (mIdx === undefined) {
+            appendAll(pathsAtLevel, cumSil)
+            continue
+          }
+          const section = levelResult.models[mIdx].section
+          if (section.paths.length > 0) {
+            if (section.deviation > 0) {
+              appendAll(pathsAtLevel, offsetClipperPaths(section.paths, section.deviation))
+            } else {
+              appendAll(pathsAtLevel, section.paths)
+            }
+          } else if (section.openChainCount > 0) {
+            appendAll(pathsAtLevel, cumSil)
+          }
+        }
+        if (pathsAtLevel.length > 0) {
+          cumulativeNeighbourSections = unionClipperPaths([...cumulativeNeighbourSections, ...pathsAtLevel])
+        }
+        neighbourSectionKeepOuts.push(cumulativeNeighbourSections)
+      }
+    }
+
+    const undercutJobs: ComputeJob<StepdownSliceWorkerJob>[] = []
+    for (let li = 0; li < envelopeProtectionLevels.length; li += 1) {
+      const levelResult = sectionOutputs[li]
+      const activeModelIndices: number[] = []
+      for (let m = 0; m < sliceModelSpecs.length; m += 1) {
+        if (!sliceModelSpecs[m].computeUndercut) continue
+        const section = levelResult.models[m].section
+        if (section.paths.length === 0 && section.openChainCount > 0) continue
+        activeModelIndices.push(m)
+      }
+      if (activeModelIndices.length > 0) {
+        undercutJobs.push({
+          jobIndex: undercutJobs.length,
+          payload: {
+            levelIndex: li,
+            phase: 'undercuts',
+            activeModelIndices,
+            targetKeepOut: targetSectionKeepOuts[li] ?? null,
+            neighbourKeepOut: neighbourSectionKeepOuts[li] ?? null,
+          },
+        })
+      }
+    }
+    return { undercutJobs, targetSectionKeepOuts, neighbourSectionKeepOuts }
+  }
+
+  const mergeUndercutPhaseOutputs = (
+    sectionOutputs: StepdownSliceWorkerResult[],
+    undercutOutputs: readonly StepdownSliceWorkerResult[],
+  ): void => {
+    for (let i = 0; i < undercutOutputs.length; i += 1) {
+      const undercutResult = undercutOutputs[i]
+      const targetModelsOut = sectionOutputs[undercutResult.levelIndex].models
+      for (let m = 0; m < undercutResult.models.length; m += 1) {
+        const undercutShadow = undercutResult.models[m].undercutShadow
+        if (undercutShadow) {
+          targetModelsOut[m] = {
+            ...targetModelsOut[m],
+            undercutShadow,
+          }
+        }
+      }
+    }
   }
 
   const foldSliceResultsAndBuildWork = (
     sliceOutputs: readonly StepdownSliceWorkerResult[],
+    targetSectionKeepOuts: readonly ClipperPath[][] = [],
+    neighbourSectionKeepOuts: readonly ClipperPath[][] = [],
   ): {
     aborted?: Resolve3DSurfaceStepdownResult
     workItems: StepdownLevelWorkItem[]
@@ -914,6 +1142,7 @@ function runResolve3DSurfaceStepdownPipeline(
         const levelResult = sliceOutputs[li]
         const sectionsAtLevel = new Map<string, ModelSection>()
         const pathsAtLevel: ClipperPath[] = []
+        let hasOpenFallback = false
         for (const { feature } of targetModels) {
           const mIdx = targetModelSliceIndex.get(feature.id)!
           const section = levelResult.models[mIdx].section
@@ -921,12 +1150,15 @@ function runResolve3DSurfaceStepdownPipeline(
           if (section.paths.length > 0) {
             appendAll(pathsAtLevel, section.paths)
           } else if (section.openChainCount > 0) {
+            hasOpenFallback = true
             const sil = modelSilhouetteClipperPaths(feature)
             if (sil.length > 0) appendUniqueWarning(warnings, { code: 'surface3dOpenMesh' })
             for (const p of sil) pathsAtLevel.push([...p].reverse())
           }
         }
-        if (pathsAtLevel.length > 0) {
+        if (undercutPaths.length === 0 && !hasOpenFallback && targetSectionKeepOuts[li] !== undefined) {
+          cumulativeTargetAbove = targetSectionKeepOuts[li]
+        } else if (pathsAtLevel.length > 0) {
           cumulativeTargetAbove = unionClipperPaths([...cumulativeTargetAbove, ...pathsAtLevel])
         }
         const undercuts: ClipperPath[] = []
@@ -958,10 +1190,12 @@ function runResolve3DSurfaceStepdownPipeline(
         const levelResult = sliceOutputs[li]
         const sectionsAtLevel = new Map<string, ModelSection>()
         const pathsAtLevel: ClipperPath[] = []
+        let hasWarningPath = false
         for (const desc of neighbourDescriptors) {
           const cumSil = desc.silhouettePaths.map((p) => [...p].reverse())
           const mIdx = neighbourSliceIndex.get(desc.featureId)
           if (mIdx === undefined) {
+            hasWarningPath = true
             if (desc.silhouettePaths.length > 0) appendUniqueWarning(warnings, { code: 'surface3dLoadFailed' })
             appendAll(pathsAtLevel, cumSil)
             continue
@@ -975,11 +1209,14 @@ function runResolve3DSurfaceStepdownPipeline(
               appendAll(pathsAtLevel, section.paths)
             }
           } else if (section.openChainCount > 0) {
+            hasWarningPath = true
             if (desc.silhouettePaths.length > 0) appendUniqueWarning(warnings, { code: 'surface3dOpenMesh' })
             appendAll(pathsAtLevel, cumSil)
           }
         }
-        if (pathsAtLevel.length > 0) {
+        if (undercutPaths.length === 0 && !hasWarningPath && neighbourSectionKeepOuts[li] !== undefined) {
+          cumulativeNeighbourAbove = neighbourSectionKeepOuts[li]
+        } else if (pathsAtLevel.length > 0) {
           cumulativeNeighbourAbove = unionClipperPaths([...cumulativeNeighbourAbove, ...pathsAtLevel])
         }
         const undercuts: ClipperPath[] = []
@@ -1268,34 +1505,52 @@ function runResolve3DSurfaceStepdownPipeline(
     models: sliceModelSpecs,
     protectionLevels: envelopeProtectionLevels,
   }
-  const sliceJobs: ComputeJob<StepdownSliceWorkerJob>[] = envelopeProtectionLevels.map((_, idx) => ({
+  const sectionJobs: ComputeJob<StepdownSliceWorkerJob>[] = envelopeProtectionLevels.map((_, idx) => ({
     jobIndex: idx,
-    payload: { levelIndex: idx },
+    payload: { levelIndex: idx, phase: 'sections' },
   }))
   const levelSetup: StepdownLevelWorkerSetup = { cleanupEpsilon: 1e-3 }
 
   if (runAsync && options?.surfaceBatchPool) {
     const pool = options.surfaceBatchPool
     return (async (): Promise<Resolve3DSurfaceStepdownResult> => {
-      const sliceJobResults = await runSurfaceKernelBatch(
+      const sectionJobResults = await runSurfaceKernelBatch(
         pool,
         SURFACE_KERNEL_IDS.stepdownSlices,
         sliceSetup,
-        sliceJobs,
+        sectionJobs,
         createStepdownSliceKernelInstance,
       )
-      const sliceOutputs = sliceJobResults.map((res) => {
+      const sliceOutputs = sectionJobResults.map((res) => {
         const payload = res.payload
         for (let m = 0; m < payload.models.length; m += 1) {
           const modelOut = payload.models[m]
           restoreCurveChords(modelOut.section.paths, modelOut.sectionChords)
-          if (modelOut.undercutShadow) {
-            restoreCurveChords(modelOut.undercutShadow.shadow, modelOut.undercutShadowChords)
-          }
         }
         return payload
       })
-      const folded = foldSliceResultsAndBuildWork(sliceOutputs)
+      const { undercutJobs, targetSectionKeepOuts, neighbourSectionKeepOuts } = prepareUndercutPhaseJobs(sliceOutputs)
+      if (undercutJobs.length > 0) {
+        const undercutJobResults = await runSurfaceKernelBatch(
+          pool,
+          SURFACE_KERNEL_IDS.stepdownSlices,
+          sliceSetup,
+          undercutJobs,
+          createStepdownSliceKernelInstance,
+        )
+        const undercutOutputs = undercutJobResults.map((res) => {
+          const payload = res.payload
+          for (let m = 0; m < payload.models.length; m += 1) {
+            const modelOut = payload.models[m]
+            if (modelOut.undercutShadow) {
+              restoreCurveChords(modelOut.undercutShadow.shadow, modelOut.undercutShadowChords)
+            }
+          }
+          return payload
+        })
+        mergeUndercutPhaseOutputs(sliceOutputs, undercutOutputs)
+      }
+      const folded = foldSliceResultsAndBuildWork(sliceOutputs, targetSectionKeepOuts, neighbourSectionKeepOuts)
       if (folded.aborted) return folded.aborted
       const levelJobs = batchStepdownLevelJobs(folded.workItems)
       const levelJobResults = await runSurfaceKernelBatch(
@@ -1319,9 +1574,14 @@ function runResolve3DSurfaceStepdownPipeline(
   }
 
   const sliceInstance = createStepdownSliceKernelInstance(sliceSetup)
-  const sliceOutputs = sliceInstance.run(sliceJobs).map((res) => res.payload)
+  const sliceOutputs = sliceInstance.run(sectionJobs).map((res) => res.payload)
+  const { undercutJobs, targetSectionKeepOuts, neighbourSectionKeepOuts } = prepareUndercutPhaseJobs(sliceOutputs)
+  if (undercutJobs.length > 0) {
+    const undercutOutputs = sliceInstance.run(undercutJobs).map((res) => res.payload)
+    mergeUndercutPhaseOutputs(sliceOutputs, undercutOutputs)
+  }
   sliceInstance.dispose?.()
-  const folded = foldSliceResultsAndBuildWork(sliceOutputs)
+  const folded = foldSliceResultsAndBuildWork(sliceOutputs, targetSectionKeepOuts, neighbourSectionKeepOuts)
   if (folded.aborted) return folded.aborted
   const levelInstance = createStepdownLevelKernelInstance(levelSetup)
   const levelOutputs = folded.workItems.length > 0

@@ -41,10 +41,11 @@ import {
   GPU_BUFFER_USAGE,
   GPU_MAP_MODE,
   recordGpuKernelDispatch,
-  withWebgl2GpuLease,
+  runWithWebgl2Scope,
   withWebgpuGpuLease,
   type GpuProviderLike,
   type OffscreenCanvasLike,
+  type Webgl2GpuBatchScope,
   type Webgl2Lease,
 } from './lease'
 import {
@@ -74,6 +75,7 @@ export interface ArgmaxCutterDropGpuOptions {
   readonly haloOverride?: number
   readonly forceGpu?: boolean
   readonly forceSoftwareGpu?: boolean
+  readonly batchScope?: Webgl2GpuBatchScope
   readonly createCanvas?: (width: number, height: number) => OffscreenCanvasLike
   readonly gpu?: GpuProviderLike
   readonly fallbackQuery?: (
@@ -225,9 +227,17 @@ uniform float uCuttingLength;
 layout(location = 0) out uvec4 outPacked;
 
 float evalCutter(float cellZ, float dSq) {
-  float d = uPad > 0.0 ? max(0.0, sqrt(dSq) - uPad) : sqrt(dSq);
-  if (d > uOuterRadius + 1e-6) return -1e38;
-  float reachSq = d * d;
+  float reachSq = dSq;
+  float d = 0.0;
+  if (uPad > 0.0) {
+    d = max(0.0, sqrt(dSq) - uPad);
+    if (d > uOuterRadius + 1e-6) return -1e38;
+    reachSq = d * d;
+  } else {
+    float limit = uOuterRadius + 1e-6;
+    if (dSq > limit * limit) return -1e38;
+    if (uCutterKind >= 2) d = sqrt(dSq);
+  }
   if (uCutterKind == 0) {
     return cellZ;
   } else if (uCutterKind == 1) {
@@ -260,6 +270,12 @@ void main() {
   float bestZ = -1e37;
   int bestPc = -1;
   int bestPr = -1;
+  float centerZ = texelFetch(uHeightTex, ivec2(pcCenter, prCenter), 0).r;
+  if (centerZ > -1e30 && centerZ < 1e30) {
+    bestZ = evalCutter(centerZ, 0.0);
+    bestPc = pcCenter;
+    bestPr = prCenter;
+  }
   float maxReachSq = (uOuterRadius + uPad + 1e-5) * (uOuterRadius + uPad + 1e-5);
 
   for (int pr = prMin; pr <= prMax; pr += 1) {
@@ -269,6 +285,7 @@ void main() {
     for (int pc = pcMin; pc <= pcMax; pc += 1) {
       float cellZ = texelFetch(uHeightTex, ivec2(pc, pr), 0).r;
       if (!(cellZ > -1e30 && cellZ < 1e30)) continue;
+      if (cellZ <= bestZ) continue;
       float dx = float(pc - pcCenter) * uCellSize;
       float dSq = dx * dx + dySq;
       if (dSq > maxReachSq) continue;
@@ -289,6 +306,7 @@ void main() {
   uint nearTie = 0u;
   float rimSlack = (uCutterKind == 1 || uCutterKind == 3) ? max(1e-3, 1.5e-3 * uOuterRadius) : 0.0;
   float tieEps = max(rimSlack, 2e-5 * (1.0 + abs(bestZ) + uOuterRadius));
+  float tieFloor = bestZ - tieEps;
   for (int pr = prMin; pr <= prMax; pr += 1) {
     if (abs(pr - bestPr) <= 1) continue;
     float dy = float(pr - prCenter) * uCellSize;
@@ -297,11 +315,12 @@ void main() {
     for (int pc = pcMin; pc <= pcMax; pc += 1) {
       float cellZ = texelFetch(uHeightTex, ivec2(pc, pr), 0).r;
       if (!(cellZ > -1e30 && cellZ < 1e30)) continue;
+      if (cellZ < tieFloor) continue;
       float dx = float(pc - pcCenter) * uCellSize;
       float dSq = dx * dx + dySq;
       if (dSq > maxReachSq) continue;
       float z = evalCutter(cellZ, dSq);
-      if (z >= bestZ - tieEps) {
+      if (z >= tieFloor) {
         nearTie = 1u;
         break;
       }
@@ -318,11 +337,12 @@ void main() {
         if (abs(pc - bestPc) <= 1) continue;
         float cellZ = texelFetch(uHeightTex, ivec2(pc, pr), 0).r;
         if (!(cellZ > -1e30 && cellZ < 1e30)) continue;
+        if (cellZ < tieFloor) continue;
         float dx = float(pc - pcCenter) * uCellSize;
         float dSq = dx * dx + dySq;
         if (dSq > maxReachSq) continue;
         float z = evalCutter(cellZ, dSq);
-        if (z >= bestZ - tieEps) {
+        if (z >= tieFloor) {
           nearTie = 1u;
           break;
         }
@@ -747,10 +767,24 @@ export function refineArgmaxCutterDropF64(
   const seedTipZ = new Float64Array(cellCount)
   seedTipZ.fill(Number.NEGATIVE_INFINITY)
 
-  const blockPyramid = getCachedHeightBlockPyramid(heightMap)
-  const rowChords = getCachedCircularRowChords(neighbourRadius, cellSize)
+  let blockPyramid: ReturnType<typeof getCachedHeightBlockPyramid> | null = null
+  let rowChords: Int32Array | null = null
   const cliffJumpThreshold = Math.max(2 * cellSize, 0.25 * outerRadius)
   const fallback = options.fallbackQuery
+
+  let minNeighborDrop = 0
+  if (pad === 0 && cellSize > 0) {
+    if (cutter.kind === 'ball') {
+      minNeighborDrop = cellSize >= outerRadius
+        ? Number.POSITIVE_INFINITY
+        : cutter.radius - Math.sqrt(Math.max(0, outerRadiusSq - cellSize * cellSize))
+    } else if (cutter.kind === 'v_bit') {
+      minNeighborDrop = cellSize * cutter.cotHalfAngle
+    } else if (cutter.kind === 'tapered_ball') {
+      minNeighborDrop = evaluateCutterCellF64(0, cellSize * cellSize, 0, outerRadius, outerRadiusSq, cutter) * -1
+    }
+  }
+  const canFastFlatCenter = pad === 0 && (cutter.kind === 'flat' || minNeighborDrop > 1e-11)
 
   let validCells = 0
 
@@ -773,19 +807,129 @@ export function refineArgmaxCutterDropF64(
 
       if (packed === ARGMAX_EMPTY_SENTINEL) {
         if (Number.isFinite(data[at]) || pad > 0) {
-          z = fallback
-            ? fallback(x, y, undefined)
-            : safeToolTipZAtWithPyramid(x, y, heightMap, blockPyramid, cutter, pad, rowChords)
+          if (fallback !== undefined) {
+            z = fallback(x, y, undefined)
+          } else {
+            if (blockPyramid === null) blockPyramid = getCachedHeightBlockPyramid(heightMap)
+            if (rowChords === null) rowChords = getCachedCircularRowChords(neighbourRadius, cellSize)
+            z = safeToolTipZAtWithPyramid(x, y, heightMap, blockPyramid, cutter, pad, rowChords)
+          }
           if (stats !== undefined) stats.pyramidFallbackCells += 1
         }
       } else {
         const bestCol = (packed >>> 16) & 0xffff
         const bestRow = packed & 0xffff
         if (bestCol >= width || bestRow >= height) {
-          z = fallback
-            ? fallback(x, y, undefined)
-            : safeToolTipZAtWithPyramid(x, y, heightMap, blockPyramid, cutter, pad, rowChords)
+          if (fallback !== undefined) {
+            z = fallback(x, y, undefined)
+          } else {
+            if (blockPyramid === null) blockPyramid = getCachedHeightBlockPyramid(heightMap)
+            if (rowChords === null) rowChords = getCachedCircularRowChords(neighbourRadius, cellSize)
+            z = safeToolTipZAtWithPyramid(x, y, heightMap, blockPyramid, cutter, pad, rowChords)
+          }
           if (stats !== undefined) stats.pyramidFallbackCells += 1
+        } else if (
+          canFastFlatCenter
+          && bestCol === col
+          && bestRow === row
+          && (nearTieMask === undefined || nearTieMask[at] === 0)
+          && Number.isFinite(data[at])
+        ) {
+          const centerDataZ = data[at]
+          const r0 = rFootMin > row - 1 ? rFootMin : row - 1
+          const r1 = rFootMax < row + 1 ? rFootMax : row + 1
+          const cFootMin = col - neighborCells > 0 ? col - neighborCells : 0
+          const cFootMax = col + neighborCells < width - 1 ? col + neighborCells : width - 1
+          const c0 = cFootMin > col - 1 ? cFootMin : col - 1
+          const c1 = cFootMax < col + 1 ? cFootMax : col + 1
+
+          let fastOk = true
+          let min3x3 = centerDataZ
+          for (let r = r0; r <= r1 && fastOk; r += 1) {
+            const rOff = r * width
+            for (let c = c0; c <= c1; c += 1) {
+              const cz = data[rOff + c]
+              if (!Number.isFinite(cz) || cz > centerDataZ) {
+                fastOk = false
+                break
+              }
+              if (cz < min3x3) min3x3 = cz
+            }
+          }
+          if (fastOk && (centerDataZ - min3x3) <= cliffJumpThreshold) {
+            const centerTipZ = evaluateCutterCellF64(centerDataZ, 0, 0, outerRadius, outerRadiusSq, cutter)
+            seedTipZ[at] = centerTipZ
+            z = centerTipZ
+            if (stats !== undefined) stats.refined3x3Cells += 1
+          } else {
+            // Fall through to full 3x3 check below
+            const r0Full = Math.max(rFootMin, bestRow - 1)
+            const r1Full = Math.min(rFootMax, bestRow + 1)
+            const c0Full = Math.max(cFootMin, bestCol - 1)
+            const c1Full = Math.min(cFootMax, bestCol + 1)
+            let best3x3Z = Number.NEGATIVE_INFINITY
+            let winCol = bestCol
+            let winRow = bestRow
+            let center3x3TipZ = Number.NEGATIVE_INFINITY
+            let min3x3DataZ = Number.POSITIVE_INFINITY
+            let max3x3DataZ = Number.NEGATIVE_INFINITY
+
+            for (let r = r0Full; r <= r1Full; r += 1) {
+              const cy = originY + (r + 0.5) * cellSize
+              const dy = cy - y
+              const dySq = dy * dy
+              const rOff = r * width
+              for (let c = c0Full; c <= c1Full; c += 1) {
+                const cellZ = data[rOff + c]
+                if (Number.isFinite(cellZ)) {
+                  if (cellZ < min3x3DataZ) min3x3DataZ = cellZ
+                  if (cellZ > max3x3DataZ) max3x3DataZ = cellZ
+                } else {
+                  min3x3DataZ = Number.NEGATIVE_INFINITY
+                  continue
+                }
+                const cx = originX + (c + 0.5) * cellSize
+                const dx = cx - x
+                const dSq = dx * dx + dySq
+                const cz = evaluateCutterCellF64(cellZ, dSq, pad, outerRadius, outerRadiusSq, cutter)
+                if (r === bestRow && c === bestCol) center3x3TipZ = cz
+                if (cz > best3x3Z) {
+                  best3x3Z = cz
+                  winCol = c
+                  winRow = r
+                }
+              }
+            }
+            const centerBeats3x3 = !Number.isFinite(best3x3Z) || centerDataZ > best3x3Z
+            if (centerBeats3x3) seedTipZ[at] = centerDataZ
+            else if (Number.isFinite(best3x3Z)) seedTipZ[at] = best3x3Z
+            const winDx = (winCol - col) * cellSize
+            const winDy = (winRow - row) * cellSize
+            const nearRimSphereUncertainty = (
+              (cutter.kind === 'ball' && (winDx * winDx + winDy * winDy) > 0.9 * outerRadiusSq)
+              || (cutter.kind === 'tapered_ball'
+                && Math.hypot(winDx, winDy) <= cutter.tanRadius + cellSize
+                && (winDx * winDx + winDy * winDy) > 0.9 * cutter.tipRadius * cutter.tipRadius)
+            )
+            const hasCliffIn3x3 = Number.isFinite(max3x3DataZ)
+              && (!Number.isFinite(min3x3DataZ) || (max3x3DataZ - min3x3DataZ) > cliffJumpThreshold)
+            const shiftedAtSteepEdge = (winCol !== bestCol || winRow !== bestRow)
+              && Number.isFinite(best3x3Z)
+              && (!Number.isFinite(center3x3TipZ) || (best3x3Z - center3x3TipZ) > 0.5 * cellSize)
+            if (!Number.isFinite(best3x3Z) || centerBeats3x3 || nearRimSphereUncertainty || hasCliffIn3x3 || shiftedAtSteepEdge) {
+              if (fallback !== undefined) {
+                z = fallback(x, y, Number.isFinite(best3x3Z) ? best3x3Z : undefined)
+              } else {
+                if (blockPyramid === null) blockPyramid = getCachedHeightBlockPyramid(heightMap)
+                if (rowChords === null) rowChords = getCachedCircularRowChords(neighbourRadius, cellSize)
+                z = safeToolTipZAtWithPyramid(x, y, heightMap, blockPyramid, cutter, pad, rowChords)
+              }
+              if (stats !== undefined) stats.pyramidFallbackCells += 1
+            } else {
+              z = best3x3Z
+              if (stats !== undefined) stats.refined3x3Cells += 1
+            }
+          }
         } else {
           const cFootMin = Math.max(0, col - neighborCells)
           const cFootMax = Math.min(width - 1, col + neighborCells)
@@ -813,8 +957,8 @@ export function refineArgmaxCutterDropF64(
                 if (cellZ > max3x3DataZ) max3x3DataZ = cellZ
               } else {
                 min3x3DataZ = Number.NEGATIVE_INFINITY
+                continue
               }
-              if (!Number.isFinite(cellZ)) continue
               const cx = originX + (c + 0.5) * cellSize
               const dx = cx - x
               const dSq = dx * dx + dySq
@@ -839,15 +983,24 @@ export function refineArgmaxCutterDropF64(
             seedTipZ[at] = best3x3Z
           }
 
-          const winDx = (winCol - col) * cellSize
-          const winDy = (winRow - row) * cellSize
-          const winD = pad > 0 ? Math.max(0, Math.hypot(winDx, winDy) - pad) : Math.hypot(winDx, winDy)
-          const nearRimSphereUncertainty = (
-            (cutter.kind === 'ball' && winD * winD > 0.9 * outerRadiusSq)
-            || (cutter.kind === 'tapered_ball'
-              && winD <= cutter.tanRadius + cellSize
-              && winD * winD > 0.9 * cutter.tipRadius * cutter.tipRadius)
-          )
+          let nearRimSphereUncertainty = false
+          if (cutter.kind === 'ball') {
+            const winDx = (winCol - col) * cellSize
+            const winDy = (winRow - row) * cellSize
+            if (pad === 0) {
+              nearRimSphereUncertainty = (winDx * winDx + winDy * winDy) > 0.9 * outerRadiusSq
+            } else {
+              const winD = Math.max(0, Math.hypot(winDx, winDy) - pad)
+              nearRimSphereUncertainty = winD * winD > 0.9 * outerRadiusSq
+            }
+          } else if (cutter.kind === 'tapered_ball') {
+            const winDx = (winCol - col) * cellSize
+            const winDy = (winRow - row) * cellSize
+            const rawD = Math.hypot(winDx, winDy)
+            const winD = pad > 0 ? Math.max(0, rawD - pad) : rawD
+            nearRimSphereUncertainty = winD <= cutter.tanRadius + cellSize
+              && winD * winD > 0.9 * cutter.tipRadius * cutter.tipRadius
+          }
 
           const hasCliffIn3x3 = Number.isFinite(max3x3DataZ)
             && (!Number.isFinite(min3x3DataZ) || (max3x3DataZ - min3x3DataZ) > cliffJumpThreshold)
@@ -863,9 +1016,13 @@ export function refineArgmaxCutterDropF64(
             || hasNearTie
 
           if (needsPyramid) {
-            z = fallback
-              ? fallback(x, y, Number.isFinite(best3x3Z) ? best3x3Z : undefined)
-              : safeToolTipZAtWithPyramid(x, y, heightMap, blockPyramid, cutter, pad, rowChords)
+            if (fallback !== undefined) {
+              z = fallback(x, y, Number.isFinite(best3x3Z) ? best3x3Z : undefined)
+            } else {
+              if (blockPyramid === null) blockPyramid = getCachedHeightBlockPyramid(heightMap)
+              if (rowChords === null) rowChords = getCachedCircularRowChords(neighbourRadius, cellSize)
+              z = safeToolTipZAtWithPyramid(x, y, heightMap, blockPyramid, cutter, pad, rowChords)
+            }
             if (stats !== undefined) stats.pyramidFallbackCells += 1
           } else {
             z = best3x3Z
@@ -996,6 +1153,15 @@ function compileArgmaxProgram(lease: Webgl2Lease): WebGLProgram {
   return program
 }
 
+let scratchArgmaxReadRgba = new Uint32Array(0)
+
+function getArgmaxReadRgbaScratch(needed: number): Uint32Array {
+  if (scratchArgmaxReadRgba.length < needed) {
+    scratchArgmaxReadRgba = new Uint32Array(needed)
+  }
+  return scratchArgmaxReadRgba
+}
+
 /**
  * Synchronous tiled GPU argmax + `Float64` `3x3` refiner using `OffscreenCanvas` WebGL2.
  * Returns `null` cleanly when below threshold, unsupported, or software-rejected.
@@ -1031,7 +1197,8 @@ export function tryBuildCutterLocationGridGpu(
 
   let gpuOut: { argmaxPacked: Uint32Array; nearTieMask: Uint8Array } | null = null
   try {
-    gpuOut = withWebgl2GpuLease(
+    gpuOut = runWithWebgl2Scope(
+      options.batchScope,
       {
         width: tileInterior,
         height: tileInterior,
@@ -1040,12 +1207,17 @@ export function tryBuildCutterLocationGridGpu(
         requireBlendMinMax: false,
         createCanvas: options.createCanvas,
       },
-      (lease) => {
-        const { gl, scope } = lease
+      (lease, callScope, batch) => {
+        const { gl } = lease
         if (maxTexNeeded > lease.capabilities.maxTextureSize) {
           throw new Error('Tile padded dimensions exceed MAX_TEXTURE_SIZE')
         }
-        const program = compileArgmaxProgram(lease)
+        const program = batch !== null
+          ? batch.getOrCreateProgram('argmax:webgl2', compileArgmaxProgram)
+          : compileArgmaxProgram(lease)
+        if (!program) {
+          throw new Error('Failed to create WebGL2 Argmax program')
+        }
         const fbo = gl.createFramebuffer()
         const vao = gl.createVertexArray()
         const inputTex = gl.createTexture()
@@ -1053,10 +1225,10 @@ export function tryBuildCutterLocationGridGpu(
         if (!fbo || !vao || !inputTex || !outTex) {
           throw new Error('Failed to create WebGL2 Argmax textures/FBO')
         }
-        scope.trackFramebuffer(fbo)
-        scope.trackVertexArray(vao)
-        scope.trackTexture(inputTex)
-        scope.trackTexture(outTex)
+        callScope.trackFramebuffer(fbo)
+        callScope.trackVertexArray(vao)
+        callScope.trackTexture(inputTex)
+        callScope.trackTexture(outTex)
 
         gl.bindTexture(gl.TEXTURE_2D, inputTex)
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
@@ -1119,7 +1291,7 @@ export function tryBuildCutterLocationGridGpu(
 
         const argmaxPacked = new Uint32Array(width * height)
         const nearTieMask = new Uint8Array(width * height)
-        const readRgba = new Uint32Array(tileInterior * tileInterior * 4)
+        const readRgba = getArgmaxReadRgbaScratch(tileInterior * tileInterior * 4)
         const tilePackedOut = new Uint32Array(tileInterior * tileInterior)
         const tileTieOut = new Uint8Array(tileInterior * tileInterior)
 
@@ -1165,20 +1337,27 @@ export function tryBuildCutterLocationGridGpu(
             gl.UNSIGNED_INT,
             readRgba.subarray(0, pxCount * 4),
           )
-          for (let p = 0; p < pxCount; p += 1) {
-            tilePackedOut[p] = readRgba[p * 4]
-            tileTieOut[p] = readRgba[p * 4 + 1] !== 0 ? 1 : 0
+          if (plan.tiles.length === 1) {
+            for (let p = 0; p < pxCount; p += 1) {
+              argmaxPacked[p] = readRgba[p * 4]
+              nearTieMask[p] = readRgba[p * 4 + 1] !== 0 ? 1 : 0
+            }
+          } else {
+            for (let p = 0; p < pxCount; p += 1) {
+              tilePackedOut[p] = readRgba[p * 4]
+              tileTieOut[p] = readRgba[p * 4 + 1] !== 0 ? 1 : 0
+            }
+            stitchHaloTile(argmaxPacked, width, height, tile, tilePackedOut, {
+              srcStride: tile.interiorWidth,
+              srcOffsetX: 0,
+              srcOffsetY: 0,
+            })
+            stitchHaloTile(nearTieMask, width, height, tile, tileTieOut, {
+              srcStride: tile.interiorWidth,
+              srcOffsetX: 0,
+              srcOffsetY: 0,
+            })
           }
-          stitchHaloTile(argmaxPacked, width, height, tile, tilePackedOut, {
-            srcStride: tile.interiorWidth,
-            srcOffsetX: 0,
-            srcOffsetY: 0,
-          })
-          stitchHaloTile(nearTieMask, width, height, tile, tileTieOut, {
-            srcStride: tile.interiorWidth,
-            srcOffsetX: 0,
-            srcOffsetY: 0,
-          })
         }
 
         return { argmaxPacked, nearTieMask }
