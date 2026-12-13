@@ -1,0 +1,277 @@
+/**
+ * Copyright 2026 Franja (Frank) Povazanj
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+import type { Matrix2D } from '../../types/project'
+import {
+  importedModelCacheTransformKey,
+  type ImportedModelCacheTransformInput,
+} from '../importedModelTransform'
+
+/** Strict 128 MiB byte budget for snapshot-scoped derived geometry artifacts. */
+export const WORKER_GEOMETRY_CACHE_MAX_BYTES = 128 * 1024 * 1024
+
+export type WorkerGeometryArtifactKind =
+  | 'heightMap'
+  | 'exactCutterSupport'
+  | 'zSliceContours'
+  | 'meshBuckets'
+
+export interface WorkerGeometryCacheBBox {
+  readonly minX: number
+  readonly maxX: number
+  readonly minY: number
+  readonly maxY: number
+}
+
+export interface WorkerGeometryCacheQueryParams {
+  readonly cellSize?: number
+  readonly bbox?: WorkerGeometryCacheBBox
+  readonly toolRadius?: number
+  readonly toolType?: string
+  readonly vBitAngle?: number | null
+  readonly zLevel?: number
+  readonly decimationTolerance?: number
+  readonly extraKey?: string
+}
+
+export interface WorkerGeometryCacheKeyParams {
+  readonly kind: WorkerGeometryArtifactKind
+  readonly definitionId: string
+  readonly meshHash?: string
+  readonly stl?: (ImportedModelCacheTransformInput & object) | null
+  readonly transform: Matrix2D
+  readonly zTop: number
+  readonly zBottom: number
+  readonly query?: WorkerGeometryCacheQueryParams
+}
+
+export interface WorkerGeometryCacheStats {
+  readonly hits: number
+  readonly misses: number
+  readonly evictions: number
+  readonly residentBytes: number
+  readonly entryCount: number
+  readonly maxBytes: number
+}
+
+export interface GetOrBuildCachedArtifactOptions<T> {
+  readonly estimateBytes?: (artifact: T) => number
+  readonly freeze?: boolean
+}
+
+interface CacheEntry {
+  readonly bytes: number
+  readonly value: unknown
+}
+
+const entries = new Map<string, CacheEntry>()
+let residentBytes = 0
+let hits = 0
+let misses = 0
+let evictions = 0
+
+function formatNumber(value: number | null | undefined): string {
+  if (value === undefined || value === null) return 'none'
+  if (Number.isNaN(value)) return 'NaN'
+  return Object.is(value, -0) ? '0' : String(value)
+}
+
+function formatBBox(bbox: WorkerGeometryCacheBBox | undefined): string {
+  if (!bbox) return 'none'
+  return `${formatNumber(bbox.minX)},${formatNumber(bbox.maxX)},${formatNumber(bbox.minY)},${formatNumber(bbox.maxY)}`
+}
+
+/**
+ * Deterministic key for derived immutable worker geometry artifacts.
+ * Encodes mesh definition/hash, full 2D affine matrix, 3D orientation,
+ * scale, Z span, Bottom-setup turnover mark (`isModelTurnedOver`), and
+ * query parameters (`cellSize`, `bbox`, `toolRadius`, `zLevel`, `decimationTolerance`).
+ */
+export function buildWorkerGeometryCacheKey(params: WorkerGeometryCacheKeyParams): string {
+  const query = params.query
+  return [
+    params.kind,
+    params.definitionId,
+    params.meshHash ?? 'none',
+    importedModelCacheTransformKey(params.stl, params.transform, params.zTop, params.zBottom),
+    formatNumber(query?.cellSize),
+    formatBBox(query?.bbox),
+    formatNumber(query?.toolRadius),
+    query?.toolType ?? 'none',
+    formatNumber(query?.vBitAngle),
+    formatNumber(query?.zLevel),
+    formatNumber(query?.decimationTolerance),
+    query?.extraKey ?? 'none',
+  ].join('|')
+}
+
+/**
+ * Fast, deterministic fingerprint for a transformed triangle mesh buffer when
+ * callers key by buffer contents or complement a `definitionId`.
+ */
+export function meshBufferFingerprint(positions: Float32Array, index: Uint32Array): string {
+  let h1 = 0x811c9dc5 | 0
+  let h2 = 0x811c9dc5 | 0
+  h1 = Math.imul(h1 ^ positions.length, 0x01000193)
+  h2 = Math.imul(h2 ^ index.length, 0x01000193)
+  const posStride = Math.max(1, Math.floor(positions.length / 64))
+  for (let i = 0; i < positions.length; i += posStride) {
+    const scaled = Math.round(positions[i] * 1000) | 0
+    h1 = Math.imul(h1 ^ scaled, 0x01000193)
+    h2 = Math.imul(h2 ^ (i + scaled), 0x01000193)
+  }
+  const idxStride = Math.max(1, Math.floor(index.length / 64))
+  for (let i = 0; i < index.length; i += idxStride) {
+    const v = index[i] | 0
+    h1 = Math.imul(h1 ^ v, 0x01000193)
+    h2 = Math.imul(h2 ^ (i ^ v), 0x01000193)
+  }
+  return `${positions.length}:${index.length}:${(h1 >>> 0).toString(16)}-${(h2 >>> 0).toString(16)}`
+}
+
+/**
+ * Estimate memory footprint in bytes of a derived artifact (`HeightMap`,
+ * `ExactCutterSupport`, Z-slice contour set, or mesh buckets).
+ */
+export function estimateDerivedArtifactBytes(value: unknown, visited = new WeakSet<object>()): number {
+  if (value === null || value === undefined) return 0
+  if (typeof value === 'string') return 32 + value.length * 2
+  if (typeof value !== 'object') return 8
+  if (ArrayBuffer.isView(value)) return value.byteLength
+  if (value instanceof ArrayBuffer) return value.byteLength
+  if (visited.has(value)) return 0
+  visited.add(value)
+
+  if (Array.isArray(value)) {
+    let total = 32 + value.length * 8
+    for (let i = 0; i < value.length; i += 1) {
+      total += estimateDerivedArtifactBytes(value[i], visited)
+    }
+    return total
+  }
+
+  let total = 64
+  const record = value as Record<string, unknown>
+  for (const key of Object.keys(record)) {
+    total += estimateDerivedArtifactBytes(record[key], visited)
+  }
+  return total
+}
+
+/**
+ * Recursively freeze plain objects and arrays on a cached artifact while
+ * skipping TypedArray views / ArrayBuffers (`Object.freeze` throws on
+ * populated ArrayBufferViews) and functions.
+ */
+export function freezeCachedArtifact<T>(value: T, visited = new WeakSet<object>()): Readonly<T> {
+  if (value === null || typeof value !== 'object') return value
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return value
+  if (visited.has(value)) return value
+  visited.add(value)
+
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      freezeCachedArtifact(value[i], visited)
+    }
+    return Object.freeze(value)
+  }
+
+  const record = value as Record<string, unknown>
+  for (const key of Object.keys(record)) {
+    freezeCachedArtifact(record[key], visited)
+  }
+  return Object.freeze(value)
+}
+
+/** Look up an already-cached artifact without building on miss. */
+export function getCachedArtifact<T>(key: string): Readonly<T> | undefined {
+  const entry = entries.get(key)
+  if (!entry) return undefined
+  entries.delete(key)
+  entries.set(key, entry)
+  hits += 1
+  return entry.value as Readonly<T>
+}
+
+/**
+ * Return a cached derived artifact or build, freeze, and insert it under the
+ * 128 MiB LRU budget. Entries exceeding 128 MiB are returned directly without
+ * retaining or evicting smaller entries.
+ */
+export function getOrBuildCachedArtifact<T>(
+  key: string,
+  build: () => T,
+  options?: GetOrBuildCachedArtifactOptions<T>,
+): Readonly<T> {
+  const existing = entries.get(key)
+  if (existing) {
+    entries.delete(key)
+    entries.set(key, existing)
+    hits += 1
+    return existing.value as Readonly<T>
+  }
+
+  misses += 1
+  const built = build()
+  const shouldFreeze = options?.freeze ?? true
+  const value = shouldFreeze ? freezeCachedArtifact(built) : (built as Readonly<T>)
+  const rawBytes = options?.estimateBytes ? options.estimateBytes(built) : estimateDerivedArtifactBytes(built)
+  const bytes = Number.isFinite(rawBytes) && rawBytes > 0 ? Math.ceil(rawBytes) : 64
+
+  if (bytes > WORKER_GEOMETRY_CACHE_MAX_BYTES) {
+    return value
+  }
+
+  while (entries.size > 0 && residentBytes + bytes > WORKER_GEOMETRY_CACHE_MAX_BYTES) {
+    const oldestKey = entries.keys().next().value
+    if (oldestKey === undefined) break
+    const oldest = entries.get(oldestKey)
+    entries.delete(oldestKey)
+    if (oldest) {
+      residentBytes = Math.max(0, residentBytes - oldest.bytes)
+    }
+    evictions += 1
+  }
+
+  entries.set(key, { bytes, value })
+  residentBytes += bytes
+  return value
+}
+
+/** Clear all cached worker geometry artifacts and reset `residentBytes` to 0. */
+export function clearWorkerGeometryCache(): void {
+  entries.clear()
+  residentBytes = 0
+}
+
+/** Snapshot of cache hit/miss/eviction counters and resident memory usage. */
+export function getWorkerGeometryCacheStats(): WorkerGeometryCacheStats {
+  return {
+    hits,
+    misses,
+    evictions,
+    residentBytes,
+    entryCount: entries.size,
+    maxBytes: WORKER_GEOMETRY_CACHE_MAX_BYTES,
+  }
+}
+
+/** Reset hit/miss/eviction counters (intended for isolated unit tests). */
+export function resetWorkerGeometryCacheStats(): void {
+  hits = 0
+  misses = 0
+  evictions = 0
+}

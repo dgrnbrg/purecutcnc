@@ -83,6 +83,36 @@ export function importedModelTransformKey(transform: Matrix2D): string {
   return [transform.a, transform.b, transform.c, transform.d, transform.e, transform.f].join(',')
 }
 
+export interface ImportedModelCacheTransformInput {
+  scale?: number | null
+  axisSwap?: string | null
+  orientation?: ModelOrientation | null
+}
+
+/**
+ * Canonical cache-key fragment capturing every transform input for an imported
+ * model in a setup frame: axis swap, uniform scale, 3D orientation, 2D affine
+ * matrix, Z span, and Bottom-setup turnover mark (`isModelTurnedOver`).
+ */
+export function importedModelCacheTransformKey(
+  stl: (ImportedModelCacheTransformInput & object) | null | undefined,
+  transform: Matrix2D,
+  zTop: number,
+  zBottom: number,
+): string {
+  const safeTop = Object.is(zTop, -0) ? 0 : zTop
+  const safeBottom = Object.is(zBottom, -0) ? 0 : zBottom
+  return [
+    stl?.axisSwap ?? 'none',
+    stl?.scale ?? 1,
+    modelOrientationKey(stl?.orientation),
+    importedModelTransformKey(transform),
+    safeTop,
+    safeBottom,
+    isModelTurnedOver(stl) ? 'turned-over' : 'as-placed',
+  ].join('|')
+}
+
 // ============================================================================
 // Post-import 3D orientation (issue #241)
 // ============================================================================
