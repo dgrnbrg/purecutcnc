@@ -42,6 +42,14 @@ import {
   safeToolTipZAtWithPyramid,
   type PyramidCutterProfile,
 } from './surfacePyramid'
+import {
+  getCachedHeightMapPyramid,
+  latticeDipBound,
+  queryPyramidSmoothContact,
+  queryPyramidToolTipZ,
+  segmentClearsPyramid,
+  toPyramidCutterProfile,
+} from './heightMapPyramid'
 import { buildExactCutterSupport, type ExactCutterSupport } from './exactCutterSupport'
 import { buildLiftedLink, liftedLinkMoves } from './liftedLink'
 import { effectiveToolTipRadius, taperedBallSurfaceOffset, type TaperedBallProfile } from '../../taperedBallGeometry'
@@ -1043,6 +1051,28 @@ function taperedBallSafeToolTipZAt(
   const radiusSq = toolRadius * toolRadius
   const neighbourRadius = toolRadius + pad
   const neighborCells = Math.ceil(neighbourRadius / cellSize)
+  if (neighborCells >= 8) {
+    const pyramidProfile: PyramidCutterProfile = {
+      kind: 'tapered_ball',
+      shankRadius: profile.outerRadius,
+      tipRadius: profile.tipRadius,
+      cotTaperAngle: profile.cotBeta,
+      cuttingLength: profile.cuttingLength,
+      tanRadius: profile.tanRadius,
+      fluteTopRadius: profile.fluteTopRadius,
+      coneOffset: profile.apexOffset,
+    }
+    return queryPyramidToolTipZ(
+      x,
+      y,
+      heightMap,
+      getCachedHeightMapPyramid(heightMap),
+      pyramidProfile,
+      pad,
+      undefined,
+      shankTracker,
+    )
+  }
   const col = Math.floor((x - originX) / cellSize)
   const row = Math.floor((y - originY) / cellSize)
   const minC = col - neighborCells > 0 ? col - neighborCells : 0
@@ -1202,6 +1232,19 @@ export function safeToolTipZAt(
     return taperedBallSafeToolTipZAt(x, y, heightMap, tool.taperedBall, pad, shankTracker)
   }
   const profile = getPyramidCutterProfile(tool)
+  const neighborCells = Math.ceil((tool.radius + pad) / heightMap.cellSize)
+  if (neighborCells >= 8) {
+    return queryPyramidToolTipZ(
+      x,
+      y,
+      heightMap,
+      getCachedHeightMapPyramid(heightMap),
+      profile,
+      pad,
+      undefined,
+      shankTracker,
+    )
+  }
   const pyramid = getCachedHeightBlockPyramid(heightMap)
   const chords = getCachedCircularRowChords(tool.radius + pad, heightMap.cellSize)
   return safeToolTipZAtWithPyramid(x, y, heightMap, pyramid, profile, pad, chords)
@@ -1263,6 +1306,7 @@ export function buildStraightSurfaceLinkCheck(
 ): (from: ToolpathPoint, to: ToolpathPoint) => boolean {
   const { heightMap, tool, axialLeave, linkInside, retainedCheck, support, minCutZAtPoint } = options
   const spacing = heightMap.cellSize / 2
+  const pyramid = getCachedHeightMapPyramid(heightMap)
   return (from: ToolpathPoint, to: ToolpathPoint): boolean => {
     if (!linkInside(from, to)) return false
     // Exact: a link that dips half a height-map cell into a pocket wall or a
@@ -1273,6 +1317,9 @@ export function buildStraightSurfaceLinkCheck(
     const dz = to.z - from.z
     const length = Math.hypot(dx, dy)
     if (length === 0) return true
+    if (segmentClearsPyramid(from, to, heightMap, pyramid, tool, axialLeave, support, minCutZAtPoint)) {
+      return true
+    }
     const steps = Math.max(2, Math.ceil(length / spacing))
     for (let i = 1; i < steps; i += 1) {
       const t = i / steps
@@ -1393,114 +1440,130 @@ export function smoothToolTipZAt(
 
   const isBall = tool.type === 'ball_endmill'
   const trackShank = shankTracker !== undefined && checkShank
-  const cellSlack = trackShank ? 1e-9 : 1e-12
-  const pyramid = getCachedHeightBlockPyramid(heightMap)
-  const rowChords = getCachedCircularRowChords(radius, cellSize)
-  let seededCenter = false
+  if (reach >= 8) {
+    const contact = queryPyramidSmoothContact(
+      x,
+      y,
+      heightMap,
+      getCachedHeightMapPyramid(heightMap),
+      toPyramidCutterProfile(tool),
+      shankTracker,
+    )
+    direct = contact.direct
+    contactCol = contact.contactCol
+    contactRow = contact.contactRow
+    bestFluteDirect = contact.bestFluteDirect
+    bestShankDirect = contact.bestShankDirect
+  } else {
+    const cellSlack = trackShank ? 1e-9 : 1e-12
+    const pyramid = getCachedHeightBlockPyramid(heightMap)
+    const rowChords = getCachedCircularRowChords(radius, cellSize)
+    let seededCenter = false
 
-  if (row >= minR && row <= maxR && col >= minC && col <= maxC) {
-    seededCenter = true
-    const centerZ = data[row * width + col]
-    if (Number.isFinite(centerZ)) {
-      const dx = originX + (col + 0.5) * cellSize - x
-      const dy = originY + (row + 0.5) * cellSize - y
-      const dSq = dx * dx + dy * dy
-      if (dSq <= radiusSq) {
-        const z = constrainedTipZ(centerZ, dSq, tool, cotHalfAngle)
-        if (checkShank) {
-          if (dSq > fluteTopSq) {
-            bestShankDirect = z
-          } else {
-            bestFluteDirect = z
-          }
-        }
-        direct = z
-        contactCol = col
-        contactRow = row
-      }
-    }
-  }
-
-  const bCols = pyramid.cols
-  const blockMaxZ = pyramid.maxZ
-  const br0 = minR >> 2
-  const br1 = maxR >> 2
-  const bc0 = minC >> 2
-  const bc1 = maxC >> 2
-
-  for (let br = br0; br <= br1; br += 1) {
-    const rStart = (br << 2) < minR ? minR : (br << 2)
-    const rEnd = (br << 2) + 3 > maxR ? maxR : (br << 2) + 3
-    const minDr = row < rStart ? rStart - row : row > rEnd ? row - rEnd : 0
-    const maxDcInBlockRow = minDr < rowChords.length ? rowChords[minDr] : -1
-    if (maxDcInBlockRow < 0) continue
-
-    const bcStart = (col - maxDcInBlockRow) >> 2 > bc0 ? (col - maxDcInBlockRow) >> 2 : bc0
-    const bcEnd = (col + maxDcInBlockRow) >> 2 < bc1 ? (col + maxDcInBlockRow) >> 2 : bc1
-    if (bcStart > bcEnd) continue
-
-    const yLo = originY + (rStart + 0.5) * cellSize
-    const yHi = originY + (rEnd + 0.5) * cellSize
-    const dyMin = y < yLo ? yLo - y : y > yHi ? y - yHi : 0
-    const dyMinSq = dyMin * dyMin
-    const bOff = br * bCols
-
-    for (let bc = bcStart; bc <= bcEnd; bc += 1) {
-      const bm = blockMaxZ[bOff + bc]
-      if (!Number.isFinite(bm) || !(bm + cellSlack > direct)) continue
-
-      const cStart = (bc << 2) < minC ? minC : (bc << 2)
-      const cEnd = (bc << 2) + 3 > maxC ? maxC : (bc << 2) + 3
-      const xLo = originX + (cStart + 0.5) * cellSize
-      const xHi = originX + (cEnd + 0.5) * cellSize
-      const dxMin = x < xLo ? xLo - x : x > xHi ? x - xHi : 0
-      const dMinSq = dxMin * dxMin + dyMinSq
-      if (dMinSq > radiusSq + 1e-11 * radiusSq) continue
-
-      let minOffset = 0
-      if (isBall) {
-        minOffset = radius - Math.sqrt(Math.max(0, radiusSq - dMinSq))
-      } else if (taperedBall !== null) {
-        const dMin = Math.sqrt(dMinSq)
-        minOffset = dMin <= taperedBall.fluteTopRadius
-          ? taperedBallSurfaceOffset(taperedBall, dMin)
-          : taperedBall.cuttingLength
-      } else if (cotHalfAngle > 0) {
-        minOffset = Math.sqrt(dMinSq) * cotHalfAngle
-      }
-      const pruneSlack = Number.isFinite(direct) ? (trackShank ? 1e-9 : 1e-11) * (1 + (direct > 0 ? direct : -direct)) : 0
-      if (bm - minOffset < direct - pruneSlack) continue
-
-      for (let r = rStart; r <= rEnd; r += 1) {
-        const dr = r >= row ? r - row : row - r
-        const dcMax = dr < rowChords.length ? rowChords[dr] : -1
-        if (dcMax < 0) continue
-        const ncLo = col - dcMax > cStart ? col - dcMax : cStart
-        const ncHi = col + dcMax < cEnd ? col + dcMax : cEnd
-        if (ncLo > ncHi) continue
-
-        const dy = originY + (r + 0.5) * cellSize - y
-        const dySq = dy * dy
-        const rowOff = r * width
-        for (let c = ncLo; c <= ncHi; c += 1) {
-          if (seededCenter && r === row && c === col) continue
-          const cellZ = data[rowOff + c]
-          if (!Number.isFinite(cellZ) || !(cellZ + cellSlack > direct)) continue
-          const dx = originX + (c + 0.5) * cellSize - x
-          const dSq = dx * dx + dySq
-          if (dSq > radiusSq) continue
-          const z = constrainedTipZ(cellZ, dSq, tool, cotHalfAngle)
+    if (row >= minR && row <= maxR && col >= minC && col <= maxC) {
+      seededCenter = true
+      const centerZ = data[row * width + col]
+      if (Number.isFinite(centerZ)) {
+        const dx = originX + (col + 0.5) * cellSize - x
+        const dy = originY + (row + 0.5) * cellSize - y
+        const dSq = dx * dx + dy * dy
+        if (dSq <= radiusSq) {
+          const z = constrainedTipZ(centerZ, dSq, tool, cotHalfAngle)
           if (checkShank) {
             if (dSq > fluteTopSq) {
-              if (z > bestShankDirect) bestShankDirect = z
-            } else if (z > bestFluteDirect) {
+              bestShankDirect = z
+            } else {
               bestFluteDirect = z
             }
           }
-          if (z > direct || (z === direct && (r < contactRow || (r === contactRow && c < contactCol)))) {
-            direct = z
-            contactCol = c
-            contactRow = r
+          direct = z
+          contactCol = col
+          contactRow = row
+        }
+      }
+    }
+
+    const bCols = pyramid.cols
+    const blockMaxZ = pyramid.maxZ
+    const br0 = minR >> 2
+    const br1 = maxR >> 2
+    const bc0 = minC >> 2
+    const bc1 = maxC >> 2
+
+    for (let br = br0; br <= br1; br += 1) {
+      const rStart = (br << 2) < minR ? minR : (br << 2)
+      const rEnd = (br << 2) + 3 > maxR ? maxR : (br << 2) + 3
+      const minDr = row < rStart ? rStart - row : row > rEnd ? row - rEnd : 0
+      const maxDcInBlockRow = minDr < rowChords.length ? rowChords[minDr] : -1
+      if (maxDcInBlockRow < 0) continue
+
+      const bcStart = (col - maxDcInBlockRow) >> 2 > bc0 ? (col - maxDcInBlockRow) >> 2 : bc0
+      const bcEnd = (col + maxDcInBlockRow) >> 2 < bc1 ? (col + maxDcInBlockRow) >> 2 : bc1
+      if (bcStart > bcEnd) continue
+
+      const yLo = originY + (rStart + 0.5) * cellSize
+      const yHi = originY + (rEnd + 0.5) * cellSize
+      const dyMin = y < yLo ? yLo - y : y > yHi ? y - yHi : 0
+      const dyMinSq = dyMin * dyMin
+      const bOff = br * bCols
+
+      for (let bc = bcStart; bc <= bcEnd; bc += 1) {
+        const bm = blockMaxZ[bOff + bc]
+        if (!Number.isFinite(bm) || !(bm + cellSlack > direct)) continue
+
+        const cStart = (bc << 2) < minC ? minC : (bc << 2)
+        const cEnd = (bc << 2) + 3 > maxC ? maxC : (bc << 2) + 3
+        const xLo = originX + (cStart + 0.5) * cellSize
+        const xHi = originX + (cEnd + 0.5) * cellSize
+        const dxMin = x < xLo ? xLo - x : x > xHi ? x - xHi : 0
+        const dMinSq = dxMin * dxMin + dyMinSq
+        if (dMinSq > radiusSq + 1e-11 * radiusSq) continue
+
+        let minOffset = 0
+        if (isBall) {
+          minOffset = radius - Math.sqrt(Math.max(0, radiusSq - dMinSq))
+        } else if (taperedBall !== null) {
+          const dMin = Math.sqrt(dMinSq)
+          minOffset = dMin <= taperedBall.fluteTopRadius
+            ? taperedBallSurfaceOffset(taperedBall, dMin)
+            : taperedBall.cuttingLength
+        } else if (cotHalfAngle > 0) {
+          minOffset = Math.sqrt(dMinSq) * cotHalfAngle
+        }
+        const pruneSlack = Number.isFinite(direct) ? (trackShank ? 1e-9 : 1e-11) * (1 + (direct > 0 ? direct : -direct)) : 0
+        if (bm - minOffset < direct - pruneSlack) continue
+
+        for (let r = rStart; r <= rEnd; r += 1) {
+          const dr = r >= row ? r - row : row - r
+          const dcMax = dr < rowChords.length ? rowChords[dr] : -1
+          if (dcMax < 0) continue
+          const ncLo = col - dcMax > cStart ? col - dcMax : cStart
+          const ncHi = col + dcMax < cEnd ? col + dcMax : cEnd
+          if (ncLo > ncHi) continue
+
+          const dy = originY + (r + 0.5) * cellSize - y
+          const dySq = dy * dy
+          const rowOff = r * width
+          for (let c = ncLo; c <= ncHi; c += 1) {
+            if (seededCenter && r === row && c === col) continue
+            const cellZ = data[rowOff + c]
+            if (!Number.isFinite(cellZ) || !(cellZ + cellSlack > direct)) continue
+            const dx = originX + (c + 0.5) * cellSize - x
+            const dSq = dx * dx + dySq
+            if (dSq > radiusSq) continue
+            const z = constrainedTipZ(cellZ, dSq, tool, cotHalfAngle)
+            if (checkShank) {
+              if (dSq > fluteTopSq) {
+                if (z > bestShankDirect) bestShankDirect = z
+              } else if (z > bestFluteDirect) {
+                bestFluteDirect = z
+              }
+            }
+            if (z > direct || (z === direct && (r < contactRow || (r === contactRow && c < contactCol)))) {
+              direct = z
+              contactCol = c
+              contactRow = r
+            }
           }
         }
       }
@@ -1555,27 +1618,6 @@ export function smoothToolTipZAt(
     shankTracker.hit = true
   }
   return best > ceiling ? ceiling : best
-}
-
-/**
- * The deepest a single-sample lattice read can sit below the reads around it:
- * the tool's drop at `h`, half a cell's diagonal, the farthest any point is from
- * its nearest centre (issue #1212). Zero for a flat end mill, whose read does
- * not fall off with distance.
- */
-function latticeDipBound(cellSize: number, tool: NormalizedTool): number {
-  const h = cellSize * Math.SQRT1_2
-  if (tool.type === 'ball_endmill') {
-    const radius = tool.radius
-    return h >= radius ? radius : radius - Math.sqrt(radius * radius - h * h)
-  }
-  if (tool.type === 'tapered_ball_endmill' && tool.taperedBall) {
-    return taperedBallSurfaceOffset(tool.taperedBall, Math.min(h, tool.taperedBall.outerRadius))
-  }
-  if (tool.type === 'v_bit' && tool.vBitAngle && tool.vBitAngle > 0) {
-    return h / Math.tan((tool.vBitAngle / 2) * Math.PI / 180)
-  }
-  return 0
 }
 
 /**
@@ -2046,7 +2088,7 @@ export function generateFinishSurfaceParallel(
     ? (2 * sFlat <= sMax ? Math.max(effectiveSMin, 2 * sFlat) : Math.max(effectiveSMin, Math.min(sMax, sFlat)))
     : Math.max(effectiveSMin, Math.min(sMax, sFlat))
   const slopeDomain = buildSurfaceSlopeDomain(operation, heightMap,
-    (x, y) => safeToolTipZAt(x, y, heightMap, tool), warnings)
+    (x, y) => safeToolTipZAt(x, y, heightMap, tool), warnings, tool)
   if (slopeDomain !== null && slopeDomain.length === 0) return { moves: [], stepLevels: new Set() }
   let linkInSlopeDomain: ((from: Point, to: Point) => boolean) | null = null
   let linkInPlannedDomain: ((from: Point, to: Point) => boolean) | null = null
