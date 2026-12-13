@@ -25,11 +25,14 @@ import { MM_PER_INCH, type Units } from '../../utils/units'
 import {
   buildCumulativeModelKeepOutPlan,
   buildCumulativeModelKeepOuts,
+  finishModelSlabUndercutFromShadow,
   modelMayHaveUndercut,
   modelSlabUndercutPaths,
+  modelSlabUndercutShadowPaths,
   resolveClosedModelSection,
   sliceDecimationTolerance,
   type ImportedModelSection,
+  type UndercutRasterScratch,
 } from './modelSection'
 import { differenceClipperPaths, pointInClipperPaths } from './modelProtection'
 import { DEFAULT_CLIPPER_SCALE } from './geometry'
@@ -325,6 +328,43 @@ function testLargeInchRasterCapNoPhantomRingsAndCoversOverhang(): void {
   assert(!pointInClipperPaths(keepOut, { x: 4.05, y: 1.5 }), 'keep-out stays tight outside the lip under raster cap')
 }
 
+function testShadowKeepOutFilteringAndInPlaceMutation(): void {
+  console.log('Testing modelSlabUndercutShadowPaths keepOut filtering & in-place Float32Array mutation safety...')
+  // A 1 x 1 box at TOLERANCE = 0.002 (cell = 0.001, ~1000x1000 cells, 16x16 tiles)
+  // skips interior tiles when keepOut is supplied, while keepOut=null marks all tiles.
+  const straight = mesh(box(0, 0, 0, 1, 1, 2))
+  const lower = resolveClosedModelSection(straight, 0.5, TOLERANCE).paths
+  const scratchWithKeepOut: UndercutRasterScratch = { buffers: null }
+  const filtered = modelSlabUndercutShadowPaths(straight, 0.5, 1.5, TOLERANCE, scratchWithKeepOut, 'mm', lower)
+  assert(
+    finishModelSlabUndercutFromShadow(filtered.shadow, lower, filtered.margin).length === 0,
+    'non-undercut slab finishes to empty undercut paths',
+  )
+  const filteredActive = scratchWithKeepOut.tileStats?.activeTiles ?? 0
+  const filteredSkipped = scratchWithKeepOut.tileStats?.skippedTiles ?? 0
+
+  const scratchNoKeepOut: UndercutRasterScratch = { buffers: null }
+  const full = modelSlabUndercutShadowPaths(straight, 0.5, 1.5, TOLERANCE, scratchNoKeepOut, 'mm', null)
+  const fullActive = scratchNoKeepOut.tileStats?.activeTiles ?? 0
+  assert(full.shadow.length > 0, 'same slab without keepOut extracts full interior shadow')
+  assert(filteredSkipped > 0, `keepOut must skip interior tiles, got skippedTiles=${filteredSkipped}`)
+  assert(
+    filteredActive < fullActive,
+    `keepOut must reduce activeTiles (${filteredActive} vs ${fullActive})`,
+  )
+
+  // In-place Float32Array mutation on a fresh host must not be poisoned by a global WeakMap hash.
+  const mutable = mesh(box(0, 0, 0, 2, 2, 1))
+  const before = resolveClosedModelSection(mutable, 0.5, TOLERANCE)
+  assert(before.paths.length > 0, 'initial box slice exists')
+  for (let i = 0; i < mutable.positions.length; i += 3) {
+    mutable.positions[i] += 10
+  }
+  const after = resolveClosedModelSection(mutable, 0.5, TOLERANCE)
+  assert(!pointInClipperPaths(after.paths, { x: 1, y: 1 }), 'in-place mutated mesh no longer covers (1, 1)')
+  assert(pointInClipperPaths(after.paths, { x: 11, y: 1 }), 'in-place mutated mesh covers shifted (11, 1)')
+}
+
 testLipBetweenLevels()
 testUndercutCheck()
 testNoUndercutAddsNothing()
@@ -334,4 +374,5 @@ testSliceDecimationToleranceUnits()
 testInchNoUndercutAddsNothing()
 testInchOverhangKeepOutAreaParity()
 testLargeInchRasterCapNoPhantomRingsAndCoversOverhang()
+testShadowKeepOutFilteringAndInPlaceMutation()
 console.log('modelSection tests passed')

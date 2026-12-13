@@ -58,6 +58,7 @@ import {
   queryPyramidToolTipZ,
   segmentClearsPyramid,
   toPyramidCutterProfile,
+  type HeightMapPyramid,
 } from './heightMapPyramid'
 import { buildExactCutterSupport, type ExactCutterSupport } from './exactCutterSupport'
 import { buildLiftedLink, liftedLinkMoves } from './liftedLink'
@@ -1136,6 +1137,25 @@ function getPyramidCutterProfile(tool: NormalizedTool): PyramidCutterProfile {
   return profile
 }
 
+const taperedBallPyramidProfileCache = new WeakMap<TaperedBallProfile, PyramidCutterProfile>()
+
+function getTaperedBallPyramidProfile(profile: TaperedBallProfile): PyramidCutterProfile {
+  const cached = taperedBallPyramidProfileCache.get(profile)
+  if (cached !== undefined) return cached
+  const built: PyramidCutterProfile = {
+    kind: 'tapered_ball',
+    shankRadius: profile.outerRadius,
+    tipRadius: profile.tipRadius,
+    cotTaperAngle: profile.cotBeta,
+    cuttingLength: profile.cuttingLength,
+    tanRadius: profile.tanRadius,
+    fluteTopRadius: profile.fluteTopRadius,
+    coneOffset: profile.apexOffset,
+  }
+  taperedBallPyramidProfileCache.set(profile, built)
+  return built
+}
+
 function taperedBallSafeToolTipZAt(
   x: number,
   y: number,
@@ -1149,23 +1169,13 @@ function taperedBallSafeToolTipZAt(
   const radiusSq = toolRadius * toolRadius
   const neighbourRadius = toolRadius + pad
   const neighborCells = Math.ceil(neighbourRadius / cellSize)
-  if (neighborCells >= 8) {
-    const pyramidProfile: PyramidCutterProfile = {
-      kind: 'tapered_ball',
-      shankRadius: profile.outerRadius,
-      tipRadius: profile.tipRadius,
-      cotTaperAngle: profile.cotBeta,
-      cuttingLength: profile.cuttingLength,
-      tanRadius: profile.tanRadius,
-      fluteTopRadius: profile.fluteTopRadius,
-      coneOffset: profile.apexOffset,
-    }
+  if (neighborCells >= 24) {
     return queryPyramidToolTipZ(
       x,
       y,
       heightMap,
       getCachedHeightMapPyramid(heightMap),
-      pyramidProfile,
+      getTaperedBallPyramidProfile(profile),
       pad,
       undefined,
       shankTracker,
@@ -1331,7 +1341,7 @@ export function safeToolTipZAt(
   }
   const profile = getPyramidCutterProfile(tool)
   const neighborCells = Math.ceil((tool.radius + pad) / heightMap.cellSize)
-  if (neighborCells >= 8) {
+  if (neighborCells >= 24) {
     return queryPyramidToolTipZ(
       x,
       y,
@@ -1403,8 +1413,14 @@ export function buildStraightSurfaceLinkCheck(
   options: StraightSurfaceLinkCheckOptions,
 ): (from: ToolpathPoint, to: ToolpathPoint) => boolean {
   const { heightMap, tool, axialLeave, linkInside, retainedCheck, support, minCutZAtPoint } = options
-  const spacing = heightMap.cellSize / 2
-  const pyramid = getCachedHeightMapPyramid(heightMap)
+  const cellSize = heightMap.cellSize
+  const spacing = cellSize / 2
+  const outerRadius = tool.type === 'tapered_ball_endmill' && tool.taperedBall
+    ? tool.taperedBall.outerRadius
+    : tool.radius
+  const neighborCells = cellSize > 0 ? Math.ceil(outerRadius / cellSize) : 0
+  const minLinkLength = 4 * cellSize
+  let pyramid: HeightMapPyramid | null = null
   return (from: ToolpathPoint, to: ToolpathPoint): boolean => {
     if (!linkInside(from, to)) return false
     // Exact: a link that dips half a height-map cell into a pocket wall or a
@@ -1415,8 +1431,11 @@ export function buildStraightSurfaceLinkCheck(
     const dz = to.z - from.z
     const length = Math.hypot(dx, dy)
     if (length === 0) return true
-    if (segmentClearsPyramid(from, to, heightMap, pyramid, tool, axialLeave, support, minCutZAtPoint)) {
-      return true
+    if (length >= minLinkLength && neighborCells >= 12) {
+      if (pyramid === null) pyramid = getCachedHeightMapPyramid(heightMap)
+      if (segmentClearsPyramid(from, to, heightMap, pyramid, tool, axialLeave, support, minCutZAtPoint)) {
+        return true
+      }
     }
     const steps = Math.max(2, Math.ceil(length / spacing))
     for (let i = 1; i < steps; i += 1) {
@@ -1538,7 +1557,7 @@ export function smoothToolTipZAt(
 
   const isBall = tool.type === 'ball_endmill'
   const trackShank = shankTracker !== undefined && checkShank
-  if (reach >= 8) {
+  if (reach >= 24) {
     const contact = queryPyramidSmoothContact(
       x,
       y,
@@ -1617,19 +1636,22 @@ export function smoothToolTipZAt(
         const dMinSq = dxMin * dxMin + dyMinSq
         if (dMinSq > radiusSq + 1e-11 * radiusSq) continue
 
-        let minOffset = 0
-        if (isBall) {
-          minOffset = radius - Math.sqrt(Math.max(0, radiusSq - dMinSq))
-        } else if (taperedBall !== null) {
-          const dMin = Math.sqrt(dMinSq)
-          minOffset = dMin <= taperedBall.fluteTopRadius
-            ? taperedBallSurfaceOffset(taperedBall, dMin)
-            : taperedBall.cuttingLength
-        } else if (cotHalfAngle > 0) {
-          minOffset = Math.sqrt(dMinSq) * cotHalfAngle
-        }
         const pruneSlack = Number.isFinite(direct) ? (trackShank ? 1e-9 : 1e-11) * (1 + (direct > 0 ? direct : -direct)) : 0
-        if (bm - minOffset < direct - pruneSlack) continue
+        if (isBall) {
+          const u = radius + direct - bm - pruneSlack
+          if (u > 0 && radiusSq - dMinSq < u * u) continue
+        } else {
+          let minOffset = 0
+          if (taperedBall !== null) {
+            const dMin = Math.sqrt(dMinSq)
+            minOffset = dMin <= taperedBall.fluteTopRadius
+              ? taperedBallSurfaceOffset(taperedBall, dMin)
+              : taperedBall.cuttingLength
+          } else if (cotHalfAngle > 0) {
+            minOffset = Math.sqrt(dMinSq) * cotHalfAngle
+          }
+          if (bm - minOffset < direct - pruneSlack) continue
+        }
 
         for (let r = rStart; r <= rEnd; r += 1) {
           const dr = r >= row ? r - row : row - r
