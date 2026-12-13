@@ -28,7 +28,11 @@ import {
   toClipperPath,
 } from './geometry'
 import { simplifyClosedRing } from './arcReconstruction'
-import { getMeshSliceIndex, sliceMeshAtZDetailed } from './meshSlicing'
+import { buildMeshSliceIndex, sliceMeshAtZDetailed, type MeshSliceIndex, type MeshSliceIndexHost } from './meshSlicing'
+import {
+  buildWorkerGeometryCacheKey,
+  getOrBuildCachedArtifact,
+} from './workerGeometryCache'
 import { differenceClipperPaths, offsetClipperPaths, unionClipperPaths, unionClipperPathsEvenOdd } from './modelProtection'
 import { significantSilhouettePaths } from './silhouette'
 
@@ -110,35 +114,107 @@ export function modelSilhouetteClipperPaths(modelFeature: SketchFeature): Clippe
  * separate from closed paths so callers can fall back to the whole silhouette
  * only when no usable cross-section exists (issue #781).
  */
+const IDENTITY_SECTION_MATRIX = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 } as const
+
+function estimateSliceIndexBytes(index: MeshSliceIndex): number {
+  let bucketBytes = 64
+  for (let i = 0; i < index.buckets.length; i += 1) {
+    bucketBytes += 32 + index.buckets[i].length * 8
+  }
+  return 256 + index.triangles.length * 192 + bucketBytes + index.wideTriangles.length * 8
+}
+
+function estimateModelSectionBytes(section: ModelSection): number {
+  let bytes = 96
+  for (let i = 0; i < section.paths.length; i += 1) {
+    bytes += 32 + section.paths[i].length * 32
+  }
+  return bytes
+}
+
+export function exactMeshBufferFingerprint(positions: Float32Array, index: Uint32Array): string {
+  let h1 = 0x811c9dc5 | 0
+  let h2 = 0x811c9dc5 | 0
+  h1 = Math.imul(h1 ^ positions.length, 0x01000193)
+  h2 = Math.imul(h2 ^ index.length, 0x01000193)
+  const posBits = new Uint32Array(positions.buffer, positions.byteOffset, positions.length)
+  for (let i = 0; i < posBits.length; i += 1) {
+    const bits = posBits[i]
+    h1 = Math.imul(h1 ^ bits, 0x01000193)
+    h2 = Math.imul(h2 ^ (i + bits), 0x01000193)
+  }
+  for (let i = 0; i < index.length; i += 1) {
+    const idx = index[i] | 0
+    h1 = Math.imul(h1 ^ idx, 0x01000193)
+    h2 = Math.imul(h2 ^ (i ^ idx), 0x01000193)
+  }
+  return `${positions.length}:${index.length}:${(h1 >>> 0).toString(16)}-${(h2 >>> 0).toString(16)}`
+}
+
+export function getCachedModelSliceIndex(model: MeshSliceIndexHost, meshHash?: string): MeshSliceIndex {
+  if (model.sliceIndex) return model.sliceIndex
+  const resolvedMeshHash = meshHash ?? exactMeshBufferFingerprint(model.positions, model.index)
+  const workerKey = buildWorkerGeometryCacheKey({
+    kind: 'meshBuckets',
+    definitionId: 'model-slice-index',
+    meshHash: resolvedMeshHash,
+    transform: IDENTITY_SECTION_MATRIX,
+    zTop: 0,
+    zBottom: 0,
+  })
+  return getOrBuildCachedArtifact(
+    workerKey,
+    () => buildMeshSliceIndex(model.positions, model.index),
+    { estimateBytes: estimateSliceIndexBytes, freeze: false },
+  )
+}
+
 export function resolveClosedModelSection(
-  model: STLTransformedData,
+  model: MeshSliceIndexHost,
   z: number,
   decimationTolerance: number,
+  meshHash?: string,
 ): ModelSection {
-  const index = getMeshSliceIndex(model)
-  const sampleEpsilon = Math.max(Math.abs(index.maxZ - index.minZ) * 1e-6, 1e-6)
-  const withinModel = z <= index.maxZ - sampleEpsilon && z >= index.minZ - sampleEpsilon
-  if (!withinModel) return EMPTY_MODEL_SECTION
+  const resolvedMeshHash = meshHash ?? exactMeshBufferFingerprint(model.positions, model.index)
+  const workerKey = buildWorkerGeometryCacheKey({
+    kind: 'zSliceContours',
+    definitionId: 'model-section',
+    meshHash: resolvedMeshHash,
+    transform: IDENTITY_SECTION_MATRIX,
+    zTop: 0,
+    zBottom: 0,
+    query: { zLevel: z, decimationTolerance },
+  })
+  return getOrBuildCachedArtifact(
+    workerKey,
+    () => {
+      const index = getCachedModelSliceIndex(model, resolvedMeshHash)
+      const sampleEpsilon = Math.max(Math.abs(index.maxZ - index.minZ) * 1e-6, 1e-6)
+      const withinModel = z <= index.maxZ - sampleEpsilon && z >= index.minZ - sampleEpsilon
+      if (!withinModel) return EMPTY_MODEL_SECTION
 
-  const sampleZ = Math.min(
-    index.maxZ - sampleEpsilon,
-    Math.max(index.minZ + sampleEpsilon, z + sampleEpsilon),
+      const sampleZ = Math.min(
+        index.maxZ - sampleEpsilon,
+        Math.max(index.minZ + sampleEpsilon, z + sampleEpsilon),
+      )
+      const slice = sliceMeshAtZDetailed(index, sampleZ)
+      let deviation = 0
+      const paths = slice.polygons
+        .filter((polygon) => polygon.length >= 3)
+        .map((polygon) => {
+          const simplified = simplifyClosedRing(polygon.map(([x, y]) => ({ x, y })), decimationTolerance)
+          if (simplified.deviation > deviation) deviation = simplified.deviation
+          return toClipperPath(normalizeWinding(simplified.points, false), DEFAULT_CLIPPER_SCALE)
+        })
+
+      return {
+        paths: unionClipperPathsEvenOdd(paths),
+        deviation,
+        openChainCount: slice.openChainCount,
+      }
+    },
+    { estimateBytes: estimateModelSectionBytes },
   )
-  const slice = sliceMeshAtZDetailed(index, sampleZ)
-  let deviation = 0
-  const paths = slice.polygons
-    .filter((polygon) => polygon.length >= 3)
-    .map((polygon) => {
-      const simplified = simplifyClosedRing(polygon.map(([x, y]) => ({ x, y })), decimationTolerance)
-      if (simplified.deviation > deviation) deviation = simplified.deviation
-      return toClipperPath(normalizeWinding(simplified.points, false), DEFAULT_CLIPPER_SCALE)
-    })
-
-  return {
-    paths: unionClipperPathsEvenOdd(paths),
-    deviation,
-    openChainCount: slice.openChainCount,
-  }
 }
 
 /**
@@ -151,6 +227,7 @@ function modelPathsAtLevel(
   warnings: ToolpathWarning[],
   sectionsByFeatureId?: Map<string, ModelSection>,
   growByDeviation = false,
+  modelHosts?: ReadonlyMap<string, { host: MeshSliceIndexHost; meshHash: string }>,
 ): ClipperPath[] {
   return modelSections.flatMap(({ featureId, geometry, silhouettePaths, decimationTolerance }) => {
     // `modelSilhouetteClipperPaths` normalizes outlines clockwise for direct
@@ -165,7 +242,13 @@ function modelPathsAtLevel(
       return cumulativeSilhouettePaths
     }
 
-    const section = resolveClosedModelSection(geometry, z, decimationTolerance)
+    const cached = modelHosts?.get(featureId)
+    const section = resolveClosedModelSection(
+      cached?.host ?? geometry,
+      z,
+      decimationTolerance,
+      cached?.meshHash,
+    )
     sectionsByFeatureId?.set(featureId, section)
     if (section.paths.length > 0) {
       // The simplified ring lies within `deviation` of the exact one on either
@@ -279,9 +362,9 @@ function rasterBuffers(
   }
 }
 
-const modelPlanBounds = new WeakMap<STLTransformedData, { minX: number; minY: number; maxX: number; maxY: number }>()
+const modelPlanBounds = new WeakMap<MeshSliceIndexHost, { minX: number; minY: number; maxX: number; maxY: number }>()
 
-function planBounds(model: STLTransformedData): { minX: number; minY: number; maxX: number; maxY: number } {
+function planBounds(model: MeshSliceIndexHost): { minX: number; minY: number; maxX: number; maxY: number } {
   let bounds = modelPlanBounds.get(model)
   if (!bounds) {
     bounds = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity }
@@ -317,20 +400,65 @@ function planBounds(model: STLTransformedData): { minX: number; minY: number; ma
  * to, then grown by one and a half, so it stays outside the true shadow. Where
  * the model has no undercut nothing is left and the keep-out is unchanged.
  */
+export interface SlabUndercutShadow {
+  shadow: ClipperPath[]
+  margin: number
+}
+
+export function finishModelSlabUndercutFromShadow(
+  shadow: ClipperPath[],
+  keepOut: ClipperPath[],
+  margin: number,
+): ClipperPath[] {
+  if (shadow.length === 0) return []
+  const outside = keepOut.length > 0 ? differenceClipperPaths(shadow, offsetClipperPaths(keepOut, margin)) : shadow
+  if (outside.length === 0) return []
+  const opened = offsetClipperPaths(outside, -margin / 2)
+  return opened.length > 0 ? offsetClipperPaths(opened, margin * 1.5) : []
+}
+
+export function modelSlabUndercutShadowPaths(
+  model: MeshSliceIndexHost,
+  zLow: number,
+  zHigh: number,
+  decimationTolerance: number,
+  scratch: UndercutRasterScratch = { buffers: null },
+  units: Units = 'mm',
+  keepOut: ClipperPath[] | null = null,
+  meshHash?: string,
+): SlabUndercutShadow {
+  return rasterizeSlabUndercutShadow(model, zLow, zHigh, keepOut, decimationTolerance, scratch, units, meshHash)
+}
+
 export function modelSlabUndercutPaths(
-  model: STLTransformedData,
+  model: MeshSliceIndexHost,
   zLow: number,
   zHigh: number,
   keepOut: ClipperPath[],
   decimationTolerance: number,
   scratch: UndercutRasterScratch = { buffers: null },
   units: Units = 'mm',
+  meshHash?: string,
 ): ClipperPath[] {
-  const index = getMeshSliceIndex(model)
+  const { shadow, margin } = rasterizeSlabUndercutShadow(model, zLow, zHigh, keepOut, decimationTolerance, scratch, units, meshHash)
+  return finishModelSlabUndercutFromShadow(shadow, keepOut, margin)
+}
+
+function rasterizeSlabUndercutShadow(
+  model: MeshSliceIndexHost,
+  zLow: number,
+  zHigh: number,
+  keepOut: ClipperPath[] | null,
+  decimationTolerance: number,
+  scratch: UndercutRasterScratch = { buffers: null },
+  units: Units = 'mm',
+  meshHash?: string,
+): SlabUndercutShadow {
+  const index = getCachedModelSliceIndex(model, meshHash)
   const epsilon = Math.max(Math.abs(index.maxZ - index.minZ) * 1e-6, 1e-6)
   const low = zLow + epsilon
   const high = Math.min(zHigh, index.maxZ)
-  if (!(high > low)) return []
+  if (!(high > low)) return { shadow: [], margin: 0 }
   const minMargin = Math.max(
     convertLength(MIN_UNDERCUT_MARGIN_MM, 'mm', units),
     MIN_UNDERCUT_CLIPPER_UNITS / DEFAULT_CLIPPER_SCALE,
@@ -366,12 +494,12 @@ export function modelSlabUndercutPaths(
     cols,
     tileWords,
   )
-  const covered = cell * Math.SQRT1_2 < margin
+  const covered = keepOut !== null && keepOut.length > 0 && cell * Math.SQRT1_2 < margin
     ? rasterCellCentres(keepOut, originX, originY, cell, cols, rows, coveredBuffer)
     : null
   let any = false
-  for (const triangle of index.triangles) {
-    if (triangle.maxZ <= low || triangle.minZ >= high) continue
+  const processTriangle = (triangle: MeshSliceIndex['triangles'][number]): void => {
+    if (triangle.maxZ <= low || triangle.minZ >= high) return
     let buf = slabClipA
     let other = slabClipB
     const { p0, p1, p2 } = triangle
@@ -397,7 +525,7 @@ export function modelSlabUndercutPaths(
       buf = other
       other = tmp
     }
-    if (count < 3) continue
+    if (count < 3) return
     if (markConvexPolygonFlat(
       buf,
       count,
@@ -416,10 +544,33 @@ export function modelSlabUndercutPaths(
       any = true
     }
   }
+  if (index.bucketStep > 0 && index.buckets.length > 0) {
+    const bucketCount = index.buckets.length
+    const firstBucket = Math.max(0, Math.min(bucketCount - 1, Math.floor((low - index.minZ) / index.bucketStep)))
+    const lastBucket = Math.max(0, Math.min(bucketCount - 1, Math.floor((high - index.minZ) / index.bucketStep)))
+    for (let b = firstBucket; b <= lastBucket; b += 1) {
+      const bucket = index.buckets[b]
+      for (let i = 0; i < bucket.length; i += 1) {
+        const tri = bucket[i]
+        if (b > firstBucket) {
+          const startBucket = Math.max(0, Math.min(bucketCount - 1, Math.floor((tri.minZ - index.minZ) / index.bucketStep)))
+          if (startBucket < b) continue
+        }
+        processTriangle(tri)
+      }
+    }
+    for (let i = 0; i < index.wideTriangles.length; i += 1) {
+      processTriangle(index.wideTriangles[i])
+    }
+  } else {
+    for (let i = 0; i < index.triangles.length; i += 1) {
+      processTriangle(index.triangles[i])
+    }
+  }
   const totalTiles = tileCols * tileRows
   if (!any) {
     scratch.tileStats = { totalTiles, activeTiles: 0, skippedTiles: totalTiles }
-    return []
+    return { shadow: [], margin }
   }
 
   let activeTileCount = 0
@@ -446,10 +597,7 @@ export function modelSlabUndercutPaths(
     { originX, originY, cell, scale },
   )
   const shadow = smoothRings(outline, margin / 2)
-  const outside = keepOut.length > 0 ? differenceClipperPaths(shadow, offsetClipperPaths(keepOut, margin)) : shadow
-  if (outside.length === 0) return []
-  const opened = offsetClipperPaths(outside, -margin / 2)
-  return opened.length > 0 ? offsetClipperPaths(opened, margin * 1.5) : []
+  return { shadow, margin }
 }
 
 /** Each ring simplified within `tolerance` (model units), its winding kept. */
@@ -682,7 +830,7 @@ export function markConvexPolygonFlat(
   return any
 }
 
-const modelUndercutChecks = new WeakMap<STLTransformedData, boolean>()
+const modelUndercutChecks = new WeakMap<MeshSliceIndexHost, boolean>()
 
 /**
  * Whether `model` can have an undercut above `floorZ`: material with air under
@@ -706,8 +854,12 @@ const modelUndercutChecks = new WeakMap<STLTransformedData, boolean>()
  * tube with no caps reads as having none, which is the protection it had
  * before.
  */
-export function modelMayHaveUndercut(model: STLTransformedData, floorZ: number): boolean {
-  const index = getMeshSliceIndex(model)
+export function modelMayHaveUndercut(
+  model: MeshSliceIndexHost,
+  floorZ: number,
+  meshHash?: string,
+): boolean {
+  const index = getCachedModelSliceIndex(model, meshHash)
   const epsilon = Math.max(Math.abs(index.maxZ - index.minZ) * 1e-6, 1e-6)
   if (index.minZ > floorZ + epsilon) return true
   const cached = modelUndercutChecks.get(model)
@@ -800,10 +952,18 @@ export function buildCumulativeModelKeepOutPlan(
   let protectedAbovePaths: ClipperPath[] = []
   let previousZ = Number.POSITIVE_INFINITY
   const rasterScratch: UndercutRasterScratch = { buffers: null }
+  const modelHosts = new Map<string, { host: MeshSliceIndexHost; meshHash: string }>()
+  for (const { featureId, geometry } of modelSections) {
+    if (!geometry) continue
+    const meshHash = exactMeshBufferFingerprint(geometry.positions, geometry.index)
+    const host: MeshSliceIndexHost = { positions: geometry.positions, index: geometry.index }
+    host.sliceIndex = getCachedModelSliceIndex(host, meshHash)
+    modelHosts.set(featureId, { host, meshHash })
+  }
 
   for (const z of levels) {
     const sectionsAtLevel = new Map<string, ModelSection>()
-    const pathsAtLevel = modelPathsAtLevel(modelSections, z, warnings, sectionsAtLevel, growByDeviation)
+    const pathsAtLevel = modelPathsAtLevel(modelSections, z, warnings, sectionsAtLevel, growByDeviation, modelHosts)
     if (pathsAtLevel.length > 0) {
       protectedAbovePaths = unionClipperPaths([
         ...protectedAbovePaths,
@@ -816,9 +976,12 @@ export function buildCumulativeModelKeepOutPlan(
       // and a model with no undercut above `z` cannot add anything outside its
       // own section at `z`.
       if (!geometry || !section || (section.paths.length === 0 && section.openChainCount > 0)) return []
-      if (!modelMayHaveUndercut(geometry, z)) return []
+      const cached = modelHosts.get(featureId)
+      const host = cached?.host ?? geometry
+      const meshHash = cached?.meshHash
+      if (!modelMayHaveUndercut(host, z, meshHash)) return []
       const zHigh = previousZ > z ? previousZ : Number.POSITIVE_INFINITY
-      return modelSlabUndercutPaths(geometry, z, zHigh, protectedAbovePaths, decimationTolerance, rasterScratch, units ?? 'mm')
+      return modelSlabUndercutPaths(host, z, zHigh, protectedAbovePaths, decimationTolerance, rasterScratch, units ?? 'mm', meshHash)
     })
     previousZ = z
     if (undercuts.length > 0) {

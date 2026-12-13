@@ -22,7 +22,7 @@ import { effectiveToolTipRadius, taperedBallReach } from '../../taperedBallGeome
 import { cutterSurfaceZ } from '../simulation/tools'
 import { isRestSource, linkedRestSettings } from '../operations/operationChains'
 import type { SurfaceRestInput } from './finishSurface'
-import { DEFAULT_CLIPPER_SCALE, fromClipperPath, normalizeToolForProject, toClipperPath } from './geometry'
+import { DEFAULT_CLIPPER_SCALE, fromClipperPath, normalizeToolForProject, resolveFeatureZSpan, toClipperPath } from './geometry'
 import type { ClosedGuideFragment } from './guideFragments'
 import { differenceClipperPaths, intersectClipperPaths, unionClipperPaths } from './modelProtection'
 import { buildMaskFromClipperPaths } from './regions'
@@ -31,15 +31,66 @@ import { precedingSurfaceStockOperations, type SurfaceStockSourcePass } from './
 import type { ClipperPath, GeneratedRestRegion, NormalizedTool, ToolpathMove, ToolpathResult } from './types'
 import type { ToolpathWarning } from './warningCodes'
 import { warningSeverity } from './warningCodes'
+import { resolvedFeatureMap } from '../../store/helpers/resolveFeatures'
+import { generateStepLevels } from './pocket'
+import type { ComputeJob, ComputeKernelInstance } from '../computePool/protocol'
+import {
+  SURFACE_KERNEL_IDS,
+  runSurfaceKernelBatch,
+  type SurfaceComputePoolProvider,
+} from './surfaceParallelKernels'
 
 const GRID = 1 / DEFAULT_CLIPPER_SCALE
 const SWEEP_TOLERANCE = 4 * GRID
 
 type RestPathGenerator = (operation: Operation, domain?: LinkedRestDomain) => ToolpathResult | null
+type AsyncRestPathGenerator = (
+  operation: Operation,
+  domain?: LinkedRestDomain,
+) => Promise<ToolpathResult | null>
 
 interface CutCoverage {
   radius: number
+  readonly byDepth: Map<number, ClipperPath[]>
+  readonly moves: readonly ToolpathMove[]
+  readonly tool: NormalizedTool
   atDepth(z: number): ClipperPath[]
+}
+
+export interface LinkedRestSweepSetup {
+  readonly priorPasses: ReadonlyArray<{
+    readonly moves: readonly ToolpathMove[]
+    readonly tool: NormalizedTool
+  }>
+}
+
+export interface LinkedRestSweepJob {
+  readonly priorPassIndex: number
+  readonly z: number
+}
+
+export interface LinkedRestSweepResult {
+  readonly priorPassIndex: number
+  readonly z: number
+  readonly swept: ClipperPath[]
+}
+
+export function createLinkedRestSweepKernelInstance(
+  setup: LinkedRestSweepSetup,
+): ComputeKernelInstance<LinkedRestSweepJob, LinkedRestSweepResult> {
+  return {
+    run(jobs) {
+      return jobs.map((job) => {
+        const { priorPassIndex, z } = job.payload
+        const pass = setup.priorPasses[priorPassIndex]
+        const swept = pass ? sweptMovesAtDepth(pass.moves, pass.tool, z) : []
+        return {
+          jobIndex: job.jobIndex,
+          payload: { priorPassIndex, z, swept },
+        }
+      })
+    },
+  }
 }
 
 function offset(paths: ClipperPath[], radius: number, end: number): ClipperPath[] {
@@ -147,7 +198,7 @@ export function dedupeSweepPaths(
 }
 
 /** Sweep a conservative cutter cross section over the part of a cut that reaches z. */
-function sweptMovesAtDepth(moves: readonly ToolpathMove[], tool: NormalizedTool, z: number): ClipperPath[] {
+export function sweptMovesAtDepth(moves: readonly ToolpathMove[], tool: NormalizedTool, z: number): ClipperPath[] {
   const pathsByRadius = new Map<number, ClipperPath[]>()
   let active: { radius: number; points: ClipperPath } | undefined
   for (const move of moves) {
@@ -194,6 +245,9 @@ function coverageFor(result: ToolpathResult, tool: NormalizedTool): CutCoverage 
   const byDepth = new Map<number, ClipperPath[]>()
   return {
     radius: tool.radius,
+    byDepth,
+    moves: result.moves,
+    tool,
     atDepth(z) {
       const cached = byDepth.get(z)
       if (cached) return cached
@@ -201,6 +255,66 @@ function coverageFor(result: ToolpathResult, tool: NormalizedTool): CutCoverage 
       byDepth.set(z, covered)
       return covered
     },
+  }
+}
+
+function collectWarmSweepDepths(
+  project: Project,
+  settings: Operation,
+  priorCoverages: readonly CutCoverage[],
+): number[] {
+  const zSet = new Set<number>()
+  const featuresById = resolvedFeatureMap(project)
+  if (settings.target.source === 'features' && settings.stepdown > 0) {
+    for (const id of settings.target.featureIds) {
+      const feature = featuresById.get(id)
+      if (!feature) continue
+      const span = resolveFeatureZSpan(project, feature)
+      if (span.max > span.min) {
+        for (const z of generateStepLevels(span.max, span.min, settings.stepdown)) {
+          zSet.add(z)
+        }
+      }
+    }
+  }
+  for (const cov of priorCoverages) {
+    for (const m of cov.moves) {
+      if (m.kind === 'cut') {
+        zSet.add(m.to.z)
+      }
+    }
+  }
+  return [...zSet]
+}
+
+export async function warmLinkedRestCoverageAsync(
+  coverages: readonly CutCoverage[],
+  zLevels: readonly number[],
+  surfaceBatchPool?: SurfaceComputePoolProvider,
+): Promise<void> {
+  if (!surfaceBatchPool || coverages.length === 0 || zLevels.length === 0) return
+  const setup: LinkedRestSweepSetup = {
+    priorPasses: coverages.map((cov) => ({ moves: cov.moves, tool: cov.tool })),
+  }
+  const jobs: ComputeJob<LinkedRestSweepJob>[] = []
+  for (let priorPassIndex = 0; priorPassIndex < coverages.length; priorPassIndex += 1) {
+    const cov = coverages[priorPassIndex]
+    for (const z of zLevels) {
+      if (cov.byDepth.has(z)) continue
+      jobs.push({ jobIndex: jobs.length, payload: { priorPassIndex, z } })
+    }
+  }
+  if (jobs.length < 2) return
+  const results = await runSurfaceKernelBatch(
+    surfaceBatchPool,
+    SURFACE_KERNEL_IDS.linkedRestSweep,
+    setup,
+    jobs,
+    createLinkedRestSweepKernelInstance,
+  )
+  for (let i = 0; i < results.length; i += 1) {
+    const { priorPassIndex, z, swept } = results[i].payload
+    coverages[priorPassIndex]?.byDepth.set(z, swept)
   }
 }
 
@@ -276,6 +390,10 @@ function generatedRegions(levels: Map<number, ClipperPath[]>): GeneratedRestRegi
   }))
 }
 
+export interface LinkedRestAsyncOptions {
+  readonly surfaceBatchPool?: SurfaceComputePoolProvider
+}
+
 /** Resolve the prefix once in the same top-down setup frame as the requested pass. */
 export function generateLinkedRest(
   project: Project,
@@ -283,6 +401,34 @@ export function generateLinkedRest(
   prefix: readonly Operation[],
   generate: RestPathGenerator,
 ): ToolpathResult {
+  return runGenerateLinkedRestPipeline(project, operation, prefix, generate, false, undefined) as ToolpathResult
+}
+
+export async function generateLinkedRestAsync(
+  project: Project,
+  operation: Operation,
+  prefix: readonly Operation[],
+  generateAsync: AsyncRestPathGenerator,
+  options?: LinkedRestAsyncOptions,
+): Promise<ToolpathResult> {
+  return await (runGenerateLinkedRestPipeline(
+    project,
+    operation,
+    prefix,
+    generateAsync,
+    true,
+    options?.surfaceBatchPool,
+  ) as Promise<ToolpathResult>)
+}
+
+function runGenerateLinkedRestPipeline(
+  project: Project,
+  operation: Operation,
+  prefix: readonly Operation[],
+  generate: RestPathGenerator | AsyncRestPathGenerator,
+  runAsync: boolean,
+  surfaceBatchPool: SurfaceComputePoolProvider | undefined,
+): ToolpathResult | Promise<ToolpathResult> {
   const root = prefix[0]
   const invalid = (name: string) => blocked(operation, {
     code: 'restChainInvalidPass',
@@ -294,13 +440,92 @@ export function generateLinkedRest(
   }
 
   const isSurfaceChain = root.kind === 'finish_surface'
+
+  const runPassLoop = async (): Promise<ToolpathResult> => {
+    const priorSurfacePasses: SurfaceStockSourcePass[] = []
+    if (isSurfaceChain) {
+      for (const precedingOp of precedingSurfaceStockOperations(project, operation)) {
+        const precedingToolRecord = findOperationTool(project, precedingOp)
+        if (!precedingToolRecord) continue
+        const precedingTool = normalizeToolForProject(precedingToolRecord, project)
+        const precedingResult = await generate(precedingOp)
+        if (precedingResult && precedingResult.moves.length > 0) {
+          priorSurfacePasses.push({ tool: precedingTool, moves: precedingResult.moves })
+        }
+      }
+    }
+
+    const previous: CutCoverage[] = []
+    let previousTipRadius: number | undefined
+    let previousSurfacePass: { operation: Operation; tool: NormalizedTool } | undefined
+    for (const pass of [...prefix, operation]) {
+      const toolRecord = findOperationTool(project, pass)
+      if (!toolRecord) return pass === operation ? blocked(operation, { code: 'noToolAssigned' }) : invalid(pass.name)
+      const tool = normalizeToolForProject(toolRecord, project)
+      const tipRadius = effectiveToolTipRadius(tool)
+      if (!Number.isFinite(tool.radius) || tool.radius <= GRID
+        || !Number.isFinite(tipRadius) || tipRadius <= GRID || tool.type === 'drill') {
+        return invalid(pass.name)
+      }
+      if (pass !== root && (pass.chainLink?.role !== 'rest' || pass.kind !== root.kind)) return invalid(pass.name)
+      if (previousTipRadius !== undefined && tipRadius >= previousTipRadius) {
+        return blocked(operation, { code: 'restChainSmallerTool', params: { operation: pass.name } })
+      }
+      const settings = pass === root ? pass : linkedRestSettings(root, pass)
+      const levels = new Map<number, ClipperPath[]>()
+      if (!isSurfaceChain && pass !== root && surfaceBatchPool && previous.length > 0) {
+        await warmLinkedRestCoverageAsync(
+          previous,
+          collectWarmSweepDepths(project, settings, previous),
+          surfaceBatchPool,
+        )
+      }
+      const domain: LinkedRestDomain | undefined = pass === root
+        ? undefined
+        : isSurfaceChain
+          ? {
+              area: () => [],
+              curves: () => [],
+              surfaceRest: {
+                priorPasses: [...priorSurfacePasses],
+                previousPass: previousSurfacePass!,
+              },
+            }
+          : remainingAreas(previous, tool.bowlTray?.flatRadius ?? tool.radius, levels)
+      const result = await generate(settings, domain)
+      if (!result || (pass === root && !hasCut(result))) return invalid(pass.name)
+      if (pass !== operation && result.collidingMoveIndices?.length) return invalid(pass.name)
+      if (result.warnings.some((warning) => warningSeverity(warning.code) === 'error'
+        || warning.code === 'noToolAssigned' || warning.code === 'stepdownPositive'
+        || warning.code === 'operationStepoverRatioRange' || warning.code === 'toolDiameterPositive')) {
+        return pass === operation ? result : invalid(pass.name)
+      }
+      if (pass === operation) {
+        return isSurfaceChain ? result : { ...result, generatedRestRegions: generatedRegions(levels) }
+      }
+      previousTipRadius = tipRadius
+      if (isSurfaceChain) {
+        priorSurfacePasses.push({ tool, moves: result.moves })
+        previousSurfacePass = { operation: settings, tool }
+      } else {
+        previous.push(coverageFor(result, tool))
+      }
+    }
+    return invalid(operation.name)
+  }
+
+  if (runAsync) {
+    return runPassLoop()
+  }
+
+  const syncGen = generate as RestPathGenerator
   const priorSurfacePasses: SurfaceStockSourcePass[] = []
   if (isSurfaceChain) {
     for (const precedingOp of precedingSurfaceStockOperations(project, operation)) {
       const precedingToolRecord = findOperationTool(project, precedingOp)
       if (!precedingToolRecord) continue
       const precedingTool = normalizeToolForProject(precedingToolRecord, project)
-      const precedingResult = generate(precedingOp)
+      const precedingResult = syncGen(precedingOp)
       if (precedingResult && precedingResult.moves.length > 0) {
         priorSurfacePasses.push({ tool: precedingTool, moves: precedingResult.moves })
       }
@@ -337,7 +562,7 @@ export function generateLinkedRest(
             },
           }
         : remainingAreas(previous, tool.bowlTray?.flatRadius ?? tool.radius, levels)
-    const result = generate(settings, domain)
+    const result = syncGen(settings, domain)
     if (!result || (pass === root && !hasCut(result))) return invalid(pass.name)
     if (pass !== operation && result.collidingMoveIndices?.length) return invalid(pass.name)
     if (result.warnings.some((warning) => warningSeverity(warning.code) === 'error'
