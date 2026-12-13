@@ -32,7 +32,6 @@ import {
   uploadHeightfieldRegion,
 } from '../../engine/simulation/gpuMesh'
 import type { GpuPlaybackDriver, GpuReplaySession } from '../../engine/simulation/gpuReplay'
-import type { GpuVerifySession } from '../../engine/simulation/gpuVerify'
 import { OUTLINE_PASS_FRAGMENT_GLSL, type OutlineCorners } from '../../engine/simulation/outlineCorners'
 import type { WinnerShading } from '../../engine/simulation/winnerShading'
 import { createZoomTileCache, type ZoomTileCache } from '../../engine/simulation/zoomTileCache'
@@ -490,8 +489,8 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
   const playbackGpuTexturesRef = useRef<GpuBoundStockTextures | null>(null)
   const staticGpuSessionRef = useRef<GpuReplaySession | null>(null)
   const staticGpuTexturesRef = useRef<GpuBoundStockTextures | null>(null)
-  const verifyGpuSessionRef = useRef<GpuVerifySession | null>(null)
   const gpuReadbackEpochRef = useRef(0)
+  const [webglRestoreEpoch, setWebglRestoreEpoch] = useState(0)
   const [staticGpuActive, setStaticGpuActive] = useState(false)
   const [playbackGpuActive, setPlaybackGpuActive] = useState(false)
   const [gpuStaticStats, setGpuStaticStats] = useState<{ removedCellCount: number; minTopZ: number } | null>(null)
@@ -575,8 +574,6 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
     staticGpuTexturesRef.current = null
     staticGpuSessionRef.current?.dispose()
     staticGpuSessionRef.current = null
-    verifyGpuSessionRef.current?.dispose()
-    verifyGpuSessionRef.current = null
     if (staticSceneGroupRef.current) {
       staticSceneGroupRef.current.removeFromParent()
       disposeSceneObject(staticSceneGroupRef.current)
@@ -717,7 +714,6 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       getRenderer: () => rendererRef.current,
       getStaticSession: () => staticGpuSessionRef.current,
       getPlaybackSession: () => playbackGpuDriverRef.current?.session ?? null,
-      getVerifySession: () => verifyGpuSessionRef.current,
     })
 
     const scene = new THREE.Scene()
@@ -755,20 +751,24 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
         // frame, ahead of the state update.
         isPlayingRef.current = false
         setIsPlaying(false)
+        disposeCurrentMesh()
+        disposePlaybackScene()
         setWebglStatus('context-lost')
       },
       onRestored: () => {
-        // three rebuilds its GL state itself and re-uploads textures/geometry
-        // from CPU-side data on the next animate() frame — only the overlay
-        // needs clearing (plus a render request, since draws are on-demand).
-        // The outline corner textures are render targets, which three cannot
-        // re-upload from CPU data: recompute them from the restored heights.
+        // Reset renderer GL state cache and tear down any lingering GPU handles,
+        // then increment `webglRestoreEpoch` so static/playback effects rebuild
+        // fresh stock meshes, FBOs, ExternalTextures, and outlines cleanly.
+        renderer.state.reset()
+        disposeCurrentMesh()
+        disposePlaybackScene()
         staticOutlineRef.current?.invalidate()
         playbackOutlineRef.current?.invalidate()
         staticWinnersRef.current?.invalidate()
         playbackWinnersRef.current?.invalidate()
         staticZoomCacheRef.current?.invalidate()
         playbackZoomCacheRef.current?.invalidate()
+        setWebglRestoreEpoch((epoch) => epoch + 1)
         needsRenderRef.current = true
         setWebglStatus('ok')
       },
@@ -959,7 +959,7 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       if (verifyTintRef.current === tint) verifyTintRef.current = null
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps -- threePalette is read from a stable theme; adding it would rebuild geometry on theme toggle (the verify tint follows it in its own effect below). `frameKey` and `flatRoundBarKey` stand in for the objects read through refs (`squareBlankSideRef` is the bar's own side, so it can only change with `frameKey`), so a rebuilt identical input does not rebuild the mesh.
-  }, [disposeCurrentMesh, playbackEnabled, simulation, stockColor, stockHasProfile, frameKey, flatRoundBarKey, verifyDisplay])
+  }, [disposeCurrentMesh, playbackEnabled, simulation, stockColor, stockHasProfile, frameKey, flatRoundBarKey, verifyDisplay, webglRestoreEpoch])
 
   // A theme change recolours the verify tint in place instead of rebuilding the scene.
   useEffect(() => {
@@ -1208,7 +1208,7 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       }
       const progress = controller.getWinnerProgress()
       built.winners?.setProgress(progress.index, progress.fraction)
-      const zoomCache = !frame && !flatRoundBarRef.current && squareBlankSideRef.current === undefined && renderer
+      const zoomCache = !gpuDriver && !frame && !flatRoundBarRef.current && squareBlankSideRef.current === undefined && renderer
         ? createZoomTileCache(renderer, grid, color, { surfaceObject: built.surface, winnerShading: built.winners })
         : null
       if (zoomCache) {
@@ -1274,7 +1274,7 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       setIsPlaybackReady(false)
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps -- threePalette is from stable theme; adding rebuilds on toggle. `frameKey` and `flatRoundBarKey` stand in for the objects read through refs; `barRef` and `squareBlankSideRef` are read at build time. `disposePlaybackScene` is stable.
-  }, [playbackEnabled, playbackInput, resetPlaybackRuntime, stockColor, updateToolMeshPose, frameKey, flatRoundBarKey])
+  }, [playbackEnabled, playbackInput, resetPlaybackRuntime, stockColor, updateToolMeshPose, frameKey, flatRoundBarKey, webglRestoreEpoch])
 
   useEffect(() => {
     if (!playbackEnabled || !isPlaying) {
@@ -1374,6 +1374,9 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
 
     // Immediately reflect the initial pose (handles seek while paused).
     setDisplayPose(toReadoutPose(latestPoseRef.current))
+    if (!isPlaying) {
+      return
+    }
 
     const interval = setInterval(() => {
       setDisplayPose(toReadoutPose(latestPoseRef.current))
@@ -1382,7 +1385,7 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
     }, 100)
 
     return () => clearInterval(interval)
-  }, [playbackEnabled, toReadoutPose, syncPlaybackStats])
+  }, [playbackEnabled, isPlaying, toReadoutPose, syncPlaybackStats])
 
   useEffect(() => {
     if (playbackEnabled && (mode !== 'selected' || !playbackInput)) {

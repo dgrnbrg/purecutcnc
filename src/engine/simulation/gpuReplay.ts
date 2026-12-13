@@ -94,8 +94,11 @@ const _packF32 = new Float32Array(_packBuffer)
  * `marginBand ∈ 0..7` and `moveIndex ∈ 0..2,097,151`.
  */
 export function encodeWinnerDepthBits(marginBand: number, moveIndex: number): number {
+  if (!Number.isFinite(moveIndex) || moveIndex < 0 || moveIndex > GPU_REPLAY_MAX_MOVE_INDEX) {
+    throw new RangeError(`encodeWinnerDepthBits: moveIndex ${moveIndex} out of 21-bit range [0, ${GPU_REPLAY_MAX_MOVE_INDEX}]`)
+  }
   const band = Math.max(0, Math.min(7, Math.floor(marginBand)))
-  const idx = moveIndex & GPU_REPLAY_MAX_MOVE_INDEX
+  const idx = Math.floor(moveIndex)
   return (0x3e800000 + ((7 - band) << 21) + idx) >>> 0
 }
 
@@ -834,6 +837,8 @@ export interface GpuReplaySessionOptions {
   readonly moveTable?: SimulationMoveTable
   readonly outlinePassFragmentGlsl?: string
   readonly recordWinners?: boolean
+  /** Seed `baseTopZTex`/`topZTex` from `grid.topZ` (e.g. `#1049` round-bar Op 2+ without base `moveTable`). */
+  readonly seedFromGridTopZ?: boolean
   readonly forceSoftwareGpu?: boolean
   readonly onResetGlState?: () => void
 }
@@ -885,7 +890,10 @@ function restoreDefaultGlState(gl: WebGL2RenderingContext, onResetGlState?: () =
   gl.bindVertexArray(null)
   gl.bindBuffer(gl.ARRAY_BUFFER, null)
   gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null)
-  gl.bindTexture(gl.TEXTURE_2D, null)
+  for (let unit = 3; unit >= 0; unit -= 1) {
+    gl.activeTexture(gl.TEXTURE0 + unit)
+    gl.bindTexture(gl.TEXTURE_2D, null)
+  }
   gl.disable(gl.BLEND)
   gl.disable(gl.DEPTH_TEST)
   gl.disable(gl.CULL_FACE)
@@ -995,9 +1003,12 @@ export function createGpuReplaySession(
     }
 
     const initialData = grid.initialTopZ ?? new Float32Array(cols * rows).fill(grid.stockTopZ)
-    // Preserve non-rectangular stock profile cutouts when present on `grid.topZ` at creation.
-    const seedHeights = grid.initialTopZ ?? (table.count === 0 ? grid.topZ : initialData)
-    const initialTopZTex = res.createTexture2D(gl, cols, rows, gl.R32F, gl.RED, gl.FLOAT, seedHeights)
+    // Preserve prior-op cuts when entering Op 2+ without a base move table (e.g. #1049 flat round bar),
+    // while keeping `initialTopZTex` at the virgin stock baseline for stats and winner eligibility.
+    const seedHeights = options.seedFromGridTopZ
+      ? grid.topZ
+      : (grid.initialTopZ ?? (table.count === 0 ? grid.topZ : initialData))
+    const initialTopZTex = res.createTexture2D(gl, cols, rows, gl.R32F, gl.RED, gl.FLOAT, initialData)
     const baseTopZTex = res.createTexture2D(gl, cols, rows, gl.R32F, gl.RED, gl.FLOAT, seedHeights)
     const topZTex = res.createTexture2D(gl, cols, rows, gl.R32F, gl.RED, gl.FLOAT, seedHeights)
     const prevTopZTex = res.createTexture2D(gl, cols, rows, gl.R32F, gl.RED, gl.FLOAT, seedHeights)
@@ -1015,9 +1026,11 @@ export function createGpuReplaySession(
       ? res.createTexture2D(gl, cols, rows, gl.R32UI, gl.RED_INTEGER, gl.UNSIGNED_INT, initialWinnerBytes)
       : null
 
-    const zeroCrossings = new Uint8Array(cols * rows * EDGE_CROSSING_STRIDE)
-    const baseCrossingsTex = res.createTexture2D(gl, cols, rows, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, zeroCrossings)
-    const edgeCrossingsTex = res.createTexture2D(gl, cols, rows, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, zeroCrossings)
+    const seedCrossings = options.seedFromGridTopZ && grid.edgeCrossings
+      ? new Uint8Array(grid.edgeCrossings)
+      : new Uint8Array(cols * rows * EDGE_CROSSING_STRIDE)
+    const baseCrossingsTex = res.createTexture2D(gl, cols, rows, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, seedCrossings)
+    const edgeCrossingsTex = res.createTexture2D(gl, cols, rows, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, seedCrossings)
     const outlineCornersTex = outlineProgram
       ? res.createTexture2D(gl, cols + 1, rows + 1, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, null)
       : null
@@ -1035,6 +1048,7 @@ export function createGpuReplaySession(
     )
 
     const fboPass1 = gl.createFramebuffer()
+    const fboDepthSeed = gl.createFramebuffer()
     const fboPass2 = hasWinners ? gl.createFramebuffer() : null
     const fboPass3 = gl.createFramebuffer()
     const fboOutline = outlineProgram ? gl.createFramebuffer() : null
@@ -1052,10 +1066,11 @@ export function createGpuReplaySession(
       || !baseCrossingsTex || !edgeCrossingsTex
       || (outlineProgram && !outlineCornersTex)
       || !moveTableTex
-      || !fboPass1 || (hasWinners && !fboPass2) || !fboPass3 || (outlineProgram && !fboOutline) || !fboCopy
+      || !fboPass1 || !fboDepthSeed || (hasWinners && !fboPass2) || !fboPass3 || (outlineProgram && !fboOutline) || !fboCopy
       || !depthRbo || !quadVbo || !vao || !pboFloat || (hasWinners && !pboUint) || !pboBytes
     ) {
       if (fboPass1) res.framebuffers.push(fboPass1)
+      if (fboDepthSeed) res.framebuffers.push(fboDepthSeed)
       if (fboPass2) res.framebuffers.push(fboPass2)
       if (fboPass3) res.framebuffers.push(fboPass3)
       if (fboOutline) res.framebuffers.push(fboOutline)
@@ -1071,7 +1086,7 @@ export function createGpuReplaySession(
       return null
     }
 
-    res.framebuffers.push(fboPass1, fboPass3, fboCopy)
+    res.framebuffers.push(fboPass1, fboDepthSeed, fboPass3, fboCopy)
     if (fboPass2) res.framebuffers.push(fboPass2)
     if (fboOutline) res.framebuffers.push(fboOutline)
     res.renderbuffers.push(depthRbo)
@@ -1088,6 +1103,15 @@ export function createGpuReplaySession(
     if (!elig.hasFloatBlend) {
       gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRbo)
     }
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      res.disposeAll(gl)
+      restoreDefaultGlState(gl, options.onResetGlState)
+      return null
+    }
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboDepthSeed)
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRbo)
+    gl.drawBuffers([gl.NONE])
     if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
       res.disposeAll(gl)
       restoreDefaultGlState(gl, options.onResetGlState)
@@ -1140,7 +1164,11 @@ export function createGpuReplaySession(
     let zBounds = computeZBounds(grid, activeTable)
     let currentMoveIndex = -1
     let currentMoveFraction = 1
+    let stateVersion = 0
     let disposed = false
+    const statsRgbaFloat = new Float32Array(cols * rows * 4)
+    const pboQueues = new Map<WebGLBuffer, Promise<void>>()
+    let inFlightStats: { version: number; promise: Promise<SimulationStats | null> } | null = null
 
     const copyTextureGpu = (src: WebGLTexture, dst: WebGLTexture, w: number, h: number): void => {
       gl.bindFramebuffer(gl.FRAMEBUFFER, fboCopy)
@@ -1221,6 +1249,8 @@ export function createGpuReplaySession(
       const clampedFrac = Math.max(0, Math.min(1, targetFraction))
 
       if (clampedTarget < 0) {
+        stateVersion += 1
+        inFlightStats = null
         copyTextureGpu(baseTopZTex, topZTex, cols, rows)
         if (hasWinners && baseWinnersTex && winnersTex) copyTextureGpu(baseWinnersTex, winnersTex, cols, rows)
         copyTextureGpu(baseCrossingsTex, edgeCrossingsTex, cols, rows)
@@ -1246,6 +1276,9 @@ export function createGpuReplaySession(
         }
       }
 
+      stateVersion += 1
+      inFlightStats = null
+
       if (hasWinners) {
         copyTextureGpu(topZTex, prevTopZTex, cols, rows)
       }
@@ -1256,17 +1289,20 @@ export function createGpuReplaySession(
       gl.colorMask(true, true, true, true)
 
       // ── Pass 1: MIN_EXT (or depth-tested fallback) Material Removal ────────
-      gl.bindFramebuffer(gl.FRAMEBUFFER, fboPass1)
       if (elig.hasFloatBlend) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fboPass1)
         gl.disable(gl.DEPTH_TEST)
         gl.enable(gl.BLEND)
         gl.blendEquation(elig.minExt)
         gl.blendFunc(gl.ONE, gl.ONE)
       } else {
+        // Depth-only seed FBO avoids sampling `topZTex` while bound as COLOR_ATTACHMENT0 (WebGL2 feedback loop).
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fboDepthSeed)
         gl.disable(gl.BLEND)
         gl.enable(gl.DEPTH_TEST)
         gl.depthMask(true)
         gl.depthFunc(gl.ALWAYS)
+        gl.colorMask(false, false, false, false)
         gl.useProgram(pass1DepthSeedProgram!)
         gl.activeTexture(gl.TEXTURE0)
         gl.bindTexture(gl.TEXTURE_2D, topZTex)
@@ -1274,10 +1310,12 @@ export function createGpuReplaySession(
         gl.uniform2i(gl.getUniformLocation(pass1DepthSeedProgram!, 'uGridSize'), cols, rows)
         gl.uniform1f(gl.getUniformLocation(pass1DepthSeedProgram!, 'uZMin'), zBounds.zMin)
         gl.uniform1f(gl.getUniformLocation(pass1DepthSeedProgram!, 'uInvZSpan'), zBounds.invZSpan)
-        gl.colorMask(false, false, false, false)
         gl.bindVertexArray(vao)
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
         gl.bindVertexArray(null)
+        gl.bindTexture(gl.TEXTURE_2D, null)
+
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fboPass1)
         gl.colorMask(true, true, true, true)
         gl.depthFunc(gl.LESS)
       }
@@ -1294,12 +1332,12 @@ export function createGpuReplaySession(
 
       // ── Pass 2: Order-Independent #1209 Winners (R32UI + DEPTH_COMPONENT32F) ─
       if (hasWinners && fboPass2 && pass2Program && pass2SeedProgram && winnersTex) {
-        gl.bindFramebuffer(gl.FRAMEBUFFER, fboPass2)
         gl.disable(gl.BLEND)
         gl.enable(gl.DEPTH_TEST)
         gl.depthMask(true)
 
         if (isForward) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, fboDepthSeed)
           gl.colorMask(false, false, false, false)
           gl.depthFunc(gl.ALWAYS)
           gl.useProgram(pass2SeedProgram)
@@ -1325,8 +1363,14 @@ export function createGpuReplaySession(
           gl.bindVertexArray(vao)
           gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
           gl.bindVertexArray(null)
+          for (let unit = 3; unit >= 0; unit -= 1) {
+            gl.activeTexture(gl.TEXTURE0 + unit)
+            gl.bindTexture(gl.TEXTURE_2D, null)
+          }
+          gl.bindFramebuffer(gl.FRAMEBUFFER, fboPass2)
           gl.colorMask(true, true, true, true)
         } else {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, fboPass2)
           gl.clearBufferfv(gl.DEPTH, 0, new Float32Array([1.0]))
         }
 
@@ -1353,7 +1397,9 @@ export function createGpuReplaySession(
       gl.depthFunc(gl.LESS)
 
       gl.colorMask(true, true, true, true)
-      gl.clearBufferfv(gl.COLOR, 0, new Float32Array([0, 0, 0, 0]))
+      if (!options.seedFromGridTopZ) {
+        gl.clearBufferfv(gl.COLOR, 0, new Float32Array([0, 0, 0, 0]))
+      }
 
       gl.useProgram(pass3Program)
       gl.activeTexture(gl.TEXTURE0)
@@ -1439,14 +1485,21 @@ export function createGpuReplaySession(
       gl.bindFramebuffer(gl.FRAMEBUFFER, null)
     }
 
-    const readAttachmentAsync = async (
+    const serializePbo = <T>(pbo: WebGLBuffer, run: () => Promise<T>): Promise<T> => {
+      const prev = pboQueues.get(pbo) ?? Promise.resolve()
+      const next = prev.then(run, run)
+      pboQueues.set(pbo, next.then(() => undefined, () => undefined))
+      return next
+    }
+
+    const readAttachmentAsync = (
       tex: WebGLTexture,
       pbo: WebGLBuffer,
       format: number,
       type: number,
       dst: ArrayBufferView,
       signal?: AbortSignal,
-    ): Promise<boolean> => {
+    ): Promise<boolean> => serializePbo(pbo, async () => {
       if (disposed || signal?.aborted || gl.isContextLost()) return false
       gl.bindFramebuffer(gl.FRAMEBUFFER, fboCopy)
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0)
@@ -1478,7 +1531,7 @@ export function createGpuReplaySession(
       gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, dst)
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null)
       return true
-    }
+    })
 
     return {
       cols,
@@ -1508,6 +1561,8 @@ export function createGpuReplaySession(
       },
       resetToBase() {
         if (disposed || gl.isContextLost()) return
+        stateVersion += 1
+        inFlightStats = null
         copyTextureGpu(baseTopZTex, topZTex, cols, rows)
         if (hasWinners && baseWinnersTex && winnersTex) {
           copyTextureGpu(baseWinnersTex, winnersTex, cols, rows)
@@ -1519,6 +1574,8 @@ export function createGpuReplaySession(
       },
       syncMoveTable(nextTable: SimulationMoveTable) {
         if (disposed || gl.isContextLost()) return
+        stateVersion += 1
+        inFlightStats = null
         activeTable = nextTable
         toolsState = packToolsFlat(activeTable.tools)
         zBounds = computeZBounds(grid, activeTable)
@@ -1564,30 +1621,68 @@ export function createGpuReplaySession(
         }
         return true
       },
-      async readbackStatsAsync(
+      readbackStatsAsync(
         statGrid: Pick<SimulationGrid, 'cols' | 'rows' | 'stockTopZ' | 'initialTopZ'>,
         processedMoveCount: number,
         signal?: AbortSignal,
       ): Promise<SimulationStats | null> {
-        const count = cols * rows
-        const rgbaFloat = new Float32Array(count * 4)
-        const ok = await readAttachmentAsync(topZTex, pboFloat, gl.RGBA, gl.FLOAT, rgbaFloat, signal)
-        if (!ok) return null
-        const baseline = statGrid.initialTopZ
-        let removedCellCount = 0
-        let minTopZ = statGrid.stockTopZ
-        let maxRemovedDepth = 0
-        for (let i = 0; i < count; i += 1) {
-          const z = rgbaFloat[i * 4]
-          const start = baseline ? baseline[i] : statGrid.stockTopZ
-          const removed = start - z
-          if (removed > 1e-6) {
-            removedCellCount += 1
-            if (removed > maxRemovedDepth) maxRemovedDepth = removed
-          }
-          if (z < minTopZ) minTopZ = z
+        if (inFlightStats && inFlightStats.version === stateVersion && !signal?.aborted) {
+          return inFlightStats.promise
         }
-        return { removedCellCount, minTopZ, maxRemovedDepth, processedMoveCount }
+        const versionAtStart = stateVersion
+        const count = cols * rows
+        const promise = serializePbo(pboFloat, async (): Promise<SimulationStats | null> => {
+          if (disposed || signal?.aborted || gl.isContextLost()) return null
+          gl.bindFramebuffer(gl.FRAMEBUFFER, fboCopy)
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, topZTex, 0)
+          gl.readBuffer(gl.COLOR_ATTACHMENT0)
+          gl.pixelStorei(gl.PACK_ALIGNMENT, 4)
+          gl.pixelStorei(gl.PACK_ROW_LENGTH, 0)
+          gl.pixelStorei(gl.PACK_SKIP_PIXELS, 0)
+          gl.pixelStorei(gl.PACK_SKIP_ROWS, 0)
+          gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pboFloat)
+          gl.bufferData(gl.PIXEL_PACK_BUFFER, statsRgbaFloat.byteLength, gl.STREAM_READ)
+          gl.readPixels(0, 0, cols, rows, gl.RGBA, gl.FLOAT, 0)
+          gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null)
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0)
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+
+          const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)
+          if (!sync) {
+            restoreDefaultGlState(gl, options.onResetGlState)
+            return null
+          }
+          res.syncs.add(sync)
+          gl.flush()
+          restoreDefaultGlState(gl, options.onResetGlState)
+
+          const ready = await waitSyncNonBlocking(sync, signal)
+          if (!ready || disposed || signal?.aborted || gl.isContextLost()) return null
+
+          gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pboFloat)
+          gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, statsRgbaFloat)
+          gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null)
+
+          const baseline = statGrid.initialTopZ
+          let removedCellCount = 0
+          let minTopZ = statGrid.stockTopZ
+          let maxRemovedDepth = 0
+          for (let i = 0; i < count; i += 1) {
+            const z = statsRgbaFloat[i * 4]
+            const start = baseline ? baseline[i] : statGrid.stockTopZ
+            const removed = start - z
+            if (removed > 1e-6) {
+              removedCellCount += 1
+              if (removed > maxRemovedDepth) maxRemovedDepth = removed
+            }
+            if (z < minTopZ) minTopZ = z
+          }
+          return { removedCellCount, minTopZ, maxRemovedDepth, processedMoveCount }
+        }).finally(() => {
+          if (inFlightStats?.version === versionAtStart) inFlightStats = null
+        })
+        inFlightStats = { version: versionAtStart, promise }
+        return promise
       },
       readbackIntoGridSync(targetGrid: SimulationGrid, includeWinners = true, includeCrossings = true): void {
         if (disposed || gl.isContextLost()) return
@@ -1731,6 +1826,7 @@ export function createGpuPlaybackDriver(
     moveTable: table,
     outlinePassFragmentGlsl: options.outlinePassFragmentGlsl,
     recordWinners: baseGrid.winners !== undefined,
+    seedFromGridTopZ: baseCount === 0,
     forceSoftwareGpu: options.forceSoftwareGpu,
     onResetGlState: options.onResetGlState,
   })

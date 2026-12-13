@@ -121,6 +121,20 @@ function mockWebgl2Context(options: {
   // Edge clamping for encodeWinnerDepth margin > maxToolRadius and negative margin
   assert.equal(encodeWinnerDepth(-2, 5, 42), encodeWinnerDepth(0, 5, 42))
   assert.equal(encodeWinnerDepth(10, 5, 42), encodeWinnerDepth(5, 5, 42))
+
+  // Overflow guard for moveIndex >= 2,097,152 (must throw or clamp, never wrap back to moveIndex 0)
+  const dMaxValid = Math.fround(encodeWinnerDepth(2.5, 5, GPU_REPLAY_MAX_MOVE_INDEX))
+  let overflowGuarded = false
+  try {
+    const dOverflow = Math.fround(encodeWinnerDepth(2.5, 5, GPU_REPLAY_MAX_MOVE_INDEX + 1))
+    overflowGuarded = dOverflow >= dMaxValid
+  } catch {
+    overflowGuarded = true
+  }
+  assert.ok(
+    overflowGuarded,
+    `encodeWinnerDepth must guard moveIndex >= ${GPU_REPLAY_MAX_MOVE_INDEX + 1} instead of wrapping to 0`,
+  )
 }
 
 // 2. `encodeMoveToolVec4` across all cutter profiles, especially 60-degree V-bit half-angle.

@@ -19,6 +19,7 @@ import type { AroundFrame } from '../aroundFrame'
 import { aroundBounds } from './aroundWrap'
 import { createSimulationGrid } from './grid'
 import {
+  cellsSweptByCutter,
   classifyModelDeviation,
   modelDeviationRegions,
   releaseScrap,
@@ -64,8 +65,8 @@ export function gpuTestCpuVerifyFromTarget(
 ): { classification: ModelDeviationClassification; regions: ModelDeviationRegion[] } {
   const classification = classifyModelDeviation(grid, target, allowances, tolerance)
   if (items && items.length > 0) {
-    // Re-use releaseScrap when items are supplied.
-    void releaseScrap
+    const swept = cellsSweptByCutter(grid, items)
+    releaseScrap(grid, target, classification, cellOperation, swept, tolerance.vertical)
   }
   const regions = modelDeviationRegions(grid, target, classification, cellOperation, operationIds)
   return { classification, regions }
@@ -308,7 +309,7 @@ export interface SimulationViewportDebugHooks {
   readonly getRenderer: () => THREE.WebGLRenderer | null
   readonly getStaticSession: () => GpuReplaySession | null
   readonly getPlaybackSession: () => GpuReplaySession | null
-  readonly getVerifySession: () => GpuVerifySession | null
+  readonly getVerifySession?: () => GpuVerifySession | null
 }
 
 export interface SimulationGpuDebugSnapshot {
@@ -333,6 +334,6 @@ export function getSimulationGpuDebugSnapshot(): SimulationGpuDebugSnapshot | nu
     rendererGeometries: renderer ? renderer.info.memory.geometries : 0,
     staticResources: activeViewportDebugHooks.getStaticSession()?.getLiveResourceCounts() ?? null,
     playbackResources: activeViewportDebugHooks.getPlaybackSession()?.getLiveResourceCounts() ?? null,
-    verifyResources: activeViewportDebugHooks.getVerifySession()?.getLiveResourceCounts() ?? null,
+    verifyResources: activeViewportDebugHooks.getVerifySession?.()?.getLiveResourceCounts() ?? null,
   }
 }
