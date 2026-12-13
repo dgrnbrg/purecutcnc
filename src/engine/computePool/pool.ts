@@ -820,7 +820,13 @@ export function createComputePool<TSetup, TJob, TResult>(
           return await dispatchBatch(jobs, workers)
         } catch (error) {
           if (disposed || !isComputeSetupFailure(error)) throw error
+          const priorSetup = installedSetup
+          const priorContextKey = installedContextKey
           degrade()
+          if (priorSetup !== null) {
+            installedSetup = priorSetup
+            installedContextKey = priorContextKey
+          }
           setupBytes = measureSetupBytes(setup)
           const serialPlan = planForSetup(setup, 1)
           sharedSetupBytes = serialPlan.sharedSetupBytes
