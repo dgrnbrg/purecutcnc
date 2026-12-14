@@ -21,6 +21,7 @@
 @import './styles/model-recognition.css';
 @import './styles/verify.css';
 @import './styles/tablet.css';
+@import './styles/lan-compute.css';
 @import './components/cam/CAMPanel.css';
 @import './components/cam/BallWearProfileCard.css';
 @import './components/cam/FinishDirectionFields.css';
