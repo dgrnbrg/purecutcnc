@@ -534,6 +534,7 @@ self.onmessage = (event: MessageEvent<unknown>): void => {
       message.label,
       message.cores,
       message.port as unknown as LanPortLike,
+      message.benchmarkScore,
     )
     return
   }

@@ -253,6 +253,7 @@ export interface LanRtcPeerMessage {
   peerId: string
   label: string
   cores: number
+  benchmarkScore?: number
   port: MessagePort
 }
 
@@ -421,6 +422,7 @@ export function isMainToWorker(value: unknown): value is MainToWorker {
       return typeof value.peerId === 'string'
         && typeof value.label === 'string'
         && isFiniteNumber(value.cores)
+        && (value.benchmarkScore === undefined || (isFiniteNumber(value.benchmarkScore) && value.benchmarkScore > 0))
         && isRecord(value.port)
         && typeof (value.port as { postMessage?: unknown }).postMessage === 'function'
     case 'lanRtcRelease':

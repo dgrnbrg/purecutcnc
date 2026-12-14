@@ -84,6 +84,10 @@ export interface NestedWorkerTransport {
     kernel: ComputeKernel<TSetup, TJob, TResult>,
     options?: ComputePoolOptions,
   ): ComputePool<TSetup, TJob, TResult>
+  createLogicalPool?<TSetup, TJob, TResult>(
+    kernel: ComputeKernel<TSetup, TJob, TResult>,
+    options?: ComputePoolOptions,
+  ): ComputePool<TSetup, TJob, TResult>
   evictContext(): void
   stats(): NestedWorkerTransportStats
   probe(timeoutMs?: number): Promise<{ readonly ok: boolean; readonly detail: string }>
@@ -428,6 +432,38 @@ export function createNestedWorkerTransport(
       }
       poolsByKernel.set(kernel.kernelId, wrappedPool as ComputePool<unknown, unknown, unknown>)
       return wrappedPool
+    },
+
+    createLogicalPool<TSetup, TJob, TResult>(
+      kernel: ComputeKernel<TSetup, TJob, TResult>,
+      poolOptions?: ComputePoolOptions,
+    ): ComputePool<TSetup, TJob, TResult> {
+      const cappedMax = Math.max(
+        1,
+        Math.min(MAX_NESTED_COMPUTE_WORKERS, Math.floor(poolOptions?.maxWorkers ?? MAX_NESTED_COMPUTE_WORKERS)),
+      )
+      const logicalSource = supported ? mux.createLogicalSource(kernel) : null
+      const basePool = createComputePool(kernel, logicalSource, {
+        ...poolOptions,
+        maxWorkers: cappedMax,
+        maxBufferBytes: poolOptions?.maxBufferBytes ?? maxBudgetBytes,
+      })
+      return {
+        installContext: (setup, contextKey, jobCountHint) => basePool.installContext(setup, contextKey, jobCountHint),
+        runBatch(jobs, context) {
+          const merged = combineSignals(activeSignal, context?.signal)
+          if (merged.signal === undefined) {
+            return basePool.runBatch(jobs, context)
+          }
+          const nextContext = context !== undefined
+            ? { ...context, signal: merged.signal }
+            : ({ signal: merged.signal } as unknown as ComputeBatchContext<TSetup>)
+          return basePool.runBatch(jobs, nextContext).finally(merged.cleanup)
+        },
+        releaseContext: () => basePool.releaseContext(),
+        stats: () => basePool.stats(),
+        dispose: () => basePool.dispose(),
+      }
     },
 
     evictContext() {

@@ -1206,24 +1206,160 @@ async function run(): Promise<void> {
         },
       ]
 
-      const reference = await verifyAgainstModel({ project, items, detailCells: 80 })
+      const reference = await verifyAgainstModel({ project, items, detailCells: 140 })
       assert.equal(reference.status, 'verified')
 
       const lanVerify = await verifyAgainstModel({
         project,
         items,
-        detailCells: 80,
+        detailCells: 140,
         tiled: { lanBridge: bridge },
       })
       assert.equal(lanVerify.status, 'verified')
       assert.deepEqual(lanVerify.summary, reference.summary)
       assert.deepEqual(Array.from(lanVerify.cellClasses!), Array.from(reference.cellClasses!))
 
+      const snap1 = extractLanTelemetrySnapshot(bridge)
+      assert.equal(snap1.length, 1)
+      assert.ok(snap1[0].meshBlobHits > 0, `expected remote simulation:tiled meshBlobHits > 0, got ${snap1[0].meshBlobHits}`)
+      assert.ok(snap1[0].meshBytesSaved > 0, `expected remote simulation:tiled meshBytesSaved > 0, got ${snap1[0].meshBytesSaved}`)
+
+      // Warm second pass reuses remote LRU contexts & cached blobs across all 4 simulation:tiled sub-kernels
+      const lanVerifyWarm = await verifyAgainstModel({
+        project,
+        items,
+        detailCells: 140,
+        tiled: { lanBridge: bridge },
+      })
+      assert.equal(lanVerifyWarm.status, 'verified')
+      const snap2 = extractLanTelemetrySnapshot(bridge)
+      assert.ok(snap2[0].meshBlobHits >= snap1[0].meshBlobHits, 'warm Verify pass keeps remote blob hits intact')
+
       bridge.dispose()
     } finally {
       ;(globalThis as unknown as { WebSocket: typeof savedWebSocket }).WebSocket = savedWebSocket
       await verifyDaemon.stop()
     }
+  })
+
+  await test('Multi-epoch attachLanWebRtcWorkerHost isolates pools per epoch on COMPUTE_RELEASE and forwards benchmarkScore', async () => {
+    const { coordinator, worker } = createMockSafariRtcPair(65536)
+    const pin = '314159'
+    const releasedPoolEpochs = new Set<number>()
+    const mockWorkerFactory = (): NestedWorkerLike => {
+      const installedEpochs = new Set<number>()
+      const w: NestedWorkerLike = {
+        onmessage: null,
+        onmessageerror: null,
+        onerror: null,
+        postMessage(raw: unknown) {
+          const msg = raw as { kind: string; epoch?: number; batchId?: number; jobs?: Array<{ jobIndex: number; payload: unknown }> }
+          queueMicrotask(() => {
+            if (msg.kind === 'install' && msg.epoch !== undefined) {
+              installedEpochs.add(msg.epoch)
+              w.onmessage?.({ data: { kind: 'installed', protocolVersion: COMPUTE_POOL_PROTOCOL_VERSION, epoch: msg.epoch } })
+            } else if (msg.kind === 'releaseContext' && msg.epoch !== undefined) {
+              installedEpochs.delete(msg.epoch)
+              releasedPoolEpochs.add(msg.epoch)
+            } else if (msg.kind === 'batch' && msg.epoch !== undefined) {
+              if (!installedEpochs.has(msg.epoch)) {
+                w.onmessage?.({
+                  data: {
+                    kind: 'error',
+                    epoch: msg.epoch,
+                    batchId: msg.batchId,
+                    phase: 'setup',
+                    message: 'epoch context was released unexpectedly',
+                  },
+                })
+                return
+              }
+              w.onmessage?.({
+                data: {
+                  kind: 'result',
+                  epoch: msg.epoch,
+                  batchId: msg.batchId,
+                  results: (msg.jobs ?? []).map((j) => ({ jobIndex: j.jobIndex, payload: j.payload })),
+                },
+              })
+            }
+          })
+        },
+        terminate() {},
+      }
+      queueMicrotask(() => {
+        w.onmessage?.({ data: { kind: 'ready', protocolVersion: COMPUTE_POOL_PROTOCOL_VERSION } })
+      })
+      return w
+    }
+
+    const host = attachLanWebRtcWorkerHost({
+      channel: worker,
+      token: pin,
+      cores: 4,
+      workerFactory: mockWorkerFactory,
+    })
+    const client = createLanWebRtcClientPort({
+      peerId: 'rtc-multi-epoch',
+      channel: coordinator,
+      token: pin,
+      initialBandwidthBytesPerSec: 50 * 1024 * 1024,
+    })
+    const caps = await client.connect()
+    assert.ok(
+      typeof caps.benchmarkScore === 'number' && Number.isFinite(caps.benchmarkScore) && caps.benchmarkScore > 0,
+      'WebRTC host capabilities must include benchmarkScore',
+    )
+    assert.equal(client.getTelemetry().benchmarkScore, caps.benchmarkScore)
+
+    const replies: Array<{ kind: string; epoch?: number; batchId?: number; results?: Array<{ jobIndex: number; payload: unknown }>; message?: string }> = []
+    client.onReply((r) => replies.push(r as typeof replies[number]))
+
+    const waitForReply = async (pred: (r: typeof replies[number]) => boolean): Promise<typeof replies[number]> => {
+      for (let i = 0; i < 200; i += 1) {
+        const match = replies.find(pred)
+        if (match) return match
+        await new Promise((r) => setTimeout(r, 5))
+      }
+      throw new Error('timed out waiting for WebRTC reply')
+    }
+
+    // Install epoch 1 and epoch 2 of the SAME kernelId
+    client.post({
+      kind: 'install',
+      kernelId: ECHO_KERNEL.kernelId,
+      protocolVersion: COMPUTE_POOL_PROTOCOL_VERSION,
+      epoch: 1,
+      setup: { mesh: new Float32Array(8), mult: 1 },
+    }, [])
+    await waitForReply((r) => r.kind === 'installed' && r.epoch === 1)
+
+    client.post({
+      kind: 'install',
+      kernelId: ECHO_KERNEL.kernelId,
+      protocolVersion: COMPUTE_POOL_PROTOCOL_VERSION,
+      epoch: 2,
+      setup: { mesh: new Float32Array(8), mult: 2 },
+    }, [])
+    await waitForReply((r) => r.kind === 'installed' && r.epoch === 2)
+
+    // Release epoch 1 -> must NOT release epoch 2's active pool!
+    client.post({ kind: 'releaseContext', epoch: 1 }, [])
+    await new Promise((r) => setTimeout(r, 15))
+    assert.ok(releasedPoolEpochs.size >= 1)
+
+    client.post({
+      kind: 'batch',
+      epoch: 2,
+      batchId: 42,
+      jobs: [{ jobIndex: 0, payload: { v: 123 } }],
+    }, [])
+    const batchReply = await waitForReply((r) => (r.kind === 'result' || r.kind === 'error') && r.epoch === 2 && r.batchId === 42)
+    assert.equal(batchReply.kind, 'result', `epoch 2 must remain intact after releasing epoch 1 (got ${batchReply.message})`)
+    assert.deepEqual(batchReply.results, [{ jobIndex: 0, payload: { v: 123 } }])
+
+    client.terminate()
+    host.dispose()
   })
 
   console.log(`\n${passed} passed, ${failed} failed`)
