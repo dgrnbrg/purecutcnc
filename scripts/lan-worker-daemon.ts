@@ -56,6 +56,7 @@ import {
   type ComputePool,
 } from '../src/engine/computePool/pool'
 import { createNodeComputeWorkerSource } from '../src/engine/computePool/nodeTransport'
+import { initClipper2Wasm } from '../src/engine/clipper2Wasm'
 import { initMeshSimdWasm } from '../src/engine/meshSimdWasm'
 import { registerAllSurfaceParallelKernels } from '../src/engine/toolpaths/surfaceParallelKernels'
 import { registerAllSimulationKernels } from '../src/engine/simulation/tiledReplay'
@@ -277,7 +278,7 @@ export async function startLanWorkerDaemon(
   const tlsKey = options.tlsKey ?? (options.tlsKeyPath ? readFileSync(options.tlsKeyPath) : undefined)
   const useTls = tlsCert !== undefined && tlsKey !== undefined
 
-  await initMeshSimdWasm()
+  await Promise.all([initMeshSimdWasm(), initClipper2Wasm()])
   registerAllSurfaceParallelKernels()
   registerAllSimulationKernels()
 
