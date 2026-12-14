@@ -792,6 +792,7 @@ class TrackedGlResources {
   readonly programs: WebGLProgram[] = []
   readonly shaders: WebGLShader[] = []
   readonly syncs = new Set<WebGLSync>()
+  readonly syncWaiterCleanups = new Set<() => void>()
   disposed = false
 
   counts(): GpuReplayResourceCounts {
@@ -834,6 +835,10 @@ class TrackedGlResources {
   disposeAll(gl: WebGL2RenderingContext): void {
     if (this.disposed) return
     this.disposed = true
+    for (const cleanup of Array.from(this.syncWaiterCleanups)) {
+      try { cleanup() } catch { /* ignore */ }
+    }
+    this.syncWaiterCleanups.clear()
     try {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null)
       gl.bindRenderbuffer(gl.RENDERBUFFER, null)
@@ -877,6 +882,231 @@ class TrackedGlResources {
     }
     this.shaders.length = 0
   }
+}
+
+export interface GpuReplayProgramPrewarmOptions {
+  readonly outlinePassFragmentGlsl?: string
+  readonly forceSoftwareGpu?: boolean
+}
+
+export interface GpuReplayProgramPrewarmScheduleOptions extends GpuReplayProgramPrewarmOptions {
+  readonly signal?: AbortSignal
+}
+
+interface PrewarmProgramSpec {
+  readonly vsSrc: string
+  readonly fsSrc: string
+}
+
+function checkPrewarmGlCapability(
+  gl: WebGL2RenderingContext | null | undefined,
+  forceSoftwareGpu?: boolean,
+): { ok: true; hasFloatBlend: boolean } | { ok: false } {
+  if (isGpuComputeDisabled()) return { ok: false }
+  if (!gl) return { ok: false }
+  if (typeof WebGL2RenderingContext !== 'undefined' && !(gl instanceof WebGL2RenderingContext)) {
+    return { ok: false }
+  }
+  if (typeof gl.isContextLost === 'function' && gl.isContextLost()) {
+    return { ok: false }
+  }
+  const renderer = readWebgl2RendererName(gl)
+  const forceSoftware = isGpuComputeForceSoftwareEnabled(forceSoftwareGpu)
+  if (isSoftwareRendererName(renderer) && !forceSoftware) {
+    return { ok: false }
+  }
+  if (!gl.getExtension('EXT_color_buffer_float')) {
+    return { ok: false }
+  }
+  const blendExt = gl.getExtension('EXT_blend_minmax')
+  const hasCoreMinMax = typeof gl.MIN === 'number' && typeof gl.MAX === 'number'
+  if (!blendExt && !hasCoreMinMax) {
+    return { ok: false }
+  }
+  return {
+    ok: true,
+    hasFloatBlend: gl.getExtension('EXT_float_blend') !== null,
+  }
+}
+
+function buildPrewarmProgramSpecs(
+  hasFloatBlend: boolean,
+  outlinePassFragmentGlsl?: string,
+): PrewarmProgramSpec[] {
+  const specs: PrewarmProgramSpec[] = [
+    {
+      vsSrc: MOVE_QUAD_VS_GLSL,
+      fsSrc: hasFloatBlend ? PASS1_CUT_BLEND_FS_GLSL : PASS1_CUT_DEPTH_FS_GLSL,
+    },
+  ]
+  if (!hasFloatBlend) {
+    specs.push({
+      vsSrc: FULLSCREEN_QUAD_VS_GLSL,
+      fsSrc: PASS1_DEPTH_SEED_FS_GLSL,
+    })
+  }
+  specs.push(
+    {
+      vsSrc: MOVE_QUAD_VS_GLSL,
+      fsSrc: PASS2_WINNERS_FS_GLSL,
+    },
+    {
+      vsSrc: FULLSCREEN_QUAD_VS_GLSL,
+      fsSrc: PASS2_SEED_DEPTH_FS_GLSL,
+    },
+    {
+      vsSrc: MOVE_QUAD_VS_GLSL,
+      fsSrc: PASS3_CROSSINGS_FS_GLSL,
+    },
+  )
+  if (outlinePassFragmentGlsl) {
+    specs.push({
+      vsSrc: FULLSCREEN_QUAD_VS_GLSL,
+      fsSrc: `#version 300 es\nprecision highp float;\nprecision highp int;\n${outlinePassFragmentGlsl}`,
+    })
+  }
+  return specs
+}
+
+/**
+ * Synchronously compile and cache GPU heightfield replay shader programs on `gl`
+ * via `acquireCachedGlProgram`, returning the number of ready programs (or `0`
+ * when GPU compute is disabled, context is lost, software-rendered without
+ * `forceSoftwareGpu`, or required float/blend extensions are missing).
+ */
+export function prewarmGpuReplayPrograms(
+  gl: WebGL2RenderingContext,
+  options: GpuReplayProgramPrewarmOptions = {},
+): number {
+  const cap = checkPrewarmGlCapability(gl, options.forceSoftwareGpu)
+  if (!cap.ok) return 0
+  const specs = buildPrewarmProgramSpecs(cap.hasFloatBlend, options.outlinePassFragmentGlsl)
+  let ready = 0
+  for (let i = 0; i < specs.length; i += 1) {
+    if (typeof gl.isContextLost === 'function' && gl.isContextLost()) {
+      return 0
+    }
+    const compiled = acquireCachedGlProgram(gl, specs[i].vsSrc, specs[i].fsSrc)
+    if (!compiled) {
+      return typeof gl.isContextLost === 'function' && gl.isContextLost() ? 0 : ready
+    }
+    ready += 1
+  }
+  return ready
+}
+
+interface IdleDeadlineLike {
+  timeRemaining(): number
+}
+
+interface IdleGlobalLike {
+  requestIdleCallback?: (
+    cb: (deadline: IdleDeadlineLike) => void,
+    options?: { timeout?: number },
+  ) => number
+  cancelIdleCallback?: (handle: number) => void
+}
+
+/**
+ * Schedule incremental GPU replay shader compilation across idle slices
+ * (`requestIdleCallback` with `setTimeout(..., 0)` fallback) so ANGLE D3D11
+ * HLSL compile stalls do not block initial viewport interaction.
+ */
+export function scheduleGpuReplayProgramPrewarm(
+  gl: WebGL2RenderingContext,
+  options: GpuReplayProgramPrewarmScheduleOptions = {},
+): () => void {
+  if (options.signal?.aborted) {
+    return () => {}
+  }
+  const cap = checkPrewarmGlCapability(gl, options.forceSoftwareGpu)
+  if (!cap.ok) {
+    return () => {}
+  }
+  const specs = buildPrewarmProgramSpecs(cap.hasFloatBlend, options.outlinePassFragmentGlsl)
+  if (specs.length === 0) {
+    return () => {}
+  }
+
+  const idleGlobal = globalThis as IdleGlobalLike
+  let index = 0
+  let cancelled = false
+  let idleHandle: number | null = null
+  let timeoutHandle: ReturnType<typeof setTimeout> | null = null
+
+  const detachAbort = (): void => {
+    if (options.signal) {
+      options.signal.removeEventListener('abort', cancel)
+    }
+  }
+
+  const cancel = (): void => {
+    if (cancelled) return
+    cancelled = true
+    if (idleHandle !== null && typeof idleGlobal.cancelIdleCallback === 'function') {
+      idleGlobal.cancelIdleCallback(idleHandle)
+      idleHandle = null
+    }
+    if (timeoutHandle !== null) {
+      clearTimeout(timeoutHandle)
+      timeoutHandle = null
+    }
+    detachAbort()
+  }
+
+  const runSlice = (deadline?: IdleDeadlineLike): void => {
+    idleHandle = null
+    timeoutHandle = null
+    if (
+      cancelled
+      || options.signal?.aborted
+      || isGpuComputeDisabled()
+      || (typeof gl.isContextLost === 'function' && gl.isContextLost())
+    ) {
+      cancel()
+      return
+    }
+    while (index < specs.length) {
+      const spec = specs[index]
+      index += 1
+      const compiled = acquireCachedGlProgram(gl, spec.vsSrc, spec.fsSrc)
+      if (!compiled || (typeof gl.isContextLost === 'function' && gl.isContextLost())) {
+        cancel()
+        return
+      }
+      if (!deadline || deadline.timeRemaining() < 4) {
+        break
+      }
+    }
+    if (index < specs.length && !cancelled && !options.signal?.aborted) {
+      scheduleNext()
+    } else {
+      detachAbort()
+    }
+  }
+
+  const scheduleNext = (): void => {
+    if (cancelled || options.signal?.aborted) return
+    if (typeof idleGlobal.requestIdleCallback === 'function') {
+      idleHandle = idleGlobal.requestIdleCallback((deadline) => {
+        runSlice(deadline)
+      })
+    } else {
+      timeoutHandle = setTimeout(() => {
+        runSlice()
+      }, 0)
+    }
+  }
+
+  if (options.signal) {
+    options.signal.addEventListener('abort', cancel, { once: true })
+  }
+  scheduleNext()
+  return cancel
+}
+
+function isBackgroundTab(): boolean {
+  return typeof document !== 'undefined' && document.hidden === true
 }
 
 export interface GpuReplaySessionOptions {
@@ -1600,34 +1830,113 @@ export function createGpuReplaySession(
 
     const waitSyncNonBlocking = (sync: WebGLSync, signal?: AbortSignal): Promise<boolean> => {
       return new Promise((resolve) => {
+        let settled = false
         let delayMs = 1
-        const poll = (): void => {
-          if (disposed || signal?.aborted || gl.isContextLost()) {
-            if (res.syncs.delete(sync)) {
-              try { gl.deleteSync(sync) } catch { /* ignore */ }
+        let fastTicksRemaining = 2
+        let timerHandle: ReturnType<typeof setTimeout> | null = null
+        let channel: MessageChannel | null = null
+
+        const closeChannel = (): void => {
+          if (!channel) return
+          try {
+            channel.port1.onmessage = null
+          } catch {
+            /* ignore */
+          }
+          try {
+            channel.port1.close()
+          } catch {
+            /* ignore */
+          }
+          try {
+            channel.port2.close()
+          } catch {
+            /* ignore */
+          }
+          channel = null
+        }
+
+        const finish = (ready: boolean): void => {
+          if (timerHandle !== null) {
+            clearTimeout(timerHandle)
+            timerHandle = null
+          }
+          closeChannel()
+          if (signal) {
+            signal.removeEventListener('abort', onAbort)
+          }
+          res.syncWaiterCleanups.delete(cancelWaiter)
+          if (res.syncs.delete(sync)) {
+            try { gl.deleteSync(sync) } catch { /* ignore */ }
+          }
+          if (!settled) {
+            settled = true
+            resolve(ready)
+          }
+        }
+
+        const cancelWaiter = (): void => {
+          finish(false)
+        }
+
+        const onAbort = (): void => {
+          finish(false)
+        }
+
+        const scheduleNext = (): void => {
+          if (settled || disposed || signal?.aborted || gl.isContextLost()) {
+            finish(false)
+            return
+          }
+          if (fastTicksRemaining > 0 && !isBackgroundTab() && typeof MessageChannel !== 'undefined') {
+            fastTicksRemaining -= 1
+            try {
+              if (!channel) {
+                channel = new MessageChannel()
+                channel.port1.onmessage = () => {
+                  poll()
+                }
+              }
+              channel.port2.postMessage(undefined)
+              return
+            } catch {
+              closeChannel()
             }
-            resolve(false)
+          }
+          closeChannel()
+          const nextDelay = delayMs
+          delayMs = Math.min(4, delayMs * 2)
+          timerHandle = setTimeout(() => {
+            timerHandle = null
+            poll()
+          }, nextDelay)
+        }
+
+        const poll = (): void => {
+          if (settled || disposed || signal?.aborted || gl.isContextLost()) {
+            finish(false)
             return
           }
           const status = gl.clientWaitSync(sync, 0, 0)
           if (status === gl.ALREADY_SIGNALED || status === gl.CONDITION_SATISFIED) {
-            if (res.syncs.delete(sync)) {
-              try { gl.deleteSync(sync) } catch { /* ignore */ }
-            }
-            resolve(true)
+            finish(true)
             return
           }
           if (status === gl.WAIT_FAILED) {
-            if (res.syncs.delete(sync)) {
-              try { gl.deleteSync(sync) } catch { /* ignore */ }
-            }
-            resolve(false)
+            finish(false)
             return
           }
-          const nextDelay = delayMs
-          delayMs = Math.min(4, delayMs * 2)
-          setTimeout(poll, nextDelay)
+          scheduleNext()
         }
+
+        if (signal) {
+          if (signal.aborted) {
+            finish(false)
+            return
+          }
+          signal.addEventListener('abort', onAbort, { once: true })
+        }
+        res.syncWaiterCleanups.add(cancelWaiter)
         poll()
       })
     }
