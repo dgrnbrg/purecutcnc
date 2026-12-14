@@ -15,7 +15,8 @@
  */
 
 import ClipperLib from 'clipper-lib'
-import { createCurveClipper, offsetPathsWithCurves } from './curveChordEvidence'
+import { clipperAreaWasm, pointInPolygonWasm } from '../clipper2Wasm'
+import { createCurveClipper, offsetPathsWithCurves, type CurveClipperOptions } from './curveChordEvidence'
 import { rectProfile, type Point, type Project, type SketchFeature } from '../../types/project'
 import type { ClipperPath } from './types'
 import type { ToolpathWarning } from './warningCodes'
@@ -68,19 +69,37 @@ export interface ProtectedFootprintOptions {
    * feature is active, which on most projects is never (issue #926).
    */
   machiningEnvelopePaths?: ClipperPath[] | (() => ClipperPath[])
+  useClipper2Wasm?: boolean
 }
 
-export function offsetClipperPaths(paths: ClipperPath[], delta: number): ClipperPath[] {
+function pointInPolygonPath(
+  point: { readonly X: number; readonly Y: number },
+  path: ClipperPath,
+  options?: CurveClipperOptions,
+): number {
+  if (options?.useClipper2Wasm === true) {
+    return pointInPolygonWasm(point, path)
+  }
+  return (ClipperLib.Clipper as unknown as {
+    PointInPolygon(pt: { X: number; Y: number }, poly: ClipperPath): number
+  }).PointInPolygon({ X: point.X, Y: point.Y }, path)
+}
+
+export function offsetClipperPaths(
+  paths: ClipperPath[],
+  delta: number,
+  options?: CurveClipperOptions,
+): ClipperPath[] {
   if (paths.length === 0) return []
   if (Math.abs(delta) <= 1e-9) return paths
 
-  return offsetPathsWithCurves(paths, Math.round(delta * DEFAULT_CLIPPER_SCALE), ClipperLib.JoinType.jtMiter)
+  return offsetPathsWithCurves(paths, Math.round(delta * DEFAULT_CLIPPER_SCALE), ClipperLib.JoinType.jtMiter, undefined, options)
 }
 
-export function unionClipperPaths(paths: ClipperPath[]): ClipperPath[] {
+export function unionClipperPaths(paths: ClipperPath[], options?: CurveClipperOptions): ClipperPath[] {
   if (paths.length === 0) return []
 
-  const clipper = createCurveClipper()
+  const clipper = createCurveClipper(options)
   clipper.AddPaths(paths, ClipperLib.PolyType.ptSubject, true)
   const solution = new ClipperLib.Paths()
   clipper.Execute(
@@ -92,10 +111,10 @@ export function unionClipperPaths(paths: ClipperPath[]): ClipperPath[] {
   return solution as ClipperPath[]
 }
 
-export function unionClipperPathsEvenOdd(paths: ClipperPath[]): ClipperPath[] {
+export function unionClipperPathsEvenOdd(paths: ClipperPath[], options?: CurveClipperOptions): ClipperPath[] {
   if (paths.length === 0) return []
 
-  const clipper = createCurveClipper()
+  const clipper = createCurveClipper(options)
   clipper.AddPaths(paths, ClipperLib.PolyType.ptSubject, true)
   const solution = new ClipperLib.Paths()
   clipper.Execute(
@@ -107,10 +126,14 @@ export function unionClipperPathsEvenOdd(paths: ClipperPath[]): ClipperPath[] {
   return solution as ClipperPath[]
 }
 
-export function differenceClipperPaths(subjectPaths: ClipperPath[], clipPaths: ClipperPath[]): ClipperPath[] {
+export function differenceClipperPaths(
+  subjectPaths: ClipperPath[],
+  clipPaths: ClipperPath[],
+  options?: CurveClipperOptions,
+): ClipperPath[] {
   if (subjectPaths.length === 0 || clipPaths.length === 0) return subjectPaths
 
-  const clipper = createCurveClipper()
+  const clipper = createCurveClipper(options)
   clipper.AddPaths(subjectPaths, ClipperLib.PolyType.ptSubject, true)
   clipper.AddPaths(clipPaths, ClipperLib.PolyType.ptClip, true)
   const solution = new ClipperLib.Paths()
@@ -123,10 +146,14 @@ export function differenceClipperPaths(subjectPaths: ClipperPath[], clipPaths: C
   return solution as ClipperPath[]
 }
 
-export function intersectClipperPaths(subjectPaths: ClipperPath[], clipPaths: ClipperPath[]): ClipperPath[] {
+export function intersectClipperPaths(
+  subjectPaths: ClipperPath[],
+  clipPaths: ClipperPath[],
+  options?: CurveClipperOptions,
+): ClipperPath[] {
   if (subjectPaths.length === 0 || clipPaths.length === 0) return []
 
-  const clipper = createCurveClipper()
+  const clipper = createCurveClipper(options)
   clipper.AddPaths(subjectPaths, ClipperLib.PolyType.ptSubject, true)
   clipper.AddPaths(clipPaths, ClipperLib.PolyType.ptClip, true)
   const solution = new ClipperLib.Paths()
@@ -169,13 +196,22 @@ function isActiveAtZ(project: Project, feature: SketchFeature, z: number | undef
   return z <= span.max + 1e-9 && z >= span.min - 1e-9
 }
 
-function appendExpanded(paths: ClipperPath[], nextPaths: ClipperPath[], expansion: number): void {
-  appendAll(paths, offsetClipperPaths(nextPaths, Math.max(0, expansion)))
+function appendExpanded(
+  paths: ClipperPath[],
+  nextPaths: ClipperPath[],
+  expansion: number,
+  options?: CurveClipperOptions,
+): void {
+  appendAll(paths, offsetClipperPaths(nextPaths, Math.max(0, expansion), options))
 }
 
-export function pathsContainEnvelope(candidatePaths: ClipperPath[], envelopePaths: ClipperPath[] | undefined): boolean {
+export function pathsContainEnvelope(
+  candidatePaths: ClipperPath[],
+  envelopePaths: ClipperPath[] | undefined,
+  options?: CurveClipperOptions,
+): boolean {
   if (candidatePaths.length === 0 || !envelopePaths || envelopePaths.length === 0) return false
-  return differenceClipperPaths(envelopePaths, candidatePaths).length === 0
+  return differenceClipperPaths(envelopePaths, candidatePaths, options).length === 0
 }
 
 export function containingSubtractBottomZ(
@@ -222,6 +258,7 @@ export function isFootprintInsideAddFeature(
   subjectPaths: ClipperPath[],
   targetFeatureIds: Set<string>,
   modelFootprintPaths: ClipperPath[],
+  options?: CurveClipperOptions,
 ): boolean {
   if (subjectPaths.length === 0) return false
   for (const feature of resolvedProjectFeatures(project)) {
@@ -231,13 +268,13 @@ export function isFootprintInsideAddFeature(
     if (addPaths.length === 0) continue
     // Add must strictly contain the subject (so the subject is internal to
     // the add, with material around it).
-    if (differenceClipperPaths(subjectPaths, addPaths).length !== 0) continue
-    if (differenceClipperPaths(addPaths, subjectPaths).length === 0) continue
+    if (differenceClipperPaths(subjectPaths, addPaths, options).length !== 0) continue
+    if (differenceClipperPaths(addPaths, subjectPaths, options).length === 0) continue
     // Add must NOT also cover the entire model footprint — that pattern is
     // the user defining stock geometry around the model, not a topographic
     // feature with its own pocket.
     if (modelFootprintPaths.length > 0
-      && differenceClipperPaths(modelFootprintPaths, addPaths).length === 0) {
+      && differenceClipperPaths(modelFootprintPaths, addPaths, options).length === 0) {
       continue
     }
     return true
@@ -249,6 +286,7 @@ export function relatedSubtractFeatures(
   project: Project,
   targetFeatureIds: Set<string>,
   modelFootprintPaths: ClipperPath[],
+  options: CurveClipperOptions = {},
 ): Array<{ feature: SketchFeature; paths: ClipperPath[]; bottomZ: number; topZ: number; clearancePaths?: ClipperPath[] }> {
   const related: Array<{ feature: SketchFeature; paths: ClipperPath[]; bottomZ: number; topZ: number; clearancePaths?: ClipperPath[] }> = []
 
@@ -257,11 +295,11 @@ export function relatedSubtractFeatures(
     if (feature.operation !== 'subtract') continue
 
     const paths = featureFootprintPaths(feature)
-    if (paths.length === 0 || intersectClipperPaths(modelFootprintPaths, paths).length === 0) continue
+    if (paths.length === 0 || intersectClipperPaths(modelFootprintPaths, paths, options).length === 0) continue
     // A subtract that lives entirely within an add feature's footprint is the
     // add's own pocket — its depth must not constrain the 3D model operation's
     // Z range, even though its XY footprint overlaps the model silhouette.
-    if (isFootprintInsideAddFeature(project, paths, targetFeatureIds, modelFootprintPaths)) continue
+    if (isFootprintInsideAddFeature(project, paths, targetFeatureIds, modelFootprintPaths, options)) continue
 
     const span = resolveFeatureZSpan(project, feature)
     related.push({
@@ -317,10 +355,7 @@ export function subtractBottomZAtPoint(
   let bottom: number | null = null
 
   for (const subtract of subtracts) {
-    const inside = subtract.paths.some((path) => (
-      (ClipperLib.Clipper as unknown as { PointInPolygon(point: { X: number; Y: number }, path: ClipperPath): number })
-        .PointInPolygon(clipperPoint, path) !== 0
-    ))
+    const inside = subtract.paths.some((path) => pointInPolygonPath(clipperPoint, path) !== 0)
     if (!inside) continue
     bottom = bottom === null ? subtract.bottomZ : Math.min(bottom, subtract.bottomZ)
   }
@@ -334,7 +369,11 @@ export function subtractBottomZAtPoint(
  * hit toggles "inside" — a point inside an outer alone is inside; a point
  * inside both an outer and a hole nested in it cancels out to outside.
  */
-export function pointInClipperPaths(paths: ClipperPath[], point: Point): boolean {
+export function pointInClipperPaths(
+  paths: ClipperPath[],
+  point: Point,
+  options?: CurveClipperOptions,
+): boolean {
   if (paths.length === 0) return false
   const cp = {
     X: Math.round(point.x * DEFAULT_CLIPPER_SCALE),
@@ -342,8 +381,7 @@ export function pointInClipperPaths(paths: ClipperPath[], point: Point): boolean
   }
   let inside = false
   for (const path of paths) {
-    const res = (ClipperLib.Clipper as unknown as { PointInPolygon(point: { X: number; Y: number }, path: ClipperPath): number })
-      .PointInPolygon(cp, path)
+    const res = pointInPolygonPath(cp, path, options)
     if (res !== 0) inside = !inside
   }
   return inside
@@ -361,10 +399,11 @@ export function segmentInsideClipperPaths(
   from: Point,
   to: Point,
   sampleSpacing: number,
+  options?: CurveClipperOptions,
 ): boolean {
   if (paths.length === 0) return false
-  if (!pointInClipperPaths(paths, from)) return false
-  if (!pointInClipperPaths(paths, to)) return false
+  if (!pointInClipperPaths(paths, from, options)) return false
+  if (!pointInClipperPaths(paths, to, options)) return false
   const dx = to.x - from.x
   const dy = to.y - from.y
   const length = Math.hypot(dx, dy)
@@ -373,7 +412,7 @@ export function segmentInsideClipperPaths(
   const steps = Math.max(1, Math.ceil(length / spacing))
   for (let i = 1; i < steps; i += 1) {
     const t = i / steps
-    if (!pointInClipperPaths(paths, { x: from.x + dx * t, y: from.y + dy * t })) {
+    if (!pointInClipperPaths(paths, { x: from.x + dx * t, y: from.y + dy * t }, options)) {
       return false
     }
   }
@@ -392,10 +431,7 @@ export function safeSubtractBottomZAtPoint(
   let shallowestContainingBottom: number | null = null
 
   for (const subtract of subtracts) {
-    const insideOriginal = subtract.paths.some((path) => (
-      (ClipperLib.Clipper as unknown as { PointInPolygon(point: { X: number; Y: number }, path: ClipperPath): number })
-        .PointInPolygon(clipperPoint, path) !== 0
-    ))
+    const insideOriginal = subtract.paths.some((path) => pointInPolygonPath(clipperPoint, path) !== 0)
     if (!insideOriginal) continue
 
     shallowestContainingBottom = shallowestContainingBottom === null
@@ -403,10 +439,7 @@ export function safeSubtractBottomZAtPoint(
       : Math.max(shallowestContainingBottom, subtract.bottomZ)
 
     const clearancePaths = subtract.clearancePaths ?? subtract.paths
-    const insideClearance = clearancePaths.some((path) => (
-      (ClipperLib.Clipper as unknown as { PointInPolygon(point: { X: number; Y: number }, path: ClipperPath): number })
-        .PointInPolygon(clipperPoint, path) !== 0
-    ))
+    const insideClearance = clearancePaths.some((path) => pointInPolygonPath(clipperPoint, path) !== 0)
     if (!insideClearance) continue
 
     deepestClearanceBottom = deepestClearanceBottom === null
@@ -453,10 +486,7 @@ export function tabTopZAtPoint(
   }
   let highest: number | null = null
   for (const footprint of footprints) {
-    const inside = footprint.paths.some((path) => (
-      (ClipperLib.Clipper as unknown as { PointInPolygon(point: { X: number; Y: number }, path: ClipperPath): number })
-        .PointInPolygon(clipperPoint, path) !== 0
-    ))
+    const inside = footprint.paths.some((path) => pointInPolygonPath(clipperPoint, path) !== 0)
     if (!inside) continue
     highest = highest === null ? footprint.topZ : Math.max(highest, footprint.topZ)
   }
@@ -489,6 +519,7 @@ export interface ClampKeepOutOptions {
    * offset for an orbit guide, `0` for a caller that offsets the result itself.
    */
   expansion: number
+  useClipper2Wasm?: boolean
 }
 
 /**
@@ -508,7 +539,7 @@ export interface ClampKeepOutOptions {
 export function clampKeepOutPaths(project: Project, options: ClampKeepOutOptions): ClipperPath[] {
   const keepOuts = clampKeepOuts(project, options)
   if (keepOuts.length === 0) return []
-  return unionClipperPaths(keepOuts.flatMap((keepOut) => keepOut.paths))
+  return unionClipperPaths(keepOuts.flatMap((keepOut) => keepOut.paths), options)
 }
 
 /**
@@ -546,7 +577,7 @@ export function clampsBlockingArea(
 ): ClampKeepOut[] {
   if (domain.length === 0) return []
   return clampKeepOuts(project, options)
-    .filter((keepOut) => intersectClipperPaths(keepOut.paths, domain).length > 0)
+    .filter((keepOut) => intersectClipperPaths(keepOut.paths, domain, options).length > 0)
 }
 
 export interface ClampKeepOut {
@@ -581,6 +612,7 @@ export function clampKeepOuts(project: Project, options: ClampKeepOutOptions): C
       paths,
       [toClipperPath(normalizeWinding(flattenProfile(profile).points, false), DEFAULT_CLIPPER_SCALE)],
       clearanceXY + expansion + CLAMP_KEEPOUT_EPSILON,
+      options,
     )
     if (paths.length === 0) continue
     keepOuts.push({ clampId: clamp.id, clampName: clamp.name, paths, requiredZ })
@@ -613,11 +645,11 @@ export function buildProtectedFootprintPaths(
       continue
     }
 
-    const expandedFootprints = offsetClipperPaths(featureFootprintPaths(feature), featureExpansion)
+    const expandedFootprints = offsetClipperPaths(featureFootprintPaths(feature), featureExpansion, options)
     const envelope = typeof options.machiningEnvelopePaths === 'function'
       ? options.machiningEnvelopePaths()
       : options.machiningEnvelopePaths
-    if (pathsContainEnvelope(expandedFootprints, envelope)) continue
+    if (pathsContainEnvelope(expandedFootprints, envelope, options)) continue
     appendAll(protectedPaths, expandedFootprints)
   }
 
@@ -634,20 +666,26 @@ export function buildProtectedFootprintPaths(
         protectedPaths,
         [toClipperPath(normalizeWinding(flattenProfile(profile).points, false), DEFAULT_CLIPPER_SCALE)],
         tabExpansion,
+        options,
       )
     }
   }
 
-  appendAll(protectedPaths, clampKeepOutPaths(project, { z: options.z, expansion: clampExpansion }))
+  appendAll(protectedPaths, clampKeepOutPaths(project, {
+    z: options.z,
+    expansion: clampExpansion,
+    useClipper2Wasm: options.useClipper2Wasm,
+  }))
 
-  return unionClipperPaths(protectedPaths)
+  return unionClipperPaths(protectedPaths, options)
 }
 
-export function calculateClipperArea(paths: ClipperPath[]): number {
+export function calculateClipperArea(paths: ClipperPath[], options?: CurveClipperOptions): number {
   let total = 0
+  const useWasm = options?.useClipper2Wasm === true
   for (const path of paths) {
     // Area() returns positive for CW, negative for CCW
-    total += ClipperLib.Clipper.Area(path)
+    total += useWasm ? clipperAreaWasm(path) : ClipperLib.Clipper.Area(path)
   }
   // If the outer contour is CCW, total will be negative.
   return Math.abs(total) / (DEFAULT_CLIPPER_SCALE * DEFAULT_CLIPPER_SCALE)

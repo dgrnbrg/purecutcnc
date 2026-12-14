@@ -70,6 +70,7 @@ const R_WASM_MEMORY_ADDR_I32 = 5
 const R_WASM_TYPE_INDEX_LEB = 6
 const R_WASM_GLOBAL_INDEX_LEB = 7
 const R_WASM_GLOBAL_INDEX_I32 = 13
+const R_WASM_TABLE_NUMBER_LEB = 20
 
 const DATA_BASE = 1024
 const DEFAULT_STACK_SIZE = 65536
@@ -576,7 +577,7 @@ export function linkWasmObject(objectBytes: Uint8Array, stackSize = DEFAULT_STAC
   const assignTableSlot = (funcIdx: number): number => {
     const existing = funcToTableSlot.get(funcIdx)
     if (existing !== undefined) return existing
-    const slot = elemFuncIndices.length
+    const slot = elemFuncIndices.length + 1
     elemFuncIndices.push(funcIdx)
     funcToTableSlot.set(funcIdx, slot)
     return slot
@@ -638,6 +639,10 @@ export function linkWasmObject(objectBytes: Uint8Array, stackSize = DEFAULT_STAC
         writeI32LE(target, rel.offset, remapGlobalIndex(sym.elementIndex))
         break
       }
+      case R_WASM_TABLE_NUMBER_LEB: {
+        writeUleb5(target, rel.offset, 0)
+        break
+      }
       default:
         throw new Error(`Unsupported WASM relocation type ${rel.type} for symbol ${sym.name}`)
     }
@@ -677,13 +682,13 @@ export function linkWasmObject(objectBytes: Uint8Array, stackSize = DEFAULT_STAC
   // 3. FUNCTION
   out.section(SEC_FUNCTION, funcSec.payload)
 
-  // 4. TABLE (only if needed by indirect calls)
+  // 4. TABLE (only if needed by indirect calls; slot 0 is reserved for null)
   if (elemFuncIndices.length > 0) {
     const tw = new ByteWriter()
     tw.uleb(1)
     tw.u8(0x70) // funcref
     tw.u8(0x00) // min only
-    tw.uleb(elemFuncIndices.length)
+    tw.uleb(elemFuncIndices.length + 1)
     out.section(SEC_TABLE, tw.toUint8Array())
   }
 
@@ -758,8 +763,8 @@ export function linkWasmObject(objectBytes: Uint8Array, stackSize = DEFAULT_STAC
     const elw = new ByteWriter()
     elw.uleb(1)
     elw.uleb(0) // active table 0
-    elw.u8(0x41) // i32.const 0
-    elw.sleb(0)
+    elw.u8(0x41) // i32.const 1 (reserve slot 0 for null function pointers)
+    elw.sleb(1)
     elw.u8(0x0b)
     elw.uleb(elemFuncIndices.length)
     for (const funcIdx of elemFuncIndices) {

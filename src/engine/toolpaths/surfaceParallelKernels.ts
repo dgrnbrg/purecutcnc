@@ -120,6 +120,7 @@ export const SURFACE_KERNEL_IDS = {
   stepdownLevels: 'surface:stepdown-levels',
   cleanupLevels: 'surface:cleanup-levels',
   roughLevels: 'surface:rough-levels',
+  roughLevelClear: 'surface:rough-level-clear',
   linkedRestSweep: 'surface:linked-rest-sweep',
   restPlanDrops: 'surface:rest-plan-drops',
   restPeelScanlines: 'surface:rest-peel-scanlines',
@@ -542,6 +543,24 @@ export function registerAllSurfaceParallelKernels(): void {
 
   registerComputeKernel<RoughLevelWorkerSetup, RoughLevelWorkerJob, RoughLevelWorkerResult>({
     kernelId: SURFACE_KERNEL_IDS.roughLevels,
+    estimateSetupBytes() {
+      return 512
+    },
+    estimatePerWorkerBytes() {
+      return 4 * 1024 * 1024
+    },
+    create(setup) {
+      return createRoughLevelKernelInstance(setup)
+    },
+    validateResult(result, expectedJob) {
+      if (!hasValidEnvelope(result, expectedJob)) return false
+      const p = result.payload
+      return Array.isArray(p.items) && p.items.length === expectedJob.payload.items.length
+    },
+  })
+
+  registerComputeKernel<RoughLevelWorkerSetup, RoughLevelWorkerJob, RoughLevelWorkerResult>({
+    kernelId: SURFACE_KERNEL_IDS.roughLevelClear,
     estimateSetupBytes() {
       return 512
     },

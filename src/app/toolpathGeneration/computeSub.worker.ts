@@ -52,6 +52,7 @@ import type {
 } from '../../engine/computePool/protocol'
 import { AtomicsWorkQueue } from '../../engine/computePool/sharedMemory'
 import { initMeshSimdWasm, isMeshSimdWasmReady } from '../../engine/meshSimdWasm'
+import { initClipper2Wasm, isClipper2WasmReady } from '../../engine/clipper2Wasm'
 import { registerAllSurfaceParallelKernels } from '../../engine/toolpaths/surfaceParallelKernels'
 import { clearWorkerGeometryCache } from '../../engine/toolpaths/workerGeometryCache'
 
@@ -198,7 +199,10 @@ export function attachComputeSubWorker(
     })
   }
 
-  const readyPromise = isMeshSimdWasmReady() ? null : initMeshSimdWasm()
+  const wasmInitPromises: Promise<unknown>[] = []
+  if (!isMeshSimdWasmReady()) wasmInitPromises.push(initMeshSimdWasm())
+  if (!isClipper2WasmReady()) wasmInitPromises.push(initClipper2Wasm())
+  const readyPromise = wasmInitPromises.length > 0 ? Promise.all(wasmInitPromises) : null
   let startupReady = readyPromise === null
   let messageChain: Promise<void> = readyPromise === null
     ? Promise.resolve()
@@ -317,7 +321,7 @@ export function attachComputeSubWorker(
 
   scope.onmessage = (event: MessageEvent<unknown>): void => {
     if (closed) return
-    if (startupReady && isMeshSimdWasmReady()) {
+    if (startupReady) {
       handleMessage(event.data)
       return
     }

@@ -1,0 +1,377 @@
+#pragma once
+
+#include <cstddef>
+#include <iterator>
+#include <limits>
+#include <utility>
+
+namespace std {
+
+template <class T>
+constexpr const T& min(const T& a, const T& b) {
+  return (b < a) ? b : a;
+}
+
+template <class T, class Compare>
+constexpr const T& min(const T& a, const T& b, Compare comp) {
+  return comp(b, a) ? b : a;
+}
+
+template <class T>
+constexpr const T& max(const T& a, const T& b) {
+  return (a < b) ? b : a;
+}
+
+template <class T, class Compare>
+constexpr const T& max(const T& a, const T& b, Compare comp) {
+  return comp(a, b) ? b : a;
+}
+
+template <class ForwardIt1, class ForwardIt2>
+inline void iter_swap(ForwardIt1 a, ForwardIt2 b) {
+  swap(*a, *b);
+}
+
+template <class BidirIt>
+inline void reverse(BidirIt first, BidirIt last) {
+  while (first < last) {
+    --last;
+    if (first < last) {
+      iter_swap(first, last);
+      ++first;
+    }
+  }
+}
+
+template <class InputIt, class OutputIt>
+inline OutputIt copy(InputIt first, InputIt last, OutputIt d_first) {
+  while (first != last) {
+    *d_first = *first;
+    ++d_first;
+    ++first;
+  }
+  return d_first;
+}
+
+template <class InputIt, class OutputIt>
+inline OutputIt move(InputIt first, InputIt last, OutputIt d_first) {
+  while (first != last) {
+    *d_first = std::move(*first);
+    ++d_first;
+    ++first;
+  }
+  return d_first;
+}
+
+template <class InputIt, class OutputIt, class UnaryOperation>
+inline OutputIt transform(InputIt first, InputIt last, OutputIt d_first, UnaryOperation op) {
+  while (first != last) {
+    *d_first = op(*first);
+    ++d_first;
+    ++first;
+  }
+  return d_first;
+}
+
+template <class InputIt, class UnaryPredicate>
+inline typename iterator_traits<InputIt>::difference_type
+count_if(InputIt first, InputIt last, UnaryPredicate p) {
+  typename iterator_traits<InputIt>::difference_type ret = 0;
+  for (; first != last; ++first) {
+    if (p(*first)) ++ret;
+  }
+  return ret;
+}
+
+template <class ForwardIt>
+inline ForwardIt unique(ForwardIt first, ForwardIt last) {
+  if (first == last) return last;
+  ForwardIt result = first;
+  while (++first != last) {
+    if (!(*result == *first) && ++result != first) {
+      *result = std::move(*first);
+    }
+  }
+  return ++result;
+}
+
+template <class ForwardIt, class BinaryPredicate>
+inline ForwardIt unique(ForwardIt first, ForwardIt last, BinaryPredicate p) {
+  if (first == last) return last;
+  ForwardIt result = first;
+  while (++first != last) {
+    if (!p(*result, *first) && ++result != first) {
+      *result = std::move(*first);
+    }
+  }
+  return ++result;
+}
+
+template <class ForwardIt, class T>
+inline void fill(ForwardIt first, ForwardIt last, const T& value) {
+  for (; first != last; ++first) *first = value;
+}
+
+template <class OutputIt, class Size, class T>
+inline OutputIt fill_n(OutputIt first, Size count, const T& value) {
+  for (Size i = 0; i < count; ++i) *first++ = value;
+  return first;
+}
+
+template <class InputIt, class T>
+inline InputIt find(InputIt first, InputIt last, const T& value) {
+  for (; first != last; ++first) {
+    if (*first == value) return first;
+  }
+  return last;
+}
+
+template <class InputIt, class UnaryPredicate>
+inline InputIt find_if(InputIt first, InputIt last, UnaryPredicate p) {
+  for (; first != last; ++first) {
+    if (p(*first)) return first;
+  }
+  return last;
+}
+
+template <class ForwardIt, class T>
+inline ForwardIt lower_bound(ForwardIt first, ForwardIt last, const T& value) {
+  auto count = last - first;
+  while (count > 0) {
+    auto step = count / 2;
+    auto it = first + step;
+    if (*it < value) {
+      first = it + 1;
+      count -= step + 1;
+    } else {
+      count = step;
+    }
+  }
+  return first;
+}
+
+template <class ForwardIt, class T, class Compare>
+inline ForwardIt lower_bound(ForwardIt first, ForwardIt last, const T& value, Compare comp) {
+  auto count = last - first;
+  while (count > 0) {
+    auto step = count / 2;
+    auto it = first + step;
+    if (comp(*it, value)) {
+      first = it + 1;
+      count -= step + 1;
+    } else {
+      count = step;
+    }
+  }
+  return first;
+}
+
+template <class RandomIt, class Compare>
+inline void push_heap(RandomIt first, RandomIt last, Compare comp) {
+  auto n = last - first;
+  if (n <= 1) return;
+  auto idx = n - 1;
+  auto val = std::move(*(first + idx));
+  while (idx > 0) {
+    auto parent = (idx - 1) / 2;
+    if (!comp(*(first + parent), val)) break;
+    *(first + idx) = std::move(*(first + parent));
+    idx = parent;
+  }
+  *(first + idx) = std::move(val);
+}
+
+template <class RandomIt>
+inline void push_heap(RandomIt first, RandomIt last) {
+  push_heap(first, last, [](const auto& a, const auto& b) { return a < b; });
+}
+
+template <class RandomIt, class Compare>
+inline void pop_heap(RandomIt first, RandomIt last, Compare comp) {
+  auto n = last - first;
+  if (n <= 1) return;
+  auto last_idx = n - 1;
+  auto val = std::move(*(first + last_idx));
+  *(first + last_idx) = std::move(*first);
+  decltype(n) idx = 0;
+  while (true) {
+    auto left = 2 * idx + 1;
+    if (left >= last_idx) break;
+    auto right = left + 1;
+    auto child = (right < last_idx && comp(*(first + left), *(first + right))) ? right : left;
+    if (!comp(val, *(first + child))) break;
+    *(first + idx) = std::move(*(first + child));
+    idx = child;
+  }
+  *(first + idx) = std::move(val);
+}
+
+template <class RandomIt>
+inline void pop_heap(RandomIt first, RandomIt last) {
+  pop_heap(first, last, [](const auto& a, const auto& b) { return a < b; });
+}
+
+template <class RandomIt, class Compare>
+inline void make_heap(RandomIt first, RandomIt last, Compare comp) {
+  auto n = last - first;
+  if (n <= 1) return;
+  for (auto start = n / 2; start > 0; --start) {
+    auto idx = start - 1;
+    auto val = std::move(*(first + idx));
+    while (true) {
+      auto left = 2 * idx + 1;
+      if (left >= n) break;
+      auto right = left + 1;
+      auto child = (right < n && comp(*(first + left), *(first + right))) ? right : left;
+      if (!comp(val, *(first + child))) break;
+      *(first + idx) = std::move(*(first + child));
+      idx = child;
+    }
+    *(first + idx) = std::move(val);
+  }
+}
+
+template <class RandomIt>
+inline void make_heap(RandomIt first, RandomIt last) {
+  make_heap(first, last, [](const auto& a, const auto& b) { return a < b; });
+}
+
+template <class RandomIt, class Compare>
+inline void sort_heap(RandomIt first, RandomIt last, Compare comp) {
+  while (last - first > 1) {
+    pop_heap(first, last, comp);
+    --last;
+  }
+}
+
+namespace algo_detail {
+
+template <class RandomIt, class Compare>
+inline void insertion_sort(RandomIt first, RandomIt last, Compare comp) {
+  for (auto it = first + 1; it < last; ++it) {
+    auto key = std::move(*it);
+    auto j = it;
+    while (j > first && comp(key, *(j - 1))) {
+      *j = std::move(*(j - 1));
+      --j;
+    }
+    *j = std::move(key);
+  }
+}
+
+template <class RandomIt, class Compare>
+inline void introsort_loop(RandomIt first, RandomIt last, ptrdiff_t depth_limit, Compare comp) {
+  while (last - first > 16) {
+    if (depth_limit == 0) {
+      make_heap(first, last, comp);
+      sort_heap(first, last, comp);
+      return;
+    }
+    --depth_limit;
+
+    auto mid = first + (last - first) / 2;
+    auto last1 = last - 1;
+    if (comp(*mid, *first)) iter_swap(mid, first);
+    if (comp(*last1, *mid)) iter_swap(last1, mid);
+    if (comp(*mid, *first)) iter_swap(mid, first);
+
+    iter_swap(mid, last1);
+    auto pivot_it = last1;
+    auto i = first;
+    auto j = last1;
+    while (true) {
+      while (comp(*i, *pivot_it)) ++i;
+      while (j > first && comp(*pivot_it, *(--j))) {}
+      if (i >= j) break;
+      iter_swap(i, j);
+      ++i;
+    }
+    iter_swap(i, pivot_it);
+
+    if (i - first < last - (i + 1)) {
+      introsort_loop(first, i, depth_limit, comp);
+      first = i + 1;
+    } else {
+      introsort_loop(i + 1, last, depth_limit, comp);
+      last = i;
+    }
+  }
+}
+
+template <class RandomIt, class Compare>
+inline void inplace_merge_simple(RandomIt first, RandomIt mid, RandomIt last, Compare comp) {
+  using T = typename iterator_traits<RandomIt>::value_type;
+  ptrdiff_t left_len = mid - first;
+  ptrdiff_t right_len = last - mid;
+  if (left_len == 0 || right_len == 0) return;
+  T* buf = static_cast<T*>(::operator new(sizeof(T) * static_cast<size_t>(left_len)));
+  for (ptrdiff_t k = 0; k < left_len; ++k) {
+    ::new (static_cast<void*>(buf + k)) T(std::move(*(first + k)));
+  }
+  ptrdiff_t i = 0;
+  ptrdiff_t j = 0;
+  auto out = first;
+  while (i < left_len && j < right_len) {
+    if (comp(*(mid + j), buf[i])) {
+      *out = std::move(*(mid + j));
+      ++j;
+    } else {
+      *out = std::move(buf[i]);
+      ++i;
+    }
+    ++out;
+  }
+  while (i < left_len) {
+    *out = std::move(buf[i]);
+    ++i;
+    ++out;
+  }
+  for (ptrdiff_t k = 0; k < left_len; ++k) {
+    buf[k].~T();
+  }
+  ::operator delete(buf);
+}
+
+template <class RandomIt, class Compare>
+inline void merge_sort(RandomIt first, RandomIt last, Compare comp) {
+  auto n = last - first;
+  if (n <= 16) {
+    insertion_sort(first, last, comp);
+    return;
+  }
+  auto mid = first + n / 2;
+  merge_sort(first, mid, comp);
+  merge_sort(mid, last, comp);
+  if (!comp(*mid, *(mid - 1))) return;
+  inplace_merge_simple(first, mid, last, comp);
+}
+
+} // namespace algo_detail
+
+template <class RandomIt, class Compare>
+inline void sort(RandomIt first, RandomIt last, Compare comp) {
+  if (last - first <= 1) return;
+  ptrdiff_t n = last - first;
+  ptrdiff_t depth = 0;
+  while ((ptrdiff_t(1) << depth) < n) ++depth;
+  algo_detail::introsort_loop(first, last, depth * 2, comp);
+  algo_detail::insertion_sort(first, last, comp);
+}
+
+template <class RandomIt>
+inline void sort(RandomIt first, RandomIt last) {
+  sort(first, last, [](const auto& a, const auto& b) { return a < b; });
+}
+
+template <class RandomIt, class Compare>
+inline void stable_sort(RandomIt first, RandomIt last, Compare comp) {
+  if (last - first <= 1) return;
+  algo_detail::merge_sort(first, last, comp);
+}
+
+template <class RandomIt>
+inline void stable_sort(RandomIt first, RandomIt last) {
+  stable_sort(first, last, [](const auto& a, const auto& b) { return a < b; });
+}
+
+}

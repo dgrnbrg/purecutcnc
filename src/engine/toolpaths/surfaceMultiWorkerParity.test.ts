@@ -51,6 +51,7 @@ import { syncProjectSetups } from '../../store/helpers/setups'
 import { BOTTOM_SETUP_ID, projectWithFeatures, withBottomSetup } from '../../test/projectFixtures'
 import { computeMeshBounds, serializeImportedMesh } from '../importedMesh'
 import { initMeshSimdWasm } from '../meshSimdWasm'
+import { initClipper2Wasm } from '../clipper2Wasm'
 import { hillsWaterlineProject } from '../../test/waterlineHillsFixture'
 import { slopeTestMesh, surfaceTestProject } from '../../test/surfaceSlopeFixtures'
 import { createComputePool, type ComputePool } from '../computePool/pool'
@@ -1113,6 +1114,7 @@ async function assertFullParity(
 async function main(): Promise<void> {
   console.log('\nSurface & 3D Rest Multi-Worker Parity Suite')
   await initMeshSimdWasm()
+  await initClipper2Wasm()
   const nodePool = createRealNodeWorkerPool()
   const reversePool = createReverseOrderFakePool()
 
@@ -1167,16 +1169,20 @@ async function main(): Promise<void> {
     const roughParallelProj: Project = {
       ...roughOffsetCase.project,
       operations: roughOffsetCase.project.operations.map((op) => op.id === roughOffsetCase.operationId
-        ? { ...op, pocketPattern: 'parallel' }
+        ? { ...op, pocketPattern: 'parallel', pocketAngle: 37 }
         : op),
     }
-    await assertFullParity('rough_surface/parallel', roughParallelProj, roughOffsetCase.operationId, nodePool.provider, reversePool)
+    await assertFullParity('rough_surface/parallel (pocketAngle=37)', roughParallelProj, roughOffsetCase.operationId, nodePool.provider, reversePool)
 
     const roughTroch = makeRoughTrochoidalProject()
     await assertFullParity('rough_surface/trochoidal', roughTroch.project, roughTroch.operationId, nodePool.provider, reversePool, { checkEngagement: true })
 
     const shallowRough = makeShallowRoughProject()
     await assertFullParity('rough_surface/shallow local WASM slice', shallowRough.project, shallowRough.operationId, nodePool.provider, reversePool)
+    assert.ok(
+      nodePool.batchesForKernel(SURFACE_KERNEL_IDS.roughLevelClear) > 0,
+      'expected roughLevelClear kernel batch to run on worker pool for shallow roughing (>= 2 levels)',
+    )
 
     const roughUndercut = makeRoughUndercutAndNeighbourProject()
     await assertFullParity('rough_surface/undercut pedestal (Phase 2 keepOut)', roughUndercut.project, roughUndercut.targetUndercutOpId, nodePool.provider, reversePool)

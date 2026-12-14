@@ -1,0 +1,100 @@
+#pragma once
+
+#include <utility>
+
+namespace std {
+
+template <class T = void>
+struct less {
+  constexpr bool operator()(const T& lhs, const T& rhs) const { return lhs < rhs; }
+};
+
+template <class T = void>
+struct greater {
+  constexpr bool operator()(const T& lhs, const T& rhs) const { return lhs > rhs; }
+};
+
+namespace placeholders {
+struct placeholder_1 {};
+struct placeholder_2 {};
+struct placeholder_3 {};
+struct placeholder_4 {};
+struct placeholder_5 {};
+inline constexpr placeholder_1 _1{};
+inline constexpr placeholder_2 _2{};
+inline constexpr placeholder_3 _3{};
+inline constexpr placeholder_4 _4{};
+inline constexpr placeholder_5 _5{};
+}
+
+template <class Signature>
+class function;
+
+template <class R, class... Args>
+class function<R(Args...)> {
+  struct Concept {
+    virtual ~Concept() = default;
+    virtual Concept* clone() const = 0;
+    virtual R invoke(Args... args) = 0;
+  };
+
+  template <class F>
+  struct Model final : Concept {
+    F fn;
+    explicit Model(F f) : fn(std::move(f)) {}
+    Concept* clone() const override { return new Model(fn); }
+    R invoke(Args... args) override { return fn(std::forward<Args>(args)...); }
+  };
+
+  Concept* impl_ = nullptr;
+
+public:
+  function() noexcept = default;
+  function(decltype(nullptr)) noexcept : impl_(nullptr) {}
+  template <class F>
+  function(F f) : impl_(new Model<decay_t<F>>(std::move(f))) {}
+  function(const function& other) : impl_(other.impl_ ? other.impl_->clone() : nullptr) {}
+  function(function&& other) noexcept : impl_(other.impl_) { other.impl_ = nullptr; }
+  ~function() { delete impl_; }
+
+  function& operator=(decltype(nullptr)) noexcept {
+    delete impl_;
+    impl_ = nullptr;
+    return *this;
+  }
+  function& operator=(const function& other) {
+    if (this != &other) {
+      delete impl_;
+      impl_ = other.impl_ ? other.impl_->clone() : nullptr;
+    }
+    return *this;
+  }
+  function& operator=(function&& other) noexcept {
+    if (this != &other) {
+      delete impl_;
+      impl_ = other.impl_;
+      other.impl_ = nullptr;
+    }
+    return *this;
+  }
+
+  explicit operator bool() const noexcept { return impl_ != nullptr; }
+
+  R operator()(Args... args) const {
+    return impl_->invoke(std::forward<Args>(args)...);
+  }
+};
+
+template <class R, class Obj, class... Bound>
+auto bind(R (Obj::*pmf)(Bound...), Obj* obj,
+          placeholders::placeholder_1,
+          placeholders::placeholder_2,
+          placeholders::placeholder_3,
+          placeholders::placeholder_4,
+          placeholders::placeholder_5) {
+  return [pmf, obj](auto&&... args) -> R {
+    return (obj->*pmf)(std::forward<decltype(args)>(args)...);
+  };
+}
+
+}

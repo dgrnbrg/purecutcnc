@@ -1,0 +1,26 @@
+#pragma once
+
+#include <cstddef>
+
+namespace std {
+
+template <class T>
+class initializer_list {
+  const T* first_;
+  size_t len_;
+  constexpr initializer_list(const T* p, size_t n) noexcept : first_(p), len_(n) {}
+public:
+  using value_type = T;
+  using reference = const T&;
+  using const_reference = const T&;
+  using size_type = size_t;
+  using iterator = const T*;
+  using const_iterator = const T*;
+
+  constexpr initializer_list() noexcept : first_(nullptr), len_(0) {}
+  constexpr size_t size() const noexcept { return len_; }
+  constexpr const T* begin() const noexcept { return first_; }
+  constexpr const T* end() const noexcept { return first_ + len_; }
+};
+
+}
