@@ -58,9 +58,17 @@ const ENTRIES: ReadonlyArray<{
   readonly path: string
   readonly minModules: number
   readonly extraForbiddenPackages?: readonly string[]
+  readonly extraForbiddenPrefixes?: readonly string[]
 }> = [
   { name: 'toolpath.worker.ts', path: resolve(HERE, 'toolpath.worker.ts'), minModules: 5 },
   { name: 'computeSub.worker.ts', path: resolve(HERE, 'computeSub.worker.ts'), minModules: 2 },
+  {
+    name: 'simulationSub.worker.ts',
+    path: resolve(SRC, 'engine/simulation/simulationSub.worker.ts'),
+    minModules: 5,
+    extraForbiddenPackages: ['three', 'manifold-3d'],
+    extraForbiddenPrefixes: ['store/'],
+  },
 ]
 
 /**
@@ -185,11 +193,12 @@ for (const entry of ENTRIES) {
     }
   })
 
-  test(`[${entry.name}] no component or app-layer module is reachable`, () => {
+  test(`[${entry.name}] no component, store or app-layer module is reachable`, () => {
+    const prefixes = [...FORBIDDEN_PREFIXES, ...(entry.extraForbiddenPrefixes ?? [])]
     for (const file of graph.files) {
       const rel = short(file)
       if (ALLOWED_EXCEPTIONS.has(rel)) continue
-      for (const prefix of FORBIDDEN_PREFIXES) {
+      for (const prefix of prefixes) {
         if (rel.startsWith(prefix)) {
           throw new Error(`${rel} is reachable via ${(graph.chains.get(file) ?? []).map(short).join(' → ')}`)
         }
