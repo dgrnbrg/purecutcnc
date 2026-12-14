@@ -76,6 +76,53 @@ export interface LanPeerCapabilities {
   readonly cores: number
   readonly hasGpu: boolean
   readonly kernels: readonly string[]
+  readonly benchmarkScore?: number
+}
+
+export const LAN_BENCHMARK_REFERENCE_MS = 10
+let cachedLanCpuBenchmarkScore: number | null = null
+
+/**
+ * Runs a deterministic ~10 ms numeric loop (on M4-class hardware) to calibrate
+ * per-core CPU speed relative to a 100-point M4 reference baseline.
+ * Result is cached per process/worker after the first invocation.
+ * Zero DOM, zero `node:*` imports.
+ */
+export function measureLanCpuBenchmarkScore(): number {
+  if (cachedLanCpuBenchmarkScore !== null) {
+    return cachedLanCpuBenchmarkScore
+  }
+  const now = typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? () => performance.now()
+    : () => Date.now()
+
+  const runLoop = (iterations: number): number => {
+    let a = 1.000001
+    let b = 0.999997
+    let c = 1.123456
+    let d = 0.876543
+    for (let i = 0; i < iterations; i += 1) {
+      a = Math.fround(a * 1.0000001 + b * 0.0000013)
+      b = Math.fround(b * 0.9999999 - c * 0.0000007 + 0.000001)
+      c = (c * 1.0000003 + d * 0.0000011) - Math.floor(c * 0.1) * 0.1
+      d = Math.sqrt(Math.abs(a * b + c + 1.0))
+    }
+    return a + b + c + d
+  }
+
+  // Short JIT warmup before timing so cold-interpreter startup doesn't skew score.
+  const warmup = runLoop(10_000)
+  const t0 = now()
+  const total = warmup + runLoop(1_500_000)
+  const elapsedMs = Math.max(0.1, now() - t0)
+  if (!Number.isFinite(total)) {
+    cachedLanCpuBenchmarkScore = 100
+    return 100
+  }
+  const rawScore = (LAN_BENCHMARK_REFERENCE_MS / elapsedMs) * 100
+  const clamped = Math.max(1, Math.min(10_000, Math.round(rawScore * 10) / 10))
+  cachedLanCpuBenchmarkScore = clamped
+  return clamped
 }
 
 export type LanMessage =
@@ -604,7 +651,7 @@ function serializeLanPayload(
     case LAN_OPCODES.COMPUTE_RESULT:
       writer.writeI32(message.epoch)
       writer.writeI32(message.batchId)
-      writer.writeValue(message.results)
+      writer.writeValue(packWireComputeResults(message.results))
       break
     case LAN_OPCODES.COMPUTE_ERROR:
       writer.writeI32(message.epoch)
@@ -792,6 +839,10 @@ function isCapabilities(value: unknown): value is LanPeerCapabilities {
     && typeof rec.hasGpu === 'boolean'
     && Array.isArray(rec.kernels)
     && rec.kernels.every((k) => typeof k === 'string')
+    && (rec.benchmarkScore === undefined
+      || (typeof rec.benchmarkScore === 'number'
+        && Number.isFinite(rec.benchmarkScore)
+        && rec.benchmarkScore > 0))
   )
 }
 
@@ -926,7 +977,8 @@ function parseDecodedPayload(
     case LAN_OPCODES.COMPUTE_RESULT: {
       const epoch = reader.readI32()
       const batchId = reader.readI32()
-      const results = reader.readValue()
+      const rawResults = reader.readValue()
+      const results = unpackWireComputeResults(rawResults, rawPayload.byteLength)
       if (!Array.isArray(results)) {
         throw new Error('lanCluster: COMPUTE_RESULT results must be an array')
       }
@@ -1252,6 +1304,14 @@ export function randomChallengeNonce(byteLength = 32): Uint8Array {
 }
 
 export async function sha256Hex(data: Uint8Array): Promise<string> {
+  if (
+    data.buffer instanceof ArrayBuffer
+    && data.byteOffset === 0
+    && data.byteLength === data.buffer.byteLength
+  ) {
+    const digest = await getSubtleCrypto().digest('SHA-256', data.buffer)
+    return bytesToHex(new Uint8Array(digest))
+  }
   const copy = new Uint8Array(data.byteLength)
   copy.set(data)
   const digest = await getSubtleCrypto().digest('SHA-256', copy.buffer)
@@ -1602,6 +1662,557 @@ export async function deriveLanSessionMacKey(
   )
 }
 
+export interface SetupBlobFootprint {
+  readonly inlineBytes: number
+  readonly blobs: ReadonlyMap<string, number>
+}
+
+export async function measureSetupBlobFootprint(
+  setup: unknown,
+  thresholdBytes: number = LAN_DEFAULT_BLOB_THRESHOLD_BYTES,
+): Promise<SetupBlobFootprint> {
+  const blobs = new Map<string, number>()
+  let inlineBytes = 0
+
+  const walk = async (value: unknown, depth: number): Promise<void> => {
+    if (depth > MAX_BINARY_DEPTH || value === null || value === undefined) return
+    if (typeof value !== 'object') {
+      inlineBytes += typeof value === 'string' ? value.length : 8
+      return
+    }
+    if (value instanceof ArrayBuffer) {
+      if (value.byteLength < thresholdBytes) {
+        inlineBytes += value.byteLength
+        return
+      }
+      const sha256 = await sha256Hex(new Uint8Array(value))
+      if (!blobs.has(sha256)) blobs.set(sha256, value.byteLength)
+      inlineBytes += 96
+      return
+    }
+    if (ArrayBuffer.isView(value)) {
+      if (value.byteLength < thresholdBytes) {
+        inlineBytes += value.byteLength
+        return
+      }
+      const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+      const sha256 = await sha256Hex(bytes)
+      if (!blobs.has(sha256)) blobs.set(sha256, bytes.byteLength)
+      inlineBytes += 96
+      return
+    }
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i += 1) {
+        await walk(value[i], depth + 1)
+      }
+      return
+    }
+    for (const v of Object.values(value as Record<string, unknown>)) {
+      await walk(v, depth + 1)
+    }
+  }
+
+  await walk(setup, 0)
+  return { inlineBytes, blobs }
+}
+
 export function isSupportedComputeProtocolVersion(version: number): boolean {
   return version === COMPUTE_POOL_PROTOCOL_VERSION
+}
+
+// ── Compact Binary Packing for Large Move / SampledCutPoint Results ─────
+
+export const LAN_COMPACT_PACK_THRESHOLD = 64
+export const LAN_MIN_PACKED_MOVE_WIRE_BYTES = 50
+export const LAN_MIN_PACKED_SAMPLE_POINT_WIRE_BYTES = 32
+export const LAN_MIN_PACKED_SAMPLE_RUN_WIRE_BYTES = 4
+
+const MOVE_KINDS = ['rapid', 'plunge', 'cut', 'lead_in', 'lead_out'] as const
+const MOVE_KIND_INDEX = new Map<string, number>(MOVE_KINDS.map((k, idx) => [k, idx]))
+const FLAG_FROM_A = 0x01
+const FLAG_TO_A = 0x02
+const FLAG_FEED_SCALE = 0x04
+const FLAG_ARC_CHORD_ERROR = 0x08
+const FLAG_SOURCE = 0x10
+
+interface PackablePoint {
+  x: number
+  y: number
+  z: number
+  a?: number
+}
+
+interface PackableMove {
+  kind: (typeof MOVE_KINDS)[number]
+  from: PackablePoint
+  to: PackablePoint
+  source?: string
+  arcChordError?: number
+  feedScale?: number
+}
+
+interface PackableSampledCutPoint {
+  x: number
+  y: number
+  z: number
+  rotX: number
+}
+
+export interface PackedToolpathMovesPayload {
+  readonly __lanPackedMoves: 1
+  readonly count: number
+  readonly kinds: Uint8Array
+  readonly flags: Uint8Array
+  readonly coords: Float64Array
+  readonly fromA?: Float64Array
+  readonly toA?: Float64Array
+  readonly feedScales?: Float64Array
+  readonly arcChordErrors?: Float64Array
+  readonly sourcePalette?: readonly string[]
+  readonly sourceIndices?: Int32Array
+}
+
+export interface PackedSampledCutRunsPayload {
+  readonly __lanPackedSampleRuns: 1
+  readonly runCount: number
+  readonly totalPoints: number
+  readonly runLengths: Int32Array
+  readonly coords: Float64Array
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+function isPackablePoint(value: unknown): value is PackablePoint {
+  if (!isPlainRecord(value)) return false
+  const keys = Object.keys(value)
+  if (keys.length < 3 || keys.length > 4) return false
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i]
+    if (k !== 'x' && k !== 'y' && k !== 'z' && k !== 'a') return false
+  }
+  return (
+    typeof value.x === 'number'
+    && typeof value.y === 'number'
+    && typeof value.z === 'number'
+    && (value.a === undefined || typeof value.a === 'number')
+  )
+}
+
+function isPackableToolpathMove(value: unknown): value is PackableMove {
+  if (!isPlainRecord(value)) return false
+  const keys = Object.keys(value)
+  if (keys.length < 3 || keys.length > 6) return false
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i]
+    if (
+      k !== 'kind'
+      && k !== 'from'
+      && k !== 'to'
+      && k !== 'source'
+      && k !== 'arcChordError'
+      && k !== 'feedScale'
+    ) {
+      return false
+    }
+  }
+  return (
+    typeof value.kind === 'string'
+    && MOVE_KIND_INDEX.has(value.kind)
+    && isPackablePoint(value.from)
+    && isPackablePoint(value.to)
+    && (value.source === undefined || typeof value.source === 'string')
+    && (value.arcChordError === undefined || typeof value.arcChordError === 'number')
+    && (value.feedScale === undefined || typeof value.feedScale === 'number')
+  )
+}
+
+function isPackableToolpathMoveArray(value: unknown): value is readonly PackableMove[] {
+  if (!Array.isArray(value) || value.length < LAN_COMPACT_PACK_THRESHOLD) return false
+  for (let i = 0; i < value.length; i += 1) {
+    if (!isPackableToolpathMove(value[i])) return false
+  }
+  return true
+}
+
+function isPackableSampledCutPoint(value: unknown): value is PackableSampledCutPoint {
+  if (!isPlainRecord(value)) return false
+  const keys = Object.keys(value)
+  if (keys.length !== 4) return false
+  return (
+    typeof value.x === 'number'
+    && typeof value.y === 'number'
+    && typeof value.z === 'number'
+    && typeof value.rotX === 'number'
+  )
+}
+
+function countPackableSampledCutRuns(value: unknown): number {
+  if (!Array.isArray(value) || value.length === 0) return -1
+  let totalPoints = 0
+  for (let r = 0; r < value.length; r += 1) {
+    const run = value[r]
+    if (!Array.isArray(run)) return -1
+    for (let i = 0; i < run.length; i += 1) {
+      if (!isPackableSampledCutPoint(run[i])) return -1
+    }
+    totalPoints += run.length
+  }
+  return totalPoints >= LAN_COMPACT_PACK_THRESHOLD ? totalPoints : -1
+}
+
+export function packToolpathMoves(moves: readonly PackableMove[]): PackedToolpathMovesPayload {
+  const count = moves.length
+  const kinds = new Uint8Array(count)
+  const flags = new Uint8Array(count)
+  const coords = new Float64Array(count * 6)
+  const fromAValues: number[] = []
+  const toAValues: number[] = []
+  const feedScaleValues: number[] = []
+  const arcChordValues: number[] = []
+  const sourcePalette: string[] = []
+  const sourceMap = new Map<string, number>()
+  const sourceIndexValues: number[] = []
+
+  for (let i = 0; i < count; i += 1) {
+    const move = moves[i]
+    kinds[i] = MOVE_KIND_INDEX.get(move.kind) ?? 2
+    const off = i * 6
+    coords[off] = move.from.x
+    coords[off + 1] = move.from.y
+    coords[off + 2] = move.from.z
+    coords[off + 3] = move.to.x
+    coords[off + 4] = move.to.y
+    coords[off + 5] = move.to.z
+
+    let mask = 0
+    if (move.from.a !== undefined) {
+      mask |= FLAG_FROM_A
+      fromAValues.push(move.from.a)
+    }
+    if (move.to.a !== undefined) {
+      mask |= FLAG_TO_A
+      toAValues.push(move.to.a)
+    }
+    if (move.feedScale !== undefined) {
+      mask |= FLAG_FEED_SCALE
+      feedScaleValues.push(move.feedScale)
+    }
+    if (move.arcChordError !== undefined) {
+      mask |= FLAG_ARC_CHORD_ERROR
+      arcChordValues.push(move.arcChordError)
+    }
+    if (move.source !== undefined) {
+      mask |= FLAG_SOURCE
+      let idx = sourceMap.get(move.source)
+      if (idx === undefined) {
+        idx = sourcePalette.length
+        sourcePalette.push(move.source)
+        sourceMap.set(move.source, idx)
+      }
+      sourceIndexValues.push(idx)
+    }
+    flags[i] = mask
+  }
+
+  return {
+    __lanPackedMoves: 1,
+    count,
+    kinds,
+    flags,
+    coords,
+    ...(fromAValues.length > 0 ? { fromA: new Float64Array(fromAValues) } : {}),
+    ...(toAValues.length > 0 ? { toA: new Float64Array(toAValues) } : {}),
+    ...(feedScaleValues.length > 0 ? { feedScales: new Float64Array(feedScaleValues) } : {}),
+    ...(arcChordValues.length > 0 ? { arcChordErrors: new Float64Array(arcChordValues) } : {}),
+    ...(sourceIndexValues.length > 0
+      ? { sourcePalette, sourceIndices: new Int32Array(sourceIndexValues) }
+      : {}),
+  }
+}
+
+export function unpackToolpathMoves(
+  packed: PackedToolpathMovesPayload,
+  maxWireFrameBytes: number = LAN_MAX_FRAME_BYTES,
+): PackableMove[] {
+  const count = packed.count
+  if (
+    typeof count !== 'number'
+    || !Number.isInteger(count)
+    || count < 0
+    || count > MAX_CONTAINER_ITEMS
+  ) {
+    throw new RangeError(`lanCluster: invalid packed move count ${count}`)
+  }
+  if (count * LAN_MIN_PACKED_MOVE_WIRE_BYTES > maxWireFrameBytes) {
+    throw new RangeError(
+      `lanCluster: packed move count ${count} exceeds frame byte bound ${maxWireFrameBytes}`,
+    )
+  }
+  if (
+    !(packed.kinds instanceof Uint8Array)
+    || packed.kinds.length !== count
+    || !(packed.flags instanceof Uint8Array)
+    || packed.flags.length !== count
+    || !(packed.coords instanceof Float64Array)
+    || packed.coords.length !== count * 6
+  ) {
+    throw new Error('lanCluster: malformed packed move buffer lengths')
+  }
+
+  let needFromA = 0
+  let needToA = 0
+  let needFeedScale = 0
+  let needArcChord = 0
+  let needSource = 0
+  for (let i = 0; i < count; i += 1) {
+    if (packed.kinds[i] >= MOVE_KINDS.length) {
+      throw new Error(`lanCluster: invalid packed move kind ${packed.kinds[i]}`)
+    }
+    const mask = packed.flags[i]
+    if ((mask & FLAG_FROM_A) !== 0) needFromA += 1
+    if ((mask & FLAG_TO_A) !== 0) needToA += 1
+    if ((mask & FLAG_FEED_SCALE) !== 0) needFeedScale += 1
+    if ((mask & FLAG_ARC_CHORD_ERROR) !== 0) needArcChord += 1
+    if ((mask & FLAG_SOURCE) !== 0) needSource += 1
+  }
+
+  if (needFromA > 0 && (!(packed.fromA instanceof Float64Array) || packed.fromA.length !== needFromA)) {
+    throw new Error('lanCluster: packed move fromA buffer mismatch')
+  }
+  if (needToA > 0 && (!(packed.toA instanceof Float64Array) || packed.toA.length !== needToA)) {
+    throw new Error('lanCluster: packed move toA buffer mismatch')
+  }
+  if (needFeedScale > 0 && (!(packed.feedScales instanceof Float64Array) || packed.feedScales.length !== needFeedScale)) {
+    throw new Error('lanCluster: packed move feedScales buffer mismatch')
+  }
+  if (needArcChord > 0 && (!(packed.arcChordErrors instanceof Float64Array) || packed.arcChordErrors.length !== needArcChord)) {
+    throw new Error('lanCluster: packed move arcChordErrors buffer mismatch')
+  }
+  if (needSource > 0) {
+    if (
+      !Array.isArray(packed.sourcePalette)
+      || !packed.sourcePalette.every((s) => typeof s === 'string')
+      || !(packed.sourceIndices instanceof Int32Array)
+      || packed.sourceIndices.length !== needSource
+    ) {
+      throw new Error('lanCluster: packed move source palette mismatch')
+    }
+    for (let i = 0; i < needSource; i += 1) {
+      const idx = packed.sourceIndices[i]
+      if (idx < 0 || idx >= packed.sourcePalette.length) {
+        throw new Error(`lanCluster: packed move source index ${idx} out of range`)
+      }
+    }
+  }
+
+  const out = new Array<PackableMove>(count)
+  let fromAOff = 0
+  let toAOff = 0
+  let feedScaleOff = 0
+  let arcChordOff = 0
+  let sourceOff = 0
+  for (let i = 0; i < count; i += 1) {
+    const off = i * 6
+    const mask = packed.flags[i]
+    const from: PackablePoint = {
+      x: packed.coords[off],
+      y: packed.coords[off + 1],
+      z: packed.coords[off + 2],
+      ...((mask & FLAG_FROM_A) !== 0 ? { a: packed.fromA![fromAOff++] } : {}),
+    }
+    const to: PackablePoint = {
+      x: packed.coords[off + 3],
+      y: packed.coords[off + 4],
+      z: packed.coords[off + 5],
+      ...((mask & FLAG_TO_A) !== 0 ? { a: packed.toA![toAOff++] } : {}),
+    }
+    const move: PackableMove = {
+      kind: MOVE_KINDS[packed.kinds[i]],
+      from,
+      to,
+      ...((mask & FLAG_SOURCE) !== 0 ? { source: packed.sourcePalette![packed.sourceIndices![sourceOff++]] } : {}),
+      ...((mask & FLAG_ARC_CHORD_ERROR) !== 0 ? { arcChordError: packed.arcChordErrors![arcChordOff++] } : {}),
+      ...((mask & FLAG_FEED_SCALE) !== 0 ? { feedScale: packed.feedScales![feedScaleOff++] } : {}),
+    }
+    out[i] = move
+  }
+  return out
+}
+
+export function packSampledCutRuns(
+  runs: readonly (readonly PackableSampledCutPoint[])[],
+  totalPointsHint?: number,
+): PackedSampledCutRunsPayload {
+  let totalPoints = totalPointsHint ?? 0
+  if (totalPointsHint === undefined) {
+    totalPoints = 0
+    for (let r = 0; r < runs.length; r += 1) totalPoints += runs[r].length
+  }
+  const runLengths = new Int32Array(runs.length)
+  const coords = new Float64Array(totalPoints * 4)
+  let cursor = 0
+  for (let r = 0; r < runs.length; r += 1) {
+    const run = runs[r]
+    runLengths[r] = run.length
+    for (let i = 0; i < run.length; i += 1) {
+      const pt = run[i]
+      const off = cursor * 4
+      coords[off] = pt.x
+      coords[off + 1] = pt.y
+      coords[off + 2] = pt.z
+      coords[off + 3] = pt.rotX
+      cursor += 1
+    }
+  }
+  return {
+    __lanPackedSampleRuns: 1,
+    runCount: runs.length,
+    totalPoints,
+    runLengths,
+    coords,
+  }
+}
+
+export function unpackSampledCutRuns(
+  packed: PackedSampledCutRunsPayload,
+  maxWireFrameBytes: number = LAN_MAX_FRAME_BYTES,
+): PackableSampledCutPoint[][] {
+  const { runCount, totalPoints, runLengths, coords } = packed
+  if (
+    typeof runCount !== 'number'
+    || !Number.isInteger(runCount)
+    || runCount < 0
+    || runCount > MAX_CONTAINER_ITEMS
+    || typeof totalPoints !== 'number'
+    || !Number.isInteger(totalPoints)
+    || totalPoints < 0
+    || totalPoints > MAX_CONTAINER_ITEMS
+  ) {
+    throw new RangeError(`lanCluster: invalid packed sampled runs count (${runCount}, ${totalPoints})`)
+  }
+  const minRequiredBytes =
+    runCount * LAN_MIN_PACKED_SAMPLE_RUN_WIRE_BYTES
+    + totalPoints * LAN_MIN_PACKED_SAMPLE_POINT_WIRE_BYTES
+  if (minRequiredBytes > maxWireFrameBytes) {
+    throw new RangeError(
+      `lanCluster: packed sampled runs (${runCount} runs, ${totalPoints} pts) exceed frame bound ${maxWireFrameBytes}`,
+    )
+  }
+  if (
+    !(runLengths instanceof Int32Array)
+    || runLengths.length !== runCount
+    || !(coords instanceof Float64Array)
+    || coords.length !== totalPoints * 4
+  ) {
+    throw new Error('lanCluster: malformed packed sampled runs buffer lengths')
+  }
+
+  let sumLengths = 0
+  for (let r = 0; r < runCount; r += 1) {
+    const len = runLengths[r]
+    if (len < 0 || len > MAX_CONTAINER_ITEMS) {
+      throw new RangeError(`lanCluster: invalid packed sampled run length ${len}`)
+    }
+    sumLengths += len
+  }
+  if (sumLengths !== totalPoints) {
+    throw new Error(`lanCluster: packed sampled run lengths sum ${sumLengths} != ${totalPoints}`)
+  }
+
+  const out = new Array<PackableSampledCutPoint[]>(runCount)
+  let cursor = 0
+  for (let r = 0; r < runCount; r += 1) {
+    const len = runLengths[r]
+    const run = new Array<PackableSampledCutPoint>(len)
+    for (let i = 0; i < len; i += 1) {
+      const off = cursor * 4
+      run[i] = {
+        x: coords[off],
+        y: coords[off + 1],
+        z: coords[off + 2],
+        rotX: coords[off + 3],
+      }
+      cursor += 1
+    }
+    out[r] = run
+  }
+  return out
+}
+
+function packWireValue(value: unknown, depth = 0): unknown {
+  if (depth > MAX_BINARY_DEPTH || value === null || typeof value !== 'object') return value
+  if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return value
+  if (Array.isArray(value)) {
+    const arr = value as readonly unknown[]
+    if (isPackableToolpathMoveArray(arr)) {
+      return packToolpathMoves(arr)
+    }
+    const samplePoints = countPackableSampledCutRuns(arr)
+    if (samplePoints >= LAN_COMPACT_PACK_THRESHOLD) {
+      return packSampledCutRuns(arr as readonly (readonly PackableSampledCutPoint[])[], samplePoints)
+    }
+    let changed = false
+    const out = new Array<unknown>(arr.length)
+    for (let i = 0; i < arr.length; i += 1) {
+      const packedItem = packWireValue(arr[i], depth + 1)
+      if (packedItem !== arr[i]) changed = true
+      out[i] = packedItem
+    }
+    return changed ? out : value
+  }
+  let changed = false
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    const packedProp = packWireValue(v, depth + 1)
+    if (packedProp !== v) changed = true
+    out[k] = packedProp
+  }
+  return changed ? out : value
+}
+
+function unpackWireValue(value: unknown, maxWireFrameBytes: number, depth = 0): unknown {
+  if (depth > MAX_BINARY_DEPTH || value === null || typeof value !== 'object') return value
+  if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return value
+  if (Array.isArray(value)) {
+    let changed = false
+    const out = new Array<unknown>(value.length)
+    for (let i = 0; i < value.length; i += 1) {
+      const unpacked = unpackWireValue(value[i], maxWireFrameBytes, depth + 1)
+      if (unpacked !== value[i]) changed = true
+      out[i] = unpacked
+    }
+    return changed ? out : value
+  }
+  const rec = value as Record<string, unknown>
+  if (rec.__lanPackedMoves === 1) {
+    return unpackToolpathMoves(rec as unknown as PackedToolpathMovesPayload, maxWireFrameBytes)
+  }
+  if (rec.__lanPackedSampleRuns === 1) {
+    return unpackSampledCutRuns(rec as unknown as PackedSampledCutRunsPayload, maxWireFrameBytes)
+  }
+  let changed = false
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(rec)) {
+    const unpacked = unpackWireValue(v, maxWireFrameBytes, depth + 1)
+    if (unpacked !== v) changed = true
+    out[k] = unpacked
+  }
+  return changed ? out : value
+}
+
+export function packWireComputeResults<TResult>(
+  results: readonly ComputeJobResult<TResult>[],
+): readonly ComputeJobResult<unknown>[] {
+  return packWireValue(results, 0) as readonly ComputeJobResult<unknown>[]
+}
+
+export function unpackWireComputeResults<TResult>(
+  results: unknown,
+  maxWireFrameBytes: number = LAN_MAX_FRAME_BYTES,
+): readonly ComputeJobResult<TResult>[] {
+  return unpackWireValue(results, maxWireFrameBytes, 0) as readonly ComputeJobResult<TResult>[]
 }

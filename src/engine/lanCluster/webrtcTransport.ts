@@ -72,6 +72,8 @@ import {
   encodeLanMessage,
   extractSetupBlobs,
   hydrateSetupBlobs,
+  measureLanCpuBenchmarkScore,
+  measureSetupBlobFootprint,
   randomChallengeNonce,
   verifyLanAuthMac,
   type LanMessage,
@@ -252,6 +254,7 @@ export function createLanWebRtcClientPort<TSetup = unknown, TJob = unknown, TRes
   const pendingPutBlob = new Map<string, { resolve: () => void; reject: (err: Error) => void }>()
   const pendingPings = new Map<number, { sentAt: number; resolve: (rtt: number) => void; reject: (err: Error) => void }>()
   const installedKernelIdsByEpoch = new Map<number, string>()
+  const knownResidentHashes = new Set<string>()
 
   const emitReply = (reply: ComputeWorkerReply<TResult>): void => {
     if (replyHandler !== null) replyHandler(reply)
@@ -271,6 +274,7 @@ export function createLanWebRtcClientPort<TSetup = unknown, TJob = unknown, TRes
     for (const waiter of pendingPings.values()) waiter.reject(error)
     pendingPings.clear()
     installedKernelIdsByEpoch.clear()
+    knownResidentHashes.clear()
     if (connectReject !== null) {
       const rej = connectReject
       connectResolve = null
@@ -370,6 +374,11 @@ export function createLanWebRtcClientPort<TSetup = unknown, TJob = unknown, TRes
         if (!authenticated) {
           throw new Error('lanCluster: unexpected HAVE_BLOB_REPLY before authentication')
         }
+        if (msg.has) {
+          knownResidentHashes.add(msg.sha256)
+        } else {
+          knownResidentHashes.delete(msg.sha256)
+        }
         const waiter = pendingHaveBlob.get(msg.sha256)
         if (waiter) {
           pendingHaveBlob.delete(msg.sha256)
@@ -380,6 +389,9 @@ export function createLanWebRtcClientPort<TSetup = unknown, TJob = unknown, TRes
       case LAN_OPCODES.PUT_BLOB_ACK: {
         if (!authenticated) {
           throw new Error('lanCluster: unexpected PUT_BLOB_ACK before authentication')
+        }
+        if (msg.ok) {
+          knownResidentHashes.add(msg.sha256)
         }
         const waiter = pendingPutBlob.get(msg.sha256)
         if (waiter) {
@@ -587,6 +599,11 @@ export function createLanWebRtcClientPort<TSetup = unknown, TJob = unknown, TRes
       })
     },
     getTelemetry(): LanPeerTelemetry {
+      const localBench = Math.max(1, measureLanCpuBenchmarkScore())
+      const remoteBench = capabilities.benchmarkScore
+      const remoteThroughputFactor = typeof remoteBench === 'number' && Number.isFinite(remoteBench) && remoteBench > 0
+        ? Math.max(0.1, Math.min(32, remoteBench / localBench))
+        : 1.0
       return {
         peerId: options.peerId,
         label: options.label ?? `WebRTC (${options.peerId})`,
@@ -594,7 +611,8 @@ export function createLanWebRtcClientPort<TSetup = unknown, TJob = unknown, TRes
         hasGpu: capabilities.hasGpu,
         rttMs,
         effectiveBandwidthBytesPerSec,
-        remoteThroughputFactor: Math.max(1, capabilities.cores / 2),
+        remoteThroughputFactor,
+        ...(remoteBench !== undefined ? { benchmarkScore: remoteBench } : {}),
         healthy: connected && !closed,
         consecutiveFailures: 0,
         circuitOpenUntilMs: 0,
@@ -602,6 +620,16 @@ export function createLanWebRtcClientPort<TSetup = unknown, TJob = unknown, TRes
         meshBytesSaved,
         meshBlobHits,
       }
+    },
+    async estimateWireInputBytes(setup: TSetup): Promise<number> {
+      const footprint = await measureSetupBlobFootprint(setup, blobThresholdBytes)
+      let total = footprint.inlineBytes
+      for (const [sha256, byteLength] of footprint.blobs) {
+        if (!knownResidentHashes.has(sha256)) {
+          total += byteLength
+        }
+      }
+      return total
     },
     prepareInstall: prepareInstallInternal,
     post(message: ComputeWorkerRequest<TSetup, TJob>): void {
@@ -661,6 +689,7 @@ export function createLanWebRtcClientPort<TSetup = unknown, TJob = unknown, TRes
       }
       if (message.kind === 'dispose') {
         installedKernelIdsByEpoch.clear()
+        knownResidentHashes.clear()
         void sendMessage({ opcode: LAN_OPCODES.DISPOSE }).catch(() => {}).finally(() => {
           closed = true
           connected = false
@@ -691,6 +720,7 @@ export function createLanWebRtcClientPort<TSetup = unknown, TJob = unknown, TRes
       connected = false
       authenticated = false
       installedKernelIdsByEpoch.clear()
+      knownResidentHashes.clear()
       reassembler.clear()
       try {
         channel.close()
@@ -743,6 +773,7 @@ export function attachLanWebRtcWorkerHost(options: LanWebRtcHostOptions): {
     cores,
     hasGpu: false,
     kernels: listRegisteredComputeKernels(),
+    benchmarkScore: measureLanCpuBenchmarkScore(),
   }
 
   const ownsWorkerTransport = options.workerTransport === undefined
@@ -755,14 +786,22 @@ export function attachLanWebRtcWorkerHost(options: LanWebRtcHostOptions): {
         })
       : null)
 
+  const MAX_WEBRTC_CONTEXTS = 16
+  interface WebRtcInstalledContext {
+    readonly epoch: number
+    readonly kernelId: string
+    readonly pool: ComputePool<unknown, unknown, unknown> | null
+    readonly kernelInstance: ComputeKernelInstance<unknown, unknown> | null
+    readonly setup: unknown
+    readonly contextKey: string
+    inFlightBatches: number
+    pendingRelease: boolean
+  }
+
   let authenticated = false
   let closed = false
   let messageIdSeq = 1
-  let activeKernel: ComputeKernelInstance<unknown, unknown> | null = null
-  let activePool: ComputePool<unknown, unknown, unknown> | null = null
-  let installedSetup: unknown = null
-  let installedContextKey: string | undefined
-  let installedEpoch = -1
+  const installedContexts = new Map<number, WebRtcInstalledContext>()
   let sendChain: Promise<void> = Promise.resolve()
   let inboundChain: Promise<void> = Promise.resolve()
 
@@ -781,26 +820,28 @@ export function attachLanWebRtcWorkerHost(options: LanWebRtcHostOptions): {
     return task
   }
 
-  const disposeKernel = (): void => {
+  const disposeContextEntry = (entry: WebRtcInstalledContext): void => {
     try {
-      activeKernel?.dispose?.()
+      entry.kernelInstance?.dispose?.()
     } catch {
       // Best-effort kernel cleanup.
     }
-    activeKernel = null
-    if (activePool) {
-      activePool.releaseContext()
-      activePool = null
+    if (entry.pool) {
+      entry.pool.releaseContext()
     }
-    installedSetup = null
-    installedContextKey = undefined
-    installedEpoch = -1
+  }
+
+  const disposeAllContexts = (): void => {
+    for (const entry of installedContexts.values()) {
+      disposeContextEntry(entry)
+    }
+    installedContexts.clear()
   }
 
   const closeHost = (reason?: string): void => {
     if (closed) return
     closed = true
-    disposeKernel()
+    disposeAllContexts()
     if (ownsWorkerTransport && workerTransport) {
       void workerTransport.dispose()
     }
@@ -910,19 +951,46 @@ export function attachLanWebRtcWorkerHost(options: LanWebRtcHostOptions): {
           if (!kernel) {
             throw new Error(`unknown compute kernel ${msg.kernelId}`)
           }
-          disposeKernel()
-          const hydrated = hydrateSetupBlobs(msg.setup, blobCache)
-          if (workerTransport && workerTransport.supported) {
-            const pool = workerTransport.getOrCreatePool(kernel, { maxWorkers })
-            const ctxKey = `rtc:${msg.epoch}`
-            await pool.installContext(hydrated, ctxKey, maxWorkers)
-            activePool = pool
-            installedSetup = hydrated
-            installedContextKey = ctxKey
-          } else {
-            activeKernel = kernel.create(hydrated)
+          const existing = installedContexts.get(msg.epoch)
+          if (existing) {
+            installedContexts.delete(msg.epoch)
+            if (existing.inFlightBatches === 0) disposeContextEntry(existing)
+            else existing.pendingRelease = true
           }
-          installedEpoch = msg.epoch
+          while (installedContexts.size >= MAX_WEBRTC_CONTEXTS) {
+            let evictedKey: number | undefined
+            for (const [candidateEpoch, candidate] of installedContexts) {
+              if (candidate.inFlightBatches === 0) {
+                evictedKey = candidateEpoch
+                break
+              }
+            }
+            if (evictedKey === undefined) break
+            const evicted = installedContexts.get(evictedKey)!
+            installedContexts.delete(evictedKey)
+            disposeContextEntry(evicted)
+          }
+
+          const hydrated = hydrateSetupBlobs(msg.setup, blobCache)
+          const ctxKey = `rtc:${msg.kernelId}:${msg.epoch}`
+          let pool: ComputePool<unknown, unknown, unknown> | null = null
+          let kernelInstance: ComputeKernelInstance<unknown, unknown> | null = null
+          if (workerTransport && workerTransport.supported) {
+            pool = workerTransport.getOrCreatePool(kernel, { maxWorkers })
+            await pool.installContext(hydrated, ctxKey, maxWorkers)
+          } else {
+            kernelInstance = kernel.create(hydrated)
+          }
+          installedContexts.set(msg.epoch, {
+            epoch: msg.epoch,
+            kernelId: msg.kernelId,
+            pool,
+            kernelInstance,
+            setup: hydrated,
+            contextKey: ctxKey,
+            inFlightBatches: 0,
+            pendingRelease: false,
+          })
           await sendMessage({
             opcode: LAN_OPCODES.COMPUTE_INSTALLED,
             computeProtocolVersion: COMPUTE_POOL_PROTOCOL_VERSION,
@@ -940,7 +1008,8 @@ export function attachLanWebRtcWorkerHost(options: LanWebRtcHostOptions): {
         return
       }
       case LAN_OPCODES.COMPUTE_BATCH: {
-        if ((!activePool && !activeKernel) || installedEpoch !== msg.epoch) {
+        const ctx = installedContexts.get(msg.epoch)
+        if (!ctx) {
           await sendMessage({
             opcode: LAN_OPCODES.COMPUTE_ERROR,
             epoch: msg.epoch,
@@ -950,36 +1019,51 @@ export function attachLanWebRtcWorkerHost(options: LanWebRtcHostOptions): {
           })
           return
         }
-        try {
-          const results = activePool !== null
-            ? await activePool.runBatch(msg.jobs, {
-                setup: installedSetup,
-                contextKey: installedContextKey,
-              })
-            : activeKernel!.run(msg.jobs)
-          options.onBatchExecuted?.(msg.jobs.length, blobCache.stats().hits)
-          await sendMessage({
-            opcode: LAN_OPCODES.COMPUTE_RESULT,
-            epoch: msg.epoch,
-            batchId: msg.batchId,
-            results,
-          })
-        } catch (err) {
-          await sendMessage({
-            opcode: LAN_OPCODES.COMPUTE_ERROR,
-            epoch: msg.epoch,
-            batchId: msg.batchId,
-            phase: 'compute',
-            message: err instanceof Error ? err.message : String(err),
-          })
+        // Touch LRU order.
+        installedContexts.delete(msg.epoch)
+        installedContexts.set(msg.epoch, ctx)
+        ctx.inFlightBatches += 1
+        void (async () => {
+          try {
+            const results = ctx.pool !== null
+              ? await ctx.pool.runBatch(msg.jobs, {
+                  setup: ctx.setup,
+                  contextKey: ctx.contextKey,
+                })
+              : ctx.kernelInstance!.run(msg.jobs)
+            options.onBatchExecuted?.(msg.jobs.length, blobCache.stats().hits)
+            await sendMessage({
+              opcode: LAN_OPCODES.COMPUTE_RESULT,
+              epoch: msg.epoch,
+              batchId: msg.batchId,
+              results,
+            })
+          } catch (err) {
+            await sendMessage({
+              opcode: LAN_OPCODES.COMPUTE_ERROR,
+              epoch: msg.epoch,
+              batchId: msg.batchId,
+              phase: 'compute',
+              message: err instanceof Error ? err.message : String(err),
+            })
+          } finally {
+            ctx.inFlightBatches = Math.max(0, ctx.inFlightBatches - 1)
+            if (ctx.pendingRelease && ctx.inFlightBatches === 0) {
+              disposeContextEntry(ctx)
+            }
+          }
+        })()
+        return
+      }
+      case LAN_OPCODES.COMPUTE_RELEASE: {
+        const ctx = installedContexts.get(msg.epoch)
+        if (ctx) {
+          installedContexts.delete(msg.epoch)
+          if (ctx.inFlightBatches === 0) disposeContextEntry(ctx)
+          else ctx.pendingRelease = true
         }
         return
       }
-      case LAN_OPCODES.COMPUTE_RELEASE:
-        if (msg.epoch === installedEpoch || installedEpoch === -1) {
-          disposeKernel()
-        }
-        return
       case LAN_OPCODES.DISPOSE:
         closeHost('disposed')
         return

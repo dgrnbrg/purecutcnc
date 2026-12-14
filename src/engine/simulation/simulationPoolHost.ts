@@ -83,6 +83,7 @@ type GenericComputePool = ComputePool<unknown, unknown, unknown>
 type GenericComputeWorkerSource = ComputeWorkerSource<unknown, unknown, unknown>
 
 let defaultSimulationWorkerSource: GenericComputeWorkerSource | null = null
+let defaultSimulationLanBridge: SimulationLanBatchBridge | null = null
 
 const simulationPoolCache = new WeakMap<GenericComputeWorkerSource, Map<string, GenericComputePool>>()
 const activeSimulationPools = new Set<GenericComputePool>()
@@ -469,6 +470,31 @@ export function getDefaultSimulationWorkerSource(): ComputeWorkerSource<unknown,
   return defaultSimulationWorkerSource
 }
 
+export interface SimulationLanBatchBridge {
+  hasActivePeers(): boolean
+  getRecommendedStripCount?(axisLength: number): number
+  runSimulationTiledBatch<TJob extends SimulationTiledJob, TResult extends SimulationTiledResult>(
+    subSetup: SimulationTiledSetup,
+    jobs: readonly ComputeJob<TJob>[],
+    options: {
+      readonly kernel?: ComputeKernel<SimulationTiledSetup, SimulationTiledJob, SimulationTiledResult>
+      readonly localPool?: ComputePool<SimulationTiledSetup, SimulationTiledJob, SimulationTiledResult> | null
+      readonly localSource: GenericComputeWorkerSource | null
+      readonly poolOptions?: ComputePoolOptions
+      readonly contextKey?: string
+      readonly signal?: AbortSignal
+    },
+  ): Promise<readonly ComputeJobResult<TResult>[] | null>
+}
+
+export function setDefaultSimulationLanBridge(bridge: SimulationLanBatchBridge | null): void {
+  defaultSimulationLanBridge = bridge
+}
+
+export function getDefaultSimulationLanBridge(): SimulationLanBatchBridge | null {
+  return defaultSimulationLanBridge
+}
+
 // ── Dominant-Axis Partitioning, Halo Wrap & Hashing Helpers ─────────────────
 
 export function chooseStripSplitAxis(items: readonly SimulationReplayItem[]): StripSplitAxis {
@@ -734,6 +760,7 @@ function getOrCreateSimulationPool(
 export interface SimulationBatchDispatchOptions {
   readonly contextKey?: string
   readonly signal?: AbortSignal
+  readonly lanBridge?: SimulationLanBatchBridge | null
 }
 
 export async function runSimulationTiledBatch<TJob extends SimulationTiledJob, TResult extends SimulationTiledResult>(
@@ -743,6 +770,24 @@ export async function runSimulationTiledBatch<TJob extends SimulationTiledJob, T
   jobs: readonly ComputeJob<TJob>[],
   dispatchOptions: SimulationBatchDispatchOptions = {},
 ): Promise<readonly ComputeJobResult<TResult>[]> {
+  const lanBridge = dispatchOptions.lanBridge !== undefined
+    ? dispatchOptions.lanBridge
+    : defaultSimulationLanBridge
+  if (lanBridge && lanBridge.hasActivePeers() && jobs.length >= 2) {
+    const localPool = source !== null ? getOrCreateSimulationPool(source, poolOptions) : null
+    const routed = await lanBridge.runSimulationTiledBatch<TJob, TResult>(subSetup, jobs, {
+      kernel: SIMULATION_TILED_MULTIPLEX_KERNEL,
+      localPool,
+      localSource: source,
+      poolOptions,
+      contextKey: dispatchOptions.contextKey,
+      signal: dispatchOptions.signal,
+    })
+    if (routed !== null) {
+      return routed
+    }
+  }
+
   const batchContext = {
     setup: subSetup,
     ...(dispatchOptions.contextKey !== undefined ? { contextKey: dispatchOptions.contextKey } : {}),

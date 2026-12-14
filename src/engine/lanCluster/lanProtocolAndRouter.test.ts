@@ -59,16 +59,27 @@ import {
   encodeStructuredBinary,
   extractSetupBlobs,
   hydrateSetupBlobs,
+  measureLanCpuBenchmarkScore,
+  packSampledCutRuns,
+  packToolpathMoves,
+  packWireComputeResults,
   randomChallengeNonce,
   sha256Hex,
+  unpackSampledCutRuns,
+  unpackToolpathMoves,
+  unpackWireComputeResults,
   verifyLanAuthMac,
 } from './protocol'
 import {
   LanCostModelRouter,
+  computeSetupSignature,
   type LanPeerPort,
   type LanPeerTelemetry,
   shouldOffloadToLan,
 } from './costModelRouter'
+import { analyzeBallContactAsync } from '../toolpaths/ballContactAnalyzer'
+import { buildSurfaceInProcessStockMapAsync } from '../toolpaths/surfaceStockMap'
+import type { ToolpathMove } from '../toolpaths/types'
 import { createLanWebRtcClientPort, type RTCDataChannelLike } from './webrtcTransport'
 import { createLanWsClientPort, type LanWebSocketLike } from './wsTransport'
 
@@ -113,7 +124,7 @@ function makeFakeLanPeer(options: {
   let replyHandler: ((reply: ComputeWorkerReply<number>) => void) | null = null
   let failureHandler: ((err: Error) => void) | null = null
   let connected = true
-  let installedScale = 1
+  const scalesByEpoch = new Map<number, number>()
   const blobCache = new LanBlobCache()
 
   return {
@@ -167,7 +178,7 @@ function makeFakeLanPeer(options: {
           readonly mesh: Float32Array
           readonly scale: number
         }
-        installedScale = hydrated.scale
+        scalesByEpoch.set(message.epoch, hydrated.scale)
         queueMicrotask(() => {
           replyHandler?.({
             kind: 'installed',
@@ -198,18 +209,24 @@ function makeFakeLanPeer(options: {
           return
         }
         queueMicrotask(() => {
-          const results = options.customBatchResults
-            ? options.customBatchResults(message.jobs) as readonly { readonly jobIndex: number; readonly payload: number }[]
-            : message.jobs.map((job) => ({
-                jobIndex: job.jobIndex,
-                payload: job.payload.x * installedScale,
-              }))
-          replyHandler?.({
-            kind: 'result',
-            epoch: message.epoch,
-            batchId: message.batchId,
-            results,
-          })
+          try {
+            const epochScale = scalesByEpoch.get(message.epoch) ?? 1
+            const results = options.customBatchResults
+              ? options.customBatchResults(message.jobs) as readonly { readonly jobIndex: number; readonly payload: number }[]
+              : message.jobs.map((job) => ({
+                  jobIndex: job.jobIndex,
+                  payload: job.payload.x * epochScale,
+                }))
+            replyHandler?.({
+              kind: 'result',
+              epoch: message.epoch,
+              batchId: message.batchId,
+              results,
+            })
+          } catch (err) {
+            connected = false
+            failureHandler?.(err instanceof Error ? err : new Error(String(err)))
+          }
         })
       }
     },
@@ -1469,6 +1486,392 @@ async function run(): Promise<void> {
       assert.equal(router.getPeerTelemetry('trunc-target-heights')!.healthy, false, 'truncated heights must trip circuit breaker')
       assert.equal((out.results[0].payload as { heights: Float32Array }).heights.length, 8)
     }
+  })
+
+  await test('measureLanCpuBenchmarkScore caches deterministic score and enforces reverse-offload rejection', async () => {
+    const score1 = measureLanCpuBenchmarkScore()
+    const score2 = measureLanCpuBenchmarkScore()
+    assert.ok(Number.isFinite(score1) && score1 > 0)
+    assert.equal(score1, score2, 'benchmark score must be cached after first call')
+
+    // Fast host (16 cores, localBench=100) connecting to slower 6-core peer (remoteBench=45 => per-core 0.45)
+    const slowPeerTel: LanPeerTelemetry = {
+      peerId: 'slow-x86',
+      label: 'Slow x86',
+      cores: 6,
+      hasGpu: false,
+      rttMs: 1,
+      effectiveBandwidthBytesPerSec: 100 * 1024 * 1024,
+      remoteThroughputFactor: 0.45,
+      benchmarkScore: 45,
+      healthy: true,
+      consecutiveFailures: 0,
+      circuitOpenUntilMs: 0,
+      meshBytesTransferred: 0,
+      meshBytesSaved: 0,
+      meshBlobHits: 0,
+    }
+    const reverseDecision = shouldOffloadToLan({
+      estimatedLocalComputeMs: 500,
+      inputBytes: 1024,
+      outputBytes: 1024,
+      localCores: 16,
+      peer: slowPeerTel,
+    })
+    assert.equal(reverseDecision.offload, false, 'fast 16-core host must NOT offload to slower 6-core peer')
+    assert.equal(reverseDecision.reason, 'break-even-not-met')
+    assert.ok(reverseDecision.estimatedRemoteComputeMs > reverseDecision.thresholdMs)
+
+    // Router-level check: reverse offload runs 100% locally (0 remoteDispatched)
+    let installedCount = 0
+    const slowPort: LanPeerPort<{ readonly scale: number }, { readonly x: number }, number> = {
+      peerId: 'slow-x86-port',
+      label: 'Slow x86',
+      connected: true,
+      getTelemetry: () => ({ ...slowPeerTel, peerId: 'slow-x86-port' }),
+      post(msg) {
+        if (msg.kind === 'install') installedCount += 1
+      },
+      onReply() {},
+      onFailure() {},
+      terminate() {},
+    }
+    const router = new LanCostModelRouter()
+    router.registerPeer(slowPort as unknown as LanPeerPort)
+    const kernel: ComputeKernel<{ readonly scale: number }, { readonly x: number }, number> = {
+      kernelId: 'test:reverse-reject',
+      create(setup) {
+        return { run: (jobs) => jobs.map((j) => ({ jobIndex: j.jobIndex, payload: j.payload.x * setup.scale })) }
+      },
+    }
+    const jobs = Array.from({ length: 8 }, (_, i) => ({ jobIndex: i, payload: { x: i + 1 } }))
+    const out = await router.executeBatch({
+      kernel,
+      setup: { scale: 2 },
+      contextKey: 'rev',
+      jobs,
+      estimatedLocalComputeMs: 500,
+      inputBytes: 1024,
+      outputBytes: 1024,
+      localCores: 16,
+    })
+    assert.equal(out.routing.remoteDispatched, 0)
+    assert.equal(out.routing.localDispatched, 8)
+    assert.equal(installedCount, 0)
+
+    // Asymmetric fast remote (remoteTotalThroughput >= 2.5 * localThroughput) sets localShare = 0
+    const fastDecision = shouldOffloadToLan({
+      estimatedLocalComputeMs: 500,
+      inputBytes: 1024,
+      outputBytes: 1024,
+      localCores: 4,
+      peer: { ...slowPeerTel, cores: 16, remoteThroughputFactor: 2.0 },
+    })
+    assert.equal(fastDecision.offload, true)
+  })
+
+  await test('Multi-kernel 16-slot LRU caches interleaved contexts without reinstalls and checks setupSignature', async () => {
+    const installedEvents: Array<{ kernelId: string; epoch: number }> = []
+    const releasedEpochs: number[] = []
+    const peer = makeFakeLanPeer({
+      peerId: 'lru-peer',
+      rttMs: 1,
+      bandwidthBytesPerSec: 100 * 1024 * 1024,
+      cores: 16,
+      onInstall: (kernelId, epoch) => installedEvents.push({ kernelId, epoch }),
+    })
+    const origPost = peer.post.bind(peer)
+    const trackedPeer: typeof peer = {
+      ...peer,
+      post(msg, transfer) {
+        if (msg.kind === 'releaseContext') releasedEpochs.push(msg.epoch)
+        origPost(msg, transfer)
+      },
+    }
+
+    const router = new LanCostModelRouter()
+    router.registerPeer(trackedPeer as unknown as LanPeerPort)
+
+    const makeTestKernel = (id: string): ComputeKernel<{ readonly mesh: Float32Array; readonly scale: number }, { readonly x: number }, number> => ({
+      kernelId: id,
+      create(setup) {
+        return { run: (jobs) => jobs.map((j) => ({ jobIndex: j.jobIndex, payload: j.payload.x * setup.scale })) }
+      },
+    })
+
+    const mesh = new Float32Array(16).fill(1)
+    const jobs = [{ jobIndex: 0, payload: { x: 2 } }, { jobIndex: 1, payload: { x: 3 } }]
+
+    // Same kernelId AND same contextKey ('l4-warm') with DIFFERENT setup -> setupSignature forces reinstall!
+    const restKernel = makeTestKernel('surface:rest-plan-drops')
+    const outRoot = await router.executeBatch({
+      kernel: restKernel,
+      setup: { mesh, scale: 2 },
+      contextKey: 'l4-warm',
+      jobs,
+      estimatedLocalComputeMs: 1000,
+      inputBytes: 1024,
+      outputBytes: 512,
+    })
+    assert.deepEqual(outRoot.results.map((r) => r.payload), [4, 6])
+
+    const outRest = await router.executeBatch({
+      kernel: restKernel,
+      setup: { mesh, scale: 5 },
+      contextKey: 'l4-warm',
+      jobs,
+      estimatedLocalComputeMs: 1000,
+      inputBytes: 1024,
+      outputBytes: 512,
+    })
+    assert.deepEqual(outRest.results.map((r) => r.payload), [10, 15])
+    assert.equal(installedEvents.length, 2, 'opRoot vs opRest sharing l4-warm must not collide')
+    assert.equal(releasedEpochs.length, 1, 'overwritten lruKey must release previous epoch')
+
+    // Interleave 6 distinct kernel contexts, then run warm pass -> 0 redundant reinstalls!
+    const kernels = [
+      { k: makeTestKernel('surface:parallel-scanlines'), ctx: 'op-par', s: { mesh, scale: 1 } },
+      { k: makeTestKernel('surface:ball-contact-chunks'), ctx: 'op-bc', s: { mesh, scale: 2 } },
+      { k: makeTestKernel('surface:stock-map-bands'), ctx: 'op-sm', s: { mesh, scale: 3 } },
+      { k: makeTestKernel('surface:rest-peel-scanlines'), ctx: 'op-peel', s: { mesh, scale: 4 } },
+      { k: makeTestKernel('simulation:tiled'), ctx: 'modelTargetStrip::v1', s: { mesh, scale: 5 } },
+      { k: makeTestKernel('simulation:tiled'), ctx: 'replayStrip::v1', s: { mesh, scale: 6 } },
+    ]
+    for (const item of kernels) {
+      await router.executeBatch({
+        kernel: item.k,
+        setup: item.s,
+        contextKey: item.ctx,
+        jobs,
+        estimatedLocalComputeMs: 1000,
+        inputBytes: 1024,
+        outputBytes: 512,
+      })
+    }
+    const countAfterCold = installedEvents.length
+    assert.equal(countAfterCold, 8)
+
+    // Warm pass across all 6 -> 0 reinstalls! (Also use freshly-wrapped equivalent setup object!)
+    for (const item of kernels) {
+      const res = await router.executeBatch({
+        kernel: item.k,
+        setup: { mesh: item.s.mesh, scale: item.s.scale },
+        contextKey: item.ctx,
+        jobs,
+        estimatedLocalComputeMs: 1000,
+        inputBytes: 1024,
+        outputBytes: 512,
+      })
+      assert.deepEqual(res.results.map((r) => r.payload), [2 * item.s.scale, 3 * item.s.scale])
+    }
+    assert.equal(installedEvents.length, countAfterCold, 'warm interleaved pass must perform 0 redundant reinstalls')
+
+    // Overflowing 16-slot LRU evicts oldest context
+    for (let i = 0; i < 12; i += 1) {
+      await router.executeBatch({
+        kernel: makeTestKernel(`test:lru-extra-${i}`),
+        setup: { mesh, scale: i + 10 },
+        contextKey: `ctx-${i}`,
+        jobs,
+        estimatedLocalComputeMs: 1000,
+        inputBytes: 1024,
+        outputBytes: 512,
+      })
+    }
+    assert.ok(releasedEpochs.length >= 2, 'exceeding 16 contexts must evict & release oldest epochs')
+    assert.notEqual(computeSetupSignature({ mesh, scale: 1 }), computeSetupSignature({ mesh, scale: 2 }))
+  })
+
+  await test('Dynamic work-stealing across 2 peers completes batch when 1 peer fails mid-stream', async () => {
+    let peer1Calls = 0
+    const peer1 = makeFakeLanPeer({
+      peerId: 'ws-peer-1',
+      rttMs: 1,
+      bandwidthBytesPerSec: 100 * 1024 * 1024,
+      cores: 4,
+      customBatchResults: (jobs) => {
+        peer1Calls += 1
+        if (peer1Calls >= 2) {
+          throw new Error('simulated mid-stream failure')
+        }
+        return jobs.map((j) => ({ jobIndex: j.jobIndex, payload: j.payload.x * 2 }))
+      },
+    })
+    const peer2 = makeFakeLanPeer({
+      peerId: 'ws-peer-2',
+      rttMs: 1,
+      bandwidthBytesPerSec: 100 * 1024 * 1024,
+      cores: 4,
+    })
+    const router = new LanCostModelRouter({ circuitCooldownMs: 5_000 })
+    router.registerPeer(peer1 as unknown as LanPeerPort)
+    router.registerPeer(peer2 as unknown as LanPeerPort)
+
+    const kernel: ComputeKernel<{ readonly mesh: Float32Array; readonly scale: number }, { readonly x: number }, number> = {
+      kernelId: 'test:work-steal',
+      create(setup) {
+        return { run: (jobs) => jobs.map((j) => ({ jobIndex: j.jobIndex, payload: j.payload.x * setup.scale })) }
+      },
+    }
+    const jobs = Array.from({ length: 16 }, (_, i) => ({ jobIndex: i, payload: { x: i + 1 } }))
+    const out = await router.executeBatch({
+      kernel,
+      setup: { mesh: new Float32Array(16), scale: 2 },
+      contextKey: 'ws-steal',
+      jobs,
+      estimatedLocalComputeMs: 2000,
+      inputBytes: 1024,
+      outputBytes: 512,
+      localCores: 2,
+      minHedgeDelayMs: 500,
+    })
+    assert.deepEqual(
+      out.results.map((r) => r.payload),
+      jobs.map((j) => j.payload.x * 2),
+    )
+  })
+
+  await test('Compact binary packing roundtrips ToolpathMove[] & SampledCutPoint[][] losslessly and enforces bounds', () => {
+    const moves: ToolpathMove[] = Array.from({ length: 96 }, (_, i) => ({
+      kind: (['rapid', 'plunge', 'cut', 'lead_in', 'lead_out'] as const)[i % 5],
+      from: {
+        x: i * 1.25,
+        y: Math.sin(i) * 10,
+        z: -i * 0.1,
+        ...(i % 3 === 0 ? { a: i * 1.5 } : {}),
+      },
+      to: {
+        x: (i + 1) * 1.25,
+        y: Math.cos(i) * 10,
+        z: -(i + 0.5) * 0.1,
+        ...(i % 4 === 0 ? { a: (i + 1) * 1.5 } : {}),
+      },
+      ...(i % 2 === 0 ? { feedScale: 0.75 } : {}),
+      ...(i % 5 === 0 ? { arcChordError: 0.0025 } : {}),
+      ...(i % 6 === 0 ? { source: i % 12 === 0 ? 'peel' : 'infill' } : {}),
+    }))
+
+    const wireMsg = {
+      opcode: LAN_OPCODES.COMPUTE_RESULT,
+      epoch: 3,
+      batchId: 9,
+      results: [{ jobIndex: 0, payload: { moves } }],
+    } as const
+    const encodedFrame = encodeLanMessage(wireMsg, { compress: false })
+    const rawResultFrame = encodeLanMessage(
+      { opcode: LAN_OPCODES.COMPUTE_RESULT, epoch: 3, batchId: 9, results: [] },
+      { compress: false },
+    )
+    const packedOnlySize = encodedFrame.byteLength
+    const rawObjectSize = encodeStructuredBinary(wireMsg.results).byteLength
+    assert.ok(packedOnlySize < rawObjectSize * 0.5, `compact packing (${packedOnlySize}B) must be <50% of raw (${rawObjectSize}B)`)
+    assert.ok(rawResultFrame.byteLength > 0)
+
+    const decoded = decodeLanMessage(encodedFrame)
+    assert.equal(decoded.opcode, LAN_OPCODES.COMPUTE_RESULT)
+    const unpackedMoves = (decoded.results[0].payload as { moves: ToolpathMove[] }).moves
+    assert.deepEqual(unpackedMoves, moves)
+
+    // SampledCutPoint[][] roundtrip
+    const runs = Array.from({ length: 8 }, (_, r) =>
+      Array.from({ length: 12 }, (__, k) => ({
+        x: r * 10 + k * 0.5,
+        y: r * 2.0,
+        z: -1.25 - k * 0.02,
+        rotX: r * 0.3 + k * 0.1,
+      })),
+    )
+    const runsFrame = encodeLanMessage({
+      opcode: LAN_OPCODES.COMPUTE_RESULT,
+      epoch: 4,
+      batchId: 1,
+      results: [{ jobIndex: 0, payload: { passArrayIndex: 2, runs } }],
+    })
+    const decodedRuns = decodeLanMessage(runsFrame)
+    assert.equal(decodedRuns.opcode, LAN_OPCODES.COMPUTE_RESULT)
+    assert.deepEqual(
+      (decodedRuns.results[0].payload as { passArrayIndex: number; runs: typeof runs }).runs,
+      runs,
+    )
+
+    // Direct pre-allocation bounds check on forged counts
+    const packedMoves = packToolpathMoves(moves)
+    assert.throws(
+      () => unpackToolpathMoves({ ...packedMoves, count: 500_000 }, 2048),
+      RangeError,
+      'forged unpackedMoveCount must throw RangeError before allocation',
+    )
+    const packedRuns = packSampledCutRuns(runs)
+    assert.throws(
+      () => unpackSampledCutRuns({ ...packedRuns, totalPoints: 500_000 }, 2048),
+      RangeError,
+      'forged sampled totalPoints must throw RangeError before allocation',
+    )
+    const wrapped = packWireComputeResults([{ jobIndex: 0, payload: { moves } }])
+    assert.deepEqual(
+      (unpackWireComputeResults(wrapped)[0].payload as { moves: ToolpathMove[] }).moves,
+      moves,
+    )
+  })
+
+  await test('ballContactAnalyzer & surfaceStockMap append setup fingerprints to shared contextKey', async () => {
+    const seenContextKeys: string[] = []
+    const hmData = new Float32Array(64 * 64).fill(5)
+    const heightMap = { width: 64, height: 64, originX: 0, originY: 0, cellSize: 1, data: hmData }
+    const pool = {
+      async runKernelBatch<TSetup, TJob, TResult>(
+        _kernelId: string,
+        _setup: TSetup,
+        _jobs: readonly { readonly jobIndex: number; readonly payload: TJob }[],
+        options?: { readonly contextKey?: string },
+      ) {
+        if (options?.contextKey) seenContextKeys.push(options.contextKey)
+        return null as unknown as readonly { readonly jobIndex: number; readonly payload: TResult }[] | null
+      },
+    }
+    const makeMoves = (n: number): ToolpathMove[] =>
+      Array.from({ length: n }, (_, i) => ({
+        kind: 'cut',
+        from: { x: 2 + (i % 10), y: 2 + Math.floor(i / 10), z: 4 },
+        to: { x: 3 + (i % 10), y: 2 + Math.floor(i / 10), z: 4 },
+      }))
+
+    const ballTool = {
+      id: 't1', name: '2mm Ball', type: 'ball_endmill' as const, diameter: 2, radius: 1,
+      vBitAngle: null, fluteLength: 10, cuttingLength: 10,
+      sourceUnits: 'mm' as const, units: 'mm' as const, flutes: 2, material: 'carbide' as const,
+      defaultRpm: 18000, defaultFeed: 1500, defaultPlungeFeed: 400, defaultStepdown: 2,
+      defaultStepover: 0.25, maxCutDepth: 20,
+    }
+    const bigBallTool = { ...ballTool, id: 't2', diameter: 6, radius: 3 }
+    const bcMoves = makeMoves(140)
+    await analyzeBallContactAsync(
+      { moves: bcMoves, tool: ballTool, heightMap, units: 'mm' },
+      { surfaceBatchPool: pool, contextKey: 'l4-warm' },
+    )
+    await analyzeBallContactAsync(
+      { moves: bcMoves, tool: bigBallTool, heightMap, units: 'mm' },
+      { surfaceBatchPool: pool, contextKey: 'l4-warm' },
+    )
+    assert.equal(seenContextKeys.length, 2)
+    assert.notEqual(seenContextKeys[0], seenContextKeys[1], 'ballContactAnalyzer must distinguish tools under shared l4-warm contextKey')
+
+    await buildSurfaceInProcessStockMapAsync({
+      heightMap,
+      initialStockZ: 10,
+      passes: [{ tool: ballTool, moves: bcMoves }],
+      surfaceBatchPool: pool,
+      contextKey: 'l4-warm',
+    })
+    await buildSurfaceInProcessStockMapAsync({
+      heightMap,
+      initialStockZ: 10,
+      passes: [{ tool: bigBallTool, moves: bcMoves }],
+      surfaceBatchPool: pool,
+      contextKey: 'l4-warm',
+    })
+    assert.equal(seenContextKeys.length, 4)
+    assert.notEqual(seenContextKeys[2], seenContextKeys[3], 'surfaceStockMap must distinguish tools under shared l4-warm contextKey')
   })
 
   console.log(`\n${passed} passed, ${failed} failed`)
