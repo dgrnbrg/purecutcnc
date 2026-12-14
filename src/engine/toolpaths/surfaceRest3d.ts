@@ -66,6 +66,8 @@ export interface SurfaceRest3DPlanWithPaths extends SurfaceRest3DPlan {
   readonly restClipperPaths: ClipperPath[]
   readonly peelPlan?: SurfaceRest3dPeelPlan
   readonly rasterMask?: PeelRegionRasterMask
+  readonly cellCutZ?: Float64Array
+  readonly cellSurfaceZ?: Float64Array
 }
 
 export type RestExpandedTabFootprint = ReturnType<typeof buildExpandedTabFootprints>[number]
@@ -104,6 +106,7 @@ export interface RestPlanDropJob {
 
 export interface RestPlanDropResult {
   readonly cutZs: Float64Array
+  readonly surfaceZs: Float64Array
 }
 
 export interface PlanSurfaceRest3DAsyncOptions {
@@ -627,6 +630,8 @@ export function createRestPlanDropKernelInstance(
         const count = cellCoords.length >>> 1
         const cutZs = new Float64Array(count)
         cutZs.fill(Number.NEGATIVE_INFINITY)
+        const surfaceZs = new Float64Array(count)
+        surfaceZs.fill(Number.NEGATIVE_INFINITY)
 
         if (count > scratchCap) {
           scratchCap = Math.max(count, scratchCap * 2, 256)
@@ -662,6 +667,7 @@ export function createRestPlanDropKernelInstance(
             for (let k = 0; k < activeCount; k += 1) {
               const surfaceZ = tipZs[k]
               if (!Number.isFinite(surfaceZ)) continue
+              surfaceZs[batchIndices[k]] = surfaceZ
               const lifted = surfaceZ + axialLeave
               const pt = { x: batchXs[k], y: batchYs[k] }
               if (!floorPredicates.hasMachinableSurface(pt, lifted)) continue
@@ -674,6 +680,7 @@ export function createRestPlanDropKernelInstance(
               const mapped = batchMappeds[k]
               const surfaceZ = support ? support.tipZAt(cx, cy, mapped) : mapped
               if (!Number.isFinite(surfaceZ)) continue
+              surfaceZs[batchIndices[k]] = surfaceZ
               const lifted = surfaceZ + axialLeave
               const pt = { x: cx, y: cy }
               if (!floorPredicates.hasMachinableSurface(pt, lifted)) continue
@@ -684,7 +691,7 @@ export function createRestPlanDropKernelInstance(
 
         return {
           jobIndex: job.jobIndex,
-          payload: { cutZs },
+          payload: { cutZs, surfaceZs },
         }
       })
     },
@@ -720,43 +727,29 @@ function computeLocalizedMaxResidualFromRasterGrid(
   return maxResidual
 }
 
-function finalizeSurfaceRest3dPlan(
+interface RestRegionGeometry {
+  readonly restRegions: Point[][]
+  readonly restClipperPaths: ClipperPath[]
+  readonly rasterMask: PeelRegionRasterMask
+}
+
+function buildRestRegionsAndMask(
   params: PlanSurfaceRest3DParams,
   rawMask: Uint8Array,
-  cellCutZ: Float64Array,
-  maxResidualDepth: number,
   rawCount: number,
-  restMinResidual: number,
   autoBlendOverlap: number,
-  sFlatDetail: number,
-): SurfaceRest3DPlanWithPaths {
-  const { heightMap, stockMap, detailTool, operation, machinableDomain, finalCutZAt, minCutZAtPoint } = params
+): RestRegionGeometry | null {
+  const { heightMap, machinableDomain } = params
   const { width, height, originX, originY, cellSize } = heightMap
 
-  if (rawCount === 0) {
-    return {
-      restRegions: [],
-      restClipperPaths: [],
-      maxResidualDepth,
-      peelPassCount: 1,
-      autoBlendOverlap,
-    }
-  }
+  if (rawCount === 0) return null
 
   const opened = morphologicalOpen1Cell(rawMask, width, height)
   let openedCount = 0
   for (let i = 0; i < opened.length; i += 1) {
     if (opened[i] === 1) openedCount += 1
   }
-  if (openedCount === 0) {
-    return {
-      restRegions: [],
-      restClipperPaths: [],
-      maxResidualDepth,
-      peelPassCount: 1,
-      autoBlendOverlap,
-    }
-  }
+  if (openedCount === 0) return null
 
   const dilated = dilateMaskByRadiusCells(opened, width, height, autoBlendOverlap / cellSize)
   const dilatedPaths = maskToClipperPaths(dilated, width, height, originX, originY, cellSize)
@@ -764,6 +757,35 @@ function finalizeSurfaceRest3dPlan(
     .filter((path) => path.length >= 3)
   const restRegions = restClipperPaths.map((path) => fromClipperPath(path))
   const rasterMask = buildPeelRegionRasterMask(restRegions, width, height, originX, originY, cellSize)
+  return { restRegions, restClipperPaths, rasterMask }
+}
+
+function finalizeSurfaceRest3dPlan(
+  params: PlanSurfaceRest3DParams,
+  geometry: RestRegionGeometry | null,
+  cellCutZ: Float64Array,
+  maxResidualDepth: number,
+  rawCount: number,
+  restMinResidual: number,
+  autoBlendOverlap: number,
+  sFlatDetail: number,
+  cellSurfaceZ?: Float64Array,
+  finalCutZOverride?: (x: number, y: number) => number,
+): SurfaceRest3DPlanWithPaths {
+  const { stockMap, detailTool, operation, finalCutZAt, minCutZAtPoint } = params
+
+  if (!geometry) {
+    return {
+      restRegions: [],
+      restClipperPaths: [],
+      maxResidualDepth,
+      peelPassCount: 1,
+      autoBlendOverlap,
+      ...(cellSurfaceZ !== undefined ? { cellCutZ, cellSurfaceZ } : {}),
+    }
+  }
+
+  const { restRegions, restClipperPaths, rasterMask } = geometry
 
   const localizedMaxResidual = restRegions.length > 0
     ? computeLocalizedMaxResidualFromRasterGrid(rasterMask, stockMap.stockZ, cellCutZ, minCutZAtPoint)
@@ -776,7 +798,7 @@ function finalizeSurfaceRest3dPlan(
 
   const peelPlan = planSurfaceRest3dPeel({
     stockMap,
-    finalCutZ: finalCutZAt,
+    finalCutZ: finalCutZOverride ?? finalCutZAt,
     tool: detailTool,
     operation,
     spacing: Math.max(sFlatDetail, 1e-3),
@@ -794,6 +816,7 @@ function finalizeSurfaceRest3dPlan(
     autoBlendOverlap,
     peelPlan,
     rasterMask,
+    ...(cellSurfaceZ !== undefined ? { cellCutZ, cellSurfaceZ } : {}),
   }
 }
 
@@ -876,9 +899,10 @@ export function planSurfaceRest3d(params: PlanSurfaceRest3DParams): SurfaceRest3
     }
   }
 
+  const syncGeometry = buildRestRegionsAndMask(params, rawMask, rawCount, autoBlendOverlap)
   return finalizeSurfaceRest3dPlan(
     params,
-    rawMask,
+    syncGeometry,
     cellCutZ,
     maxResidualDepth,
     rawCount,
@@ -969,28 +993,34 @@ export async function planSurfaceRest3dAsync(
   const candidateCount = candidateRows.length
   const rawMask = new Uint8Array(width * height)
   const cellCutZ = new Float64Array(width * height)
-  cellCutZ.fill(Number.NEGATIVE_INFINITY)
+  cellCutZ.fill(Number.NaN)
+  const cellSurfaceZ = new Float64Array(width * height)
+  cellSurfaceZ.fill(Number.NaN)
   let maxResidualDepth = 0
   let rawCount = 0
 
-  if (candidateCount > 0) {
-    const floor: RestFloorConstraintContext = options.floor ?? {
-      stockFloor: Number.NEGATIVE_INFINITY,
-      effectiveBottom: Number.NEGATIVE_INFINITY,
-      tabFootprints: [],
-      relatedSubtracts: [],
-    }
-    const setup: RestPlanDropSetup = {
-      heightMap,
-      positions: options.surfaceMesh.positions,
-      index: options.surfaceMesh.index,
-      tool: detailTool,
-      axialLeave: options.axialLeave ?? Math.max(0, operation.stockToLeaveAxial),
-      floor,
-      retainedBands: options.retainedBands ?? null,
-    }
+  const floor: RestFloorConstraintContext = options.floor ?? {
+    stockFloor: Number.NEGATIVE_INFINITY,
+    effectiveBottom: Number.NEGATIVE_INFINITY,
+    tabFootprints: [],
+    relatedSubtracts: [],
+  }
+  const dropSetup: RestPlanDropSetup | null = candidateCount > 0
+    ? {
+        heightMap,
+        positions: options.surfaceMesh.positions,
+        index: options.surfaceMesh.index,
+        tool: detailTool,
+        axialLeave: options.axialLeave ?? Math.max(0, operation.stockToLeaveAxial),
+        floor,
+        retainedBands: options.retainedBands ?? null,
+      }
+    : null
 
-    const batchSize = Math.max(256, Math.ceil(candidateCount / 24))
+  if (dropSetup) {
+    const batchSize = candidateCount <= 512
+      ? Math.max(1, Math.ceil(candidateCount / 4))
+      : Math.max(256, Math.ceil(candidateCount / 24))
     const jobs: ComputeJob<RestPlanDropJob>[] = []
     for (let start = 0; start < candidateCount; start += batchSize) {
       const end = Math.min(candidateCount, start + batchSize)
@@ -1006,7 +1036,7 @@ export async function planSurfaceRest3dAsync(
     const results = await runSurfaceKernelBatch(
       options.surfaceBatchPool,
       SURFACE_KERNEL_IDS.restPlanDrops,
-      setup,
+      dropSetup,
       jobs,
       createRestPlanDropKernelInstance,
       { contextKey: options.contextKey, signal: options.signal },
@@ -1015,13 +1045,15 @@ export async function planSurfaceRest3dAsync(
     for (let j = 0; j < results.length; j += 1) {
       const coords = jobs[j].payload.cellCoords
       const cutZs = results[j].payload.cutZs
+      const surfaceZs = results[j].payload.surfaceZs
       for (let k = 0; k < cutZs.length; k += 1) {
-        const cutZ = cutZs[k]
-        if (!Number.isFinite(cutZ)) continue
         const row = coords[k * 2]
         const col = coords[k * 2 + 1]
         const idx = row * width + col
+        const cutZ = cutZs[k]
         cellCutZ[idx] = cutZ
+        cellSurfaceZ[idx] = surfaceZs ? surfaceZs[k] : Number.NaN
+        if (!Number.isFinite(cutZ)) continue
         const residual = stockMap.stockZ[idx] - cutZ
         if (residual > maxResidualDepth) maxResidualDepth = residual
         if (residual > restMinResidual) {
@@ -1032,14 +1064,103 @@ export async function planSurfaceRest3dAsync(
     }
   }
 
+  const geometry = buildRestRegionsAndMask(params, rawMask, rawCount, autoBlendOverlap)
+  if (geometry && geometry.restRegions.length > 0 && dropSetup) {
+    const cc = geometry.rasterMask.cellClass
+    const fringeRows: number[] = []
+    const fringeCols: number[] = []
+    for (let row = 0; row < height; row += 1) {
+      const r0 = row > 0 ? row - 1 : 0
+      const r1 = row + 1 < height ? row + 1 : height - 1
+      const rowBase = row * width
+      for (let col = 0; col < width; col += 1) {
+        const idx = rowBase + col
+        if (!Number.isNaN(cellCutZ[idx]) && !Number.isNaN(cellSurfaceZ[idx])) continue
+        const c0 = col > 0 ? col - 1 : 0
+        const c1 = col + 1 < width ? col + 1 : width - 1
+        let touchesRegion = false
+        for (let nr = r0; nr <= r1 && !touchesRegion; nr += 1) {
+          const nBase = nr * width
+          for (let nc = c0; nc <= c1; nc += 1) {
+            if (cc[nBase + nc] !== 0) {
+              touchesRegion = true
+              break
+            }
+          }
+        }
+        if (touchesRegion) {
+          fringeRows.push(row)
+          fringeCols.push(col)
+        }
+      }
+    }
+
+    const fringeCount = fringeRows.length
+    if (fringeCount > 0) {
+      const fringeBatchSize = fringeCount <= 512
+        ? Math.max(1, Math.ceil(fringeCount / 4))
+        : Math.max(256, Math.ceil(fringeCount / 24))
+      const fringeJobs: ComputeJob<RestPlanDropJob>[] = []
+      for (let start = 0; start < fringeCount; start += fringeBatchSize) {
+        const end = Math.min(fringeCount, start + fringeBatchSize)
+        const cellCoords = new Int32Array((end - start) * 2)
+        for (let i = start; i < end; i += 1) {
+          const out = (i - start) * 2
+          cellCoords[out] = fringeRows[i]
+          cellCoords[out + 1] = fringeCols[i]
+        }
+        fringeJobs.push({ jobIndex: fringeJobs.length, payload: { cellCoords } })
+      }
+      if (fringeJobs.length === 1 && options.surfaceBatchPool) {
+        fringeJobs.push({ jobIndex: 1, payload: { cellCoords: new Int32Array(0) } })
+      }
+      const fringeResults = await runSurfaceKernelBatch(
+        options.surfaceBatchPool,
+        SURFACE_KERNEL_IDS.restPlanDrops,
+        dropSetup,
+        fringeJobs,
+        createRestPlanDropKernelInstance,
+        { contextKey: options.contextKey, signal: options.signal },
+      )
+      for (let j = 0; j < fringeResults.length; j += 1) {
+        const coords = fringeJobs[j].payload.cellCoords
+        const cutZs = fringeResults[j].payload.cutZs
+        const surfaceZs = fringeResults[j].payload.surfaceZs
+        for (let k = 0; k < cutZs.length; k += 1) {
+          const row = coords[k * 2]
+          const col = coords[k * 2 + 1]
+          const idx = row * width + col
+          cellCutZ[idx] = cutZs[k]
+          cellSurfaceZ[idx] = surfaceZs ? surfaceZs[k] : Number.NaN
+        }
+      }
+    }
+  }
+
+  const finalCutZForPeel = (x: number, y: number): number => {
+    const col = Math.round((x - originX) / cellSize - 0.5)
+    const row = Math.round((y - originY) / cellSize - 0.5)
+    if (
+      col >= 0 && col < width && row >= 0 && row < height
+      && Math.abs(x - (originX + (col + 0.5) * cellSize)) < 1e-6
+      && Math.abs(y - (originY + (row + 0.5) * cellSize)) < 1e-6
+    ) {
+      const pre = cellCutZ[row * width + col]
+      if (!Number.isNaN(pre)) return pre
+    }
+    return params.finalCutZAt(x, y)
+  }
+
   return finalizeSurfaceRest3dPlan(
     params,
-    rawMask,
+    geometry,
     cellCutZ,
     maxResidualDepth,
     rawCount,
     restMinResidual,
     autoBlendOverlap,
     sFlatDetail,
+    cellSurfaceZ,
+    finalCutZForPeel,
   )
 }

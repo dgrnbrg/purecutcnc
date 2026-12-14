@@ -648,6 +648,9 @@ export function registerAllSurfaceParallelKernels(): void {
     validateResult(result, expectedJob) {
       if (!hasValidEnvelope(result, expectedJob)) return false
       const p = result.payload
+      if (expectedJob.payload.mode === 'liftEndpoints') {
+        return isNumericSequence(p.tipZs) && p.tipZs.length === expectedJob.payload.xs.length
+      }
       return p.passArrayIndex === expectedJob.payload.passArrayIndex && Array.isArray(p.runs)
     },
   })

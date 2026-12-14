@@ -71,7 +71,7 @@ import {
   type SurfaceFloorConstraintContext,
 } from './surfaceParallelKernels'
 import { buildRetainedMaterial, buildRetainedMaterialCheck, containingAddFeatures } from './retainedMaterial'
-import { buildExactCutterSupport } from './exactCutterSupport'
+import { buildExactCutterSupport, type ExactCutterSupport } from './exactCutterSupport'
 import { effectivePocketPattern } from './pocketPatterns'
 import {
   finishScallopHeightIsValid,
@@ -839,7 +839,13 @@ function runFinishSurfaceToolpathPipeline(
       stockFloorZ: Number.isFinite(stockFloor) ? stockFloor : Number.NEGATIVE_INFINITY,
     }
     restHeightMap = heightMap
-    const support = buildExactCutterSupport(surface.mesh, heightMap, tool)
+    let supportCached: ExactCutterSupport | null | undefined
+    const getSupport = (): ExactCutterSupport | null => {
+      if (supportCached === undefined) {
+        supportCached = buildExactCutterSupport(surface.mesh, heightMap, tool)
+      }
+      return supportCached
+    }
     const hmWidth = heightMap.width
     const hmHeight = heightMap.height
     const hmOriginX = heightMap.originX
@@ -859,6 +865,7 @@ function runFinishSurfaceToolpathPipeline(
         return Number.NEGATIVE_INFINITY
       }
       const mapped = safeToolTipZAt(cx, cy, heightMap, tool)
+      const support = getSupport()
       const val = support ? support.tipZAt(cx, cy, mapped) : mapped
       cellSurfaceZCache[idx] = val
       return val
@@ -933,8 +940,11 @@ function runFinishSurfaceToolpathPipeline(
       if (peelResult) {
         peelMoves = peelResult.moves
         peelStepLevels = peelResult.stepLevels
-        if (support && peelMoves.length > 0) {
-          liftPeelMovesWithSupportBatch(peelMoves, support, axialLeave, minCutZWithRetained, peelStepLevels)
+        if (!peelResult.alreadySupportLifted && peelMoves.length > 0) {
+          const support = getSupport()
+          if (support) {
+            liftPeelMovesWithSupportBatch(peelMoves, support, axialLeave, minCutZWithRetained, peelStepLevels)
+          }
         }
       }
       generatedRestRegions = [{ z: effectiveBottom, loops: restPlan.restRegions }]
@@ -981,6 +991,14 @@ function runFinishSurfaceToolpathPipeline(
             signal: batchSignal,
           },
         )
+        if (restPlan.cellSurfaceZ) {
+          const copyLen = Math.min(cellSurfaceZCache.length, restPlan.cellSurfaceZ.length)
+          for (let i = 0; i < copyLen; i += 1) {
+            if (!Number.isNaN(restPlan.cellSurfaceZ[i])) {
+              cellSurfaceZCache[i] = restPlan.cellSurfaceZ[i]
+            }
+          }
+        }
         let peelResult: ReturnType<typeof generateSurfaceRest3dPeelMoves> | null = null
         if (restPlan.restRegions.length > 0 && restPlan.peelPassCount > 1) {
           peelResult = await generateSurfaceRest3dPeelMovesAsync(
@@ -994,6 +1012,7 @@ function runFinishSurfaceToolpathPipeline(
               spacing,
               regions: restPlan.restRegions,
               rasterMask: restPlan.rasterMask,
+              precomputedCellFinal: restPlan.cellCutZ,
               safeZ,
               angleDeg: operation.pocketAngle ?? 0,
               minCutZAtPoint: minCutZWithRetained,
@@ -1004,6 +1023,7 @@ function runFinishSurfaceToolpathPipeline(
               surfaceBatchPool: pool,
               surfaceMesh: { positions: transformedPos, index },
               heightMap,
+              getSupport,
               axialLeave,
               floor: floorContext,
               retainedBands: retainedMaterial?.bands ?? null,
