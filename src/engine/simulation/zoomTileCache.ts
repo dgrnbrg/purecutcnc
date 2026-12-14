@@ -33,11 +33,17 @@
  */
 
 import * as THREE from 'three'
+import { makeNearestExternalTexture } from './gpuMesh'
+import {
+  acquireCachedGlProgram,
+  getCachedZoomDepthFormat,
+  setCachedZoomDepthFormat,
+} from './gpuProgramCache'
 import { MOVE_TABLE_MAX_TOOLS, MOVE_TABLE_STRIDE, WINNER_NONE } from './moveTable'
 import type { TileSegmentArena } from './tileSegmentArena'
 import type { DirtyRegion, SimulationGrid } from './types'
 import { MOVE_TABLE_TEXTURE_MAX_ROWS, MOVE_TABLE_TEXTURE_WIDTH } from './winnerShader'
-import { moveToolUniform, type WinnerShading } from './winnerShading'
+import { moveToolAuxUniform, moveToolUniform, type WinnerShading } from './winnerShading'
 import {
   ZOOM_TILE_CELLS,
   ZOOM_TILE_DEPTH_SEED_FRAGMENT_GLSL,
@@ -389,6 +395,8 @@ export interface ZoomTileCacheOptions {
   maxResidentTiles?: number
   surfaceObject?: THREE.Object3D | null
   winnerShading?: WinnerShading | null
+  /** Reuse `GpuReplaySession.moveTableTex` instead of uploading a duplicate `RGBA32F` texture. */
+  externalMoveTableGlTex?: WebGLTexture | null
 }
 
 /**
@@ -420,50 +428,6 @@ export function probeZoomTileSupport(
     return null
   }
   return { gl, arena, tableRows }
-}
-
-function compileShaderProgram(
-  gl: WebGL2RenderingContext,
-  vertexSrc: string,
-  fragmentSrc: string,
-): WebGLProgram | null {
-  const vs = gl.createShader(gl.VERTEX_SHADER)
-  const fs = gl.createShader(gl.FRAGMENT_SHADER)
-  if (!vs || !fs) {
-    if (vs) gl.deleteShader(vs)
-    if (fs) gl.deleteShader(fs)
-    return null
-  }
-  gl.shaderSource(vs, vertexSrc)
-  gl.compileShader(vs)
-  if (!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) {
-    gl.deleteShader(vs)
-    gl.deleteShader(fs)
-    return null
-  }
-  gl.shaderSource(fs, fragmentSrc)
-  gl.compileShader(fs)
-  if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) {
-    gl.deleteShader(vs)
-    gl.deleteShader(fs)
-    return null
-  }
-  const program = gl.createProgram()
-  if (!program) {
-    gl.deleteShader(vs)
-    gl.deleteShader(fs)
-    return null
-  }
-  gl.attachShader(program, vs)
-  gl.attachShader(program, fs)
-  gl.linkProgram(program)
-  gl.deleteShader(vs)
-  gl.deleteShader(fs)
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-    gl.deleteProgram(program)
-    return null
-  }
-  return program
 }
 
 interface TileGpuSlot {
@@ -537,13 +501,13 @@ export function createZoomTileCache(
     Math.min(ZOOM_TILE_MAX_RESIDENT, Math.floor(options.maxResidentTiles ?? DEFAULT_ZOOM_TILE_CACHE_CAPACITY)),
   )
 
-  const stampProgram = compileShaderProgram(gl, ZOOM_TILE_STAMP_VERTEX_GLSL, ZOOM_TILE_STAMP_FRAGMENT_GLSL)
-  const seedProgram = compileShaderProgram(gl, ZOOM_TILE_DEPTH_SEED_VERTEX_GLSL, ZOOM_TILE_DEPTH_SEED_FRAGMENT_GLSL)
-  if (!stampProgram || !seedProgram) {
-    if (stampProgram) gl.deleteProgram(stampProgram)
-    if (seedProgram) gl.deleteProgram(seedProgram)
+  const stampProg = acquireCachedGlProgram(gl, ZOOM_TILE_STAMP_VERTEX_GLSL, ZOOM_TILE_STAMP_FRAGMENT_GLSL)
+  const seedProg = acquireCachedGlProgram(gl, ZOOM_TILE_DEPTH_SEED_VERTEX_GLSL, ZOOM_TILE_DEPTH_SEED_FRAGMENT_GLSL)
+  if (!stampProg || !seedProg) {
     return null
   }
+  const stampProgram = stampProg.program
+  const seedProgram = seedProg.program
 
   const fbo = gl.createFramebuffer()
   const sharedDepthRbo = gl.createRenderbuffer()
@@ -551,7 +515,9 @@ export function createZoomTileCache(
   const moveIndexVbo = gl.createBuffer()
   const stampVao = gl.createVertexArray()
   const seedVao = gl.createVertexArray()
-  const moveTableGlTex = gl.createTexture()
+  const externalMoveTableGlTex = options.externalMoveTableGlTex ?? null
+  const ownsMoveTableGlTex = externalMoveTableGlTex === null
+  const moveTableGlTex = externalMoveTableGlTex ?? gl.createTexture()
 
   if (!fbo || !sharedDepthRbo || !quadVbo || !moveIndexVbo || !stampVao || !seedVao || !moveTableGlTex) {
     if (fbo) gl.deleteFramebuffer(fbo)
@@ -560,9 +526,7 @@ export function createZoomTileCache(
     if (moveIndexVbo) gl.deleteBuffer(moveIndexVbo)
     if (stampVao) gl.deleteVertexArray(stampVao)
     if (seedVao) gl.deleteVertexArray(seedVao)
-    if (moveTableGlTex) gl.deleteTexture(moveTableGlTex)
-    gl.deleteProgram(stampProgram)
-    gl.deleteProgram(seedProgram)
+    if (ownsMoveTableGlTex && moveTableGlTex) gl.deleteTexture(moveTableGlTex)
     return null
   }
 
@@ -577,52 +541,66 @@ export function createZoomTileCache(
     gl.deleteBuffer(moveIndexVbo)
     gl.deleteVertexArray(stampVao)
     gl.deleteVertexArray(seedVao)
-    gl.deleteTexture(moveTableGlTex)
-    gl.deleteProgram(stampProgram)
-    gl.deleteProgram(seedProgram)
+    if (ownsMoveTableGlTex) gl.deleteTexture(moveTableGlTex)
     renderer.resetState()
   }
 
-  // Upload move table to dedicated RGBA32F WebGL2 texture for the stamper.
-  const neededFloats = tableRows * MOVE_TABLE_TEXTURE_WIDTH * 4
-  let tableData: Float32Array
-  if (table.data.length >= neededFloats) {
-    tableData = table.data.subarray(0, neededFloats)
-  } else {
-    tableData = new Float32Array(neededFloats)
-    tableData.set(table.data.subarray(0, table.count * MOVE_TABLE_STRIDE))
-  }
-  gl.activeTexture(gl.TEXTURE0)
-  gl.bindTexture(gl.TEXTURE_2D, moveTableGlTex)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, MOVE_TABLE_TEXTURE_WIDTH, tableRows, 0, gl.RGBA, gl.FLOAT, tableData)
-  gl.bindTexture(gl.TEXTURE_2D, null)
-
-  // Three.js DataTexture mirror for display materials (shared with WinnerShading when present).
   const sharedMoveTableTex = options.winnerShading?.uniforms.uMoveTable?.value as THREE.Texture | undefined
+  let tableData: Float32Array | null = null
+  const getTableData = (): Float32Array => {
+    if (tableData) return tableData
+    const neededFloats = tableRows * MOVE_TABLE_TEXTURE_WIDTH * 4
+    if (table.data.length >= neededFloats) {
+      tableData = table.data.subarray(0, neededFloats)
+    } else {
+      const padded = new Float32Array(neededFloats)
+      padded.set(table.data.subarray(0, table.count * MOVE_TABLE_STRIDE))
+      tableData = padded
+    }
+    return tableData
+  }
+
+  if (ownsMoveTableGlTex) {
+    const uploadData = getTableData()
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, moveTableGlTex)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, MOVE_TABLE_TEXTURE_WIDTH, tableRows, 0, gl.RGBA, gl.FLOAT, uploadData)
+    gl.bindTexture(gl.TEXTURE_2D, null)
+  }
+
+  // Three.js texture mirror for display materials (shared with WinnerShading or GpuReplaySession when present).
   const ownedDisplayMoveTable = sharedMoveTableTex
     ? null
-    : (() => {
-        const tex = new THREE.DataTexture(tableData, MOVE_TABLE_TEXTURE_WIDTH, tableRows, THREE.RGBAFormat, THREE.FloatType)
-        tex.minFilter = THREE.NearestFilter
-        tex.magFilter = THREE.NearestFilter
-        tex.generateMipmaps = false
-        tex.needsUpdate = true
-        return tex
-      })()
+    : externalMoveTableGlTex
+      ? makeNearestExternalTexture(externalMoveTableGlTex, 'zoomTileMoveTable')
+      : (() => {
+          const tex = new THREE.DataTexture(getTableData(), MOVE_TABLE_TEXTURE_WIDTH, tableRows, THREE.RGBAFormat, THREE.FloatType)
+          tex.minFilter = THREE.NearestFilter
+          tex.magFilter = THREE.NearestFilter
+          tex.generateMipmaps = false
+          tex.needsUpdate = true
+          return tex
+        })()
   const displayMoveTableTex = sharedMoveTableTex ?? ownedDisplayMoveTable!
 
   const toolUniforms = Array.from({ length: MOVE_TABLE_MAX_TOOLS }, (_, slot) => moveToolUniform(table.tools[slot]))
+  const toolAuxUniforms = Array.from({ length: MOVE_TABLE_MAX_TOOLS }, (_, slot) => moveToolAuxUniform(table.tools[slot]))
   const toolFlatVec4 = new Float32Array(MOVE_TABLE_MAX_TOOLS * 4)
+  const toolAuxFlatVec4 = new Float32Array(MOVE_TABLE_MAX_TOOLS * 4)
   for (let i = 0; i < MOVE_TABLE_MAX_TOOLS; i += 1) {
     toolFlatVec4[i * 4] = toolUniforms[i].x
     toolFlatVec4[i * 4 + 1] = toolUniforms[i].y
     toolFlatVec4[i * 4 + 2] = toolUniforms[i].z
     toolFlatVec4[i * 4 + 3] = toolUniforms[i].w
+    toolAuxFlatVec4[i * 4] = toolAuxUniforms[i].x
+    toolAuxFlatVec4[i * 4 + 1] = toolAuxUniforms[i].y
+    toolAuxFlatVec4[i * 4 + 2] = toolAuxUniforms[i].z
+    toolAuxFlatVec4[i * 4 + 3] = toolAuxUniforms[i].w
   }
 
   // Probe FBO completeness with R32F + R32UI + DEPTH_COMPONENT32F (fallback DEPTH_COMPONENT24).
@@ -660,16 +638,31 @@ export function createZoomTileCache(
 
   gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
   gl.bindRenderbuffer(gl.RENDERBUFFER, sharedDepthRbo)
-  gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT32F, ZOOM_TILE_RESOLUTION, ZOOM_TILE_RESOLUTION)
-  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, probeTex.heightTex, 0)
-  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, probeTex.winnerTex, 0)
-  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, sharedDepthRbo)
-  gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1])
+  const cachedDepthFormat = getCachedZoomDepthFormat(gl)
+  let fboStatus: number = gl.FRAMEBUFFER_COMPLETE
+  if (cachedDepthFormat !== null) {
+    gl.renderbufferStorage(gl.RENDERBUFFER, cachedDepthFormat, ZOOM_TILE_RESOLUTION, ZOOM_TILE_RESOLUTION)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, probeTex.heightTex, 0)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, probeTex.winnerTex, 0)
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, sharedDepthRbo)
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1])
+  } else {
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT32F, ZOOM_TILE_RESOLUTION, ZOOM_TILE_RESOLUTION)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, probeTex.heightTex, 0)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, probeTex.winnerTex, 0)
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, sharedDepthRbo)
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1])
 
-  let fboStatus = gl.checkFramebufferStatus(gl.FRAMEBUFFER)
-  if (fboStatus !== gl.FRAMEBUFFER_COMPLETE) {
-    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, ZOOM_TILE_RESOLUTION, ZOOM_TILE_RESOLUTION)
     fboStatus = gl.checkFramebufferStatus(gl.FRAMEBUFFER)
+    if (fboStatus === gl.FRAMEBUFFER_COMPLETE) {
+      setCachedZoomDepthFormat(gl, gl.DEPTH_COMPONENT32F)
+    } else {
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, ZOOM_TILE_RESOLUTION, ZOOM_TILE_RESOLUTION)
+      fboStatus = gl.checkFramebufferStatus(gl.FRAMEBUFFER)
+      if (fboStatus === gl.FRAMEBUFFER_COMPLETE) {
+        setCachedZoomDepthFormat(gl, gl.DEPTH_COMPONENT24)
+      }
+    }
   }
   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0)
   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, null, 0)
@@ -716,21 +709,22 @@ export function createZoomTileCache(
 
   // Uniform locations for stamper & seed shaders.
   const stampLocs = {
-    uMoveTable: gl.getUniformLocation(stampProgram, 'uMoveTable'),
-    uMoveTools: gl.getUniformLocation(stampProgram, 'uMoveTools'),
-    uMoveCurrent: gl.getUniformLocation(stampProgram, 'uMoveCurrent'),
-    uMoveElapsed: gl.getUniformLocation(stampProgram, 'uMoveElapsed'),
-    uTileOrigin: gl.getUniformLocation(stampProgram, 'uTileOrigin'),
-    uTileActiveSize: gl.getUniformLocation(stampProgram, 'uTileActiveSize'),
-    uTileResolution: gl.getUniformLocation(stampProgram, 'uTileResolution'),
-    uStockBottomZ: gl.getUniformLocation(stampProgram, 'uStockBottomZ'),
-    uStockTopZ: gl.getUniformLocation(stampProgram, 'uStockTopZ'),
+    uMoveTable: stampProg.getUniformLocation('uMoveTable'),
+    uMoveTools: stampProg.getUniformLocation('uMoveTools'),
+    uMoveToolAux: stampProg.getUniformLocation('uMoveToolAux'),
+    uMoveCurrent: stampProg.getUniformLocation('uMoveCurrent'),
+    uMoveElapsed: stampProg.getUniformLocation('uMoveElapsed'),
+    uTileOrigin: stampProg.getUniformLocation('uTileOrigin'),
+    uTileActiveSize: stampProg.getUniformLocation('uTileActiveSize'),
+    uTileResolution: stampProg.getUniformLocation('uTileResolution'),
+    uStockBottomZ: stampProg.getUniformLocation('uStockBottomZ'),
+    uStockTopZ: stampProg.getUniformLocation('uStockTopZ'),
   }
   const seedLocs = {
-    uTileHeight: gl.getUniformLocation(seedProgram, 'uTileHeight'),
-    uTileResolution: gl.getUniformLocation(seedProgram, 'uTileResolution'),
-    uStockBottomZ: gl.getUniformLocation(seedProgram, 'uStockBottomZ'),
-    uStockTopZ: gl.getUniformLocation(seedProgram, 'uStockTopZ'),
+    uTileHeight: seedProg.getUniformLocation('uTileHeight'),
+    uTileResolution: seedProg.getUniformLocation('uTileResolution'),
+    uStockBottomZ: seedProg.getUniformLocation('uStockBottomZ'),
+    uStockTopZ: seedProg.getUniformLocation('uStockTopZ'),
   }
 
   const sharedGeometry = createZoomTileGeometry(ZOOM_TILE_RESOLUTION)
@@ -754,6 +748,7 @@ export function createZoomTileCache(
       winnerTexture: threeWinnerTex,
       moveTableTexture: displayMoveTableTex,
       moveTools: toolUniforms,
+      moveToolAux: toolAuxUniforms,
       moveCount: table.count,
       stockColor,
       stockBottomZ: grid.stockBottomZ,
@@ -883,6 +878,9 @@ export function createZoomTileCache(
       gl.bindTexture(gl.TEXTURE_2D, moveTableGlTex)
       gl.uniform1i(stampLocs.uMoveTable, 0)
       gl.uniform4fv(stampLocs.uMoveTools, toolFlatVec4)
+      if (stampLocs.uMoveToolAux) {
+        gl.uniform4fv(stampLocs.uMoveToolAux, toolAuxFlatVec4)
+      }
       gl.uniform1i(stampLocs.uMoveCurrent, progressIndex)
       gl.uniform1f(stampLocs.uMoveElapsed, progressFraction)
       gl.uniform2f(stampLocs.uTileOrigin, cand.x0, cand.y0)
@@ -1040,9 +1038,7 @@ export function createZoomTileCache(
       gl.deleteBuffer(moveIndexVbo)
       gl.deleteVertexArray(stampVao)
       gl.deleteVertexArray(seedVao)
-      gl.deleteTexture(moveTableGlTex)
-      gl.deleteProgram(stampProgram)
-      gl.deleteProgram(seedProgram)
+      if (ownsMoveTableGlTex) gl.deleteTexture(moveTableGlTex)
       renderer.resetState()
     },
   }
