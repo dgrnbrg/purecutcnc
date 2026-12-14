@@ -2175,23 +2175,42 @@ async function run(): Promise<void> {
         `warm calibrated small batch must lower hedge timer below ${DEFAULT_COLD_HEDGE_DELAY_MS}ms (got ${capturedDelays.join(',')})`,
       )
 
-      // 3. Large transfer on warm calibrated peer includes txIn + remoteCompute * 1.5 + txOut in hedge budget.
+      // 3. Large transfer includes unamortized actualTxInMs + remoteCompute * 1.5 + txOut > max(15_000, 1.5 * local) in hedge budget.
       capturedDelays.length = 0
-      const largeTransferOut = await router.executeBatch({
+      const budgetSetup = { scale: 7 }
+      const BLOB_180MB = 180 * 1024 * 1024
+      const budgetPeer = makeFakeLanPeer({
+        peerId: 'tx-hedge-budget-peer',
+        rttMs: 2,
+        bandwidthBytesPerSec: 10 * 1024 * 1024,
+        cores: 8,
+      })
+      const budgetPortWithBreakdown: LanPeerPort<unknown, unknown, unknown> = {
+        ...(budgetPeer as unknown as LanPeerPort<unknown, unknown, unknown>),
+        estimateWireInputBreakdown: () => ({
+          inlineBytes: 64,
+          uncachedBlobBytes: BLOB_180MB,
+          totalBlobBytes: BLOB_180MB,
+        }),
+      }
+      const budgetRouter = new LanCostModelRouter()
+      budgetRouter.registerPeer(budgetPortWithBreakdown)
+      budgetRouter.recordLocalComputeSample(kernel.kernelId, jobs.length, 400)
+      const largeTransferOut = await budgetRouter.executeBatch({
         kernel,
-        setup,
-        contextKey: 'cold-ctx',
+        setup: budgetSetup,
+        contextKey: 'tx-budget-ctx',
         jobs,
-        estimatedLocalComputeMs: 4_000,
-        inputBytes: 25 * 1024 * 1024,
-        wireInputBytes: 25 * 1024 * 1024,
+        estimatedLocalComputeMs: 10_000,
+        inputBytes: BLOB_180MB + 128,
+        jobBytes: 64,
         outputBytes: 512,
         localCores: 2,
       })
       assert.equal(largeTransferOut.routing.remoteCompleted, 2)
       assert.ok(
-        capturedDelays.some((d) => d >= 2_500),
-        `large transfer warm batch must include txIn in hedge budget (got ${capturedDelays.join(',')})`,
+        capturedDelays.some((d) => d >= 18_000),
+        `large transfer batch must include unamortized txIn + remoteCompute*1.5 in hedge budget > 15s (got ${capturedDelays.join(',')})`,
       )
 
       // 4. Explicit minHedgeDelayMs overrides cold floor cleanly.
@@ -2323,28 +2342,52 @@ async function run(): Promise<void> {
       assert.equal(getInstalls(), 0)
     }
 
-    // 3. Slow peer (2 cores vs 4 local, factor 0.8 => totalSpeedup = 0.4 < 1.5) -> un-amortized, rejected locally!
+    // 3. Boundary test at totalSpeedup = 1.47 (< 1.5) vs 1.50 (>= 1.5) with 4 MiB uncached blob:
+    //    - At 1.47x (cores=3, localCores=2, factor=0.98): un-amortized ~731ms > 700ms rejects; /4 amortized (~694ms) would have offloaded.
+    //    - At 1.50x (cores=3, localCores=2, factor=1.00): /4 amortized ~680ms < 700ms offloads!
     {
-      const { port, getInstalls } = makeBreakdownPeer('slow-blob-peer', 2, 0.8, {
+      const BLOB_4MB = 4 * 1024 * 1024
+      const { port: belowPort, getInstalls: getBelowInstalls } = makeBreakdownPeer('below-150-peer', 3, 0.98, {
         inlineBytes: 64,
-        uncachedBlobBytes: BLOB_40MB,
-        totalBlobBytes: BLOB_40MB,
+        uncachedBlobBytes: BLOB_4MB,
+        totalBlobBytes: BLOB_4MB,
       })
-      const router = new LanCostModelRouter()
-      router.registerPeer(port as unknown as LanPeerPort)
-      const out = await router.executeBatch({
+      const routerBelow = new LanCostModelRouter()
+      routerBelow.registerPeer(belowPort as unknown as LanPeerPort)
+      const outBelow = await routerBelow.executeBatch({
         kernel,
         setup: { scale: 2 },
-        contextKey: 'slow-no-amortize',
+        contextKey: 'boundary-147',
         jobs,
-        estimatedLocalComputeMs: 700,
-        inputBytes: BLOB_40MB + 128,
+        estimatedLocalComputeMs: 1_000,
+        inputBytes: BLOB_4MB + 128,
         jobBytes: 64,
         outputBytes: 512,
-        localCores: 4,
+        localCores: 2,
       })
-      assert.equal(out.routing.remoteDispatched, 0, 'slow peer (< 1.5x) must keep full blob cost un-amortized')
-      assert.equal(getInstalls(), 0)
+      assert.equal(outBelow.routing.remoteDispatched, 0, 'peer below 1.5x (1.47x) must keep 4 MiB blob un-amortized and reject')
+      assert.equal(getBelowInstalls(), 0)
+
+      const { port: atPort, getInstalls: getAtInstalls } = makeBreakdownPeer('at-150-peer', 3, 1.0, {
+        inlineBytes: 64,
+        uncachedBlobBytes: BLOB_4MB,
+        totalBlobBytes: BLOB_4MB,
+      })
+      const routerAt = new LanCostModelRouter()
+      routerAt.registerPeer(atPort as unknown as LanPeerPort)
+      const outAt = await routerAt.executeBatch({
+        kernel,
+        setup: { scale: 2 },
+        contextKey: 'boundary-150',
+        jobs,
+        estimatedLocalComputeMs: 1_000,
+        inputBytes: BLOB_4MB + 128,
+        jobBytes: 64,
+        outputBytes: 512,
+        localCores: 2,
+      })
+      assert.ok(outAt.routing.remoteCompleted >= 1, 'peer at 1.50x must amortize 4 MiB blob and offload')
+      assert.equal(getAtInstalls(), 1)
     }
   })
 

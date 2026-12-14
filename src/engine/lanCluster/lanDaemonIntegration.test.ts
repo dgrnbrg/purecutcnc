@@ -1362,7 +1362,7 @@ async function run(): Promise<void> {
     host.dispose()
   })
 
-  await test('wsTransport 80 MB/s + cold-blob amortization offloads 32 MiB Cold #1 -> PUT_BLOB -> Warm HAVE_BLOB hit while slow peer uploads 0 blobs', async () => {
+  await test('wsTransport 80 MB/s + cold-blob amortization offloads 24 MiB Cold #1 -> PUT_BLOB -> Warm HAVE_BLOB hit while slow peer uploads 0 blobs', async () => {
     const blobDaemon = await spawnDaemon('amortize-blob-token', 4)
     try {
       const client = createLanWsClientPort({
