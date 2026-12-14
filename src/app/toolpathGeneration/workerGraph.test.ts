@@ -53,7 +53,15 @@ function test(name: string, fn: () => void): void {
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const SRC = resolve(HERE, '../..')
-const ENTRY = resolve(HERE, 'toolpath.worker.ts')
+const ENTRIES: ReadonlyArray<{
+  readonly name: string
+  readonly path: string
+  readonly minModules: number
+  readonly extraForbiddenPackages?: readonly string[]
+}> = [
+  { name: 'toolpath.worker.ts', path: resolve(HERE, 'toolpath.worker.ts'), minModules: 5 },
+  { name: 'computeSub.worker.ts', path: resolve(HERE, 'computeSub.worker.ts'), minModules: 2 },
+]
 
 /**
  * Forbidden *source* areas, by path prefix relative to `src/`. These own the
@@ -65,6 +73,8 @@ const FORBIDDEN_PREFIXES = ['components/', 'app/'] as const
 /** Modules within a forbidden area that are nonetheless safe, with the reason. */
 const ALLOWED_EXCEPTIONS = new Map<string, string>([
   ['app/toolpathGeneration/toolpath.worker.ts', 'the entry point itself'],
+  ['app/toolpathGeneration/computeSub.worker.ts', 'the nested compute sub-worker entry point'],
+  ['app/toolpathGeneration/nestedWorkerTransport.ts', 'warm nested sub-worker host inside toolpath.worker.ts: Worker spawning, Web-Lock parent-death guard, and ComputePool source only'],
   ['app/toolpathGeneration/protocol.ts', 'type-only at runtime; its helpers are pure predicates'],
   ['app/toolpathGeneration/types.ts', 'types only'],
   ['app/toolpathGeneration/moveTransport.ts', 'pure move packing, shared by both ends of the wire; no DOM, no framework'],
@@ -154,47 +164,53 @@ function short(file: string): string {
 
 console.log('\nWorker import graph')
 
-const graph = walk(ENTRY)
+for (const entry of ENTRIES) {
+  const graph = walk(entry.path)
 
-test(`the graph resolves (${graph.files.size} modules, ${graph.packages.size} packages)`, () => {
-  if (graph.files.size < 5) throw new Error('the walk found almost nothing — the parser is probably broken')
-})
-
-test('no React, store singleton or native-shell package is reachable', () => {
-  for (const forbidden of FORBIDDEN_PACKAGES) {
-    const chain = graph.packages.get(forbidden)
-    if (chain) {
-      throw new Error(`${forbidden} is reachable via ${chain.map(short).join(' → ')}`)
+  test(`[${entry.name}] the graph resolves (${graph.files.size} modules, ${graph.packages.size} packages)`, () => {
+    if (graph.files.size < entry.minModules) {
+      throw new Error(`${entry.name}: the walk found almost nothing (${graph.files.size}) — the parser is probably broken`)
     }
-  }
-})
+  })
 
-test('no component or app-layer module is reachable', () => {
-  for (const file of graph.files) {
-    const rel = short(file)
-    if (ALLOWED_EXCEPTIONS.has(rel)) continue
-    for (const prefix of FORBIDDEN_PREFIXES) {
-      if (rel.startsWith(prefix)) {
-        throw new Error(`${rel} is reachable via ${(graph.chains.get(file) ?? []).map(short).join(' → ')}`)
+  test(`[${entry.name}] no React, store singleton or native-shell package is reachable`, () => {
+    const forbiddenList = [...FORBIDDEN_PACKAGES, ...(entry.extraForbiddenPackages ?? [])]
+    for (const forbidden of forbiddenList) {
+      for (const [pkg, chain] of graph.packages.entries()) {
+        if (pkg === forbidden || pkg.startsWith(`${forbidden}/`)) {
+          throw new Error(`${pkg} is reachable via ${chain.map(short).join(' → ')}`)
+        }
       }
     }
-  }
-})
+  })
 
-test('no module in the graph touches window, document or localStorage unguarded', () => {
-  // `typeof window !== 'undefined'` is fine — that is the guard the imported-mesh
-  // base64 helpers already use. An *unguarded* reference is what kills a worker.
-  const offenders: string[] = []
-  for (const file of graph.files) {
-    const source = code(readFileSync(file, 'utf8'))
-    const guarded = /typeof\s+(window|document|localStorage)\s*[!=]==?\s*['"]undefined['"]/.test(source)
-    if (guarded) continue
-    if (/(?<![.\w])(window|document|localStorage)\s*\./.test(source)) offenders.push(short(file))
-  }
-  if (offenders.length > 0) {
-    throw new Error(`unguarded browser globals in: ${offenders.join(', ')}`)
-  }
-})
+  test(`[${entry.name}] no component or app-layer module is reachable`, () => {
+    for (const file of graph.files) {
+      const rel = short(file)
+      if (ALLOWED_EXCEPTIONS.has(rel)) continue
+      for (const prefix of FORBIDDEN_PREFIXES) {
+        if (rel.startsWith(prefix)) {
+          throw new Error(`${rel} is reachable via ${(graph.chains.get(file) ?? []).map(short).join(' → ')}`)
+        }
+      }
+    }
+  })
+
+  test(`[${entry.name}] no module in the graph touches window, document or localStorage unguarded`, () => {
+    // `typeof window !== 'undefined'` is fine — that is the guard the imported-mesh
+    // base64 helpers already use. An *unguarded* reference is what kills a worker.
+    const offenders: string[] = []
+    for (const file of graph.files) {
+      const source = code(readFileSync(file, 'utf8'))
+      const guarded = /typeof\s+(window|document|localStorage)\s*[!=]==?\s*['"]undefined['"]/.test(source)
+      if (guarded) continue
+      if (/(?<![.\w])(window|document|localStorage)\s*\./.test(source)) offenders.push(short(file))
+    }
+    if (offenders.length > 0) {
+      throw new Error(`unguarded browser globals in: ${offenders.join(', ')}`)
+    }
+  })
+}
 
 console.log(`\n${passed} passed, ${failed} failed`)
 if (failed > 0) process.exit(1)
