@@ -1036,4 +1036,30 @@ export const rotarySolid = {
   profileFigure: (page: Page) => rotarySolid.profile(page).locator('.rotary-panel__profile-figure'),
 }
 
+// ── LAN compute helpers (Plan E) ───────────────────────────────────
+
+export const lanCompute = {
+  menuButton: (page: Page) => page.getByTestId('lan-compute-menu-btn'),
+  dialog: (page: Page) => page.getByTestId('lan-compute-dialog'),
+  enableToggle: (page: Page) => page.getByTestId('lan-compute-enable-toggle'),
+  localNote: (page: Page) => page.getByTestId('lan-compute-local-note'),
+  wsNameInput: (page: Page) => lanCompute.dialog(page).locator('#lan-ws-name'),
+  wsUrlInput: (page: Page) => lanCompute.dialog(page).locator('#lan-ws-url'),
+  wsTokenInput: (page: Page) => lanCompute.dialog(page).locator('#lan-ws-token'),
+  addWsButton: (page: Page) => page.getByTestId('lan-add-ws-btn'),
+  createPairingButton: (page: Page) => page.getByTestId('lan-create-pairing-btn'),
+  pairingPin: (page: Page) => page.getByTestId('lan-pairing-pin'),
+  peersList: (page: Page) => page.getByTestId('lan-peers-list'),
+  closeButton: (page: Page) => lanCompute.dialog(page).locator('.dialog-footer .btn-primary'),
+}
+
+export const lanComputeHelper = {
+  screen: (page: Page) => page.getByTestId('lan-helper-screen'),
+  status: (page: Page) => page.getByTestId('lan-helper-status'),
+  pinInput: (page: Page) => page.getByTestId('lan-helper-pin-input'),
+  startButton: (page: Page) => page.getByTestId('lan-helper-start-btn'),
+  stopButton: (page: Page) => page.getByTestId('lan-helper-stop-btn'),
+}
+
+
 

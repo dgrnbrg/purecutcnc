@@ -28,6 +28,7 @@ available; do not treat one-off diagnostics as normal quality gates.
 - [`build-icon-sprite.ts`](build-icon-sprite.ts) — generate `public/icons.svg` from editable SVG sources.
 - [`link-wasm-obj.ts`](link-wasm-obj.ts) — deterministic single-translation-unit WASM relocatable `.o` -> standalone `.wasm` linker (with `memory`, `__stack_pointer`, `__heap_base`, and `WebAssembly.validate()`).
 - [`build-mesh-simd-wasm.sh`](build-mesh-simd-wasm.sh) — reproducible dual-target Clang `wasm32` (`-O3 -msimd128` and `-O3 -msimd128 -mrelaxed-simd`) build & SHA-256 verification script for `src/engine/meshSimdWasm/mesh_kernel_simd128.wasm` and `mesh_kernel_relaxed.wasm` via `link-wasm-obj.ts`.
+- [`lan-worker-daemon.ts`](lan-worker-daemon.ts) — standalone opt-in Node compute daemon for LAN Compute Cluster (`ws://` / optional `--tls-cert`/`--tls-key` `wss://`, CSPRNG base64url token, CSWSH `--allow-origin`, pre-auth limits, HMAC-SHA256 + seq frames, `initMeshSimdWasm()` + surface & simulation kernels).
 - [`backlog-hygiene.ts`](backlog-hygiene.ts) — enforce the Backlog Contract (`AGENTS.md`): label unprioritized issues, decay quiet ones (`stale` → close after a grace period), and rewrite the pinned digest. Reads GitHub's native issue-level Priority field. Run weekly by [`backlog-hygiene.yml`](../.github/workflows/backlog-hygiene.yml); **defaults to a dry run**, pass `--apply` to mutate.
 
 ### Test shard weights

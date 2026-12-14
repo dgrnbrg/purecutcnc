@@ -61,6 +61,7 @@ import type {
   GenerationPurpose,
   GenerationStage,
   GenerationStatusSnapshot,
+  LanPeerEndpoint,
   OperationGenerationStatus,
   RequestIdentity,
 } from './types'
@@ -108,6 +109,7 @@ export interface ServiceOptions {
   workerFactory?: WorkerFactory
   /** Test seam: substitute the whole executor. */
   createExecutor?: (kind: ExecutorKind, epoch: number) => GenerationExecutor
+  lanPeers?: readonly LanPeerEndpoint[]
 }
 
 export interface ToolpathGenerationService {
@@ -125,6 +127,7 @@ export interface ToolpathGenerationService {
   resumeAutomaticGeneration(): void
   retryAfterFailure(): void
   setExecutorKind(kind: ExecutorKind): void
+  setLanPeers?(peers: readonly LanPeerEndpoint[]): void
   subscribe(listener: () => void): () => void
   getSnapshot(): GenerationStatusSnapshot
   dispose(): void
@@ -143,6 +146,7 @@ export function createToolpathGenerationService(options: ServiceOptions): Toolpa
   const automaticDemand = new Set<string>()
 
   let executorKind: ExecutorKind = options.executor ?? 'inline'
+  let lanPeers: readonly LanPeerEndpoint[] = options.lanPeers ?? []
   let epoch = 0
   let executor: GenerationExecutor | null = null
   let activeJob: Job | null = null
@@ -279,7 +283,7 @@ export function createToolpathGenerationService(options: ServiceOptions): Toolpa
   async function runJob(job: Job): Promise<void> {
     const runner = ensureExecutor()
     const outcome = await runner.run(
-      { identity: job.identity, project: job.project },
+      { identity: job.identity, project: job.project, ...(lanPeers.length > 0 ? { lanPeers } : {}) },
       (stage) => {
         if (activeJob === job) {
           activeStage = stage
@@ -657,6 +661,10 @@ export function createToolpathGenerationService(options: ServiceOptions): Toolpa
       for (const operationId of stillWanted) automaticDemand.add(operationId)
       restateAutomaticDemand()
       emit()
+    },
+
+    setLanPeers(peers): void {
+      lanPeers = peers
     },
 
     subscribe(listener): () => void {

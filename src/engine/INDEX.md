@@ -63,6 +63,7 @@ Pure-logic CAM core. No React, no DOM. Everything here is testable in isolation.
 
 ## Subfolders
 - [computePool/](computePool/INDEX.md) — transport-agnostic bounded multi-worker `ComputePool` core (Seam 1), wire protocol, `512 MiB` memory governor, `AtomicsWorkQueue` / `SharedArrayBuffer` helpers, and Node `worker_threads` transport.
+- [lanCluster/](lanCluster/INDEX.md) — opt-in LAN Compute Cluster transport (`ws://`/`wss://` + WebRTC `RTCDataChannel`), security hardening (CSPRNG tokens, Origin allowlist, SHA-256 blob verification, HMAC-SHA256 + monotonic seq frames), `LanCostModelRouter`, and `LanWorkerRouterBridge` layered cleanly onto Seam 1 `ComputePool`.
 - [meshSimdWasm/](meshSimdWasm/INDEX.md) — dual-target (`simd128` + `relaxed-simd`) WebAssembly mesh kernel (`mesh_kernel_*.wasm`) for resident SoA cutter-drop support (`ball`, `flat`, `v_bit`, `tapered_ball_endmill`), single-sweep multi-Z slicing, `#689` bidirectional `O(E)` stitching, and automatic TS fallback.
 - [toolpaths/](toolpaths/INDEX.md) — toolpath generation (pocket, profile, v-carve, surface rough/finish, drill, edge…). **The heart of CAM.**
 - [operations/camPlan/](operations/camPlan/INDEX.md) — deterministic CAM Plan: semantic feature/depth recognition, explainable tool planning, residual-backed rest proposals, dependency ordering, coverage, and shared edge-tab drafts. `operations/autoTabs.ts` is the pure tab-placement builder shared with the manual store action.
