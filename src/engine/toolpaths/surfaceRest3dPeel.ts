@@ -123,6 +123,7 @@ export interface SurfaceRest3dPeelOptions {
   readonly maxResidualDepth?: number
   readonly includeFinalPass?: boolean
   readonly rasterMask?: PeelRegionRasterMask
+  readonly precomputedCellFinal?: Float64Array
 }
 
 export interface SurfaceRest3dPeelAsyncOptions {
@@ -130,6 +131,7 @@ export interface SurfaceRest3dPeelAsyncOptions {
   readonly surfaceMesh?: { readonly positions: Float32Array; readonly index: Uint32Array }
   readonly heightMap?: HeightMap
   readonly support?: ExactCutterSupport | null
+  readonly getSupport?: () => ExactCutterSupport | null
   readonly axialLeave?: number
   readonly floor?: RestFloorConstraintContext
   readonly retainedBands?: readonly RestRetainedBand[] | null
@@ -165,7 +167,8 @@ export interface RestPeelScanlineRowSpec {
   readonly xMaxClip: number
 }
 
-export interface RestPeelScanlineJob {
+export interface RestPeelScanlineRunJob {
+  readonly mode?: 'scanlines'
   readonly passArrayIndex: number
   readonly layerIndex: number
   readonly isFinalPass: boolean
@@ -173,10 +176,27 @@ export interface RestPeelScanlineJob {
   readonly rows: readonly RestPeelScanlineRowSpec[]
 }
 
-export interface RestPeelScanlineResult {
+export interface RestPeelLiftEndpointsJob {
+  readonly mode: 'liftEndpoints'
+  readonly xs: Float64Array
+  readonly ys: Float64Array
+  readonly atLeasts: Float64Array
+}
+
+export type RestPeelScanlineJob = RestPeelScanlineRunJob | RestPeelLiftEndpointsJob
+
+export interface RestPeelScanlineRunResult {
+  readonly mode?: 'scanlines'
   readonly passArrayIndex: number
   readonly runs: SampledCutPoint[][]
 }
+
+export interface RestPeelLiftEndpointsResult {
+  readonly mode: 'liftEndpoints'
+  readonly tipZs: Float64Array
+}
+
+export type RestPeelScanlineResult = RestPeelScanlineRunResult | RestPeelLiftEndpointsResult
 
 export interface SurfaceRest3dPeelLayerMoves {
   readonly layerIndex: number
@@ -191,6 +211,7 @@ export interface SurfaceRest3dPeelResult {
   readonly layers: readonly SurfaceRest3dPeelLayerMoves[]
   readonly moves: ToolpathMove[]
   readonly stepLevels: Set<number>
+  readonly alreadySupportLifted?: boolean
 }
 
 interface BBox2D {
@@ -820,6 +841,7 @@ function buildPeelResidualGrid(
   bbox: BBox2D,
   regions: readonly (readonly PeelPoint2D[])[],
   rasterMask?: PeelRegionRasterMask,
+  precomputedCellFinal?: Float64Array,
 ): PeelResidualGrid | null {
   if (!(stockMap.cellSize > 0) || stockMap.width <= 0 || stockMap.height <= 0) return null
   const cStart = Math.max(0, Math.floor((bbox.minX - stockMap.minX) / stockMap.cellSize) - 1)
@@ -845,15 +867,26 @@ function buildPeelResidualGrid(
     rasterMask,
   )
 
+  const hasPrecomputed =
+    precomputedCellFinal !== undefined
+    && precomputedCellFinal.length === stockMap.width * stockMap.height
   const cellFinal = new Float32Array(gridW * gridH)
   cellFinal.fill(Number.NaN)
   for (let dr = 0; dr < gridH; dr += 1) {
     const r = rStart + dr
     const y = stockMap.minY + (r + 0.5) * stockMap.cellSize
     const rowOff = dr * gridW
+    const preRowOff = r * stockMap.width
     for (let dc = 0; dc < gridW; dc += 1) {
       if (regionMask[rowOff + dc] === 0) continue
       const c = cStart + dc
+      if (hasPrecomputed) {
+        const preFz = precomputedCellFinal[preRowOff + c]
+        if (!Number.isNaN(preFz)) {
+          cellFinal[rowOff + dc] = Number.isFinite(preFz) ? preFz : Number.NaN
+          continue
+        }
+      }
       const x = stockMap.minX + (c + 0.5) * stockMap.cellSize
       const fz = finalCutZ(x, y)
       cellFinal[rowOff + dc] = Number.isFinite(fz) ? fz : Number.NaN
@@ -1106,6 +1139,27 @@ export function createRestPeelScanlineKernelInstance(
   return {
     run(jobs: readonly ComputeJob<RestPeelScanlineJob>[]) {
       return jobs.map((job) => {
+        if (job.payload.mode === 'liftEndpoints') {
+          const { xs, ys, atLeasts } = job.payload
+          const count = xs.length
+          let tipZs: Float64Array
+          if (count === 0) {
+            tipZs = new Float64Array(0)
+          } else if (support?.tipZBatch) {
+            tipZs = support.tipZBatch(xs, ys, atLeasts).tipZs
+          } else if (support) {
+            tipZs = new Float64Array(count)
+            for (let i = 0; i < count; i += 1) {
+              tipZs[i] = support.tipZAt(xs[i], ys[i], atLeasts[i])
+            }
+          } else {
+            tipZs = new Float64Array(atLeasts)
+          }
+          return {
+            jobIndex: job.jobIndex,
+            payload: { mode: 'liftEndpoints' as const, tipZs },
+          }
+        }
         const { passArrayIndex, layerIndex, isFinalPass, minResidual, rows } = job.payload
         const isPointPossiblyActive = (x: number, y: number): boolean => {
           if (!residualGrid || isFinalPass) return true
@@ -1874,7 +1928,14 @@ export function generateSurfaceRest3dPeelMoves(
     options.units ?? 'mm',
   )
   const residualGrid = plan.layers.length > 0
-    ? buildPeelResidualGrid(options.stockMap, options.finalCutZ, bbox, options.regions, options.rasterMask)
+    ? buildPeelResidualGrid(
+        options.stockMap,
+        options.finalCutZ,
+        bbox,
+        options.regions,
+        options.rasterMask,
+        options.precomputedCellFinal,
+      )
     : null
   const rotatedRowEdges = getOrBuildRowEdgeIndex(rotatedContours, options.stockMap.cellSize)
   const isInsideRegions = createPeelRegionContainment(options.regions, options.rasterMask, options.stockMap.cellSize)
@@ -1987,16 +2048,23 @@ export async function generateSurfaceRest3dPeelMovesAsync(
 
   if (!hasPoolAndSurface) {
     const res = generateSurfaceRest3dPeelMoves(options)
-    if (asyncOptions?.support && res.moves.length > 0) {
-      liftPeelMovesWithSupportBatch(
-        res.moves,
-        asyncOptions.support,
-        asyncOptions.axialLeave ?? 0,
-        options.minCutZAtPoint,
-        res.stepLevels,
-      )
+    const hasSupportProvider = asyncOptions?.support !== undefined || asyncOptions?.getSupport !== undefined
+    if (hasSupportProvider && res.moves.length > 0) {
+      const support = asyncOptions?.support !== undefined
+        ? asyncOptions.support
+        : asyncOptions?.getSupport?.()
+      if (support) {
+        liftPeelMovesWithSupportBatch(
+          res.moves,
+          support,
+          asyncOptions?.axialLeave ?? 0,
+          options.minCutZAtPoint,
+          res.stepLevels,
+        )
+      }
+      return { ...res, alreadySupportLifted: true }
     }
-    return res
+    return hasSupportProvider ? { ...res, alreadySupportLifted: true } : res
   }
 
   const stepLevels = new Set<number>()
@@ -2065,7 +2133,14 @@ export async function generateSurfaceRest3dPeelMovesAsync(
     options.units ?? 'mm',
   )
   const residualGrid = plan.layers.length > 0
-    ? buildPeelResidualGrid(options.stockMap, options.finalCutZ, bbox, options.regions, options.rasterMask)
+    ? buildPeelResidualGrid(
+        options.stockMap,
+        options.finalCutZ,
+        bbox,
+        options.regions,
+        options.rasterMask,
+        options.precomputedCellFinal,
+      )
     : null
   const isInsideRegions = createPeelRegionContainment(options.regions, options.rasterMask, options.stockMap.cellSize)
 
@@ -2153,10 +2228,11 @@ export async function generateSurfaceRest3dPeelMovesAsync(
   }
 
   const runsByPass: SampledCutPoint[][][] = passes.map(() => [])
+  let peelSetup: RestPeelScanlineSetup | null = null
   if (jobs.length >= 2) {
     const surfaceMesh = asyncOptions!.surfaceMesh!
     const heightMap = asyncOptions!.heightMap!
-    const setup: RestPeelScanlineSetup = {
+    peelSetup = {
       stockMapWidth: options.stockMap.width,
       stockMapHeight: options.stockMap.height,
       stockMapMinX: options.stockMap.minX,
@@ -2186,7 +2262,7 @@ export async function generateSurfaceRest3dPeelMovesAsync(
     const results = await runSurfaceKernelBatch(
       asyncOptions?.surfaceBatchPool,
       SURFACE_KERNEL_IDS.restPeelScanlines,
-      setup,
+      peelSetup,
       jobs,
       createRestPeelScanlineKernelInstance,
       { contextKey: asyncOptions?.contextKey, signal: asyncOptions?.signal },
@@ -2194,20 +2270,28 @@ export async function generateSurfaceRest3dPeelMovesAsync(
 
     for (let i = 0; i < results.length; i += 1) {
       const res = results[i].payload
+      if (res.mode === 'liftEndpoints') continue
       appendAll(runsByPass[res.passArrayIndex], res.runs)
     }
   } else {
     const res = generateSurfaceRest3dPeelMoves(options)
-    if (asyncOptions?.support && res.moves.length > 0) {
-      liftPeelMovesWithSupportBatch(
-        res.moves,
-        asyncOptions.support,
-        asyncOptions.axialLeave ?? 0,
-        options.minCutZAtPoint,
-        res.stepLevels,
-      )
+    const hasSupportProvider = asyncOptions?.support !== undefined || asyncOptions?.getSupport !== undefined
+    if (hasSupportProvider && res.moves.length > 0) {
+      const support = asyncOptions?.support !== undefined
+        ? asyncOptions.support
+        : asyncOptions?.getSupport?.()
+      if (support) {
+        liftPeelMovesWithSupportBatch(
+          res.moves,
+          support,
+          asyncOptions?.axialLeave ?? 0,
+          options.minCutZAtPoint,
+          res.stepLevels,
+        )
+      }
+      return { ...res, alreadySupportLifted: true }
     }
-    return res
+    return hasSupportProvider ? { ...res, alreadySupportLifted: true } : res
   }
 
   const layerResults: SurfaceRest3dPeelLayerMoves[] = []
@@ -2240,17 +2324,107 @@ export async function generateSurfaceRest3dPeelMovesAsync(
     appendAll(allMoves, layerMoves)
   }
 
-  const support = asyncOptions?.support !== undefined
-    ? asyncOptions.support
-    : buildExactCutterSupport(asyncOptions!.surfaceMesh!, asyncOptions!.heightMap!, options.tool as NormalizedTool)
-  if (support && allMoves.length > 0) {
-    liftPeelMovesWithSupportBatch(
-      allMoves,
-      support,
-      asyncOptions?.axialLeave ?? 0,
-      options.minCutZAtPoint,
-      stepLevels,
-    )
+  if (allMoves.length > 0 && peelSetup) {
+    const axialLeave = asyncOptions?.axialLeave ?? 0
+    const endpoints: Array<{ pt: ToolpathPoint; atLeast: number }> = []
+    for (let i = 0; i < allMoves.length; i += 1) {
+      const m = allMoves[i]
+      if (m.kind === 'rapid') continue
+      if (m.kind === 'plunge') {
+        const pt = m.to
+        endpoints.push({ pt, atLeast: pt.z - axialLeave })
+        continue
+      }
+      endpoints.push({ pt: m.from, atLeast: m.from.z - axialLeave })
+      endpoints.push({ pt: m.to, atLeast: m.to.z - axialLeave })
+    }
+
+    if (endpoints.length > 0) {
+      const uniqueXs: number[] = []
+      const uniqueYs: number[] = []
+      const uniqueAtLeasts: number[] = []
+      const queryMap = new Int32Array(endpoints.length)
+      let prevX = Number.NaN
+      let prevY = Number.NaN
+      let prevAL = Number.NaN
+      for (let i = 0; i < endpoints.length; i += 1) {
+        const { pt, atLeast } = endpoints[i]
+        if (pt.x !== prevX || pt.y !== prevY || atLeast !== prevAL) {
+          prevX = pt.x
+          prevY = pt.y
+          prevAL = atLeast
+          uniqueXs.push(pt.x)
+          uniqueYs.push(pt.y)
+          uniqueAtLeasts.push(atLeast)
+        }
+        queryMap[i] = uniqueXs.length - 1
+      }
+
+      const uniqueCount = uniqueXs.length
+      const xsArr = Float64Array.from(uniqueXs)
+      const ysArr = Float64Array.from(uniqueYs)
+      const alArr = Float64Array.from(uniqueAtLeasts)
+      const liftBatchSize = uniqueCount <= 512
+        ? Math.max(1, Math.ceil(uniqueCount / 4))
+        : Math.max(128, Math.ceil(uniqueCount / 24))
+      const liftJobs: ComputeJob<RestPeelScanlineJob>[] = []
+      for (let start = 0; start < uniqueCount; start += liftBatchSize) {
+        const end = Math.min(uniqueCount, start + liftBatchSize)
+        liftJobs.push({
+          jobIndex: liftJobs.length,
+          payload: {
+            mode: 'liftEndpoints',
+            xs: xsArr.slice(start, end),
+            ys: ysArr.slice(start, end),
+            atLeasts: alArr.slice(start, end),
+          },
+        })
+      }
+      if (liftJobs.length === 1) {
+        liftJobs.push({
+          jobIndex: 1,
+          payload: {
+            mode: 'liftEndpoints',
+            xs: new Float64Array(0),
+            ys: new Float64Array(0),
+            atLeasts: new Float64Array(0),
+          },
+        })
+      }
+
+      const liftResults = await runSurfaceKernelBatch(
+        asyncOptions?.surfaceBatchPool,
+        SURFACE_KERNEL_IDS.restPeelScanlines,
+        peelSetup,
+        liftJobs,
+        createRestPeelScanlineKernelInstance,
+        { contextKey: asyncOptions?.contextKey, signal: asyncOptions?.signal },
+      )
+
+      const combinedTipZs = new Float64Array(uniqueCount)
+      let writeOffset = 0
+      for (let j = 0; j < liftResults.length; j += 1) {
+        const res = liftResults[j].payload
+        if (res.mode !== 'liftEndpoints') continue
+        combinedTipZs.set(res.tipZs, writeOffset)
+        writeOffset += res.tipZs.length
+      }
+
+      for (let i = 0; i < endpoints.length; i += 1) {
+        const pt = endpoints[i].pt
+        const surfaceZ = combinedTipZs[queryMap[i]]
+        if (!Number.isFinite(surfaceZ)) continue
+        let minZ = surfaceZ + axialLeave
+        if (options.minCutZAtPoint) {
+          const floorZ = options.minCutZAtPoint(pt)
+          if (floorZ > minZ) minZ = floorZ
+        }
+        if (minZ > pt.z) {
+          pt.z = minZ
+          stepLevels.add(minZ)
+        }
+      }
+    }
   }
 
   return {
@@ -2258,5 +2432,6 @@ export async function generateSurfaceRest3dPeelMovesAsync(
     layers: layerResults,
     moves: allMoves,
     stepLevels,
+    alreadySupportLifted: true,
   }
 }

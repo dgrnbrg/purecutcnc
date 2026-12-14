@@ -42,14 +42,23 @@ import { isRestSource, linkedSurfaceRestSettings, missingOperationChainPass } fr
 import { createCamPlan } from '../operations/camPlan/createCamPlan'
 import { BUNDLED_DEFINITIONS } from '../gcode/definitions'
 import { runPostProcessor } from '../gcode/postprocessor'
+import { createComputePool, type ComputePool } from '../computePool/pool'
+import { createNodeComputeWorkerSource, registerNodeKernelModule } from '../computePool/nodeTransport'
+import { getRegisteredComputeKernel, type ComputeJob, type ComputeJobResult, type ComputeKernel } from '../computePool/protocol'
+import { initMeshSimdWasm } from '../meshSimdWasm'
 import { verifyAgainstModel } from '../simulation/modelDeviation'
 import type { SimulationReplayItem } from '../simulation/types'
+import { generateFinishSurfaceToolpath, generateFinishSurfaceToolpathAsync } from './finishSurface'
 import { buildHeightMap } from './finishSurfaceParallel'
 import { computeOperationToolpath } from './generateOperation'
 import { normalizeToolForProject } from './geometry'
+import { SURFACE_KERNEL_IDS, type SurfaceComputePoolProvider } from './surfaceParallelKernels'
 import { computeAutoBlendOverlap, planSurfaceRest3d } from './surfaceRest3d'
 import { createSurfaceStockMap } from './surfaceStockMap'
+import { clearWorkerGeometryCache, getWorkerGeometryCacheStats, resetWorkerGeometryCacheStats } from './workerGeometryCache'
 import type { ToolpathResult } from './types'
+
+registerNodeKernelModule(new URL('./surfaceParallelKernels.ts', import.meta.url).href)
 
 type Vertex = readonly [number, number, number]
 
@@ -658,4 +667,147 @@ test('createCamPlan proposes and materializeCamPlan validates linked finish_surf
   assert.ok(materializedRest)
   const res = computeOperationToolpath(materialized.project, materializedRest)?.result
   assert.ok(res?.moves.some((m) => m.kind === 'cut'))
+})
+
+test('generateFinishSurfaceToolpathAsync multi-pass 3D rest peel matches sync pt.z, stepLevels, and move count with 0 coordinator buildExactCutterSupport calls', async () => {
+  await initMeshSimdWasm()
+  const { project, modelId, ballQuarterId, ballSixteenthId, taperedSixteenthId } = makeReliefFixture()
+  const target = { source: 'features' as const, featureIds: [modelId] }
+
+  const rootFinish: Operation = {
+    ...defaultOperationForTarget(project, 'finish_surface', 'finish', target, 0),
+    id: 'op-root-async-peel',
+    name: '1/4 Ball Root',
+    toolRef: ballQuarterId,
+    pocketPattern: 'parallel',
+    pocketAngle: 0,
+    stepover: 0.12,
+    finishScallopHeight: undefined,
+    stockToLeaveAxial: 0,
+    stockToLeaveRadial: 0,
+  }
+  const restWaterlineBall: Operation = {
+    ...defaultOperationForTarget(project, 'finish_surface', 'finish', target, 1),
+    id: 'op-rest-wl-ball',
+    name: '1/16 Ball Waterline Rest Peel',
+    toolRef: ballSixteenthId,
+    pocketPattern: 'waterline',
+    stepdown: 0.6,
+    stepover: 0.2,
+    finishScallopHeight: undefined,
+    stockToLeaveAxial: 0,
+    stockToLeaveRadial: 0,
+    debugToolpath: true,
+    chainLink: { rootId: rootFinish.id, role: 'rest' },
+  }
+  const restParallelTapered: Operation = {
+    ...restWaterlineBall,
+    id: 'op-rest-par-tapered',
+    name: '1/16 Tapered Parallel Rest Peel',
+    toolRef: taperedSixteenthId,
+    pocketPattern: 'parallel',
+    stepdown: 0.6,
+    stepover: 0.2,
+  }
+
+  const fullProject: Project = { ...project, operations: [rootFinish, restWaterlineBall, restParallelTapered] }
+  const rootRes = computeOperationToolpath(fullProject, rootFinish)?.result
+  assert.ok(rootRes)
+  const normBall = normalizeToolForProject(project.tools.find((t) => t.id === ballQuarterId)!, fullProject)
+  const priorPasses = [{ tool: normBall, moves: rootRes.moves }]
+
+  const source = createNodeComputeWorkerSource({ availableParallelism: 6 })
+  const pools = new Map<string, ComputePool<unknown, unknown, unknown>>()
+  const provider: SurfaceComputePoolProvider = {
+    async runKernelBatch<TSetup, TJob, TResult>(
+      kernelId: string,
+      setup: TSetup,
+      jobs: readonly ComputeJob<TJob>[],
+      batchOptions?: { readonly contextKey?: string; readonly signal?: AbortSignal },
+    ): Promise<readonly ComputeJobResult<TResult>[] | null> {
+      const kernel = getRegisteredComputeKernel(kernelId) as ComputeKernel<unknown, unknown, unknown> | undefined
+      if (!kernel) return null
+      let pool = pools.get(kernelId)
+      if (!pool) {
+        pool = createComputePool(kernel, source, { maxWorkers: 4 })
+        pools.set(kernelId, pool)
+      }
+      return await pool.runBatch(jobs as readonly ComputeJob<unknown>[], {
+        setup,
+        contextKey: batchOptions?.contextKey,
+        signal: batchOptions?.signal,
+      }) as readonly ComputeJobResult<TResult>[]
+    },
+  }
+
+  try {
+    // 1. Waterline + ball_endmill rest peel: zero coordinator buildExactCutterSupport calls across the entire pipeline.
+    clearWorkerGeometryCache()
+    resetWorkerGeometryCacheStats()
+
+    const asyncWl = await generateFinishSurfaceToolpathAsync(
+      fullProject,
+      restWaterlineBall,
+      { priorPasses, previousPass: { operation: rootFinish, tool: normBall } },
+      { surfaceBatchPool: provider, contextKey: 'm1-e2e-wl' },
+    )
+    assert.ok(asyncWl.moves.some((m) => m.kind === 'cut' && m.source?.startsWith('rest3dPeel:layer_')), 'expected peel layers on waterline rest')
+    const peelPoolStats = pools.get(SURFACE_KERNEL_IDS.restPeelScanlines)?.stats()
+    assert.ok(peelPoolStats && peelPoolStats.installs === 1, `expected 1 warm restPeelScanlines install, got ${peelPoolStats?.installs}`)
+
+    // Running sync immediately after asyncWl hits heightMap & waterline slice caches, so the only
+    // new workerGeometryCache miss is sync's own eager buildExactCutterSupport call (proving asyncWl made 0).
+    resetWorkerGeometryCacheStats()
+    const syncWl = generateFinishSurfaceToolpath(
+      fullProject,
+      restWaterlineBall,
+      { priorPasses, previousPass: { operation: rootFinish, tool: normBall } },
+    )
+    const syncWlCacheStats = getWorkerGeometryCacheStats()
+    assert.equal(
+      syncWlCacheStats.misses,
+      1,
+      `expected sync waterline rest to incur the sole buildExactCutterSupport cache miss (proving async made 0), got ${syncWlCacheStats.misses}`,
+    )
+
+    assert.equal(asyncWl.moves.length, syncWl.moves.length, 'waterline rest move count mismatch')
+    for (let i = 0; i < syncWl.moves.length; i += 1) {
+      const a = asyncWl.moves[i]
+      const s = syncWl.moves[i]
+      assert.equal(a.kind, s.kind, `wl move[${i}] kind mismatch`)
+      assert.equal(a.from.x, s.from.x, `wl move[${i}].from.x mismatch`)
+      assert.equal(a.from.y, s.from.y, `wl move[${i}].from.y mismatch`)
+      assert.equal(a.from.z, s.from.z, `wl move[${i}].from.z mismatch`)
+      assert.equal(a.to.x, s.to.x, `wl move[${i}].to.x mismatch`)
+      assert.equal(a.to.y, s.to.y, `wl move[${i}].to.y mismatch`)
+      assert.equal(a.to.z, s.to.z, `wl move[${i}].to.z mismatch`)
+    }
+    assert.deepEqual(asyncWl.stepLevels, syncWl.stepLevels, 'waterline rest stepLevels mismatch')
+
+    // 2. Parallel + tapered_ball_endmill rest peel parity.
+    const syncPar = generateFinishSurfaceToolpath(
+      fullProject,
+      restParallelTapered,
+      { priorPasses, previousPass: { operation: rootFinish, tool: normBall } },
+    )
+    const asyncPar = await generateFinishSurfaceToolpathAsync(
+      fullProject,
+      restParallelTapered,
+      { priorPasses, previousPass: { operation: rootFinish, tool: normBall } },
+      { surfaceBatchPool: provider, contextKey: 'm1-e2e-par' },
+    )
+    assert.equal(asyncPar.moves.length, syncPar.moves.length, 'parallel rest move count mismatch')
+    for (let i = 0; i < syncPar.moves.length; i += 1) {
+      const a = asyncPar.moves[i]
+      const s = syncPar.moves[i]
+      assert.equal(a.kind, s.kind, `par move[${i}] kind mismatch`)
+      assert.equal(a.from.z, s.from.z, `par move[${i}].from.z mismatch`)
+      assert.equal(a.to.z, s.to.z, `par move[${i}].to.z mismatch`)
+    }
+    assert.deepEqual(asyncPar.stepLevels, syncPar.stepLevels, 'parallel rest stepLevels mismatch')
+  } finally {
+    for (const pool of pools.values()) {
+      await pool.dispose()
+    }
+  }
 })
