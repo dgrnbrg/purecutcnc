@@ -29,6 +29,7 @@ import {
   type FinishSurfaceParallelCacheHost,
   type HeightMap,
 } from './finishSurfaceParallel'
+import { getCachedHeightBlockPyramid, type BlockSummaryPyramid } from './surfacePyramid'
 import type { ToolpathMove } from './types'
 import type { ToolpathWarning } from './warningCodes'
 
@@ -110,14 +111,6 @@ const DOWNHILL_SLOPE_EPS = 1e-6
 type BallContactRefreshContext = Omit<BallContactAnalysisInput, 'moves' | 'moveRemainingStockRatio' | 'moveChipLoadRatio'>
 const ballContactRefreshContextMap = new WeakMap<BallContactTelemetry, BallContactRefreshContext>()
 
-interface MaxZBlockPyramid {
-  readonly cols: number
-  readonly rows: number
-  readonly blockMaxZ: Float32Array
-  readonly minFiniteZ: number
-  readonly maxFiniteZ: number
-}
-
 function resolveHeightMap(input: BallContactAnalysisInput): HeightMap | null {
   if (input.heightMap) return input.heightMap
   const mesh = input.surfaceMesh
@@ -136,38 +129,6 @@ function resolveHeightMap(input: BallContactAnalysisInput): HeightMap | null {
   const rTip = Math.max(1e-3, effectiveToolTipRadius(input.tool))
   const cellSize = chooseHeightMapCellSize(bbox, Math.max(1e-3, rTip / 3), [])
   return getCachedHeightMap(mesh, mesh.positions, mesh.index, bbox, cellSize)
-}
-
-function buildMaxZPyramid(heightMap: HeightMap): MaxZBlockPyramid {
-  const { width, height, data } = heightMap
-  const cols = Math.ceil(width / 4)
-  const rows = Math.ceil(height / 4)
-  const blockMaxZ = new Float32Array(cols * rows)
-  let minFiniteZ = Infinity
-  let maxFiniteZ = -Infinity
-
-  for (let by = 0; by < rows; by += 1) {
-    const yStart = by * 4
-    const yEnd = Math.min(height, yStart + 4)
-    for (let bx = 0; bx < cols; bx += 1) {
-      const xStart = bx * 4
-      const xEnd = Math.min(width, xStart + 4)
-      let blockMax = -Infinity
-      for (let iy = yStart; iy < yEnd; iy += 1) {
-        const rowOffset = iy * width
-        for (let ix = xStart; ix < xEnd; ix += 1) {
-          const z = data[rowOffset + ix]
-          if (!Number.isFinite(z)) continue
-          if (z > blockMax) blockMax = z
-          if (z < minFiniteZ) minFiniteZ = z
-          if (z > maxFiniteZ) maxFiniteZ = z
-        }
-      }
-      blockMaxZ[by * cols + bx] = blockMax
-    }
-  }
-
-  return { cols, rows, blockMaxZ, minFiniteZ, maxFiniteZ }
 }
 
 function sampleBilinearHeight(heightMap: HeightMap, x: number, y: number): number {
@@ -244,7 +205,7 @@ function findContactAt(
   y: number,
   zTip: number,
   heightMap: HeightMap,
-  pyramid: MaxZBlockPyramid,
+  pyramid: BlockSummaryPyramid,
   rTip: number,
   rOuter: number,
   tapered: TaperedBallProfile | null,
@@ -286,7 +247,7 @@ function findContactAt(
       const dyBlock = y < blockMinY ? blockMinY - y : y > blockMaxY ? y - blockMaxY : 0
 
       for (let bx = minBx; bx <= maxBx; bx += 1) {
-        const blockMax = pyramid.blockMaxZ[by * pyramid.cols + bx]
+        const blockMax = pyramid.maxZ[by * pyramid.cols + bx]
         if (!Number.isFinite(blockMax)) continue
 
         const blockMinX = originX + bx * 4 * cellSize
@@ -597,7 +558,7 @@ export function analyzeBallContact(input: BallContactAnalysisInput): BallContact
     return emptyTelemetry
   }
 
-  const pyramid = buildMaxZPyramid(heightMap)
+  const pyramid = getCachedHeightBlockPyramid(heightMap)
   const stockTopZ = input.stockTopZ ?? input.modelTopZ ?? (Number.isFinite(pyramid.maxFiniteZ) ? pyramid.maxFiniteZ : 0)
   const priorStockMap = input.priorStockMap
   const isRestOperation = Boolean(input.isRestOperation)

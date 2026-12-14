@@ -25,12 +25,18 @@ import { MM_PER_INCH, type Units } from '../../utils/units'
 import {
   buildCumulativeModelKeepOutPlan,
   buildCumulativeModelKeepOuts,
+  finishModelSlabUndercutFromShadow,
+  getCachedModelSliceIndex,
   modelMayHaveUndercut,
   modelSlabUndercutPaths,
+  modelSlabUndercutShadowPaths,
   resolveClosedModelSection,
   sliceDecimationTolerance,
   type ImportedModelSection,
+  type UndercutRasterScratch,
 } from './modelSection'
+import type { MeshSliceIndexHost } from './meshSlicing'
+import { clearWorkerGeometryCache, getWorkerGeometryCacheStats } from './workerGeometryCache'
 import { differenceClipperPaths, pointInClipperPaths } from './modelProtection'
 import { DEFAULT_CLIPPER_SCALE } from './geometry'
 import type { ClipperPath } from './types'
@@ -325,6 +331,76 @@ function testLargeInchRasterCapNoPhantomRingsAndCoversOverhang(): void {
   assert(!pointInClipperPaths(keepOut, { x: 4.05, y: 1.5 }), 'keep-out stays tight outside the lip under raster cap')
 }
 
+function testShadowKeepOutFilteringAndSliceIndexReuse(): void {
+  console.log('Testing modelSlabUndercutShadowPaths keepOut filtering & >128 MiB sliceIndex reuse...')
+  // A 1 x 1 box at TOLERANCE = 0.002 (cell = 0.001, ~1000x1000 cells, 16x16 tiles)
+  // skips interior tiles when keepOut is supplied, while keepOut=null marks all tiles.
+  const straight = mesh(box(0, 0, 0, 1, 1, 2))
+  const lower = resolveClosedModelSection(straight, 0.5, TOLERANCE).paths
+  const scratchWithKeepOut: UndercutRasterScratch = { buffers: null }
+  const filtered = modelSlabUndercutShadowPaths(straight, 0.5, 1.5, TOLERANCE, scratchWithKeepOut, 'mm', lower)
+  assert(
+    finishModelSlabUndercutFromShadow(filtered.shadow, lower, filtered.margin).length === 0,
+    'non-undercut slab finishes to empty undercut paths',
+  )
+  const filteredActive = scratchWithKeepOut.tileStats?.activeTiles ?? 0
+  const filteredSkipped = scratchWithKeepOut.tileStats?.skippedTiles ?? 0
+
+  const scratchNoKeepOut: UndercutRasterScratch = { buffers: null }
+  const full = modelSlabUndercutShadowPaths(straight, 0.5, 1.5, TOLERANCE, scratchNoKeepOut, 'mm', null)
+  const fullActive = scratchNoKeepOut.tileStats?.activeTiles ?? 0
+  assert(full.shadow.length > 0, 'same slab without keepOut extracts full interior shadow')
+  assert(filteredSkipped > 0, `keepOut must skip interior tiles, got skippedTiles=${filteredSkipped}`)
+  assert(
+    filteredActive < fullActive,
+    `keepOut must reduce activeTiles (${filteredActive} vs ${fullActive})`,
+  )
+
+  // >128 MiB estimated slice index (700k triangles -> ~134.4 MiB) bypasses worker LRU budget
+  // yet still attaches `host.sliceIndex` so repeated Z-level queries reuse it without rebuilding.
+  clearWorkerGeometryCache()
+  const triCount = 700_000
+  const hugePositions = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 1])
+  const hugeIndex = new Uint32Array(triCount * 3)
+  for (let t = 0; t < triCount; t += 1) {
+    const base = t * 3
+    hugeIndex[base] = 0
+    hugeIndex[base + 1] = 1
+    hugeIndex[base + 2] = 2
+  }
+  const hugeHost: MeshSliceIndexHost = { positions: hugePositions, index: hugeIndex }
+  const firstIdx = getCachedModelSliceIndex(hugeHost)
+  assert(hugeHost.sliceIndex === firstIdx, 'getCachedModelSliceIndex must populate host.sliceIndex')
+  assert(
+    getWorkerGeometryCacheStats().entryCount === 0,
+    '>128 MiB slice index is not retained in workerGeometryCache LRU',
+  )
+  const secondIdx = getCachedModelSliceIndex(hugeHost)
+  assert(secondIdx === firstIdx, 'subsequent getCachedModelSliceIndex call reuses host.sliceIndex')
+}
+
+function testFinishSlabUndercutFromShadow(): void {
+  console.log('Testing finishModelSlabUndercutFromShadow crescent extraction...')
+  const makePolygonCircle = (cx: number, cy: number, r: number, n: number): ClipperPath => {
+    const out: ClipperPath = []
+    for (let i = 0; i < n; i += 1) {
+      const a = (i / n) * Math.PI * 2
+      out.push({
+        X: Math.round((cx + Math.cos(a) * r) * DEFAULT_CLIPPER_SCALE),
+        Y: Math.round((cy + Math.sin(a) * r) * DEFAULT_CLIPPER_SCALE),
+      })
+    }
+    return out
+  }
+  const shadow = [makePolygonCircle(0, 0, 10, 96)]
+  const keepOut = [makePolygonCircle(-2, 0, 6, 96)]
+
+  const out = finishModelSlabUndercutFromShadow(shadow, keepOut, 0.02)
+  assert(out.length > 0, 'undercut crescent is non-empty')
+  assert(pointInClipperPaths(out, { x: 8, y: 0 }), 'undercut crescent covers exposed overhang')
+  assert(!pointInClipperPaths(out, { x: -2, y: 0 }), 'undercut crescent excludes keep-out interior')
+}
+
 testLipBetweenLevels()
 testUndercutCheck()
 testNoUndercutAddsNothing()
@@ -334,4 +410,6 @@ testSliceDecimationToleranceUnits()
 testInchNoUndercutAddsNothing()
 testInchOverhangKeepOutAreaParity()
 testLargeInchRasterCapNoPhantomRingsAndCoversOverhang()
+testShadowKeepOutFilteringAndSliceIndexReuse()
+testFinishSlabUndercutFromShadow()
 console.log('modelSection tests passed')

@@ -31,6 +31,8 @@ export interface BlockSummaryPyramid {
   readonly rows: number
   readonly minZ: Float32Array
   readonly maxZ: Float32Array
+  readonly minFiniteZ: number
+  readonly maxFiniteZ: number
 }
 
 export interface PyramidHeightGrid {
@@ -180,6 +182,8 @@ export function buildHeightBlockPyramid(
       rows: 0,
       minZ: new Float32Array(0),
       maxZ: new Float32Array(0),
+      minFiniteZ: Number.POSITIVE_INFINITY,
+      maxFiniteZ: Number.NEGATIVE_INFINITY,
     }
   }
   const cols = (width + 3) >> 2
@@ -187,6 +191,8 @@ export function buildHeightBlockPyramid(
   const len = cols * rows
   const minZ = new Float32Array(len)
   const maxZ = new Float32Array(len)
+  let minFiniteZ = Number.POSITIVE_INFINITY
+  let maxFiniteZ = Number.NEGATIVE_INFINITY
 
   for (let br = 0; br < rows; br += 1) {
     const r0 = br << 2
@@ -235,10 +241,12 @@ export function buildHeightBlockPyramid(
       }
       minZ[bRowOff + bc] = bMin
       maxZ[bRowOff + bc] = bMax
+      if (bMin < minFiniteZ) minFiniteZ = bMin
+      if (bMax > maxFiniteZ) maxFiniteZ = bMax
     }
   }
 
-  return { blockSize: 4, cols, rows, minZ, maxZ }
+  return { blockSize: 4, cols, rows, minZ, maxZ, minFiniteZ, maxFiniteZ }
 }
 
 function cutterOuterRadius(cutter: PyramidCutterProfile): number {
