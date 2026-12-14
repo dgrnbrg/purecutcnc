@@ -49,6 +49,8 @@ import {
   deriveLanSessionMacKey,
   encodeLanMessage,
   extractSetupBlobs,
+  measureLanCpuBenchmarkScore,
+  measureSetupBlobFootprint,
   randomChallengeNonce,
   verifyLanAuthMac,
   type LanMessage,
@@ -523,6 +525,7 @@ export function createLanWsClientPort<TSetup = unknown, TJob = unknown, TResult 
   const pendingHaveBlob = new Map<string, { resolve: (has: boolean) => void; reject: (err: Error) => void }>()
   const pendingPutBlob = new Map<string, { resolve: () => void; reject: (err: Error) => void }>()
   const pendingPings = new Map<number, { sentAt: number; resolve: (rtt: number) => void; reject: (err: Error) => void }>()
+  const knownResidentHashes = new Set<string>()
 
   const emitReply = (reply: ComputeWorkerReply<TResult>): void => {
     if (replyHandler !== null) replyHandler(reply)
@@ -535,6 +538,7 @@ export function createLanWsClientPort<TSetup = unknown, TJob = unknown, TResult 
     connected = false
     authenticated = false
     sessionMacKey = null
+    knownResidentHashes.clear()
     for (const waiter of pendingHaveBlob.values()) waiter.reject(error)
     pendingHaveBlob.clear()
     for (const waiter of pendingPutBlob.values()) waiter.reject(error)
@@ -675,6 +679,11 @@ export function createLanWsClientPort<TSetup = unknown, TJob = unknown, TResult 
         if (!authenticated) {
           throw new Error('lanCluster: unexpected HAVE_BLOB_REPLY before authentication')
         }
+        if (msg.has) {
+          knownResidentHashes.add(msg.sha256)
+        } else {
+          knownResidentHashes.delete(msg.sha256)
+        }
         const waiter = pendingHaveBlob.get(msg.sha256)
         if (waiter) {
           pendingHaveBlob.delete(msg.sha256)
@@ -685,6 +694,9 @@ export function createLanWsClientPort<TSetup = unknown, TJob = unknown, TResult 
       case LAN_OPCODES.PUT_BLOB_ACK: {
         if (!authenticated) {
           throw new Error('lanCluster: unexpected PUT_BLOB_ACK before authentication')
+        }
+        if (msg.ok) {
+          knownResidentHashes.add(msg.sha256)
         }
         const waiter = pendingPutBlob.get(msg.sha256)
         if (waiter) {
@@ -907,6 +919,11 @@ export function createLanWsClientPort<TSetup = unknown, TJob = unknown, TResult 
       })
     },
     getTelemetry(): LanPeerTelemetry {
+      const localBench = Math.max(1, measureLanCpuBenchmarkScore())
+      const remoteBench = capabilities.benchmarkScore
+      const remoteThroughputFactor = typeof remoteBench === 'number' && Number.isFinite(remoteBench) && remoteBench > 0
+        ? Math.max(0.1, Math.min(32, remoteBench / localBench))
+        : 1.0
       return {
         peerId: options.peerId,
         label: options.label ?? options.url,
@@ -914,7 +931,8 @@ export function createLanWsClientPort<TSetup = unknown, TJob = unknown, TResult 
         hasGpu: capabilities.hasGpu,
         rttMs,
         effectiveBandwidthBytesPerSec,
-        remoteThroughputFactor: Math.max(1, capabilities.cores / 2),
+        remoteThroughputFactor,
+        ...(remoteBench !== undefined ? { benchmarkScore: remoteBench } : {}),
         healthy: connected && !closed,
         consecutiveFailures: 0,
         circuitOpenUntilMs: 0,
@@ -922,6 +940,16 @@ export function createLanWsClientPort<TSetup = unknown, TJob = unknown, TResult 
         meshBytesSaved,
         meshBlobHits,
       }
+    },
+    async estimateWireInputBytes(setup: TSetup): Promise<number> {
+      const footprint = await measureSetupBlobFootprint(setup, blobThresholdBytes)
+      let total = footprint.inlineBytes
+      for (const [sha256, byteLength] of footprint.blobs) {
+        if (!knownResidentHashes.has(sha256)) {
+          total += byteLength
+        }
+      }
+      return total
     },
     prepareInstall: prepareInstallInternal,
     post(message: ComputeWorkerRequest<TSetup, TJob>): void {
@@ -992,6 +1020,7 @@ export function createLanWsClientPort<TSetup = unknown, TJob = unknown, TResult 
           connected = false
           authenticated = false
           sessionMacKey = null
+          knownResidentHashes.clear()
           try {
             socket?.close(1000, 'dispose')
           } catch {
@@ -1022,6 +1051,7 @@ export function createLanWsClientPort<TSetup = unknown, TJob = unknown, TResult 
       connected = false
       authenticated = false
       sessionMacKey = null
+      knownResidentHashes.clear()
       try {
         socket?.close(1000, 'terminated')
       } catch {

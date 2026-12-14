@@ -57,6 +57,7 @@ import { modelSetupView } from '../../engine/simulation/modelTarget'
 import { finalizeEdgeCrossings, replayItemsIntoGrid } from '../../engine/simulation/replay'
 import type { SimulationGrid, SimulationReplayItem } from '../../engine/simulation/types'
 import { hasInFlightSimulationPoolBatch, releaseSimulationPoolContexts } from '../../engine/simulation/tiledReplay'
+import type { SimulationLanBatchBridge } from '../../engine/simulation/simulationPoolHost'
 import { toolpathInSetupFrame } from '../../engine/setupFrameProject'
 import { normalizeToolForProject } from '../../engine/toolpaths/geometry'
 import type { ToolpathResult } from '../../engine/toolpaths/types'
@@ -160,6 +161,8 @@ export interface VerifyRunInput {
 
 export interface VerifyRunOptions {
   signal?: AbortSignal
+  /** Optional LAN compute router bridge for `simulation:tiled` Verify stages. */
+  lanBridge?: SimulationLanBatchBridge | null
   /** Yield to the host between operations; a macrotask by default. */
   yieldNow?: () => Promise<void>
   onProgress?: (done: number, total: number) => void
@@ -351,7 +354,7 @@ export async function runVerification(input: VerifyRunInput, options: VerifyRunO
       result = await internalStock(input, stage, view, yieldNow, cancelled)
       if (result && stockComparison) result.stockComparison = 'unavailable'
     } else {
-      result = await modelComparison(input, stage, options.signal)
+      result = await modelComparison(input, stage, options.signal, options.lanBridge)
     }
     if (result) options.onProgress?.(total, total)
     return result
@@ -413,7 +416,12 @@ export function modelFindings(regions: readonly ModelDeviationRegion[]): VerifyF
   return [...findings, ...intended.values()]
 }
 
-async function modelComparison(input: VerifyRunInput, stage: Stage, signal?: AbortSignal): Promise<VerifyRunResult> {
+async function modelComparison(
+  input: VerifyRunInput,
+  stage: Stage,
+  signal?: AbortSignal,
+  lanBridge?: SimulationLanBatchBridge | null,
+): Promise<VerifyRunResult> {
   const { request, setup } = input
   if (stage.items.length === 0) return unverifiedRun(input, { code: 'noOperations' }, stage.reports)
   const model = await verifyAgainstModel({
@@ -422,6 +430,7 @@ async function modelComparison(input: VerifyRunInput, stage: Stage, signal?: Abo
     setup,
     detailCells: request.detailCells,
     ...(request.tolerance != null ? { tolerance: request.tolerance } : {}),
+    ...(lanBridge !== undefined ? { tiled: { lanBridge } } : {}),
     ...(signal ? { signal } : {}),
   })
   if (model.status === 'unverified') return unverifiedRun(input, { code: model.reason }, stage.reports)

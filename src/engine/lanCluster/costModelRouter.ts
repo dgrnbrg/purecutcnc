@@ -38,6 +38,7 @@ import type {
 } from '../computePool/protocol'
 import { COMPUTE_POOL_PROTOCOL_VERSION } from '../computePool/protocol'
 import type { ComputePool } from '../computePool/pool'
+import { measureLanCpuBenchmarkScore } from './protocol'
 
 export interface LanPeerTelemetry {
   readonly peerId: string
@@ -47,6 +48,7 @@ export interface LanPeerTelemetry {
   readonly rttMs: number
   readonly effectiveBandwidthBytesPerSec: number
   readonly remoteThroughputFactor: number
+  readonly benchmarkScore?: number
   readonly healthy: boolean
   readonly consecutiveFailures: number
   readonly circuitOpenUntilMs: number
@@ -61,6 +63,7 @@ export interface LanPeerPort<TSetup = unknown, TJob = unknown, TResult = unknown
   readonly label: string
   readonly connected: boolean
   getTelemetry(): LanPeerTelemetry
+  estimateWireInputBytes?(setup: TSetup): Promise<number> | number
   prepareInstall?(setup: TSetup): Promise<{
     readonly preparedSetup: TSetup
     readonly meshBytesTransferred: number
@@ -74,6 +77,10 @@ export interface OffloadGateInput {
   readonly inputBytes: number
   readonly outputBytes: number
   readonly peer: LanPeerTelemetry
+  readonly kernelId?: string
+  readonly wireInputBytes?: number
+  readonly localCores?: number
+  readonly calibratedTotalSpeedup?: number
   readonly nowMs?: number
   readonly minLocalComputeMs?: number
   readonly breakEvenRatio?: number
@@ -144,9 +151,14 @@ export function shouldOffloadToLan(input: OffloadGateInput): OffloadGateDecision
 
   const bw = peer.effectiveBandwidthBytesPerSec
   const rtt = Math.max(0, peer.rttMs)
-  const throughputFactor = Math.max(0.1, peer.remoteThroughputFactor)
-  const estimatedTxInMs = (Math.max(0, input.inputBytes) / bw) * 1000 + rtt * 0.5
-  const estimatedRemoteComputeMs = input.estimatedLocalComputeMs / throughputFactor
+  const localCores = Math.max(1, input.localCores ?? 2)
+  const perCoreFactor = Math.max(0.1, Math.min(32, peer.remoteThroughputFactor))
+  const totalSpeedup = input.calibratedTotalSpeedup !== undefined
+    ? Math.max(0.05, Math.min(64, input.calibratedTotalSpeedup))
+    : (Math.max(1, peer.cores) / localCores) * perCoreFactor
+  const effectiveInputBytes = Math.max(0, input.wireInputBytes ?? input.inputBytes)
+  const estimatedTxInMs = (effectiveInputBytes / bw) * 1000 + rtt * 0.5
+  const estimatedRemoteComputeMs = input.estimatedLocalComputeMs / totalSpeedup
   const estimatedTxOutMs = (Math.max(0, input.outputBytes) / bw) * 1000 + rtt * 0.5
   const totalRemoteMs = estimatedTxInMs + estimatedRemoteComputeMs + estimatedTxOutMs
 
@@ -316,6 +328,7 @@ export interface LanRoutingMetrics {
 
 export interface RunLanRoutedBatchInput<TSetup, TJob, TResult> {
   readonly kernel: ComputeKernel<TSetup, TJob, TResult>
+  readonly kernelId?: string
   readonly setup: TSetup
   readonly contextKey?: string
   readonly jobs: readonly ComputeJob<TJob>[]
@@ -323,6 +336,8 @@ export interface RunLanRoutedBatchInput<TSetup, TJob, TResult> {
   readonly createLocalInstance?: (setup: TSetup) => ComputeKernelInstance<TJob, TResult>
   readonly estimatedLocalComputeMs: number
   readonly inputBytes: number
+  readonly wireInputBytes?: number
+  readonly jobBytes?: number
   readonly outputBytes: number
   readonly localCores?: number
   readonly minLocalComputeMs?: number
@@ -348,6 +363,124 @@ interface Waiter<T> {
   readonly cleanup: () => void
 }
 
+const MAX_REMOTE_CONTEXTS = 16
+const MAX_SIGNATURE_DEPTH = 16
+const FULL_ARRAY_HASH_LIMIT_BYTES = 64 * 1024
+
+function fnvMixU32(hash: number, value: number): number {
+  const v = value >>> 0
+  hash ^= v & 0xffff
+  hash = Math.imul(hash, 0x01000193)
+  hash ^= (v >>> 16) & 0xffff
+  return Math.imul(hash, 0x01000193) >>> 0
+}
+
+function fnvMixString(hash: number, str: string): number {
+  hash = fnvMixU32(hash, str.length)
+  for (let i = 0; i < str.length; i += 1) {
+    hash ^= str.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  return hash
+}
+
+function fnvMixBytes(hash: number, bytes: Uint8Array): number {
+  hash = fnvMixU32(hash, bytes.byteLength)
+  if (bytes.byteLength === 0) return hash
+  if (bytes.byteLength <= FULL_ARRAY_HASH_LIMIT_BYTES) {
+    const wordCount = bytes.byteLength >>> 2
+    if (bytes.byteOffset % 4 === 0 && wordCount > 0) {
+      const words = new Uint32Array(bytes.buffer, bytes.byteOffset, wordCount)
+      for (let i = 0; i < words.length; i += 1) {
+        hash = fnvMixU32(hash, words[i])
+      }
+      for (let i = wordCount << 2; i < bytes.byteLength; i += 1) {
+        hash ^= bytes[i]
+        hash = Math.imul(hash, 0x01000193) >>> 0
+      }
+      return hash
+    }
+    for (let i = 0; i < bytes.byteLength; i += 1) {
+      hash ^= bytes[i]
+      hash = Math.imul(hash, 0x01000193) >>> 0
+    }
+    return hash
+  }
+  // Large buffer (> 64 KiB): sample 256 evenly spaced bytes plus head/tail.
+  const samples = 256
+  const step = Math.max(1, Math.floor(bytes.byteLength / samples))
+  for (let i = 0; i < bytes.byteLength; i += step) {
+    hash ^= bytes[i]
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  const tailStart = Math.max(0, bytes.byteLength - 16)
+  for (let i = tailStart; i < bytes.byteLength; i += 1) {
+    hash ^= bytes[i]
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  return hash
+}
+
+export function computeSetupSignature(setup: unknown): string {
+  const f64Scratch = new Float64Array(1)
+  const u32Scratch = new Uint32Array(f64Scratch.buffer)
+
+  const mixValue = (hash: number, value: unknown, depth: number): number => {
+    if (depth > MAX_SIGNATURE_DEPTH) return fnvMixU32(hash, 0xdead)
+    if (value === null) return fnvMixU32(hash, 1)
+    if (value === undefined) return fnvMixU32(hash, 2)
+    if (typeof value === 'boolean') return fnvMixU32(hash, value ? 3 : 4)
+    if (typeof value === 'number') {
+      f64Scratch[0] = value
+      hash = fnvMixU32(hash, u32Scratch[0])
+      return fnvMixU32(hash, u32Scratch[1])
+    }
+    if (typeof value === 'string') return fnvMixString(hash, value)
+    if (value instanceof ArrayBuffer) {
+      hash = fnvMixU32(hash, 0xab01)
+      return fnvMixBytes(hash, new Uint8Array(value))
+    }
+    if (ArrayBuffer.isView(value)) {
+      hash = fnvMixString(hash, value.constructor.name)
+      return fnvMixBytes(hash, new Uint8Array(value.buffer, value.byteOffset, value.byteLength))
+    }
+    if (Array.isArray(value)) {
+      hash = fnvMixU32(hash, value.length)
+      const limit = Math.min(value.length, 64)
+      for (let i = 0; i < limit; i += 1) {
+        hash = mixValue(hash, value[i], depth + 1)
+      }
+      if (value.length > limit) {
+        hash = mixValue(hash, value[value.length - 1], depth + 1)
+      }
+      return hash
+    }
+    if (typeof value === 'object') {
+      const keys = Object.keys(value as Record<string, unknown>).sort()
+      hash = fnvMixU32(hash, keys.length)
+      for (let i = 0; i < keys.length; i += 1) {
+        const k = keys[i]
+        hash = fnvMixString(hash, k)
+        hash = mixValue(hash, (value as Record<string, unknown>)[k], depth + 1)
+      }
+      return hash
+    }
+    return fnvMixU32(hash, 0xbeef)
+  }
+
+  const h1 = mixValue(0x811c9dc5, setup, 0)
+  const h2 = mixValue(0x9e3779b9, setup, 0)
+  return `${h1.toString(16).padStart(8, '0')}-${h2.toString(16).padStart(8, '0')}`
+}
+
+interface InstalledPeerContext {
+  readonly epoch: number
+  readonly kernelId: string
+  readonly contextKey: string | null
+  readonly setupSignature: string
+  readonly setupRef: unknown
+}
+
 interface InternalPeerRecord {
   readonly port: LanPeerPort<unknown, unknown, unknown>
   cores: number
@@ -355,6 +488,7 @@ interface InternalPeerRecord {
   rttMs: number
   effectiveBandwidthBytesPerSec: number
   remoteThroughputFactor: number
+  benchmarkScore?: number
   lastLiveCores: number
   lastLiveRemoteThroughputFactor: number
   hasMeasuredRtt: boolean
@@ -363,10 +497,8 @@ interface InternalPeerRecord {
   healthy: boolean
   consecutiveFailures: number
   circuitOpenUntilMs: number
-  installedEpoch: number
-  installedKernelId: string | null
-  installedContextKey: string | null
-  installedSetupRef: unknown
+  readonly installedContexts: Map<string, InstalledPeerContext>
+  readonly pendingInstalls: Map<string, Promise<InstalledPeerContext>>
   meshBytesTransferred: number
   meshBytesSaved: number
   meshBlobHits: number
@@ -377,6 +509,8 @@ interface InternalPeerRecord {
 export class LanCostModelRouter {
   private readonly peers = new Map<string, InternalPeerRecord>()
   private readonly activeBatches = new Set<AbortController>()
+  private readonly localMsPerUnitByKernel = new Map<string, number>()
+  private readonly peerMsPerUnitByKernel = new Map<string, Map<string, number>>()
   private readonly options: {
     readonly circuitCooldownMs?: number
     readonly minLocalComputeMs?: number
@@ -424,10 +558,8 @@ export class LanCostModelRouter {
 
   resetInstalledContexts(): void {
     for (const rec of this.peers.values()) {
-      rec.installedEpoch = -1
-      rec.installedKernelId = null
-      rec.installedContextKey = null
-      rec.installedSetupRef = null
+      rec.installedContexts.clear()
+      rec.pendingInstalls.clear()
     }
   }
 
@@ -444,6 +576,7 @@ export class LanCostModelRouter {
       rttMs: initial.rttMs,
       effectiveBandwidthBytesPerSec: initial.effectiveBandwidthBytesPerSec,
       remoteThroughputFactor: initial.remoteThroughputFactor,
+      benchmarkScore: initial.benchmarkScore,
       lastLiveCores: initial.cores,
       lastLiveRemoteThroughputFactor: initial.remoteThroughputFactor,
       hasMeasuredRtt: false,
@@ -452,10 +585,8 @@ export class LanCostModelRouter {
       healthy: initial.healthy && port.connected,
       consecutiveFailures: 0,
       circuitOpenUntilMs: 0,
-      installedEpoch: -1,
-      installedKernelId: null,
-      installedContextKey: null,
-      installedSetupRef: null,
+      installedContexts: new Map(),
+      pendingInstalls: new Map(),
       meshBytesTransferred: initial.meshBytesTransferred,
       meshBytesSaved: initial.meshBytesSaved,
       meshBlobHits: initial.meshBlobHits,
@@ -534,12 +665,16 @@ export class LanCostModelRouter {
     if (!rec) return
     this.failAllWaiters(rec, new Error(`lanCluster: peer ${peerId} unregistered`))
     this.peers.delete(peerId)
+    this.peerMsPerUnitByKernel.delete(peerId)
   }
 
   private syncFromLiveTelemetry(rec: InternalPeerRecord): LanPeerTelemetry {
     const live = rec.port.getTelemetry()
     rec.cores = live.cores
     rec.hasGpu = live.hasGpu
+    if (live.benchmarkScore !== undefined) {
+      rec.benchmarkScore = live.benchmarkScore
+    }
     if (!rec.hasMeasuredRtt) {
       rec.rttMs = live.rttMs
     }
@@ -573,6 +708,7 @@ export class LanCostModelRouter {
       rttMs: rec.rttMs,
       effectiveBandwidthBytesPerSec: rec.effectiveBandwidthBytesPerSec,
       remoteThroughputFactor: rec.remoteThroughputFactor,
+      ...(rec.benchmarkScore !== undefined ? { benchmarkScore: rec.benchmarkScore } : {}),
       healthy: rec.healthy && rec.port.connected,
       consecutiveFailures: rec.consecutiveFailures,
       circuitOpenUntilMs: rec.circuitOpenUntilMs,
@@ -610,13 +746,73 @@ export class LanCostModelRouter {
       : sampleBps
   }
 
-  recordComputeSample(peerId: string, estimatedLocalMs: number, actualRemoteMs: number): void {
+  recordComputeSample(
+    peerId: string,
+    estimatedLocalMs: number,
+    actualRemoteMs: number,
+    localCores = 2,
+  ): void {
     const rec = this.peers.get(peerId)
     if (!rec || estimatedLocalMs <= 0 || actualRemoteMs <= 0) return
-    const ratio = Math.max(0.1, Math.min(32, estimatedLocalMs / actualRemoteMs))
+    const wholeNodeRatio = estimatedLocalMs / actualRemoteMs
+    const perCoreRatio = Math.max(
+      0.1,
+      Math.min(32, wholeNodeRatio * (Math.max(1, localCores) / Math.max(1, rec.cores))),
+    )
     const alpha = this.options.ewmaAlpha ?? 0.3
     rec.hasMeasuredCompute = true
-    rec.remoteThroughputFactor = (1 - alpha) * rec.remoteThroughputFactor + alpha * ratio
+    rec.remoteThroughputFactor = (1 - alpha) * rec.remoteThroughputFactor + alpha * perCoreRatio
+  }
+
+  getLocalMsPerWorkUnit(kernelId: string): number | undefined {
+    return this.localMsPerUnitByKernel.get(kernelId)
+  }
+
+  getPeerMsPerWorkUnit(peerId: string, kernelId: string): number | undefined {
+    return this.peerMsPerUnitByKernel.get(peerId)?.get(kernelId)
+  }
+
+  estimateLocalComputeMs(
+    kernelId: string,
+    workUnits: number,
+    localBenchmarkScore?: number,
+  ): number {
+    const units = Math.max(1, workUnits)
+    const measured = this.localMsPerUnitByKernel.get(kernelId)
+    if (measured !== undefined && Number.isFinite(measured) && measured > 0) {
+      return Math.max(1, units * measured)
+    }
+    const bench = Math.max(10, localBenchmarkScore ?? measureLanCpuBenchmarkScore())
+    return Math.max(10, units * (40 * (100 / bench)))
+  }
+
+  recordLocalComputeSample(kernelId: string, workUnits: number, elapsedMs: number): void {
+    if (workUnits <= 0 || !Number.isFinite(elapsedMs) || elapsedMs <= 0) return
+    const sample = elapsedMs / workUnits
+    const alpha = this.options.ewmaAlpha ?? 0.35
+    const prev = this.localMsPerUnitByKernel.get(kernelId)
+    this.localMsPerUnitByKernel.set(
+      kernelId,
+      prev !== undefined ? (1 - alpha) * prev + alpha * sample : sample,
+    )
+  }
+
+  recordPeerComputeSample(
+    peerId: string,
+    kernelId: string,
+    workUnits: number,
+    actualRemoteMs: number,
+  ): void {
+    if (workUnits <= 0 || !Number.isFinite(actualRemoteMs) || actualRemoteMs <= 0) return
+    const sample = actualRemoteMs / workUnits
+    const alpha = this.options.ewmaAlpha ?? 0.35
+    let byKernel = this.peerMsPerUnitByKernel.get(peerId)
+    if (byKernel === undefined) {
+      byKernel = new Map<string, number>()
+      this.peerMsPerUnitByKernel.set(peerId, byKernel)
+    }
+    const prev = byKernel.get(kernelId)
+    byKernel.set(kernelId, prev !== undefined ? (1 - alpha) * prev + alpha * sample : sample)
   }
 
   recordPeerFailure(peerId: string): void {
@@ -624,10 +820,8 @@ export class LanCostModelRouter {
     if (!rec) return
     rec.consecutiveFailures += 1
     rec.healthy = false
-    rec.installedEpoch = -1
-    rec.installedKernelId = null
-    rec.installedContextKey = null
-    rec.installedSetupRef = null
+    rec.installedContexts.clear()
+    rec.pendingInstalls.clear()
     const cooldown = this.options.circuitCooldownMs ?? DEFAULT_CIRCUIT_COOLDOWN_MS
     rec.circuitOpenUntilMs = this.nowMs() + cooldown * Math.min(4, rec.consecutiveFailures)
   }
@@ -691,33 +885,62 @@ export class LanCostModelRouter {
     }
   }
 
-  private async runOnRemotePeer<TSetup, TJob, TResult>(
+  private async ensureRemoteContextInstalled<TSetup, TJob, TResult>(
     rec: InternalPeerRecord,
     kernel: ComputeKernel<TSetup, TJob, TResult>,
     setup: TSetup,
     contextKey: string | undefined,
-    jobs: readonly ComputeJob<TJob>[],
     signal: AbortSignal,
   ): Promise<{
-    readonly results: readonly ComputeJobResult<TResult>[]
+    readonly epoch: number
     readonly meshBytesTransferred: number
     readonly meshBytesSaved: number
     readonly meshBlobHits: number
   }> {
     if (signal.aborted) throw makeAbortError()
     const port = rec.port as LanPeerPort<TSetup, TJob, TResult>
+    const lruKey = `${kernel.kernelId}::${contextKey ?? '__default__'}`
+    const setupSignature = computeSetupSignature(setup)
+    const existing = rec.installedContexts.get(lruKey)
+    if (existing && existing.setupSignature === setupSignature) {
+      rec.installedContexts.delete(lruKey)
+      rec.installedContexts.set(lruKey, existing)
+      return {
+        epoch: existing.epoch,
+        meshBytesTransferred: 0,
+        meshBytesSaved: 0,
+        meshBlobHits: 0,
+      }
+    }
+
+    const pendingKey = `${lruKey}::${setupSignature}`
+    const pendingInstall = rec.pendingInstalls.get(pendingKey)
+    if (pendingInstall) {
+      const ctx = await Promise.race([
+        pendingInstall,
+        new Promise<never>((_, reject) => {
+          if (signal.aborted) {
+            reject(makeAbortError())
+            return
+          }
+          const onAbort = (): void => reject(makeAbortError())
+          signal.addEventListener('abort', onAbort, { once: true })
+        }),
+      ])
+      return {
+        epoch: ctx.epoch,
+        meshBytesTransferred: 0,
+        meshBytesSaved: 0,
+        meshBlobHits: 0,
+      }
+    }
+
     let meshBytesTransferred = 0
     let meshBytesSaved = 0
     let meshBlobHits = 0
+    const installEpoch = (this.epochCounter += 1)
 
-    const needsInstall = rec.installedEpoch < 0
-      || rec.installedKernelId !== kernel.kernelId
-      || (contextKey !== undefined
-        ? rec.installedContextKey !== contextKey || rec.installedSetupRef !== setup
-        : rec.installedContextKey !== null || rec.installedSetupRef !== setup)
-
-    if (needsInstall) {
-      const installEpoch = (this.epochCounter += 1)
+    const installPromise = (async (): Promise<InstalledPeerContext> => {
       let outboundSetup = setup
       if (port.prepareInstall) {
         const prepared = await port.prepareInstall(setup)
@@ -730,6 +953,7 @@ export class LanCostModelRouter {
         rec.meshBytesSaved += prepared.meshBytesSaved
         rec.meshBlobHits += prepared.meshBlobHits
       }
+
       await new Promise<void>((resolve, reject) => {
         if (signal.aborted) {
           reject(makeAbortError())
@@ -782,16 +1006,82 @@ export class LanCostModelRouter {
           }
         }
       })
-      rec.installedEpoch = installEpoch
-      rec.installedKernelId = kernel.kernelId
-      rec.installedContextKey = contextKey ?? null
-      rec.installedSetupRef = setup
-    }
 
+      const previousForKey = rec.installedContexts.get(lruKey)
+      if (previousForKey) {
+        rec.installedContexts.delete(lruKey)
+        try {
+          if (port.connected) {
+            port.post({ kind: 'releaseContext', epoch: previousForKey.epoch }, [])
+          }
+        } catch {
+          // Best-effort release of overwritten context.
+        }
+      }
+
+      const installedEntry: InstalledPeerContext = {
+        epoch: installEpoch,
+        kernelId: kernel.kernelId,
+        contextKey: contextKey ?? null,
+        setupSignature,
+        setupRef: setup,
+      }
+      rec.installedContexts.set(lruKey, installedEntry)
+
+      while (rec.installedContexts.size > MAX_REMOTE_CONTEXTS) {
+        const oldestKey = rec.installedContexts.keys().next().value
+        if (oldestKey === undefined) break
+        const evicted = rec.installedContexts.get(oldestKey)!
+        rec.installedContexts.delete(oldestKey)
+        try {
+          if (port.connected) {
+            port.post({ kind: 'releaseContext', epoch: evicted.epoch }, [])
+          }
+        } catch {
+          // Best-effort release of LRU-evicted context.
+        }
+      }
+
+      return installedEntry
+    })()
+
+    rec.pendingInstalls.set(pendingKey, installPromise)
+    try {
+      const ctx = await installPromise
+      return {
+        epoch: ctx.epoch,
+        meshBytesTransferred,
+        meshBytesSaved,
+        meshBlobHits,
+      }
+    } finally {
+      if (rec.pendingInstalls.get(pendingKey) === installPromise) {
+        rec.pendingInstalls.delete(pendingKey)
+      }
+    }
+  }
+
+  private async runOnRemotePeer<TSetup, TJob, TResult>(
+    rec: InternalPeerRecord,
+    kernel: ComputeKernel<TSetup, TJob, TResult>,
+    setup: TSetup,
+    contextKey: string | undefined,
+    jobs: readonly ComputeJob<TJob>[],
+    signal: AbortSignal,
+  ): Promise<{
+    readonly results: readonly ComputeJobResult<TResult>[]
+    readonly computeMs: number
+    readonly meshBytesTransferred: number
+    readonly meshBytesSaved: number
+    readonly meshBlobHits: number
+  }> {
+    if (signal.aborted) throw makeAbortError()
+    const port = rec.port as LanPeerPort<TSetup, TJob, TResult>
+    const installed = await this.ensureRemoteContextInstalled(rec, kernel, setup, contextKey, signal)
     if (signal.aborted) throw makeAbortError()
 
     const batchId = (this.batchCounter += 1)
-    const dispatchEpoch = rec.installedEpoch
+    const dispatchEpoch = installed.epoch
     const waiterKey = `${dispatchEpoch}:${batchId}`
     const t0 = this.nowMs()
     const results = await new Promise<readonly ComputeJobResult<TResult>[]>((resolve, reject) => {
@@ -853,7 +1143,13 @@ export class LanCostModelRouter {
     const dt = Math.max(1, this.nowMs() - t0)
     this.recordRttSample(rec.port.peerId, Math.min(rec.rttMs > 0 ? rec.rttMs : dt, dt))
     this.recordPeerRecovered(rec.port.peerId)
-    return { results, meshBytesTransferred, meshBytesSaved, meshBlobHits }
+    return {
+      results,
+      computeMs: dt,
+      meshBytesTransferred: installed.meshBytesTransferred,
+      meshBytesSaved: installed.meshBytesSaved,
+      meshBlobHits: installed.meshBlobHits,
+    }
   }
 
   async executeBatch<TSetup, TJob, TResult>(
@@ -891,16 +1187,48 @@ export class LanCostModelRouter {
 
     try {
       const nowMs = this.nowMs()
+      const kernelId = input.kernelId ?? input.kernel.kernelId
+      const localCores = Math.max(1, input.localCores ?? 2)
+      const localMsPerUnit = this.localMsPerUnitByKernel.get(kernelId)
       const minLocalMs = input.minLocalComputeMs ?? this.options.minLocalComputeMs ?? DEFAULT_MIN_LOCAL_COMPUTE_MS
       const qualifyingPeers: LanPeerTelemetry[] = []
+
       for (const peerId of this.peers.keys()) {
         const telemetry = this.getPeerTelemetry(peerId)
         if (!telemetry) continue
+        const rec = this.peers.get(peerId)
+        let peerWireInputBytes = input.wireInputBytes ?? input.inputBytes
+        if (input.wireInputBytes === undefined && rec?.port.estimateWireInputBytes) {
+          try {
+            const uncachedSetupBytes = await rec.port.estimateWireInputBytes(input.setup)
+            if (batchAbort.signal.aborted) throw makeAbortError()
+            if (input.jobBytes !== undefined) {
+              peerWireInputBytes = uncachedSetupBytes + Math.max(0, input.jobBytes)
+            }
+          } catch (err) {
+            if (batchAbort.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+              throw err
+            }
+          }
+        }
+        const peerMsPerUnit = this.peerMsPerUnitByKernel.get(peerId)?.get(kernelId)
+        const calibratedTotalSpeedup = input.localPool
+          && localMsPerUnit !== undefined
+          && peerMsPerUnit !== undefined
+          && localMsPerUnit > 0
+          && peerMsPerUnit > 0
+          ? localMsPerUnit / peerMsPerUnit
+          : undefined
+
         const gate = shouldOffloadToLan({
           estimatedLocalComputeMs: input.estimatedLocalComputeMs,
           inputBytes: input.inputBytes,
+          wireInputBytes: peerWireInputBytes,
           outputBytes: input.outputBytes,
           peer: telemetry,
+          kernelId,
+          localCores,
+          calibratedTotalSpeedup,
           nowMs,
           minLocalComputeMs: minLocalMs,
         })
@@ -908,7 +1236,11 @@ export class LanCostModelRouter {
       }
 
       if (qualifyingPeers.length === 0) {
+        const tLocal0 = this.nowMs()
         const results = await this.runLocalSubsetWithAbort(input, jobs, batchAbort.signal)
+        if (input.localPool) {
+          this.recordLocalComputeSample(kernelId, jobs.length, Math.max(1, this.nowMs() - tLocal0))
+        }
         return {
           results,
           routing: {
@@ -925,132 +1257,193 @@ export class LanCostModelRouter {
         }
       }
 
-      const localCores = input.localCores ?? 2
-      const plan = planCoreWeightedDistribution(jobs.length, localCores, qualifyingPeers)
-      if (plan.remotePeers.length === 0) {
-        const results = await this.runLocalSubsetWithAbort(input, jobs, batchAbort.signal)
-        return {
-          results,
-          routing: {
-            totalJobs: jobs.length,
-            remoteDispatched: 0,
-            remoteCompleted: 0,
-            localDispatched: jobs.length,
-            hedgedCompleted: 0,
-            meshBytesTransferred: 0,
-            meshBytesSaved: 0,
-            meshBlobHits: 0,
-            fallbackToLocal: false,
-          },
+      const localThroughput = localCores
+      let remoteTotalThroughput = 0
+      for (const peer of qualifyingPeers) {
+        const peerMsPerUnit = this.peerMsPerUnitByKernel.get(peer.peerId)?.get(kernelId)
+        if (
+          input.localPool
+          && localMsPerUnit !== undefined
+          && peerMsPerUnit !== undefined
+          && localMsPerUnit > 0
+          && peerMsPerUnit > 0
+        ) {
+          remoteTotalThroughput += localThroughput * Math.max(0.05, Math.min(64, localMsPerUnit / peerMsPerUnit))
+        } else {
+          remoteTotalThroughput += Math.max(1, peer.cores) * Math.max(0.1, peer.remoteThroughputFactor)
         }
       }
+
+      const asymmetricRemoteDominant = remoteTotalThroughput >= 2.5 * localThroughput
+      const localShare = asymmetricRemoteDominant
+        ? 0
+        : localThroughput / Math.max(1, localThroughput + remoteTotalThroughput)
 
       const collected = new Map<number, ComputeJobResult<TResult>>()
+      const dispatchedRemoteIndices = new Set<number>()
       const pendingRemoteIndices = new Set<number>()
-      let cursor = 0
-      const remoteAssignments: Array<{
-        readonly rec: InternalPeerRecord
-        readonly jobs: ComputeJob<TJob>[]
-        readonly abortController: AbortController
-        timedOutByHedge: boolean
-      }> = []
-
-      for (const entry of plan.remotePeers) {
-        const rec = this.peers.get(entry.peer.peerId)
-        if (!rec) continue
-        const slice = jobs.slice(cursor, cursor + entry.jobCount)
-        cursor += entry.jobCount
-        if (slice.length > 0) {
-          for (const j of slice) pendingRemoteIndices.add(j.jobIndex)
-          remoteAssignments.push({
-            rec,
-            jobs: slice,
-            abortController: new AbortController(),
-            timedOutByHedge: false,
-          })
-        }
-      }
-      const localSlice = jobs.slice(cursor)
-
-      const forwardAbort = (): void => {
-        for (const assignment of remoteAssignments) {
-          assignment.abortController.abort(makeAbortError())
-        }
-      }
-      batchAbort.signal.addEventListener('abort', forwardAbort, { once: true })
-
-      const remoteDispatched = pendingRemoteIndices.size
       let remoteCompleted = 0
+      let localDispatched = 0
       let hedgedCompleted = 0
       let meshBytesTransferred = 0
       let meshBytesSaved = 0
       let meshBlobHits = 0
       let fallbackToLocal = false
 
-      const remotePromises = remoteAssignments.map(async (assignment) => {
-        const tStart = this.nowMs()
-        try {
-          const res = await this.runOnRemotePeer<TSetup, TJob, TResult>(
-            assignment.rec,
-            input.kernel,
-            input.setup,
-            input.contextKey,
-            assignment.jobs,
-            assignment.abortController.signal,
-          )
-          if (batchAbort.signal.aborted || assignment.timedOutByHedge) return
-          meshBytesTransferred += res.meshBytesTransferred
-          meshBytesSaved += res.meshBytesSaved
-          meshBlobHits += res.meshBlobHits
-          const elapsed = Math.max(1, this.nowMs() - tStart)
-          const shareEstMs = (input.estimatedLocalComputeMs * assignment.jobs.length) / jobs.length
-          this.recordComputeSample(assignment.rec.port.peerId, shareEstMs, elapsed)
-          for (const item of res.results) {
-            if (!collected.has(item.jobIndex)) {
-              collected.set(item.jobIndex, item)
-              pendingRemoteIndices.delete(item.jobIndex)
-              remoteCompleted += 1
+      const requeuedChunks: ComputeJob<TJob>[][] = []
+      const pendingChunks: ComputeJob<TJob>[][] = []
+      let jobCursor = 0
+
+      if (localShare > 0) {
+        const targetChunks = Math.min(
+          jobs.length,
+          Math.max(4, Math.min(8, qualifyingPeers.length * 2 + 2)),
+        )
+        const chunkSize = Math.max(1, Math.ceil(jobs.length / targetChunks))
+        for (let i = 0; i < jobs.length; i += chunkSize) {
+          pendingChunks.push(jobs.slice(i, i + chunkSize) as ComputeJob<TJob>[])
+        }
+      }
+
+      const pullPeerChunk = (peerCores: number): ComputeJob<TJob>[] | null => {
+        if (requeuedChunks.length > 0) {
+          return requeuedChunks.shift()!
+        }
+        if (localShare > 0) {
+          return pendingChunks.length > 0 ? pendingChunks.shift()! : null
+        }
+        if (jobCursor >= jobs.length) return null
+        const waveSize = Math.max(1, Math.floor(peerCores))
+        const end = Math.min(jobs.length, jobCursor + waveSize)
+        const slice = jobs.slice(jobCursor, end) as ComputeJob<TJob>[]
+        jobCursor = end
+        return slice
+      }
+
+      const pullLocalChunk = (): ComputeJob<TJob>[] | null => {
+        if (pendingChunks.length === 0) return null
+        // Keep one chunk reserve if there are multiple remote peers unless queue has enough work.
+        return pendingChunks.shift()!
+      }
+
+      interface InFlightAssignment {
+        readonly rec: InternalPeerRecord
+        readonly jobs: readonly ComputeJob<TJob>[]
+        readonly abortController: AbortController
+        timedOutByHedge: boolean
+      }
+      const inFlightAssignments = new Set<InFlightAssignment>()
+      let hedgeTimedOut = false
+
+      const forwardAbort = (): void => {
+        for (const assignment of inFlightAssignments) {
+          assignment.abortController.abort(makeAbortError())
+        }
+      }
+      batchAbort.signal.addEventListener('abort', forwardAbort, { once: true })
+
+      const runPeerWorkerLoop = (peer: LanPeerTelemetry): Promise<void> => {
+        const rec = this.peers.get(peer.peerId)
+        if (!rec) return Promise.resolve()
+
+        const step = async (initialChunk: ComputeJob<TJob>[] | null): Promise<void> => {
+          let chunk = initialChunk
+          while (chunk !== null && !batchAbort.signal.aborted && !hedgeTimedOut) {
+            for (const j of chunk) {
+              dispatchedRemoteIndices.add(j.jobIndex)
+              pendingRemoteIndices.add(j.jobIndex)
             }
-          }
-        } catch {
-          if (!assignment.timedOutByHedge && !batchAbort.signal.aborted) {
-            this.recordPeerFailure(assignment.rec.port.peerId)
-            fallbackToLocal = true
+            const assignment: InFlightAssignment = {
+              rec,
+              jobs: chunk,
+              abortController: new AbortController(),
+              timedOutByHedge: false,
+            }
+            inFlightAssignments.add(assignment)
+            try {
+              const res = await this.runOnRemotePeer<TSetup, TJob, TResult>(
+                rec,
+                input.kernel,
+                input.setup,
+                input.contextKey,
+                chunk,
+                assignment.abortController.signal,
+              )
+              inFlightAssignments.delete(assignment)
+              if (batchAbort.signal.aborted || assignment.timedOutByHedge || hedgeTimedOut) return
+              meshBytesTransferred += res.meshBytesTransferred
+              meshBytesSaved += res.meshBytesSaved
+              meshBlobHits += res.meshBlobHits
+              const elapsed = Math.max(1, res.computeMs)
+              this.recordPeerComputeSample(rec.port.peerId, kernelId, chunk.length, elapsed)
+              const shareEstMs = (input.estimatedLocalComputeMs * chunk.length) / jobs.length
+              this.recordComputeSample(rec.port.peerId, shareEstMs, elapsed, localCores)
+              for (const item of res.results) {
+                if (!collected.has(item.jobIndex)) {
+                  collected.set(item.jobIndex, item)
+                  pendingRemoteIndices.delete(item.jobIndex)
+                  remoteCompleted += 1
+                }
+              }
+            } catch {
+              inFlightAssignments.delete(assignment)
+              if (!assignment.timedOutByHedge && !hedgeTimedOut && !batchAbort.signal.aborted) {
+                this.recordPeerFailure(rec.port.peerId)
+                fallbackToLocal = true
+                const remainingFromChunk: ComputeJob<TJob>[] = []
+                for (const j of chunk) {
+                  pendingRemoteIndices.delete(j.jobIndex)
+                  if (!collected.has(j.jobIndex)) {
+                    remainingFromChunk.push(j)
+                  }
+                }
+                if (remainingFromChunk.length > 0) {
+                  requeuedChunks.push(remainingFromChunk)
+                }
+              }
+              return
+            }
+            chunk = pullPeerChunk(peer.cores)
           }
         }
-      })
 
-      const localPromise = localSlice.length > 0
-        ? this.runLocalSubsetWithAbort(input, localSlice, batchAbort.signal).then((localResults) => {
-            for (const item of localResults) {
-              if (!collected.has(item.jobIndex)) {
-                collected.set(item.jobIndex, item)
+        // Pull first chunk synchronously before starting local loop so fast synchronous
+        // local mock instances cannot starve remote peers of initial work.
+        const firstChunk = pullPeerChunk(peer.cores)
+        return step(firstChunk)
+      }
+
+      const peerPromises = qualifyingPeers.map((peer) => runPeerWorkerLoop(peer))
+
+      const localPromise = localShare > 0
+        ? (async (): Promise<void> => {
+            while (!batchAbort.signal.aborted) {
+              const chunk = pullLocalChunk()
+              if (chunk === null) break
+              localDispatched += chunk.length
+              const tLocal0 = this.nowMs()
+              const localResults = await this.runLocalSubsetWithAbort(input, chunk, batchAbort.signal)
+              if (input.localPool) {
+                this.recordLocalComputeSample(kernelId, chunk.length, Math.max(1, this.nowMs() - tLocal0))
+              }
+              for (const item of localResults) {
+                if (!collected.has(item.jobIndex)) {
+                  collected.set(item.jobIndex, item)
+                }
               }
             }
-          })
+          })()
         : Promise.resolve()
 
       const defaultHedgeMs = Math.max(250, Math.round(input.estimatedLocalComputeMs * DEFAULT_HEDGE_STRAGGLER_FACTOR))
       const hedgeDelayMs = input.minHedgeDelayMs ?? defaultHedgeMs
       let hedgeTimer: ReturnType<typeof setTimeout> | null = null
-      let wakeOnFailure!: () => void
-      const anyFailureSignal = new Promise<void>((resolve) => {
-        wakeOnFailure = resolve
-      })
-      const trackedRemotePromises = remotePromises.map(async (p, idx) => {
-        await p
-        if (remoteAssignments[idx].jobs.some((j) => pendingRemoteIndices.has(j.jobIndex))) {
-          wakeOnFailure()
-        }
-      })
-      const allRemoteSettled = Promise.all(trackedRemotePromises)
-      let hedgeTimedOut = false
+      const allPeersSettled = Promise.all(peerPromises)
       let abortRaceListener: (() => void) | null = null
 
       try {
         const raceOutcome = await Promise.race([
-          allRemoteSettled.then(() => 'settled' as const),
-          anyFailureSignal.then(() => 'failed' as const),
+          allPeersSettled.then(() => 'settled' as const),
           new Promise<'timeout'>((resolve) => {
             hedgeTimer = setTimeout(() => {
               hedgeTimedOut = true
@@ -1072,13 +1465,11 @@ export class LanCostModelRouter {
           throw makeAbortError()
         }
 
-        if (hedgeTimedOut && pendingRemoteIndices.size > 0) {
-          for (const assignment of remoteAssignments) {
-            if (assignment.jobs.some((j) => pendingRemoteIndices.has(j.jobIndex))) {
-              assignment.timedOutByHedge = true
-              this.recordPeerFailure(assignment.rec.port.peerId)
-              assignment.abortController.abort(new Error('lanCluster: remote peer timed out (hedged)'))
-            }
+        if (hedgeTimedOut && (pendingRemoteIndices.size > 0 || requeuedChunks.length > 0 || jobCursor < jobs.length)) {
+          for (const assignment of inFlightAssignments) {
+            assignment.timedOutByHedge = true
+            this.recordPeerFailure(assignment.rec.port.peerId)
+            assignment.abortController.abort(new Error('lanCluster: remote peer timed out (hedged)'))
           }
           fallbackToLocal = true
         }
@@ -1098,22 +1489,24 @@ export class LanCostModelRouter {
         throw makeAbortError()
       }
 
-      if (pendingRemoteIndices.size > 0) {
-        const missingJobs = jobs.filter((job) => !collected.has(job.jobIndex))
-        if (missingJobs.length > 0) {
-          const hedgedResults = await this.runLocalSubsetWithAbort(input, missingJobs, batchAbort.signal)
-          for (const item of hedgedResults) {
-            if (!collected.has(item.jobIndex)) {
-              collected.set(item.jobIndex, item)
-              pendingRemoteIndices.delete(item.jobIndex)
-              hedgedCompleted += 1
-            }
-          }
-          fallbackToLocal = true
+      const missingJobs = jobs.filter((job) => !collected.has(job.jobIndex))
+      if (missingJobs.length > 0) {
+        const tLocal0 = this.nowMs()
+        const hedgedResults = await this.runLocalSubsetWithAbort(input, missingJobs, batchAbort.signal)
+        if (input.localPool) {
+          this.recordLocalComputeSample(kernelId, missingJobs.length, Math.max(1, this.nowMs() - tLocal0))
         }
+        for (const item of hedgedResults) {
+          if (!collected.has(item.jobIndex)) {
+            collected.set(item.jobIndex, item)
+            pendingRemoteIndices.delete(item.jobIndex)
+            hedgedCompleted += 1
+          }
+        }
+        fallbackToLocal = true
       }
 
-      void allRemoteSettled.catch(() => {})
+      void allPeersSettled.catch(() => {})
       batchAbort.signal.removeEventListener('abort', forwardAbort)
 
       const ordered: ComputeJobResult<TResult>[] = new Array(jobs.length)
@@ -1129,9 +1522,9 @@ export class LanCostModelRouter {
         results: ordered,
         routing: {
           totalJobs: jobs.length,
-          remoteDispatched,
+          remoteDispatched: dispatchedRemoteIndices.size,
           remoteCompleted,
-          localDispatched: localSlice.length,
+          localDispatched,
           hedgedCompleted,
           meshBytesTransferred,
           meshBytesSaved,

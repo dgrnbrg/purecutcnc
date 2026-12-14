@@ -72,6 +72,7 @@ import {
   deriveLanSessionMacKey,
   encodeLanMessage,
   hydrateSetupBlobs,
+  measureLanCpuBenchmarkScore,
   randomChallengeNonce,
   verifyLanAuthMac,
   type LanMessage,
@@ -309,6 +310,7 @@ export async function startLanWorkerDaemon(
     cores: maxWorkers,
     hasGpu: false,
     kernels: listRegisteredComputeKernels(),
+    benchmarkScore: measureLanCpuBenchmarkScore(),
   }
 
   const sockets = new Set<Duplex>()
@@ -363,14 +365,33 @@ export async function startLanWorkerDaemon(
     let sessionMacKey: CryptoKey | null = null
     let nextOutboundSeq = 1
     let expectedInboundSeq = 1
+    const MAX_DAEMON_CONTEXTS = 16
+    interface DaemonInstalledContext {
+      readonly epoch: number
+      readonly kernelId: string
+      readonly poolKey: string
+      readonly pool: ComputePool<unknown, unknown, unknown>
+      readonly setup: unknown
+      readonly contextKey: string
+      inFlightBatches: number
+      pendingRelease: boolean
+    }
+
     let closed = false
-    let installedEpoch = -1
-    let activePool: ComputePool<unknown, unknown, unknown> | null = null
-    let activeSetup: unknown = null
-    let activeContextKey: string | undefined
+    const installedContexts = new Map<number, DaemonInstalledContext>()
     const poolsByKernel = new Map<string, ComputePool<unknown, unknown, unknown>>()
     let messageChain: Promise<void> = Promise.resolve()
     let wireSendChain: Promise<void> = Promise.resolve()
+
+    const releaseDaemonContext = async (ctx: DaemonInstalledContext): Promise<void> => {
+      poolsByKernel.delete(ctx.poolKey)
+      try {
+        ctx.pool.releaseContext()
+        await ctx.pool.dispose()
+      } catch {
+        // Best-effort logical pool disposal (keeps daemon multiplexer workers warm).
+      }
+    }
 
     const sendLan = (msg: LanMessage, useSessionMac: boolean): Promise<void> => {
       const task = wireSendChain.then(async () => {
@@ -418,10 +439,7 @@ export async function startLanWorkerDaemon(
       sockets.delete(socket)
       connectionCleanups.delete(cleanupConnection)
       sessionMacKey = null
-      activePool = null
-      activeSetup = null
-      activeContextKey = undefined
-      installedEpoch = -1
+      installedContexts.clear()
       const pools = [...poolsByKernel.values()]
       poolsByKernel.clear()
       for (const pool of pools) {
@@ -558,20 +576,50 @@ export async function startLanWorkerDaemon(
             if (!kernel) {
               throw new Error(`unknown compute kernel ${msg.kernelId}`)
             }
+            const existing = installedContexts.get(msg.epoch)
+            if (existing) {
+              installedContexts.delete(msg.epoch)
+              if (existing.inFlightBatches === 0) {
+                void releaseDaemonContext(existing)
+              } else {
+                existing.pendingRelease = true
+              }
+            }
+            while (installedContexts.size >= MAX_DAEMON_CONTEXTS) {
+              let evictedEpoch: number | undefined
+              for (const [candidateEpoch, candidate] of installedContexts) {
+                if (candidate.inFlightBatches === 0) {
+                  evictedEpoch = candidateEpoch
+                  break
+                }
+              }
+              if (evictedEpoch === undefined) break
+              const evicted = installedContexts.get(evictedEpoch)!
+              installedContexts.delete(evictedEpoch)
+              void releaseDaemonContext(evicted)
+            }
+
             const hydrated = hydrateSetupBlobs(msg.setup, blobCache)
-            let pool = poolsByKernel.get(msg.kernelId)
+            const poolKey = `${msg.kernelId}::${msg.epoch}`
+            let pool = poolsByKernel.get(poolKey)
             if (!pool) {
               pool = createComputePool(kernel, workerMultiplexer.createLogicalSource(kernel), {
                 maxWorkers,
               })
-              poolsByKernel.set(msg.kernelId, pool)
+              poolsByKernel.set(poolKey, pool)
             }
             const contextKey = `${msg.kernelId}:${msg.epoch}`
             await pool.installContext(hydrated, contextKey, maxWorkers)
-            activePool = pool
-            activeSetup = hydrated
-            activeContextKey = contextKey
-            installedEpoch = msg.epoch
+            installedContexts.set(msg.epoch, {
+              epoch: msg.epoch,
+              kernelId: msg.kernelId,
+              poolKey,
+              pool,
+              setup: hydrated,
+              contextKey,
+              inFlightBatches: 0,
+              pendingRelease: false,
+            })
             await sendLan({
               opcode: LAN_OPCODES.COMPUTE_INSTALLED,
               computeProtocolVersion: COMPUTE_POOL_PROTOCOL_VERSION,
@@ -589,7 +637,8 @@ export async function startLanWorkerDaemon(
           return
         }
         case LAN_OPCODES.COMPUTE_BATCH: {
-          if (!activePool || installedEpoch !== msg.epoch) {
+          const ctx = installedContexts.get(msg.epoch)
+          if (!ctx) {
             await sendLan({
               opcode: LAN_OPCODES.COMPUTE_ERROR,
               epoch: msg.epoch,
@@ -599,37 +648,55 @@ export async function startLanWorkerDaemon(
             }, true)
             return
           }
-          try {
-            const results = await activePool.runBatch(msg.jobs, {
-              setup: activeSetup,
-              contextKey: activeContextKey,
-            })
-            await sendLan({
-              opcode: LAN_OPCODES.COMPUTE_RESULT,
-              epoch: msg.epoch,
-              batchId: msg.batchId,
-              results,
-            }, true)
-          } catch (err) {
-            await sendLan({
-              opcode: LAN_OPCODES.COMPUTE_ERROR,
-              epoch: msg.epoch,
-              batchId: msg.batchId,
-              phase: 'compute',
-              message: err instanceof Error ? err.message : String(err),
-            }, true)
+          // Touch LRU order.
+          installedContexts.delete(msg.epoch)
+          installedContexts.set(msg.epoch, ctx)
+          ctx.inFlightBatches += 1
+          // Dispatch batch off serial `messageChain` so pipelined chunks and PING/HAVE_BLOB
+          // frames never stall behind a running compute batch.
+          void (async () => {
+            try {
+              const results = await ctx.pool.runBatch(msg.jobs, {
+                setup: ctx.setup,
+                contextKey: ctx.contextKey,
+              })
+              if (closed) return
+              await sendLan({
+                opcode: LAN_OPCODES.COMPUTE_RESULT,
+                epoch: msg.epoch,
+                batchId: msg.batchId,
+                results,
+              }, true)
+            } catch (err) {
+              if (closed) return
+              await sendLan({
+                opcode: LAN_OPCODES.COMPUTE_ERROR,
+                epoch: msg.epoch,
+                batchId: msg.batchId,
+                phase: 'compute',
+                message: err instanceof Error ? err.message : String(err),
+              }, true)
+            } finally {
+              ctx.inFlightBatches = Math.max(0, ctx.inFlightBatches - 1)
+              if (ctx.pendingRelease && ctx.inFlightBatches === 0) {
+                void releaseDaemonContext(ctx)
+              }
+            }
+          })()
+          return
+        }
+        case LAN_OPCODES.COMPUTE_RELEASE: {
+          const ctx = installedContexts.get(msg.epoch)
+          if (ctx) {
+            installedContexts.delete(msg.epoch)
+            if (ctx.inFlightBatches === 0) {
+              void releaseDaemonContext(ctx)
+            } else {
+              ctx.pendingRelease = true
+            }
           }
           return
         }
-        case LAN_OPCODES.COMPUTE_RELEASE:
-          if (msg.epoch === installedEpoch || installedEpoch === -1) {
-            activePool?.releaseContext()
-            activePool = null
-            activeSetup = null
-            activeContextKey = undefined
-            installedEpoch = -1
-          }
-          return
         case LAN_OPCODES.DISPOSE:
           await cleanupConnection()
           return

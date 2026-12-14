@@ -27,10 +27,20 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getActiveMachineDefinition } from '../../engine/gcode/definitions'
+import {
+  createLanWorkerRouterBridge,
+  extractLanTelemetrySnapshot,
+  type LanWorkerRouterBridge,
+} from '../../engine/lanCluster/workerRouterBridge'
 import type { ToolpathResult } from '../../engine/toolpaths/types'
 import { activeSetup } from '../../store/helpers/activeFace'
 import type { Operation, Project } from '../../types/project'
 import { setupOperations } from '../simulationSetup'
+import {
+  getLanComputeSnapshot,
+  subscribeLanComputeState,
+  updateLanWsTelemetry,
+} from '../toolpathGeneration/lanComputePreference'
 import { runVerification, type VerifyRunResult } from './verifyRun'
 import {
   usesProfileStockComparison,
@@ -90,6 +100,45 @@ export function useVerifyModel({ project, selectedOperationId, detailCells, requ
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null)
   const [result, setResult] = useState<VerifyRunResult | null>(null)
   const controllerRef = useRef<AbortController | null>(null)
+  const lanBridgeRef = useRef<LanWorkerRouterBridge | null>(null)
+  const unsubLanTelemetryRef = useRef<(() => void) | null>(null)
+
+  const disposeLanBridge = useCallback(() => {
+    unsubLanTelemetryRef.current?.()
+    unsubLanTelemetryRef.current = null
+    if (lanBridgeRef.current !== null) {
+      lanBridgeRef.current.dispose()
+      lanBridgeRef.current = null
+    }
+  }, [])
+
+  const syncLanBridge = useCallback((isVerifyActive: boolean): LanWorkerRouterBridge | null => {
+    const lanSnap = getLanComputeSnapshot()
+    if (!isVerifyActive || !lanSnap.enabled || lanSnap.activeWsEndpoints.length === 0) {
+      disposeLanBridge()
+      return null
+    }
+    if (lanBridgeRef.current === null) {
+      const bridge = createLanWorkerRouterBridge()
+      lanBridgeRef.current = bridge
+      unsubLanTelemetryRef.current = bridge.onTelemetryChange(() => {
+        updateLanWsTelemetry(extractLanTelemetrySnapshot(bridge))
+      })
+    }
+    lanBridgeRef.current.syncWsEndpoints(lanSnap.activeWsEndpoints)
+    return lanBridgeRef.current
+  }, [disposeLanBridge])
+
+  useEffect(() => {
+    syncLanBridge(active)
+    const unsubscribe = subscribeLanComputeState(() => {
+      syncLanBridge(active)
+    })
+    return () => {
+      unsubscribe()
+      disposeLanBridge()
+    }
+  }, [active, disposeLanBridge, syncLanBridge])
 
   const setup = useMemo(() => activeSetup(project), [project])
   const operations = useMemo(() => scopedOperations(project, setup), [project, setup])
@@ -119,6 +168,7 @@ export function useVerifyModel({ project, selectedOperationId, detailCells, requ
     const { request: ran, setup: ranSetup, covered, requestToolpath: acquire } = latest.current
     setStatus('running')
     setProgress({ done: 0, total: covered.length + 1 })
+    const lanBridge = syncLanBridge(true)
     void (async () => {
       try {
         const entries = await Promise.all(covered.map(async (operation) => (
@@ -135,6 +185,7 @@ export function useVerifyModel({ project, selectedOperationId, detailCells, requ
           definition: getActiveMachineDefinition(ran.project),
         }, {
           signal: controller.signal,
+          ...(lanBridge !== null ? { lanBridge } : {}),
           onProgress: (done, total) => { if (!controller.signal.aborted) setProgress({ done, total }) },
         })
         if (finished === null || controller.signal.aborted) return
@@ -151,7 +202,7 @@ export function useVerifyModel({ project, selectedOperationId, detailCells, requ
         }
       }
     })()
-  }, [])
+  }, [syncLanBridge])
 
   const setActive = useCallback((next: boolean) => {
     if (!next) cancel()

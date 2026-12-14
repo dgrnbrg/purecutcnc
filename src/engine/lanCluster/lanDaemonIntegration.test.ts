@@ -38,11 +38,24 @@ import { fileURLToPath } from 'node:url'
 import type { ComputeKernel } from '../computePool/protocol'
 import { COMPUTE_POOL_PROTOCOL_VERSION, registerComputeKernel } from '../computePool/protocol'
 import { createComputePool } from '../computePool/pool'
+import { defaultOperationForTarget } from '../../store/helpers/operationDefaults'
+import { projectWithFeatures } from '../../test/projectFixtures'
+import {
+  circleProfile,
+  newProject,
+  rectProfile,
+  type Operation,
+  type Project,
+  type SketchFeature,
+  type SketchProfile,
+} from '../../types/project'
 import { SURFACE_KERNEL_IDS } from '../toolpaths/surfaceParallelKernels'
 import { MODEL_TARGET_STRIP_KERNEL_ID } from '../simulation/simulationPoolHost'
+import { verifyAgainstModel } from '../simulation/modelDeviation'
+import type { SimulationReplayItem } from '../simulation/types'
 import '../simulation/tiledReplay'
 import type { NestedWorkerLike } from '../../app/toolpathGeneration/nestedWorkerTransport'
-import { LanCostModelRouter, type LanPeerPort } from './costModelRouter'
+import { LanCostModelRouter, type LanPeerPort, shouldOffloadToLan } from './costModelRouter'
 import {
   LAN_OPCODES,
   LAN_PRE_AUTH_MAX_FRAME_BYTES,
@@ -997,6 +1010,220 @@ async function run(): Promise<void> {
     })
     assert.equal(ackOk, false, 'WebRTC host must reject forged PUT_BLOB SHA-256')
     host2.dispose()
+  })
+
+  await test('Daemon HELLO/AUTH_OK benchmarkScore, knownResidentHashes wire estimate & 16-slot multi-kernel LRU zero-reinstall', async () => {
+    const lruDaemon = await spawnDaemon('lru-secret-token', 4)
+    try {
+      const client = createLanWsClientPort({
+        peerId: 'daemon-lru-peer',
+        url: lruDaemon.url,
+        token: 'lru-secret-token',
+        connectTimeoutMs: 5000,
+        initialBandwidthBytesPerSec: 100 * 1024 * 1024,
+      })
+      const caps = await client.connect()
+      assert.ok(
+        typeof caps.benchmarkScore === 'number' && Number.isFinite(caps.benchmarkScore) && caps.benchmarkScore > 0,
+        `daemon capabilities must include benchmarkScore, got ${caps.benchmarkScore}`,
+      )
+
+      const meshBlob = new Float32Array(16384).fill(1.5)
+      const beforeWireBytes = await client.estimateWireInputBytes!({ mesh: meshBlob, mult: 1 })
+      assert.ok(beforeWireBytes >= meshBlob.byteLength, 'uncached blob must contribute its full byteLength')
+
+      const router = new LanCostModelRouter()
+      router.registerPeer(client as unknown as LanPeerPort)
+
+      const jobs = Array.from({ length: 8 }, (_, i) => ({ jobIndex: i, payload: { v: i + 1 } }))
+      const first = await router.executeBatch({
+        kernel: ECHO_KERNEL,
+        setup: { mesh: meshBlob, mult: 1 },
+        contextKey: 'lru-echo-1',
+        jobs,
+        estimatedLocalComputeMs: 1000,
+        inputBytes: meshBlob.byteLength + 128,
+        jobBytes: 128,
+        outputBytes: 256,
+        localCores: 1,
+      })
+      assert.equal(first.routing.remoteCompleted, 8)
+
+      const afterWireBytes = await client.estimateWireInputBytes!({ mesh: meshBlob, mult: 2 })
+      assert.ok(afterWireBytes < 1024, `cached blob must contribute 0 wire bytes (got ${afterWireBytes})`)
+
+      // Interleave 2nd kernel (waterline-offsets) and 3rd kernel (rest-plan-drops) then warm-replay ECHO_KERNEL
+      const wlKernel = {
+        kernelId: SURFACE_KERNEL_IDS.waterlineOffsets,
+        create: ECHO_KERNEL.create,
+      } as unknown as ComputeKernel<unknown, unknown, unknown>
+      await router.executeBatch({
+        kernel: wlKernel,
+        setup: { toolOffset: 1.5 },
+        contextKey: 'wl-ctx',
+        jobs: [
+          { jobIndex: 0, payload: { shadow: [[{ X: 0, Y: 0 }, { X: 200000, Y: 0 }, { X: 200000, Y: 200000 }, { X: 0, Y: 200000 }]] } },
+          { jobIndex: 1, payload: { shadow: [[{ X: 10000, Y: 10000 }, { X: 180000, Y: 10000 }, { X: 180000, Y: 180000 }, { X: 10000, Y: 180000 }]] } },
+        ],
+        estimatedLocalComputeMs: 1000,
+        inputBytes: 512,
+        outputBytes: 512,
+      })
+
+      // Warm replay of ECHO_KERNEL + concurrent ping (proves async COMPUTE_BATCH off messageChain)
+      const [warmEcho, rtt] = await Promise.all([
+        router.executeBatch({
+          kernel: ECHO_KERNEL,
+          setup: { mesh: meshBlob, mult: 1 },
+          contextKey: 'lru-echo-1',
+          jobs,
+          estimatedLocalComputeMs: 1000,
+          inputBytes: 128,
+          jobBytes: 128,
+          outputBytes: 256,
+          localCores: 1,
+        }),
+        client.ping(),
+      ])
+      assert.equal(warmEcho.routing.meshBytesTransferred, 0, 'warm interleaved context must hit LRU with 0 reinstalls')
+      assert.ok(rtt > 0)
+
+      // Reverse-offload rejection check: fast 64-core host rejects slower 4-core daemon right after connect
+      const initialTel = client.getTelemetry()
+      const revGate = shouldOffloadToLan({
+        estimatedLocalComputeMs: 500,
+        inputBytes: 128,
+        outputBytes: 128,
+        localCores: 64,
+        peer: initialTel,
+      })
+      assert.equal(revGate.offload, false)
+
+      client.terminate()
+    } finally {
+      await lruDaemon.stop()
+    }
+  })
+
+  await test('Node-20 compat (globalThis.WebSocket = undefined) connects and routes simulation:tiled Verify over LAN', async () => {
+    const verifyDaemon = await spawnDaemon('verify-lan-token', 4)
+    const savedWebSocket = globalThis.WebSocket
+    try {
+      // Simulate Node 20 environment lacking global WebSocket
+      ;(globalThis as unknown as { WebSocket: unknown }).WebSocket = undefined
+
+      const bridge = createLanWorkerRouterBridge()
+      bridge.syncWsEndpoints([
+        { id: 'ws-verify-node20', name: 'Verify Node', url: verifyDaemon.url, token: 'verify-lan-token' },
+      ])
+      await new Promise<void>((resolve, reject) => {
+        const deadline = setTimeout(() => reject(new Error('timed out waiting for Node-20 WS peer')), 8000)
+        const check = (): void => {
+          const snap = extractLanTelemetrySnapshot(bridge)
+          if (snap.length === 1 && snap[0].status === 'connected') {
+            clearTimeout(deadline)
+            resolve()
+          }
+        }
+        bridge.onTelemetryChange(() => check())
+        check()
+      })
+
+      const makeFeature = (
+        id: string,
+        operation: 'add' | 'subtract',
+        profile: SketchProfile,
+        zTop: number,
+        zBottom: number,
+      ): SketchFeature => ({
+        id,
+        name: id,
+        kind: 'rect',
+        folderId: null,
+        sketch: { profile, origin: { x: 0, y: 0 }, orientationAngle: 0, dimensions: [], constraints: [] },
+        operation,
+        z_top: zTop,
+        z_bottom: zBottom,
+        authoringFace: 'top',
+        visible: true,
+        locked: false,
+      })
+
+      const base = newProject('VerifyLanTest', 'mm')
+      base.stock = { ...base.stock, profile: rectProfile(0, 0, 60, 40), thickness: 10 }
+      const featProj = projectWithFeatures(base, [
+        makeFeature('base', 'add', rectProfile(0, 0, 60, 40), 10, 0),
+        makeFeature('pocket-rect', 'subtract', rectProfile(10, 8, 22, 18), 10, 6),
+        makeFeature('pocket-round', 'subtract', circleProfile(44, 22, 7.5), 10, 4),
+      ])
+      const opRough: Operation = {
+        ...defaultOperationForTarget(featProj, 'pocket', 'rough', { source: 'features', featureIds: ['pocket-rect'] }, 0),
+        id: 'op-rough',
+        name: 'Rough',
+        toolRef: 'tool-1',
+        stockToLeaveRadial: 0.4,
+        stockToLeaveAxial: 0.4,
+      }
+      const project: Project = {
+        ...featProj,
+        tools: [
+          {
+            id: 'tool-1',
+            name: '4mm Flat',
+            type: 'flat_endmill',
+            diameter: 4,
+            units: 'mm',
+            vBitAngle: null,
+            flutes: 2,
+            material: 'carbide',
+            defaultRpm: 18000,
+            defaultFeed: 1500,
+            defaultPlungeFeed: 400,
+            defaultStepdown: 2,
+            defaultStepover: 0.5,
+            maxCutDepth: 20,
+          },
+        ],
+        operations: [opRough],
+      }
+      const items: SimulationReplayItem[] = [
+        {
+          operationId: 'op-rough',
+          operationName: 'Rough',
+          toolRef: 'tool-1',
+          toolType: 'flat_endmill',
+          toolRadius: 2,
+          vBitAngle: null,
+          toolpath: {
+            operationId: 'op-rough',
+            moves: [
+              { kind: 'cut', from: { x: 14, y: 12, z: 6.4 }, to: { x: 28, y: 12, z: 6.4 } },
+              { kind: 'cut', from: { x: 14, y: 18, z: 6.4 }, to: { x: 28, y: 18, z: 6.4 } },
+            ],
+            bounds: null,
+            warnings: [],
+          },
+        },
+      ]
+
+      const reference = await verifyAgainstModel({ project, items, detailCells: 80 })
+      assert.equal(reference.status, 'verified')
+
+      const lanVerify = await verifyAgainstModel({
+        project,
+        items,
+        detailCells: 80,
+        tiled: { lanBridge: bridge },
+      })
+      assert.equal(lanVerify.status, 'verified')
+      assert.deepEqual(lanVerify.summary, reference.summary)
+      assert.deepEqual(Array.from(lanVerify.cellClasses!), Array.from(reference.cellClasses!))
+
+      bridge.dispose()
+    } finally {
+      ;(globalThis as unknown as { WebSocket: typeof savedWebSocket }).WebSocket = savedWebSocket
+      await verifyDaemon.stop()
+    }
   })
 
   console.log(`\n${passed} passed, ${failed} failed`)

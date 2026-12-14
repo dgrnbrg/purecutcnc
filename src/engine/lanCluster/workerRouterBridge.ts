@@ -33,13 +33,22 @@ import type {
   ComputeJob,
   ComputeJobResult,
   ComputeKernel,
+  ComputePoolOptions,
   ComputeWorkerReply,
   ComputeWorkerRequest,
+  ComputeWorkerSource,
 } from '../computePool/protocol'
-import { estimateSetupBytes } from '../computePool/protocol'
+import { estimateSetupBytes, getRegisteredComputeKernel } from '../computePool/protocol'
 import type { ComputePool } from '../computePool/pool'
+import type {
+  SimulationLanBatchBridge,
+  SimulationTiledJob,
+  SimulationTiledResult,
+  SimulationTiledSetup,
+} from '../simulation/simulationPoolHost'
 import type { SurfaceComputePoolProvider } from '../toolpaths/surfaceParallelKernels'
 import { LanCostModelRouter, type LanPeerPort, type LanPeerTelemetry } from './costModelRouter'
+import { measureLanCpuBenchmarkScore } from './protocol'
 import {
   createLanWsClientPort,
   type LanWsConnectionStatus,
@@ -82,6 +91,7 @@ function createForwardedRtcPeerPort(
   cores: number,
   port: LanPortLike,
   onStatusOrError: () => void,
+  benchmarkScore?: number,
 ): LanPeerPort<unknown, unknown, unknown> & { readonly getLastError: () => string | undefined } {
   let replyHandler: ((reply: ComputeWorkerReply<unknown>) => void) | null = null
   let failureHandler: ((error: Error) => void) | null = null
@@ -128,6 +138,11 @@ function createForwardedRtcPeerPort(
       return lastError
     },
     getTelemetry(): LanPeerTelemetry {
+      const localBench = Math.max(1, measureLanCpuBenchmarkScore())
+      const remoteThroughputFactor =
+        typeof benchmarkScore === 'number' && Number.isFinite(benchmarkScore) && benchmarkScore > 0
+          ? Math.max(0.1, Math.min(32, benchmarkScore / localBench))
+          : 1.0
       return {
         peerId,
         label,
@@ -135,7 +150,8 @@ function createForwardedRtcPeerPort(
         hasGpu: false,
         rttMs: 2,
         effectiveBandwidthBytesPerSec: 20 * 1024 * 1024,
-        remoteThroughputFactor: Math.max(1, cores / 2),
+        remoteThroughputFactor,
+        ...(benchmarkScore !== undefined ? { benchmarkScore } : {}),
         healthy: !closed,
         consecutiveFailures: 0,
         circuitOpenUntilMs: 0,
@@ -174,11 +190,12 @@ function createForwardedRtcPeerPort(
   }
 }
 
-export interface LanWorkerRouterBridge {
+export interface LanWorkerRouterBridge extends SimulationLanBatchBridge {
   syncWsEndpoints(endpoints: readonly LanEndpointDescriptor[] | undefined): void
-  attachRtcPort(peerId: string, label: string, cores: number, port: LanPortLike): void
+  attachRtcPort(peerId: string, label: string, cores: number, port: LanPortLike, benchmarkScore?: number): void
   releaseRtcPort(peerId: string): void
   hasActivePeers(): boolean
+  getRecommendedStripCount(axisLength: number): number
   getTelemetrySnapshot(): readonly LanPeerTelemetrySnapshot[]
   onTelemetryChange(listener: (peers: readonly LanPeerTelemetrySnapshot[]) => void): () => void
   abortActiveBatches(): void
@@ -193,7 +210,23 @@ export interface LanWorkerRouterBridge {
     localParallelism: number | undefined,
     signal?: AbortSignal,
   ): SurfaceComputePoolProvider
+  runSimulationTiledBatch<TJob extends SimulationTiledJob, TResult extends SimulationTiledResult>(
+    subSetup: SimulationTiledSetup,
+    jobs: readonly ComputeJob<TJob>[],
+    options: {
+      readonly kernel?: ComputeKernel<SimulationTiledSetup, SimulationTiledJob, SimulationTiledResult>
+      readonly localPool?: ComputePool<SimulationTiledSetup, SimulationTiledJob, SimulationTiledResult> | null
+      readonly localSource: ComputeWorkerSource<unknown, unknown, unknown> | null
+      readonly poolOptions?: ComputePoolOptions
+      readonly contextKey?: string
+      readonly signal?: AbortSignal
+    },
+  ): Promise<readonly ComputeJobResult<TResult>[] | null>
   dispose(): void
+}
+
+export function createSimulationLanRouter(): LanWorkerRouterBridge {
+  return createLanWorkerRouterBridge()
 }
 
 export function extractLanTelemetrySnapshot(
@@ -359,13 +392,19 @@ export function createLanWorkerRouterBridge(): LanWorkerRouterBridge {
     if (changed) notifyTelemetry()
   }
 
-  const attachRtcPort = (peerId: string, label: string, cores: number, port: LanPortLike): void => {
+  const attachRtcPort = (
+    peerId: string,
+    label: string,
+    cores: number,
+    port: LanPortLike,
+    benchmarkScore?: number,
+  ): void => {
     const prev = rtcPorts.get(peerId)
     if (prev) {
       router.unregisterPeer(peerId)
       void prev.terminate()
     }
-    const wrapped = createForwardedRtcPeerPort(peerId, label, cores, port, notifyTelemetry)
+    const wrapped = createForwardedRtcPeerPort(peerId, label, cores, port, notifyTelemetry, benchmarkScore)
     rtcPorts.set(peerId, wrapped)
     router.registerPeer(wrapped)
     notifyTelemetry()
@@ -382,11 +421,21 @@ export function createLanWorkerRouterBridge(): LanWorkerRouterBridge {
 
   const hasActivePeers = (): boolean => wsClients.size > 0 || rtcPorts.size > 0
 
+  const getRecommendedStripCount = (axisLength: number): number => {
+    let healthyCores = 0
+    for (const peer of router.listPeers()) {
+      if (peer.healthy) healthyCores += Math.max(1, peer.cores)
+    }
+    const target = healthyCores > 0 ? Math.max(4, Math.min(24, healthyCores)) : 8
+    return Math.max(1, Math.min(axisLength, target))
+  }
+
   return {
     syncWsEndpoints,
     attachRtcPort,
     releaseRtcPort,
     hasActivePeers,
+    getRecommendedStripCount,
     getTelemetrySnapshot,
     onTelemetryChange(listener) {
       telemetryListeners.add(listener)
@@ -433,17 +482,19 @@ export function createLanWorkerRouterBridge(): LanWorkerRouterBridge {
             : estimateSetupBytes(setup)
           const jobBytes = estimateSetupBytes(jobs)
           const inputBytes = setupBytes + jobBytes
-          const estimatedLocalComputeMs = Math.max(60, jobs.length * 45 + inputBytes / 4096)
+          const estimatedLocalComputeMs = router.estimateLocalComputeMs(kernelId, jobs.length)
 
           try {
             const outcome = await router.executeBatch({
               kernel,
+              kernelId,
               setup,
               contextKey: batchOptions?.contextKey,
               jobs,
               localPool,
               estimatedLocalComputeMs,
               inputBytes,
+              jobBytes,
               outputBytes: Math.max(1024, jobs.length * 4096),
               localCores: localParallelism ?? 2,
               signal: effectiveSignal,
@@ -453,6 +504,67 @@ export function createLanWorkerRouterBridge(): LanWorkerRouterBridge {
             notifyTelemetry()
           }
         },
+      }
+    },
+
+    async runSimulationTiledBatch<TJob extends SimulationTiledJob, TResult extends SimulationTiledResult>(
+      subSetup: SimulationTiledSetup,
+      jobs: readonly ComputeJob<TJob>[],
+      options: {
+        readonly kernel?: ComputeKernel<SimulationTiledSetup, SimulationTiledJob, SimulationTiledResult>
+        readonly localPool?: ComputePool<SimulationTiledSetup, SimulationTiledJob, SimulationTiledResult> | null
+        readonly localSource: ComputeWorkerSource<unknown, unknown, unknown> | null
+        readonly poolOptions?: ComputePoolOptions
+        readonly contextKey?: string
+        readonly signal?: AbortSignal
+      },
+    ): Promise<readonly ComputeJobResult<TResult>[] | null> {
+      if (options.signal?.aborted) {
+        const abortErr = new Error('lanCluster: simulation batch aborted')
+        abortErr.name = 'AbortError'
+        throw abortErr
+      }
+      if (!hasActivePeers() || jobs.length < 2) {
+        return null
+      }
+      const kernel = options.kernel
+        ?? (getRegisteredComputeKernel('simulation:tiled') as
+          | ComputeKernel<SimulationTiledSetup, SimulationTiledJob, SimulationTiledResult>
+          | undefined)
+      if (!kernel) {
+        return null
+      }
+
+      const compositeContextKey = `${subSetup.subKernelId}::${options.contextKey ?? 'default'}`
+      const setupBytes = kernel.estimateSetupBytes
+        ? kernel.estimateSetupBytes(subSetup)
+        : estimateSetupBytes(subSetup)
+      const jobBytes = estimateSetupBytes(jobs)
+      const inputBytes = setupBytes + jobBytes
+      const estimatedLocalComputeMs = router.estimateLocalComputeMs(subSetup.subKernelId, jobs.length)
+      const avail = options.localSource?.availableParallelism
+      const localCores = typeof avail === 'number' && Number.isFinite(avail) && avail >= 1
+        ? Math.max(1, Math.floor(avail) - 2)
+        : 2
+
+      try {
+        const outcome = await router.executeBatch({
+          kernel,
+          kernelId: subSetup.subKernelId,
+          setup: subSetup,
+          contextKey: compositeContextKey,
+          jobs: jobs as readonly ComputeJob<SimulationTiledJob>[],
+          localPool: options.localPool ?? null,
+          estimatedLocalComputeMs,
+          inputBytes,
+          jobBytes,
+          outputBytes: Math.max(1024, jobs.length * 16384),
+          localCores,
+          signal: options.signal,
+        })
+        return outcome.results as readonly ComputeJobResult<TResult>[]
+      } finally {
+        notifyTelemetry()
       }
     },
 
