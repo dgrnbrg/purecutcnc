@@ -57,6 +57,12 @@ export interface LanPeerTelemetry {
   readonly meshBlobHits: number
 }
 
+export interface LanWireInputBreakdown {
+  readonly inlineBytes: number
+  readonly uncachedBlobBytes: number
+  readonly totalBlobBytes?: number
+}
+
 export interface LanPeerPort<TSetup = unknown, TJob = unknown, TResult = unknown>
   extends ComputeWorkerPort<TSetup, TJob, TResult> {
   readonly peerId: string
@@ -64,6 +70,7 @@ export interface LanPeerPort<TSetup = unknown, TJob = unknown, TResult = unknown
   readonly connected: boolean
   getTelemetry(): LanPeerTelemetry
   estimateWireInputBytes?(setup: TSetup): Promise<number> | number
+  estimateWireInputBreakdown?(setup: TSetup): Promise<LanWireInputBreakdown> | LanWireInputBreakdown
   prepareInstall?(setup: TSetup): Promise<{
     readonly preparedSetup: TSetup
     readonly meshBytesTransferred: number
@@ -105,6 +112,7 @@ export const DEFAULT_MIN_LOCAL_COMPUTE_MS = 25
 export const DEFAULT_BREAK_EVEN_RATIO = 0.7
 export const DEFAULT_CIRCUIT_COOLDOWN_MS = 10_000
 export const DEFAULT_HEDGE_STRAGGLER_FACTOR = 1.5
+export const DEFAULT_COLD_HEDGE_DELAY_MS = 15_000
 
 export function shouldOffloadToLan(input: OffloadGateInput): OffloadGateDecision {
   const nowMs = input.nowMs ?? Date.now()
@@ -1241,25 +1249,12 @@ export class LanCostModelRouter {
       const localMsPerUnit = this.localMsPerUnitByKernel.get(kernelId)
       const minLocalMs = input.minLocalComputeMs ?? this.options.minLocalComputeMs ?? DEFAULT_MIN_LOCAL_COMPUTE_MS
       const qualifyingPeers: LanPeerTelemetry[] = []
+      const qualifyingPeerHedgeBudgetMs = new Map<string, number>()
 
       for (const peerId of this.peers.keys()) {
         const telemetry = this.getPeerTelemetry(peerId)
         if (!telemetry) continue
         const rec = this.peers.get(peerId)
-        let peerWireInputBytes = input.wireInputBytes ?? input.inputBytes
-        if (input.wireInputBytes === undefined && rec?.port.estimateWireInputBytes) {
-          try {
-            const uncachedSetupBytes = await rec.port.estimateWireInputBytes(input.setup)
-            if (batchAbort.signal.aborted) throw makeAbortError()
-            if (input.jobBytes !== undefined) {
-              peerWireInputBytes = uncachedSetupBytes + Math.max(0, input.jobBytes)
-            }
-          } catch (err) {
-            if (batchAbort.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
-              throw err
-            }
-          }
-        }
         const peerMsPerUnit = this.peerMsPerUnitByKernel.get(peerId)?.get(kernelId)
         const calibratedTotalSpeedup = input.localPool
           && localMsPerUnit !== undefined
@@ -1268,6 +1263,50 @@ export class LanCostModelRouter {
           && peerMsPerUnit > 0
           ? localMsPerUnit / peerMsPerUnit
           : undefined
+        const perCoreFactor = Math.max(0.1, Math.min(32, telemetry.remoteThroughputFactor))
+        const effectiveTotalSpeedup = calibratedTotalSpeedup !== undefined
+          ? Math.max(0.05, Math.min(64, calibratedTotalSpeedup))
+          : (Math.max(1, telemetry.cores) / localCores) * perCoreFactor
+
+        let peerWireInputBytes = input.wireInputBytes ?? input.inputBytes
+        let unamortizedWireInputBytes = peerWireInputBytes
+        if (input.wireInputBytes === undefined) {
+          if (rec?.port.estimateWireInputBreakdown) {
+            try {
+              const breakdown = await rec.port.estimateWireInputBreakdown(input.setup)
+              if (batchAbort.signal.aborted) throw makeAbortError()
+              const totalBlobBytes = breakdown.totalBlobBytes ?? breakdown.uncachedBlobBytes
+              const effectiveJobBytes = input.jobBytes !== undefined
+                ? Math.max(0, input.jobBytes)
+                : Math.max(0, input.inputBytes - (breakdown.inlineBytes + totalBlobBytes))
+              const inlineAndJobBytes = breakdown.inlineBytes + effectiveJobBytes
+              unamortizedWireInputBytes = inlineAndJobBytes + breakdown.uncachedBlobBytes
+              peerWireInputBytes = effectiveTotalSpeedup >= 1.5
+                ? inlineAndJobBytes + Math.round(breakdown.uncachedBlobBytes / 4)
+                : unamortizedWireInputBytes
+            } catch (err) {
+              if (batchAbort.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+                throw err
+              }
+            }
+          } else if (rec?.port.estimateWireInputBytes) {
+            try {
+              const uncachedSetupBytes = await rec.port.estimateWireInputBytes(input.setup)
+              if (batchAbort.signal.aborted) throw makeAbortError()
+              if (input.jobBytes !== undefined) {
+                const jobBytes = Math.max(0, input.jobBytes)
+                unamortizedWireInputBytes = uncachedSetupBytes + jobBytes
+                peerWireInputBytes = effectiveTotalSpeedup >= 1.5
+                  ? jobBytes + Math.round(uncachedSetupBytes / 4)
+                  : unamortizedWireInputBytes
+              }
+            } catch (err) {
+              if (batchAbort.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+                throw err
+              }
+            }
+          }
+        }
 
         const gate = shouldOffloadToLan({
           estimatedLocalComputeMs: input.estimatedLocalComputeMs,
@@ -1281,7 +1320,18 @@ export class LanCostModelRouter {
           nowMs,
           minLocalComputeMs: minLocalMs,
         })
-        if (gate.offload) qualifyingPeers.push(telemetry)
+        if (gate.offload) {
+          qualifyingPeers.push(telemetry)
+          const bw = Math.max(1, telemetry.effectiveBandwidthBytesPerSec)
+          const rtt = Math.max(0, telemetry.rttMs)
+          const actualTxInMs = (Math.max(0, unamortizedWireInputBytes) / bw) * 1000 + rtt * 0.5
+          qualifyingPeerHedgeBudgetMs.set(
+            peerId,
+            actualTxInMs
+              + gate.estimatedRemoteComputeMs * DEFAULT_HEDGE_STRAGGLER_FACTOR
+              + gate.estimatedTxOutMs,
+          )
+        }
       }
 
       if (qualifyingPeers.length === 0) {
@@ -1493,17 +1543,26 @@ export class LanCostModelRouter {
 
       const installLruKey = `${input.kernel.kernelId}::${input.contextKey ?? '__default__'}`
       const installSetupSig = computeSetupSignature(input.setup)
-      const hasColdPeerInstall = qualifyingPeers.some((peer) => {
+      const hasColdOrUncalibratedPeer = qualifyingPeers.some((peer) => {
         const rec = this.peers.get(peer.peerId)
         if (!rec) return false
-        if (!rec.hasMeasuredCompute) return true
+        if (this.localMsPerUnitByKernel.get(kernelId) === undefined) return true
+        if (this.peerMsPerUnitByKernel.get(peer.peerId)?.get(kernelId) === undefined) return true
         const installed = rec.installedContexts.get(installLruKey)
         return !installed || installed.setupSignature !== installSetupSig
       })
-      const defaultHedgeFloorMs = hasColdPeerInstall ? 2_500 : 250
+      let maxRemoteHedgeBudgetMs = 0
+      for (const peer of qualifyingPeers) {
+        const budget = qualifyingPeerHedgeBudgetMs.get(peer.peerId) ?? 0
+        if (budget > maxRemoteHedgeBudgetMs) {
+          maxRemoteHedgeBudgetMs = budget
+        }
+      }
+      const defaultHedgeFloorMs = hasColdOrUncalibratedPeer ? DEFAULT_COLD_HEDGE_DELAY_MS : 250
       const defaultHedgeMs = Math.max(
         defaultHedgeFloorMs,
         Math.round(input.estimatedLocalComputeMs * DEFAULT_HEDGE_STRAGGLER_FACTOR),
+        Math.round(maxRemoteHedgeBudgetMs),
       )
       const hedgeDelayMs = input.minHedgeDelayMs ?? defaultHedgeMs
       let hedgeTimer: ReturnType<typeof setTimeout> | null = null
