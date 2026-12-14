@@ -53,12 +53,12 @@
  * left pending with the previous operation's geometry still attached.
  */
 
-import {
-  computeOperationToolpath,
-  computeOperationToolpathAsync,
-} from '../../engine/toolpaths/generateOperation'
+import { computeOperationToolpathAsync } from '../../engine/toolpaths/generateOperation'
 import { initMeshSimdWasm } from '../../engine/meshSimdWasm'
 import type { OperationToolpathEnvelope } from '../../engine/toolpaths/generateOperation'
+import { getRegisteredComputeKernel, type ComputeJob, type ComputeJobResult, type ComputeKernel } from '../../engine/computePool/protocol'
+import '../../engine/toolpaths/surfaceParallelKernels'
+import type { SurfaceComputeBatchOptions, SurfaceComputePoolProvider } from '../../engine/toolpaths/surfaceParallelKernels'
 import { clearImportedModelCaches } from '../../engine/importedMesh'
 import { createRotaryAnglePool } from '../../engine/toolpaths/rotaryAnglePool'
 import type { RotaryAnglePool, RotaryAnglePoolStats } from '../../engine/toolpaths/rotaryAnglePool'
@@ -69,6 +69,10 @@ import { createNestedWorkerTransport } from './nestedWorkerTransport'
 import type { NestedWorkerTransport } from './nestedWorkerTransport'
 import { createRotaryAnglePortTransport } from './rotaryAnglePortTransport'
 import type { RotaryAnglePortTransport } from './rotaryAnglePortTransport'
+import {
+  createToolpathWorkerSnapshotCache,
+  type ToolpathWorkerSnapshotCache,
+} from './toolpathWorkerSnapshotCache'
 import type { Project } from '../../types/project'
 import type {
   CompletedMessage,
@@ -104,6 +108,7 @@ interface InstalledSnapshot {
   snapshotId: number
   project: Project
   validatedFlatBottomClearance: Set<string>
+  completedCache: ToolpathWorkerSnapshotCache
 }
 
 let installed: InstalledSnapshot | null = null
@@ -135,6 +140,28 @@ interface GenerationResources {
 
 let current: GenerationResources | null = null
 let nestedTransport: NestedWorkerTransport | null = null
+let activeBatchAbort: AbortController | null = null
+
+function resetBatchAbort(next: AbortController | null = null): void {
+  if (activeBatchAbort !== null) {
+    activeBatchAbort.abort()
+  }
+  activeBatchAbort = next
+}
+
+function combineAbortSignals(primary: AbortSignal, secondary?: AbortSignal): AbortSignal {
+  if (!secondary) return primary
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any([primary, secondary])
+  const ac = new AbortController()
+  if (primary.aborted || secondary.aborted) {
+    ac.abort()
+    return ac.signal
+  }
+  const onAbort = () => ac.abort()
+  primary.addEventListener('abort', onAbort, { once: true })
+  secondary.addEventListener('abort', onAbort, { once: true })
+  return ac.signal
+}
 
 function resolveParallelism(explicit: number | undefined): number | undefined {
   if (explicit !== undefined) return explicit
@@ -206,6 +233,7 @@ function handleLoadSnapshot(message: MainToWorker & { kind: 'loadSnapshot' }): v
   // A new snapshot ends whatever the old one was computing: the pool's operation
   // data describes the previous project and must not be sampled again.
   generation += 1
+  resetBatchAbort(null)
   void releaseResources(takeCurrent())
   nestedTransport?.evictContext()
   // Model assets decode into a module-level cache in this realm. The main
@@ -213,11 +241,13 @@ function handleLoadSnapshot(message: MainToWorker & { kind: 'loadSnapshot' }): v
   // replacing a snapshot has to clear it here or a document's meshes accumulate
   // for the life of the worker.
   clearImportedModelCaches()
+  installed?.completedCache.clear()
   installed = {
     documentKey: message.documentKey,
     snapshotId: message.snapshotId,
     project: message.project,
     validatedFlatBottomClearance: new Set(),
+    completedCache: createToolpathWorkerSnapshotCache(),
   }
   post({ kind: 'snapshotReady', documentKey: message.documentKey, snapshotId: message.snapshotId })
 }
@@ -355,6 +385,8 @@ async function handleGenerate(identity: RequestIdentity, availableParallelism: n
 
   generation += 1
   const seq = generation
+  const batchAbort = new AbortController()
+  resetBatchAbort(batchAbort)
   // A request that arrives while the previous one is waiting on angle workers
   // ends it here: the pool is disposed, which rejects its batch, and the late
   // result is dropped by the counter rather than posted.
@@ -369,11 +401,45 @@ async function handleGenerate(identity: RequestIdentity, availableParallelism: n
     return
   }
 
-  let envelope
+  const transport = ensureNestedTransport(availableParallelism)
+  const snapshotContextKey = `${installed.documentKey}:${installed.snapshotId}`
+  const surfaceBatchPool: SurfaceComputePoolProvider | undefined = transport.supported
+    ? {
+        async runKernelBatch<TSetup, TJob, TResult>(
+          kernelId: string,
+          setup: TSetup,
+          jobs: readonly ComputeJob<TJob>[],
+          batchOptions?: SurfaceComputeBatchOptions,
+        ): Promise<readonly ComputeJobResult<TResult>[] | null> {
+          if (seq !== generation || batchAbort.signal.aborted || batchOptions?.signal?.aborted) {
+            throw new Error('generation superseded')
+          }
+          const kernel = getRegisteredComputeKernel(kernelId) as ComputeKernel<TSetup, TJob, TResult> | undefined
+          if (!kernel) return null
+          const pool = transport.getOrCreatePool(kernel)
+          return pool.runBatch(jobs, {
+            setup,
+            contextKey: batchOptions?.contextKey ?? snapshotContextKey,
+            signal: combineAbortSignals(batchAbort.signal, batchOptions?.signal),
+          })
+        },
+      }
+    : undefined
+
+  const snapshotCache = installed.completedCache
+  let envelope: OperationToolpathEnvelope | null
   try {
-    envelope = computeOperationToolpath(installed.project, operation, {
+    envelope = await computeOperationToolpathAsync(installed.project, operation, {
       trace: identity.traceMode,
       validatedFlatBottomClearance: installed.validatedFlatBottomClearance,
+      signal: batchAbort.signal,
+      ...(surfaceBatchPool ? { surfaceBatchPool } : {}),
+      getCachedOperationResult: snapshotCache.asLookup(),
+      onOperationComputed: (computedOp, computedResult) => {
+        if (!identity.traceMode) {
+          snapshotCache.set(computedOp, computedResult)
+        }
+      },
     })
   } catch (error: unknown) {
     if (seq !== generation) return
@@ -383,6 +449,10 @@ async function handleGenerate(identity: RequestIdentity, availableParallelism: n
       detail: error instanceof Error ? error.stack : undefined,
     })
     return
+  } finally {
+    if (activeBatchAbort === batchAbort) {
+      activeBatchAbort = null
+    }
   }
 
   if (seq !== generation) return
@@ -390,6 +460,10 @@ async function handleGenerate(identity: RequestIdentity, availableParallelism: n
   if (!envelope) {
     fail(identity, { category: 'computation', message: 'no generator for operation kind', detail: operation.kind })
     return
+  }
+
+  if (!identity.traceMode) {
+    snapshotCache.set(operation, envelope.result)
   }
 
   postResult(identity, envelope, undefined)

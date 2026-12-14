@@ -26,7 +26,14 @@
  */
 
 import type { Point } from '../../types/project'
-import type { ToolpathMove, ToolpathPoint } from './types'
+import type { ExactCutterSupport } from './exactCutterSupport'
+import {
+  getCachedHeightMapPyramid,
+  segmentClearsPyramid,
+  type HeightMapPyramid,
+} from './heightMapPyramid'
+import type { PyramidHeightGrid } from './surfacePyramid'
+import type { NormalizedTool, ToolpathMove, ToolpathPoint } from './types'
 import type { RetainedMaterialCheck } from './retainedMaterial'
 
 /** `source` of the pieces of a keep-down link raised over the surface. */
@@ -45,6 +52,12 @@ export interface LiftedLinkOptions {
   retainedCheck: RetainedMaterialCheck | null
   safeZ: number
   maxDistance: number
+  /** Optional height-map pyramid fast-path inputs (`neighborCells >= 8`). */
+  heightMap?: PyramidHeightGrid
+  tool?: NormalizedTool
+  axialLeave?: number
+  support?: ExactCutterSupport | null
+  minCutZAtPoint?: (point: Point) => number
 }
 
 /**
@@ -55,11 +68,38 @@ export interface LiftedLinkOptions {
  * anyway, or never needs raising.
  */
 export function buildLiftedLink(options: LiftedLinkOptions): (from: ToolpathPoint, to: ToolpathPoint) => ToolpathPoint[] | null {
-  const { surfaceTipZ, spacing, linkInside, retainedCheck, safeZ, maxDistance } = options
+  const {
+    surfaceTipZ,
+    spacing,
+    linkInside,
+    retainedCheck,
+    safeZ,
+    maxDistance,
+    heightMap,
+    tool,
+    axialLeave = 0,
+    support,
+    minCutZAtPoint,
+  } = options
+  const outerRadius = tool
+    ? (tool.type === 'tapered_ball_endmill' && tool.taperedBall ? tool.taperedBall.outerRadius : tool.radius)
+    : 0
+  const neighborCells = heightMap && tool && heightMap.cellSize > 0
+    ? Math.ceil(outerRadius / heightMap.cellSize)
+    : 0
+  const usePyramidFastPath = neighborCells >= 8
+  let pyramid: HeightMapPyramid | null = null
+
   return (from, to) => {
     const length = Math.hypot(to.x - from.x, to.y - from.y)
     if (length <= spacing || length > maxDistance) return null
     if (!linkInside(from, to)) return null
+    if (usePyramidFastPath) {
+      if (pyramid === null) pyramid = getCachedHeightMapPyramid(heightMap!)
+      if (segmentClearsPyramid(from, to, heightMap!, pyramid, tool!, axialLeave, support, minCutZAtPoint)) {
+        return null
+      }
+    }
     const steps = Math.ceil(length / spacing)
     const points: ToolpathPoint[] = [from]
     let raised = false

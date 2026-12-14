@@ -14,7 +14,9 @@
  * limitations under the License.
  */
 
+import { taperedBallSurfaceOffset, type TaperedBallProfile } from '../../taperedBallGeometry'
 import type { ExactCutterSupport } from './exactCutterSupport'
+import { getCachedHeightMapPyramid, latticeDipBound } from './heightMapPyramid'
 import type { NormalizedTool, ToolpathPoint } from './types'
 
 /**
@@ -55,15 +57,14 @@ export interface CliffRefineOracle {
   ): ToolpathPoint[]
 }
 
-interface HeightMapPyramid {
+interface OracleHeightMapPyramid {
   bCols: number
   bRows: number
-  blockMax: Float64Array
-  blockAllFinite: Uint8Array
+  blockMax: Float32Array | Float64Array
+  blockAllFinite: Uint8Array | null
   sCols: number
   sRows: number
-  superMax: Float64Array
-  superAllFinite: Uint8Array
+  superMax: Float32Array | Float64Array
   discCoveredByRadius: Map<number, Uint8Array>
   cellCoveredByRadius: Map<number, Uint8Array>
   centersBuilt: boolean
@@ -86,11 +87,20 @@ interface HeightMapPyramid {
   sGy: Float32Array | null
 }
 
-const pyramidCache = new WeakMap<object, HeightMapPyramid>()
+const pyramidCache = new WeakMap<object, OracleHeightMapPyramid>()
 let lastPyrHm: CliffOracleHeightMap | null = null
-let lastPyrVal: HeightMapPyramid | null = null
+let lastPyrVal: OracleHeightMapPyramid | null = null
 
-function getHeightMapPyramid(hm: CliffOracleHeightMap): HeightMapPyramid {
+function padFloat32MaxToFloat64(src: Float32Array): Float64Array {
+  const out = new Float64Array(src.length)
+  for (let i = 0; i < src.length; i += 1) {
+    const v = src[i]
+    out[i] = Number.isFinite(v) ? v + Math.abs(v) * 1e-6 + 1e-12 : v
+  }
+  return out
+}
+
+function getHeightMapPyramid(hm: CliffOracleHeightMap): OracleHeightMapPyramid {
   if (hm === lastPyrHm && lastPyrVal !== null) return lastPyrVal
   let pyr = pyramidCache.get(hm)
   if (pyr) {
@@ -98,90 +108,29 @@ function getHeightMapPyramid(hm: CliffOracleHeightMap): HeightMapPyramid {
     lastPyrVal = pyr
     return pyr
   }
-  const { width, height, data } = hm
-  const bCols = (width + 3) >> 2
-  const bRows = (height + 3) >> 2
-  const bLen = bCols * bRows
-  const blockMax = new Float64Array(bLen)
-  const blockAllFinite = new Uint8Array(bLen)
-
-  for (let br = 0; br < bRows; br += 1) {
-    const r0 = br << 2
-    const r1 = r0 + 4 < height ? r0 + 4 : height
-    const fullRows = r1 - r0 === 4
-    for (let bc = 0; bc < bCols; bc += 1) {
-      const c0 = bc << 2
-      const c1 = c0 + 4 < width ? c0 + 4 : width
-      const bIdx = br * bCols + bc
-      let m = Number.NEGATIVE_INFINITY
-      let fin = fullRows && c1 - c0 === 4 ? 1 : 0
-      if (c1 - c0 === 4) {
-        for (let r = r0; r < r1; r += 1) {
-          const base = r * width + c0
-          const z0 = data[base]
-          const z1 = data[base + 1]
-          const z2 = data[base + 2]
-          const z3 = data[base + 3]
-          if (z0 > Number.NEGATIVE_INFINITY && z0 < Number.POSITIVE_INFINITY) { if (z0 > m) m = z0 } else fin = 0
-          if (z1 > Number.NEGATIVE_INFINITY && z1 < Number.POSITIVE_INFINITY) { if (z1 > m) m = z1 } else fin = 0
-          if (z2 > Number.NEGATIVE_INFINITY && z2 < Number.POSITIVE_INFINITY) { if (z2 > m) m = z2 } else fin = 0
-          if (z3 > Number.NEGATIVE_INFINITY && z3 < Number.POSITIVE_INFINITY) { if (z3 > m) m = z3 } else fin = 0
-        }
-      } else {
-        for (let r = r0; r < r1; r += 1) {
-          const rowOff = r * width
-          for (let c = c0; c < c1; c += 1) {
-            const z = data[rowOff + c]
-            if (z > Number.NEGATIVE_INFINITY && z < Number.POSITIVE_INFINITY) {
-              if (z > m) m = z
-            } else {
-              fin = 0
-            }
-          }
-        }
-      }
-      blockMax[bIdx] = m
-      blockAllFinite[bIdx] = fin
-    }
-  }
-
-  const sCols = (bCols + 3) >> 2
-  const sRows = (bRows + 3) >> 2
-  const sLen = sCols * sRows
-  const superMax = new Float64Array(sLen)
-  const superAllFinite = new Uint8Array(sLen)
-
-  for (let sr = 0; sr < sRows; sr += 1) {
-    const br0 = sr << 2
-    const br1 = br0 + 4 < bRows ? br0 + 4 : bRows
-    for (let sc = 0; sc < sCols; sc += 1) {
-      const bc0 = sc << 2
-      const bc1 = bc0 + 4 < bCols ? bc0 + 4 : bCols
-      const sIdx = sr * sCols + sc
-      let m = Number.NEGATIVE_INFINITY
-      let fin = br1 - br0 === 4 && bc1 - bc0 === 4 ? 1 : 0
-      for (let br = br0; br < br1; br += 1) {
-        for (let bc = bc0; bc < bc1; bc += 1) {
-          const bIdx = br * bCols + bc
-          const bm = blockMax[bIdx]
-          if (bm > m) m = bm
-          if (blockAllFinite[bIdx] === 0) fin = 0
-        }
-      }
-      superMax[sIdx] = m
-      superAllFinite[sIdx] = fin
-    }
-  }
+  const unified = getCachedHeightMapPyramid(
+    hm as unknown as { readonly data: Float32Array; readonly width: number; readonly height: number },
+  )
+  const bCols = unified.base.cols
+  const bRows = unified.base.rows
+  const superLevel = unified.levels.length > 1 ? unified.levels[1] : null
+  const sCols = superLevel ? superLevel.cols : 1
+  const sRows = superLevel ? superLevel.rows : 1
+  const isF32 = hm.data instanceof Float32Array
+  const rawSuperMax = superLevel
+    ? superLevel.maxZ
+    : new Float32Array([unified.base.maxFiniteZ])
+  const blockMax = isF32 ? unified.base.maxZ : padFloat32MaxToFloat64(unified.base.maxZ)
+  const superMax = isF32 ? rawSuperMax : padFloat32MaxToFloat64(rawSuperMax)
 
   pyr = {
     bCols,
     bRows,
     blockMax,
-    blockAllFinite,
+    blockAllFinite: null,
     sCols,
     sRows,
     superMax,
-    superAllFinite,
     discCoveredByRadius: new Map(),
     cellCoveredByRadius: new Map(),
     centersBuilt: false,
@@ -209,7 +158,40 @@ function getHeightMapPyramid(hm: CliffOracleHeightMap): HeightMapPyramid {
   return pyr
 }
 
-function ensurePyramidCenters(hm: CliffOracleHeightMap, pyr: HeightMapPyramid): void {
+function ensureBlockAllFinite(hm: CliffOracleHeightMap, pyr: OracleHeightMapPyramid): Uint8Array {
+  if (pyr.blockAllFinite !== null) return pyr.blockAllFinite
+  const { width, height, data } = hm
+  const { bCols, bRows } = pyr
+  const blockAllFinite = new Uint8Array(bCols * bRows)
+  for (let br = 0; br < bRows; br += 1) {
+    const r0 = br << 2
+    const r1 = r0 + 4 < height ? r0 + 4 : height
+    const fullRows = r1 - r0 === 4
+    for (let bc = 0; bc < bCols; bc += 1) {
+      const c0 = bc << 2
+      const c1 = c0 + 4 < width ? c0 + 4 : width
+      let fin = fullRows && c1 - c0 === 4 ? 1 : 0
+      if (fin === 1) {
+        for (let r = r0; r < r1 && fin === 1; r += 1) {
+          const base = r * width + c0
+          if (
+            !Number.isFinite(data[base])
+            || !Number.isFinite(data[base + 1])
+            || !Number.isFinite(data[base + 2])
+            || !Number.isFinite(data[base + 3])
+          ) {
+            fin = 0
+          }
+        }
+      }
+      blockAllFinite[br * bCols + bc] = fin
+    }
+  }
+  pyr.blockAllFinite = blockAllFinite
+  return blockAllFinite
+}
+
+function ensurePyramidCenters(hm: CliffOracleHeightMap, pyr: OracleHeightMapPyramid): void {
   if (pyr.centersBuilt) return
   const { width, height, originX, originY, cellSize } = hm
   const { bCols, bRows, sCols, sRows } = pyr
@@ -264,7 +246,7 @@ function ensurePyramidCenters(hm: CliffOracleHeightMap, pyr: HeightMapPyramid): 
   pyr.centersBuilt = true
 }
 
-function ensurePlaneArrays(pyr: HeightMapPyramid): void {
+function ensurePlaneArrays(pyr: OracleHeightMapPyramid): void {
   if (pyr.planeArraysAllocated) return
   const bLen = pyr.bCols * pyr.bRows
   pyr.bPlaneBuilt = new Uint8Array(bLen)
@@ -279,7 +261,7 @@ function ensurePlaneArrays(pyr: HeightMapPyramid): void {
   pyr.planeArraysAllocated = true
 }
 
-function buildSingleBlockPlane(hm: CliffOracleHeightMap, pyr: HeightMapPyramid, br: number, bc: number, bIdx: number): void {
+function buildSingleBlockPlane(hm: CliffOracleHeightMap, pyr: OracleHeightMapPyramid, br: number, bc: number, bIdx: number): void {
   const bPlaneBuilt = pyr.bPlaneBuilt!
   bPlaneBuilt[bIdx] = 1
   const m = pyr.blockMax[bIdx]
@@ -380,7 +362,7 @@ function buildSingleBlockPlane(hm: CliffOracleHeightMap, pyr: HeightMapPyramid, 
   bP0[bIdx] = localP0 - gxr * (originX + (c0 + 0.5) * cellSize) - gyr * (originY + (r0 + 0.5) * cellSize) + 1e-9
 }
 
-function buildSingleSuperPlane(hm: CliffOracleHeightMap, pyr: HeightMapPyramid, sr: number, sc: number, sIdx: number): void {
+function buildSingleSuperPlane(hm: CliffOracleHeightMap, pyr: OracleHeightMapPyramid, sr: number, sc: number, sIdx: number): void {
   pyr.sPlaneBuilt![sIdx] = 1
   if (!(pyr.superMax[sIdx] > Number.NEGATIVE_INFINITY)) {
     pyr.sP0![sIdx] = Number.NEGATIVE_INFINITY
@@ -440,21 +422,9 @@ function buildSingleSuperPlane(hm: CliffOracleHeightMap, pyr: HeightMapPyramid, 
   sP0[sIdx] = p0 + 1e-9
 }
 
-function latticeDipBoundLocal(cellSize: number, tool: NormalizedTool): number {
-  const h = cellSize * Math.SQRT1_2
-  if (tool.type === 'ball_endmill') {
-    const radius = tool.radius
-    return h >= radius ? radius : radius - Math.sqrt(radius * radius - h * h)
-  }
-  if (tool.type === 'v_bit' && tool.vBitAngle && tool.vBitAngle > 0) {
-    return h / Math.tan(((tool.vBitAngle / 2) * Math.PI) / 180)
-  }
-  return 0
-}
-
 interface OracleCtx {
   hm: CliffOracleHeightMap
-  pyr: HeightMapPyramid
+  pyr: OracleHeightMapPyramid
   axialLeave: number
   smooth: boolean
   includeRawTopZ: boolean
@@ -466,6 +436,7 @@ interface OracleCtx {
   R: number
   radiusSq: number
   isBall: boolean
+  taperedBall: TaperedBallProfile | null
   cotHalf: number
   invCotHalf: number
   invCotHalfSq: number
@@ -516,7 +487,8 @@ function isBlockDiscCoveredTop(ctx: OracleCtx, br: number, bc: number): boolean 
   const bIdx = br * bCols + bc
   const st = blockDiscCovered[bIdx]
   if (st !== 0) return st === 1
-  if (ctx.radiusCoversCell && pyr.blockAllFinite[bIdx] === 1) {
+  const blockAllFinite = ensureBlockAllFinite(ctx.hm, pyr)
+  if (ctx.radiusCoversCell && blockAllFinite[bIdx] === 1) {
     blockDiscCovered[bIdx] = 1
     return true
   }
@@ -991,6 +963,7 @@ function gatherForRootChordTop(
   const R = ctx.R
   const radiusSq = ctx.radiusSq
   const isBall = ctx.isBall
+  const taperedBall = ctx.taperedBall
   const cotHalf = ctx.cotHalf
   const invCotHalfSq = ctx.invCotHalfSq
   const includeRawTopZ = ctx.includeRawTopZ
@@ -1006,7 +979,7 @@ function gatherForRootChordTop(
     ? 63.999999 * tolMinusSlack * tolMinusSlack
     : 0
   const canSkipByEndpoints = tol64Sq > 0 && (
-    (!isBall && cotHalf === 0)
+    (!isBall && cotHalf === 0 && taperedBall === null)
     || (isBall && (lenSq * radiusSq) * (lenSq * radiusSq) <= tol64Sq * maxRemPossible * maxRemPossible * maxRemPossible)
   )
 
@@ -1043,7 +1016,8 @@ function gatherForRootChordTop(
 
   const pyr = ctx.pyr
   ensurePyramidCenters(hm, pyr)
-  const { bCols, bRows, blockMax, blockAllFinite, sCols, superMax } = pyr
+  const { bCols, bRows, blockMax, sCols, superMax } = pyr
+  const blockAllFinite = includeRawTopZ ? ensureBlockAllFinite(hm, pyr) : null
   const bColCenter = pyr.bColCenter!
   const bColHalf = pyr.bColHalf!
   const bRowCenter = pyr.bRowCenter!
@@ -1155,6 +1129,9 @@ function gatherForRootChordTop(
               sP0!, sGx!, sGy!,
             )) continue
           }
+        } else if (taperedBall !== null) {
+          const dMin = Math.sqrt(sDSqMin)
+          if (sm - taperedBallSurfaceOffset(taperedBall, dMin) <= sLimit) continue
         } else if (invCotHalfSq > 0) {
           const diff = sm - sLimit
           if (sDSqMin >= diff * diff * invCotHalfSq) continue
@@ -1271,6 +1248,9 @@ function gatherForRootChordTop(
                 bIdx, R, radiusSq, ax, ay, azRaw, ux, uy, length, slope, absSlope, sigmaSq,
                 bAlpha0, bAlpha1, bBeta0, bBeta1, bDAlpha, tolMinusSlack, bP0!, bGx!, bGy!,
               )) continue
+            } else if (taperedBall !== null) {
+              const dMin = Math.sqrt(bDSqMin)
+              if (bm - taperedBallSurfaceOffset(taperedBall, dMin) <= bLimit) continue
             } else if (invCotHalfSq > 0) {
               const diff = bm - bLimit
               if (bDSqMin >= diff * diff * invCotHalfSq) continue
@@ -1293,7 +1273,7 @@ function gatherForRootChordTop(
               bIdx, R, radiusSq, ax, ay, azRaw, ux, uy, length, slope, absSlope, sigmaSq,
               bAlpha0, bAlpha1, bBeta0, bBeta1, bDAlpha, tolMinusSlack, bP0!, bGx!, bGy!,
             )
-            if (tipOk && blockAllFinite[bIdx] === 1) {
+            if (tipOk && blockAllFinite![bIdx] === 1) {
               const bgx = bGx![bIdx]
               const bgy = bGy![bIdx]
               if (bgx !== 0 || bgy !== 0) {
@@ -1328,7 +1308,7 @@ function gatherForRootChordTop(
 
               let canRawTop = false
               if (includeRawTopZ && dSqMin <= rawTopReachSq) {
-                const rawR = blockAllFinite[bIdx] === 1 ? 1.5 * cellSize : rawTopReach
+                const rawR = blockAllFinite![bIdx] === 1 ? 1.5 * cellSize : rawTopReach
                 if (beta <= rawR && dSqMin <= rawR * rawR) {
                   const hRaw = Math.sqrt(rawR * rawR - betaSq)
                   const sRaw = slope >= 0
@@ -1375,6 +1355,17 @@ function gatherForRootChordTop(
                       } else {
                         canTip = true
                       }
+                    }
+                  } else if (taperedBall !== null) {
+                    const dMin = Math.sqrt(dSqMin)
+                    if (absSlope <= 1e-12) {
+                      if (cz - taperedBallSurfaceOffset(taperedBall, dMin) > minCellLimit) canTip = true
+                    } else {
+                      const halfSpan = Math.sqrt(hSq)
+                      const sEnd = slope > 0
+                        ? alpha - halfSpan > 0 ? (alpha - halfSpan < length ? alpha - halfSpan : length) : 0
+                        : alpha + halfSpan < length ? (alpha + halfSpan > 0 ? alpha + halfSpan : 0) : length
+                      if (cz - taperedBallSurfaceOffset(taperedBall, dMin) > azRaw + slope * sEnd + tolMinusSlack) canTip = true
                     }
                   } else if (invCotHalfSq > 0) {
                     if (absSlope <= 1e-12) {
@@ -1476,6 +1467,7 @@ function activeWorstTop(
   const R = ctx.R
   const radiusSq = ctx.radiusSq
   const isBall = ctx.isBall
+  const taperedBall = ctx.taperedBall
   const cotHalf = ctx.cotHalf
   const invCotHalf = ctx.invCotHalf
   const maxRaise = ctx.maxRaise
@@ -1508,6 +1500,19 @@ function activeWorstTop(
           dMaxSq = radiusSq - u * u
           if (dMaxSq <= betaSq) continue
         }
+      } else if (taperedBall !== null) {
+        const delta = cz - minLimit
+        if (delta <= 0) continue
+        const deltaPad = delta + 1e-12 * (1 + Math.abs(delta))
+        if (deltaPad <= taperedBall.cuttingLength) {
+          if (deltaPad <= taperedBall.tanHeight) {
+            dMaxSq = Math.min(radiusSq, deltaPad * (2 * taperedBall.tipRadius - deltaPad))
+          } else {
+            const dMax = Math.min(R, (deltaPad - taperedBall.apexOffset) / taperedBall.cotBeta)
+            dMaxSq = dMax * dMax
+          }
+          if (dMaxSq <= betaSq) continue
+        }
       } else if (invCotHalf > 0) {
         const dMax = (cz - minLimit) * invCotHalf
         dMaxSq = Math.min(radiusSq, dMax * dMax)
@@ -1536,9 +1541,11 @@ function activeWorstTop(
       if (dSq <= radiusSq) {
         const z = isBall
           ? cz - R + Math.sqrt(radiusSq - dSq)
-          : cotHalf > 0
-            ? cz - Math.sqrt(dSq) * cotHalf
-            : cz
+          : taperedBall !== null
+            ? cz - taperedBallSurfaceOffset(taperedBall, Math.sqrt(dSq))
+            : cotHalf > 0
+              ? cz - Math.sqrt(dSq) * cotHalf
+              : cz
         if (z > sampleMaxZ[i]) sampleMaxZ[i] = z
       }
       if (zd && dSq <= rawTopReachSq) {
@@ -1878,7 +1885,8 @@ export function buildHeightMapCliffOracle(options: HeightMapCliffOracleOptions):
 
   const pyr = getHeightMapPyramid(hm)
   const { cellSize } = hm
-  const R = tool.radius
+  const taperedBall = tool.type === 'tapered_ball_endmill' ? (tool.taperedBall ?? null) : null
+  const R = taperedBall ? taperedBall.outerRadius : tool.radius
   const radiusSq = R * R
   const isBall = tool.type === 'ball_endmill'
   const cotHalf = tool.type === 'v_bit' && tool.vBitAngle && tool.vBitAngle > 0
@@ -1886,7 +1894,7 @@ export function buildHeightMapCliffOracle(options: HeightMapCliffOracleOptions):
     : 0
   const invCotHalf = cotHalf > 0 ? 1 / cotHalf : 0
   const invCotHalfSq = invCotHalf * invCotHalf
-  const maxRaise = smooth ? latticeDipBoundLocal(cellSize, tool) : 0
+  const maxRaise = smooth ? latticeDipBound(cellSize, tool) : 0
   const rawTopReach = 2.5 * cellSize
   const rawTopReachSq = rawTopReach * rawTopReach
   const expandBox = Math.max(R, smooth || includeRawTopZ ? rawTopReach : 0)
@@ -1906,6 +1914,7 @@ export function buildHeightMapCliffOracle(options: HeightMapCliffOracleOptions):
     R,
     radiusSq,
     isBall,
+    taperedBall,
     cotHalf,
     invCotHalf,
     invCotHalfSq,
@@ -1943,7 +1952,8 @@ export function fastSafeToolTipZAt(
 ): number {
   const { width, height, originX, originY, cellSize, data } = hm
   const invCs = 1 / cellSize
-  const toolRadius = tool.radius
+  const taperedBall = tool.type === 'tapered_ball_endmill' ? (tool.taperedBall ?? null) : null
+  const toolRadius = taperedBall ? taperedBall.outerRadius : tool.radius
   const neighborCells = Math.ceil(toolRadius * invCs)
   const radiusSq = toolRadius * toolRadius
   const isBall = tool.type === 'ball_endmill'
@@ -1974,9 +1984,11 @@ export function fastSafeToolTipZAt(
       if (dSqC <= radiusSq) {
         safeZ = isBall
           ? czC - toolRadius + Math.sqrt(radiusSq - dSqC)
-          : cotHalfAngle > 0
-            ? czC - Math.sqrt(dSqC) * cotHalfAngle
-            : czC
+          : taperedBall !== null
+            ? czC - taperedBallSurfaceOffset(taperedBall, Math.sqrt(dSqC))
+            : cotHalfAngle > 0
+              ? czC - Math.sqrt(dSqC) * cotHalfAngle
+              : czC
         bestR = cr
         bestC = cc
       }
@@ -1991,9 +2003,11 @@ export function fastSafeToolTipZAt(
       if (dSq0 <= radiusSq) {
         const z0 = isBall
           ? cz0 - toolRadius + Math.sqrt(radiusSq - dSq0)
-          : cotHalfAngle > 0
-            ? cz0 - Math.sqrt(dSq0) * cotHalfAngle
-            : cz0
+          : taperedBall !== null
+            ? cz0 - taperedBallSurfaceOffset(taperedBall, Math.sqrt(dSq0))
+            : cotHalfAngle > 0
+              ? cz0 - Math.sqrt(dSq0) * cotHalfAngle
+              : cz0
         if (z0 > safeZ) {
           safeZ = z0
           bestR = row
@@ -2020,6 +2034,8 @@ export function fastSafeToolTipZAt(
           const u = toolRadius + safeZ - cellZ - 1e-12
           if (u > 0 && radiusSq - dSq <= u * u) continue
           constrained = cellZ - toolRadius + Math.sqrt(radiusSq - dSq)
+        } else if (taperedBall !== null) {
+          constrained = cellZ - taperedBallSurfaceOffset(taperedBall, Math.sqrt(dSq))
         } else if (cotHalfAngle > 0) {
           constrained = cellZ - Math.sqrt(dSq) * cotHalfAngle
         } else {
@@ -2070,6 +2086,8 @@ export function fastSafeToolTipZAt(
       if (isBall) {
         const u = toolRadius + safeZ - bm - 1e-11
         if (u > 0 && radiusSq - bDSqMin <= u * u) continue
+      } else if (taperedBall !== null) {
+        if (bm - taperedBallSurfaceOffset(taperedBall, Math.sqrt(bDSqMin)) <= safeZ + 1e-11) continue
       } else if (cotHalfAngle > 0) {
         if (bm - Math.sqrt(bDSqMin) * cotHalfAngle <= safeZ + 1e-11) continue
       }
@@ -2092,6 +2110,8 @@ export function fastSafeToolTipZAt(
             const u = toolRadius + safeZ - cellZ - 1e-12
             if (u > 0 && radiusSq - dSq <= u * u) continue
             constrained = cellZ - toolRadius + Math.sqrt(radiusSq - dSq)
+          } else if (taperedBall !== null) {
+            constrained = cellZ - taperedBallSurfaceOffset(taperedBall, Math.sqrt(dSq))
           } else if (cotHalfAngle > 0) {
             constrained = cellZ - Math.sqrt(dSq) * cotHalfAngle
           } else {
