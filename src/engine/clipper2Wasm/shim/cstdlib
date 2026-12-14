@@ -1,0 +1,27 @@
+#pragma once
+
+#include <cstddef>
+
+extern "C" {
+void* malloc(size_t size);
+void* calloc(size_t count, size_t size);
+void* realloc(void* ptr, size_t size);
+void free(void* ptr);
+void abort(void);
+}
+
+namespace std {
+using ::malloc;
+using ::calloc;
+using ::realloc;
+using ::free;
+using ::abort;
+
+inline int abs(int x) noexcept { return x < 0 ? -x : x; }
+inline long abs(long x) noexcept { return x < 0 ? -x : x; }
+inline long long abs(long long x) noexcept { return x < 0 ? -x : x; }
+inline long long llabs(long long x) noexcept { return x < 0 ? -x : x; }
+}
+
+inline int abs(int x) noexcept { return std::abs(x); }
+inline long long llabs(long long x) noexcept { return std::llabs(x); }

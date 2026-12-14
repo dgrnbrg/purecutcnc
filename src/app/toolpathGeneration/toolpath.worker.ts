@@ -55,6 +55,7 @@
 
 import { computeOperationToolpathAsync } from '../../engine/toolpaths/generateOperation'
 import { initMeshSimdWasm } from '../../engine/meshSimdWasm'
+import { initClipper2Wasm } from '../../engine/clipper2Wasm'
 import type { OperationToolpathEnvelope } from '../../engine/toolpaths/generateOperation'
 import { getRegisteredComputeKernel, type ComputeJob, type ComputeJobResult, type ComputeKernel } from '../../engine/computePool/protocol'
 import '../../engine/toolpaths/surfaceParallelKernels'
@@ -113,6 +114,7 @@ interface InstalledSnapshot {
 
 let installed: InstalledSnapshot | null = null
 const meshSimdWasmReady = initMeshSimdWasm()
+const clipper2WasmReady = initClipper2Wasm()
 
 /**
  * Bumped by every generate and every snapshot install. A rotary generation
@@ -393,7 +395,7 @@ async function handleGenerate(identity: RequestIdentity, availableParallelism: n
   void releaseResources(takeCurrent())
 
   post({ kind: 'progress', identity, stage: 'generating' })
-  await meshSimdWasmReady
+  await Promise.all([meshSimdWasmReady, clipper2WasmReady])
   if (seq !== generation) return
 
   if (isRotaryOperationKind(operation.kind)) {

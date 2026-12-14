@@ -55,7 +55,9 @@ import {
   resolve3DSurfaceStepdownAsync,
   type Resolved3DSurfaceStepdown,
 } from './surfaceStepdown3d'
-import { restoreCurveChords, serializeCurveChords, type SerializedCurveChord } from './curveChordEvidence'
+import { restoreCurveChords, serializeCurveChords, type CurveClipperOptions, type SerializedCurveChord } from './curveChordEvidence'
+
+const ROUGH_CLIPPER_OPTIONS: CurveClipperOptions = { useClipper2Wasm: true }
 import type { ComputeJob, ComputeKernelInstance } from '../computePool/protocol'
 import {
   SURFACE_KERNEL_IDS,
@@ -120,6 +122,7 @@ export interface RoughLevelWorkerSetup {
   readonly seedCircles: boolean
   readonly rasterSegments: boolean
   readonly trochoidal: boolean
+  readonly pocketAngle: number
   readonly direction: 'climb' | 'conventional' | 'either'
 }
 
@@ -145,6 +148,9 @@ export interface RoughRegionOffsetPlan {
   readonly seedStackChords?: SerializedCurveChord[]
   readonly seededChildren: OffsetRegionNode['children'] | null
   readonly seededChildrenChords?: SerializedCurveChord[]
+  readonly rasterBoundaryContours?: Point[][]
+  readonly rasterBoundaryChords?: SerializedCurveChord[]
+  readonly rasterSegments?: Point[][]
 }
 
 export interface RoughLevelPlanOutput {
@@ -184,16 +190,31 @@ function computeRoughLevelPlan(
   setup: RoughLevelWorkerSetup,
   serializeChords = false,
 ): RoughLevelPlanOutput {
-  const safeLinkPaths = offsetClipperPaths(item.clearablePaths, -setup.toolRadius)
+  const safeLinkPaths = offsetClipperPaths(item.clearablePaths, -setup.toolRadius, ROUGH_CLIPPER_OPTIONS)
   const regionPlans: RoughRegionOffsetPlan[] = []
-  if (!setup.rasterSegments && !setup.trochoidal) {
+  if (setup.rasterSegments && !setup.trochoidal) {
+    for (let ri = 0; ri < item.insetRegions.length; ri += 1) {
+      const region = item.insetRegions[ri]
+      const rasterBoundaryContours = applyContourDirection(buildContourLoops([region]), setup.direction)
+      const rasterBoundaryChords = serializeChords ? serializeCurveChords(rasterBoundaryContours) : undefined
+      const rasterSegments = buildPocketParallelSegments([region], setup.effectiveStepover, setup.pocketAngle)
+      regionPlans.push({
+        baseTree: null,
+        seedStacks: [],
+        seededChildren: null,
+        rasterBoundaryContours,
+        ...(rasterBoundaryChords && rasterBoundaryChords.length > 0 ? { rasterBoundaryChords } : {}),
+        rasterSegments,
+      })
+    }
+  } else if (!setup.rasterSegments && !setup.trochoidal) {
     for (let ri = 0; ri < item.insetRegions.length; ri += 1) {
       const region = item.insetRegions[ri]
       const plans = setup.seedCircles && setup.seedStart > 0
         ? planSeedCircles(region, setup.seedStart, setup.effectiveStepover, setup.toolDiameter, setup.radialLeave)
         : []
       if (plans.length === 0) {
-        const baseTree = buildOffsetRegionTree(region, setup.effectiveStepover, setup.islandJoinType)
+        const baseTree = buildOffsetRegionTree(region, setup.effectiveStepover, setup.islandJoinType, ROUGH_CLIPPER_OPTIONS)
         const baseTreeChords = serializeChords ? serializeCurveChords(collectOffsetTreeContours([baseTree])) : undefined
         regionPlans.push({
           baseTree,
@@ -213,6 +234,7 @@ function computeRoughLevelPlan(
           { ...region, islands: [...region.islands, ...plans.map((plan) => plan.island)] },
           setup.effectiveStepover,
           setup.islandJoinType,
+          ROUGH_CLIPPER_OPTIONS,
         )
         const seedStackChords = serializeChords ? serializeCurveChords(collectSeedStacksContours(seedStacks)) : undefined
         const seededChildrenChords = serializeChords
@@ -444,6 +466,7 @@ function runRoughSurfaceSinglePipeline(
       seedCircles: coverage.seedCircles,
       rasterSegments: coverage.rasterSegments,
       trochoidal: coverage.trochoidal,
+      pocketAngle: operation.pocketAngle,
       direction: resolved.direction,
     }
     const levelWorkItems: RoughLevelWorkerItem[] = resolved.levels.map((level, levelIndex) => {
@@ -457,12 +480,12 @@ function runRoughSurfaceSinglePipeline(
         ...(insetRegionChords.length > 0 ? { insetRegionChords } : {}),
       }
     })
-    if (runAsync && surfaceBatchPool && levelWorkItems.length >= 8) {
+    if (runAsync && surfaceBatchPool && levelWorkItems.length >= 2) {
       const jobs = batchRoughLevelJobs(levelWorkItems)
-      const roughContextKey = `${options?.contextKey ?? operation.id}|rough|r=${levelSetup.toolRadius}|d=${levelSetup.toolDiameter}|so=${levelSetup.effectiveStepover}|jt=${levelSetup.islandJoinType}|rl=${levelSetup.radialLeave}|ss=${levelSetup.seedStart}|sc=${levelSetup.seedCircles ? 1 : 0}|rs=${levelSetup.rasterSegments ? 1 : 0}|tr=${levelSetup.trochoidal ? 1 : 0}|dir=${levelSetup.direction}`
+      const roughContextKey = `${options?.contextKey ?? operation.id}|rough|r=${levelSetup.toolRadius}|d=${levelSetup.toolDiameter}|so=${levelSetup.effectiveStepover}|jt=${levelSetup.islandJoinType}|rl=${levelSetup.radialLeave}|ss=${levelSetup.seedStart}|sc=${levelSetup.seedCircles ? 1 : 0}|rs=${levelSetup.rasterSegments ? 1 : 0}|tr=${levelSetup.trochoidal ? 1 : 0}|pa=${levelSetup.pocketAngle}|dir=${levelSetup.direction}`
       return runSurfaceKernelBatch(
         surfaceBatchPool,
-        SURFACE_KERNEL_IDS.roughLevels,
+        SURFACE_KERNEL_IDS.roughLevelClear,
         levelSetup,
         jobs,
         createRoughLevelKernelInstance,
@@ -481,6 +504,9 @@ function runRoughSurfaceSinglePipeline(
               }
               if (rp.seededChildren && rp.seededChildrenChords) {
                 restoreCurveChords(collectOffsetTreeContours(rp.seededChildren), rp.seededChildrenChords)
+              }
+              if (rp.rasterBoundaryContours && rp.rasterBoundaryChords) {
+                restoreCurveChords(rp.rasterBoundaryContours, rp.rasterBoundaryChords)
               }
             }
             levelPlans.push(plan)
@@ -591,7 +617,7 @@ function emitRoughSurfaceFromPlans(
     const safeLinkSampleSpacing = Math.max(resolved.tool.radius * 0.5, resolved.effectiveStepover * 0.25)
     const safeLinkCheck = safeLinkPaths.length > 0
       ? (from: ToolpathPoint, to: ToolpathPoint): boolean =>
-          segmentInsideClipperPaths(safeLinkPaths, from, to, safeLinkSampleSpacing)
+          segmentInsideClipperPaths(safeLinkPaths, from, to, safeLinkSampleSpacing, ROUGH_CLIPPER_OPTIONS)
       : undefined
 
     const regionIndexByRef = new Map<ResolvedPocketRegion, number>()
@@ -657,12 +683,24 @@ function emitRoughSurfaceFromPlans(
       // stock at the silhouette on every level, while the offset pattern's
       // outermost ring is that same contour. Contours are rebuilt per level
       // because 3D roughing has no level-independent footprint to reuse.
-      const boundaryContours = orderedRegions.length > 0
-        ? applyContourDirection(buildContourLoops(orderedRegions), resolved.direction)
-        : []
-      const segments = orderedRegions.length > 0
-        ? buildPocketParallelSegments(orderedRegions, resolved.effectiveStepover, operation.pocketAngle)
-        : []
+      const boundaryContours: Point[][] = []
+      const segments: Point[][] = []
+      for (let orderedIdx = 0; orderedIdx < orderedRegions.length; orderedIdx += 1) {
+        const region = orderedRegions[orderedIdx]
+        const regionPlan = levelPlan.regionPlans[regionIndexByRef.get(region) ?? 0]
+        if (regionPlan?.rasterBoundaryContours) {
+          appendAll(boundaryContours, regionPlan.rasterBoundaryContours)
+        } else {
+          appendAll(boundaryContours, applyContourDirection(buildContourLoops([region]), resolved.direction))
+        }
+        const regionSegs = regionPlan?.rasterSegments
+          ?? buildPocketParallelSegments([region], resolved.effectiveStepover, operation.pocketAngle)
+        const flipParity = orderedIdx % 2 === 1
+        for (let si = 0; si < regionSegs.length; si += 1) {
+          const seg = regionSegs[si]
+          segments.push(flipParity ? [...seg].reverse() : seg)
+        }
+      }
       if (boundaryContours.length === 0 && segments.length === 0) {
         continue
       }
@@ -780,7 +818,7 @@ function emitRoughSurfaceFromPlans(
       ): ToolpathPoint | null =>
         cutOffsetRegionNode(
           allMoves,
-          regionPlan.baseTree ?? buildOffsetRegionTree(region, resolved.effectiveStepover, islandJoinType),
+          regionPlan.baseTree ?? buildOffsetRegionTree(region, resolved.effectiveStepover, islandJoinType, ROUGH_CLIPPER_OPTIONS),
           level.z,
           resolved.safeZ,
           resolved.maxLinkDistance,
@@ -810,13 +848,15 @@ function emitRoughSurfaceFromPlans(
           levelTrochoidalPlan.inset,
           ClipperLib.JoinType.jtMiter,
           islandJoinType,
+          ROUGH_CLIPPER_OPTIONS,
         )) {
-          const tree = buildOffsetRegionTree(guideRegion, levelTrochoidalPlan.stepover, islandJoinType)
+          const tree = buildOffsetRegionTree(guideRegion, levelTrochoidalPlan.stepover, islandJoinType, ROUGH_CLIPPER_OPTIONS)
           appendResidualCoreGuides(
             tree,
             levelTrochoidalPlan.channelWidth,
             resolved.tool.diameter,
             islandJoinType,
+            ROUGH_CLIPPER_OPTIONS,
           )
           currentPosition = cutOffsetRegionNode(
             allMoves,

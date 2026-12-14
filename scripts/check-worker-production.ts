@@ -226,11 +226,18 @@ async function main(): Promise<void> {
     meshSimdChunks.length === 1,
     `expected 1, found ${meshSimdChunks.length}`,
   )
+  const clipper2Chunks = assets.filter((name) => /^clipper2_simd128-.*\.wasm$/.test(name))
+  check(
+    `the build emits exactly one clipper2_simd128 WASM chunk (${clipper2Chunks.join(', ') || 'none'})`,
+    clipper2Chunks.length === 1,
+    `expected 1, found ${clipper2Chunks.length}`,
+  )
   if (
     workerChunks.length !== 1
     || angleChunks.length !== 1
     || subChunks.length !== 1
     || meshSimdChunks.length !== 1
+    || clipper2Chunks.length !== 1
   ) {
     console.log(`\n${passed} passed, ${failed} failed`)
     process.exit(1)
@@ -453,6 +460,40 @@ async function main(): Promise<void> {
       nestedProbe.ok,
       nestedProbe.detail,
     )
+
+    {
+      const clipper2WasmProbe = await page.evaluate(async (fileName: string) => {
+        const url = new URL(`./assets/${fileName}`, location.href)
+        const response = await fetch(url)
+        const contentType = response.headers.get('content-type') ?? ''
+        const bytes = new Uint8Array(await response.arrayBuffer())
+        const valid = WebAssembly.validate(bytes)
+        let instantiated = false
+        if (valid) {
+          const compiled = await WebAssembly.instantiate(bytes, {})
+          instantiated = typeof compiled.instance.exports.wasm_clipper_boolean === 'function'
+            && typeof compiled.instance.exports.wasm_clipper_offset === 'function'
+            && typeof compiled.instance.exports.wasm_clipper_point_in_polygon === 'function'
+            && typeof compiled.instance.exports.wasm_clipper_area === 'function'
+        }
+        return {
+          status: response.status,
+          contentType,
+          byteLength: bytes.byteLength,
+          valid,
+          instantiated,
+        }
+      }, clipper2Chunks[0])
+
+      check(
+        `clipper2_simd128.wasm loads under nested path with 200 application/wasm (${clipper2WasmProbe.byteLength} bytes)`,
+        clipper2WasmProbe.status === 200
+          && clipper2WasmProbe.contentType.includes('application/wasm')
+          && clipper2WasmProbe.valid
+          && clipper2WasmProbe.instantiated,
+        JSON.stringify(clipper2WasmProbe),
+      )
+    }
 
     check(
       'no nested worker request failed or returned 4xx/5xx under the nested path',

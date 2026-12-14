@@ -1,0 +1,60 @@
+#pragma once
+
+#include <algorithm>
+#include <deque>
+#include <functional>
+#include <utility>
+#include <vector>
+
+namespace std {
+
+template <class T, class Container = deque<T>>
+class queue {
+  Container c;
+public:
+  using value_type = T;
+  using size_type = typename Container::size_type;
+  using reference = T&;
+  using const_reference = const T&;
+
+  queue() = default;
+  bool empty() const { return c.empty(); }
+  size_type size() const { return c.size(); }
+  reference front() { return c.front(); }
+  const_reference front() const { return c.front(); }
+  reference back() { return c.back(); }
+  const_reference back() const { return c.back(); }
+  void push(const T& v) { c.push_back(v); }
+  void push(T&& v) { c.push_back(std::move(v)); }
+  void pop() { c.pop_front(); }
+};
+
+template <class T, class Container = vector<T>, class Compare = less<typename Container::value_type>>
+class priority_queue {
+  Container c;
+  Compare comp;
+public:
+  using value_type = T;
+  using size_type = typename Container::size_type;
+  using const_reference = const T&;
+
+  priority_queue() = default;
+  explicit priority_queue(const Compare& compare) : comp(compare) {}
+  bool empty() const { return c.empty(); }
+  size_type size() const { return c.size(); }
+  const_reference top() const { return c.front(); }
+  void push(const T& v) {
+    c.push_back(v);
+    push_heap(c.begin(), c.end(), comp);
+  }
+  void push(T&& v) {
+    c.push_back(std::move(v));
+    push_heap(c.begin(), c.end(), comp);
+  }
+  void pop() {
+    pop_heap(c.begin(), c.end(), comp);
+    c.pop_back();
+  }
+};
+
+}

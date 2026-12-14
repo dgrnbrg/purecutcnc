@@ -66,7 +66,14 @@ import { addFeatureTopZs, buildRetainedMaterial, containingAddFeatures, type Ret
 import { appendAll } from './appendAll'
 import { barSectionAtZ, clipPathsToBarSection, type BarSection } from './barSection'
 import { appendUniqueWarning } from './warningDedup'
-import { restoreCurveChords, serializeCurveChords, type SerializedCurveChord } from './curveChordEvidence'
+import {
+  restoreCurveChords,
+  serializeCurveChords,
+  type CurveClipperOptions,
+  type SerializedCurveChord,
+} from './curveChordEvidence'
+
+const STEPDOWN_CLIPPER_OPTIONS: CurveClipperOptions = { useClipper2Wasm: true }
 import type { ComputeJob, ComputeKernelInstance } from '../computePool/protocol'
 import {
   SURFACE_KERNEL_IDS,
@@ -401,11 +408,16 @@ export function createStepdownLevelKernelInstance(
           const item = job.payload.items[idx]
           restoreCurveChords(item.levelOutlinePaths, item.levelOutlineChords)
           restoreCurveChords(item.protectedAtLevel, item.protectedAtLevelChords)
-          let clearablePaths = differenceClipperPaths(item.levelOutlinePaths, item.protectedAtLevel)
+          let clearablePaths = differenceClipperPaths(item.levelOutlinePaths, item.protectedAtLevel, STEPDOWN_CLIPPER_OPTIONS)
           if (clearablePaths.length > 0) {
             clearablePaths = offsetClipperPaths(
-              offsetClipperPaths(clearablePaths, -(setup.cleanupEpsilon + item.appliedDecimation)),
+              offsetClipperPaths(
+                clearablePaths,
+                -(setup.cleanupEpsilon + item.appliedDecimation),
+                STEPDOWN_CLIPPER_OPTIONS,
+              ),
               setup.cleanupEpsilon,
+              STEPDOWN_CLIPPER_OPTIONS,
             )
             if (item.barSection) {
               clearablePaths = item.barSection.halfWidth <= 0
@@ -416,8 +428,9 @@ export function createStepdownLevelKernelInstance(
           let baseRegions: ResolvedPocketRegion[] = []
           let insetRegions: ResolvedPocketRegion[] = []
           if (clearablePaths.length > 0) {
-            baseRegions = polyTreeToRegions(executeDifference(clearablePaths, []), [], [])
-            insetRegions = baseRegions.flatMap((baseRegion) => buildInsetRegions(baseRegion, item.initialInset))
+            baseRegions = polyTreeToRegions(executeDifference(clearablePaths, [], STEPDOWN_CLIPPER_OPTIONS), [], [])
+            insetRegions = baseRegions.flatMap((baseRegion) =>
+              buildInsetRegions(baseRegion, item.initialInset, undefined, undefined, STEPDOWN_CLIPPER_OPTIONS))
           }
           const clearableChords = serializeCurveChords(clearablePaths)
           const baseRegionChords = serializeCurveChords(collectPocketRegionContours(baseRegions))
@@ -827,7 +840,7 @@ function runResolve3DSurfaceStepdownPipeline(
   const effectiveStepover = Math.max(stepoverDistance, minStepover)
 
   const modelSilhouettePaths = targetModels.flatMap(({ feature }) => modelSilhouetteClipperPaths(feature))
-  const silhouetteArea = calculateClipperArea(modelSilhouettePaths)
+  const silhouetteArea = calculateClipperArea(modelSilhouettePaths, STEPDOWN_CLIPPER_OPTIONS)
   // Keep the tool-center envelope tight to the model outer wall. Rough/cleanup
   // only need enough radial band to retain a machinable outer-wall pass; they
   // should not create an extra floor-width pocket around the model.
@@ -850,10 +863,10 @@ function runResolve3DSurfaceStepdownPipeline(
   // common case) builds exactly one envelope, identical to the pre-#674 one.
   // The shift only ever grows as levels are processed, so a level is never
   // measured against an envelope narrower than the protection reaching it.
-  const silhouetteUnion = unionClipperPaths(modelSilhouettePaths)
+  const silhouetteUnion = unionClipperPaths(modelSilhouettePaths, STEPDOWN_CLIPPER_OPTIONS)
   const baseSilhouetteOffset = 2 * initialInset + Math.max(minStepover, OUTER_WALL_MARGIN)
   const outlineForFootprint = (footprintPaths: ClipperPath[], shift: number): ClipperPath[] => {
-    let paths = offsetClipperPaths(footprintPaths, baseSilhouetteOffset + shift)
+    let paths = offsetClipperPaths(footprintPaths, baseSilhouetteOffset + shift, STEPDOWN_CLIPPER_OPTIONS)
     if (regionMask) {
       paths = resolveRegionDomainArea(paths, regionMask, initialInset)
     }
@@ -878,12 +891,13 @@ function runResolve3DSurfaceStepdownPipeline(
     }
   }
 
-  const modelFootprintPaths = unionClipperPaths(modelSilhouettePaths)
+  const modelFootprintPaths = unionClipperPaths(modelSilhouettePaths, STEPDOWN_CLIPPER_OPTIONS)
   const targetFeatureIds = new Set(target.featureIds)
   const relatedSubtracts = relatedSubtractFeatures(
     project,
     targetFeatureIds,
     modelFootprintPaths,
+    STEPDOWN_CLIPPER_OPTIONS,
   )
   // A model can be embedded directly in a containing Add instead of a 2D
   // subtract pocket. That Add's exposed top is the same lower machining bound
@@ -1108,7 +1122,7 @@ function runResolve3DSurfaceStepdownPipeline(
           }
         }
         if (pathsAtLevel.length > 0) {
-          cumulativeTargetSections = unionClipperPaths([...cumulativeTargetSections, ...pathsAtLevel])
+          cumulativeTargetSections = unionClipperPaths([...cumulativeTargetSections, ...pathsAtLevel], STEPDOWN_CLIPPER_OPTIONS)
         }
         targetSectionKeepOuts.push(cumulativeTargetSections)
       }
@@ -1129,7 +1143,7 @@ function runResolve3DSurfaceStepdownPipeline(
           const section = levelResult.models[mIdx].section
           if (section.paths.length > 0) {
             if (section.deviation > 0) {
-              appendAll(pathsAtLevel, offsetClipperPaths(section.paths, section.deviation))
+              appendAll(pathsAtLevel, offsetClipperPaths(section.paths, section.deviation, STEPDOWN_CLIPPER_OPTIONS))
             } else {
               appendAll(pathsAtLevel, section.paths)
             }
@@ -1138,7 +1152,7 @@ function runResolve3DSurfaceStepdownPipeline(
           }
         }
         if (pathsAtLevel.length > 0) {
-          cumulativeNeighbourSections = unionClipperPaths([...cumulativeNeighbourSections, ...pathsAtLevel])
+          cumulativeNeighbourSections = unionClipperPaths([...cumulativeNeighbourSections, ...pathsAtLevel], STEPDOWN_CLIPPER_OPTIONS)
         }
         neighbourSectionKeepOuts.push(cumulativeNeighbourSections)
       }
@@ -1226,7 +1240,7 @@ function runResolve3DSurfaceStepdownPipeline(
         if (undercutPaths.length === 0 && !hasOpenFallback && targetSectionKeepOuts[li] !== undefined) {
           cumulativeTargetAbove = targetSectionKeepOuts[li]
         } else if (pathsAtLevel.length > 0) {
-          cumulativeTargetAbove = unionClipperPaths([...cumulativeTargetAbove, ...pathsAtLevel])
+          cumulativeTargetAbove = unionClipperPaths([...cumulativeTargetAbove, ...pathsAtLevel], STEPDOWN_CLIPPER_OPTIONS)
         }
         const undercuts: ClipperPath[] = []
         for (const { feature } of targetModels) {
@@ -1237,7 +1251,7 @@ function runResolve3DSurfaceStepdownPipeline(
           }
         }
         if (undercuts.length > 0) {
-          cumulativeTargetAbove = unionClipperPaths([...cumulativeTargetAbove, ...undercuts])
+          cumulativeTargetAbove = unionClipperPaths([...cumulativeTargetAbove, ...undercuts], STEPDOWN_CLIPPER_OPTIONS)
           appendAll(undercutPaths, undercuts)
         }
         keepOutsByLevel.set(pz, cumulativeTargetAbove)
@@ -1271,7 +1285,7 @@ function runResolve3DSurfaceStepdownPipeline(
           sectionsAtLevel.set(desc.featureId, section)
           if (section.paths.length > 0) {
             if (section.deviation > 0) {
-              appendAll(pathsAtLevel, offsetClipperPaths(section.paths, section.deviation))
+              appendAll(pathsAtLevel, offsetClipperPaths(section.paths, section.deviation, STEPDOWN_CLIPPER_OPTIONS))
             } else {
               appendAll(pathsAtLevel, section.paths)
             }
@@ -1284,7 +1298,7 @@ function runResolve3DSurfaceStepdownPipeline(
         if (undercutPaths.length === 0 && !hasWarningPath && neighbourSectionKeepOuts[li] !== undefined) {
           cumulativeNeighbourAbove = neighbourSectionKeepOuts[li]
         } else if (pathsAtLevel.length > 0) {
-          cumulativeNeighbourAbove = unionClipperPaths([...cumulativeNeighbourAbove, ...pathsAtLevel])
+          cumulativeNeighbourAbove = unionClipperPaths([...cumulativeNeighbourAbove, ...pathsAtLevel], STEPDOWN_CLIPPER_OPTIONS)
         }
         const undercuts: ClipperPath[] = []
         for (const desc of neighbourDescriptors) {
@@ -1296,7 +1310,7 @@ function runResolve3DSurfaceStepdownPipeline(
           }
         }
         if (undercuts.length > 0) {
-          cumulativeNeighbourAbove = unionClipperPaths([...cumulativeNeighbourAbove, ...undercuts])
+          cumulativeNeighbourAbove = unionClipperPaths([...cumulativeNeighbourAbove, ...undercuts], STEPDOWN_CLIPPER_OPTIONS)
           appendAll(undercutPaths, undercuts)
         }
         keepOutsByLevel.set(pz, cumulativeNeighbourAbove)
@@ -1310,7 +1324,7 @@ function runResolve3DSurfaceStepdownPipeline(
     const floorFootprintPaths = useModelFloorEnvelope
       ? modelKeepOutsByLevel?.get(envelopeProtectionLevels[envelopeProtectionLevels.length - 1]) ?? []
       : undercutPaths.length > 0
-        ? unionClipperPaths([...silhouetteUnion, ...undercutPaths])
+        ? unionClipperPaths([...silhouetteUnion, ...undercutPaths], STEPDOWN_CLIPPER_OPTIONS)
         : []
     const pocketEnvelopeCache = new Map<number, ClipperPath[]>()
     const pocketEnvelopeForShift = (shift: number): ClipperPath[] => {
@@ -1349,7 +1363,7 @@ function runResolve3DSurfaceStepdownPipeline(
         retainedByAddSet.set(key, material)
       }
       const footprint = material?.footprintAbove(protectionZ) ?? []
-      return footprint.length > 0 && intersectClipperPaths(footprint, envelopePaths).length > 0 ? footprint : []
+      return footprint.length > 0 && intersectClipperPaths(footprint, envelopePaths, STEPDOWN_CLIPPER_OPTIONS).length > 0 ? footprint : []
     }
 
     const targetSectionAt = (levelIdx: number): ModelSection => {
@@ -1373,7 +1387,7 @@ function runResolve3DSurfaceStepdownPipeline(
           appendUniqueWarning(warnings, { code: 'surface3dOpenMesh' })
         }
       }
-      return { paths: unionClipperPaths(paths), deviation, openChainCount: 0 }
+      return { paths: unionClipperPaths(paths, STEPDOWN_CLIPPER_OPTIONS), deviation, openChainCount: 0 }
     }
 
     const workItems: StepdownLevelWorkItem[] = []
@@ -1398,13 +1412,14 @@ function runResolve3DSurfaceStepdownPipeline(
           relatedSubtracts
             .filter((subtract) => z >= subtract.bottomZ - 1e-9)
             .flatMap((subtract) => subtract.paths),
+          STEPDOWN_CLIPPER_OPTIONS,
         )
         : []
       const outlinePaths = floorFootprintPaths.length > 0
         ? pocketEnvelopeForShift(2 * appliedDecimation)
         : outlineForShift(2 * appliedDecimation)
       const levelOutlinePaths = relatedSubtracts.length > 0
-        ? intersectClipperPaths(outlinePaths, activeSubtractPaths)
+        ? intersectClipperPaths(outlinePaths, activeSubtractPaths, STEPDOWN_CLIPPER_OPTIONS)
         : outlinePaths
 
       if (levelOutlinePaths.length === 0) {
@@ -1417,7 +1432,7 @@ function runResolve3DSurfaceStepdownPipeline(
       const modelKeepOutPaths = modelKeepOutsByLevel?.get(protectionZ) ?? []
       appendClampBlockedWarnings(
         warnings,
-        clampsBlockingArea(project, levelOutlinePaths, { z, expansion: initialInset }),
+        clampsBlockingArea(project, levelOutlinePaths, { z, expansion: initialInset, useClipper2Wasm: true }),
       )
       const surroundingProtectedPaths = buildProtectedFootprintPaths(project, {
         targetFeatureIds: new Set(target.featureIds),
@@ -1429,6 +1444,7 @@ function runResolve3DSurfaceStepdownPipeline(
         machiningEnvelopePaths: levelOutlinePaths,
         excludeModels: protectsNeighbourMeshes,
         protectBelowBottom: protectsNeighbourMeshes,
+        useClipper2Wasm: true,
       })
       const retainedPaths = retainedPathsAtLevel(protectionZ, levelOutlinePaths)
 
@@ -1462,20 +1478,20 @@ function runResolve3DSurfaceStepdownPipeline(
         ...surroundingProtectedPaths,
         ...retainedPaths,
         ...neighbourKeepOutPaths,
-      ])
+      ], STEPDOWN_CLIPPER_OPTIONS)
 
       if (modelSection.openChainCount > 0 && slicePaths.length === 0) {
         protectedAtLevel = unionClipperPaths([
           ...protectedAtLevel,
           ...modelFootprintPaths,
-        ])
+        ], STEPDOWN_CLIPPER_OPTIONS)
         if (!usedOpenSliceFallback) {
           warnings.push({ code: 'surface3dOpenMesh' })
           usedOpenSliceFallback = true
         }
       }
 
-      const sliceArea = calculateClipperArea(slicePaths)
+      const sliceArea = calculateClipperArea(slicePaths, STEPDOWN_CLIPPER_OPTIONS)
       const isCriticalFloorLevel = criticalLevels.some((criticalLevel) => sameZ(criticalLevel, z))
       const levelOutlineChords = serializeCurveChords(levelOutlinePaths)
       const protectedAtLevelChords = serializeCurveChords(protectedAtLevel)
@@ -1503,12 +1519,12 @@ function runResolve3DSurfaceStepdownPipeline(
         protectedAbovePaths = unionClipperPaths([
           ...protectedAbovePaths,
           ...solidFloorPaths,
-        ])
+        ], STEPDOWN_CLIPPER_OPTIONS)
       } else if (slicePaths.length > 0) {
         protectedAbovePaths = unionClipperPaths([
           ...protectedAbovePaths,
           ...slicePaths,
-        ])
+        ], STEPDOWN_CLIPPER_OPTIONS)
       }
     }
 
@@ -1660,7 +1676,7 @@ function runResolve3DSurfaceStepdownPipeline(
       const folded = foldSliceResultsAndBuildWork(sliceOutputs, targetSectionKeepOuts, neighbourSectionKeepOuts)
       if (folded.aborted) return folded.aborted
 
-      if (folded.workItems.length < 8) {
+      if (folded.workItems.length < 2) {
         const localLevelInstance = createStepdownLevelKernelInstance(levelSetup)
         const levelOutputs = folded.workItems.length > 0
           ? localLevelInstance.run([{ jobIndex: 0, payload: { items: folded.workItems } }])[0].payload.items

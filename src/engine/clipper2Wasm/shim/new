@@ -1,0 +1,20 @@
+#pragma once
+
+#include <cstddef>
+
+namespace std {
+struct nothrow_t { explicit nothrow_t() = default; };
+inline constexpr nothrow_t nothrow{};
+}
+
+void* operator new(std::size_t size);
+void* operator new[](std::size_t size);
+void operator delete(void* ptr) noexcept;
+void operator delete[](void* ptr) noexcept;
+void operator delete(void* ptr, std::size_t) noexcept;
+void operator delete[](void* ptr, std::size_t) noexcept;
+
+inline void* operator new(std::size_t, void* ptr) noexcept { return ptr; }
+inline void* operator new[](std::size_t, void* ptr) noexcept { return ptr; }
+inline void operator delete(void*, void*) noexcept {}
+inline void operator delete[](void*, void*) noexcept {}

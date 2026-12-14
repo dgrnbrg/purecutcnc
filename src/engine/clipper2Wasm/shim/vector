@@ -1,0 +1,442 @@
+#pragma once
+
+#include <cstddef>
+#include <cstring>
+#include <initializer_list>
+#include <iterator>
+#include <new>
+#include <type_traits>
+#include <utility>
+
+namespace std {
+
+template <class Ptr>
+class vec_iter {
+  Ptr p_ = nullptr;
+  template <class> friend class vec_iter;
+public:
+  using iterator_category = random_access_iterator_tag;
+  using value_type = remove_const_t<remove_reference_t<decltype(*declval<Ptr>())>>;
+  using difference_type = ptrdiff_t;
+  using pointer = Ptr;
+  using reference = decltype(*declval<Ptr>());
+
+  constexpr vec_iter() noexcept = default;
+  constexpr explicit vec_iter(Ptr p) noexcept : p_(p) {}
+  template <class U, class = enable_if_t<!is_same_v<U, Ptr> && is_same_v<const remove_const_t<remove_reference_t<decltype(*declval<U>())>>*, Ptr>>>
+  constexpr vec_iter(const vec_iter<U>& other) noexcept : p_(other.p_) {}
+
+  constexpr Ptr base() const noexcept { return p_; }
+  constexpr reference operator*() const noexcept { return *p_; }
+  constexpr pointer operator->() const noexcept { return p_; }
+  constexpr reference operator[](difference_type n) const noexcept { return p_[n]; }
+
+  constexpr vec_iter& operator++() noexcept { ++p_; return *this; }
+  constexpr vec_iter operator++(int) noexcept { vec_iter t(*this); ++p_; return t; }
+  constexpr vec_iter& operator--() noexcept { --p_; return *this; }
+  constexpr vec_iter operator--(int) noexcept { vec_iter t(*this); --p_; return t; }
+  constexpr vec_iter& operator+=(difference_type n) noexcept { p_ += n; return *this; }
+  constexpr vec_iter& operator-=(difference_type n) noexcept { p_ -= n; return *this; }
+
+  friend constexpr vec_iter operator+(vec_iter it, difference_type n) noexcept { return vec_iter(it.p_ + n); }
+  friend constexpr vec_iter operator+(difference_type n, vec_iter it) noexcept { return vec_iter(it.p_ + n); }
+  friend constexpr vec_iter operator-(vec_iter it, difference_type n) noexcept { return vec_iter(it.p_ - n); }
+  friend constexpr difference_type operator-(vec_iter a, vec_iter b) noexcept { return a.p_ - b.p_; }
+
+  friend constexpr bool operator==(vec_iter a, vec_iter b) noexcept { return a.p_ == b.p_; }
+  friend constexpr bool operator!=(vec_iter a, vec_iter b) noexcept { return a.p_ != b.p_; }
+  friend constexpr bool operator<(vec_iter a, vec_iter b) noexcept { return a.p_ < b.p_; }
+  friend constexpr bool operator<=(vec_iter a, vec_iter b) noexcept { return a.p_ <= b.p_; }
+  friend constexpr bool operator>(vec_iter a, vec_iter b) noexcept { return a.p_ > b.p_; }
+  friend constexpr bool operator>=(vec_iter a, vec_iter b) noexcept { return a.p_ >= b.p_; }
+};
+
+template <class Ptr1, class Ptr2>
+constexpr bool operator==(vec_iter<Ptr1> a, vec_iter<Ptr2> b) noexcept { return a.base() == b.base(); }
+template <class Ptr1, class Ptr2>
+constexpr bool operator!=(vec_iter<Ptr1> a, vec_iter<Ptr2> b) noexcept { return a.base() != b.base(); }
+
+template <class Iter>
+class vec_reverse_iter {
+  Iter cur_;
+  template <class> friend class vec_reverse_iter;
+public:
+  using iterator_category = typename iterator_traits<Iter>::iterator_category;
+  using value_type = typename iterator_traits<Iter>::value_type;
+  using difference_type = typename iterator_traits<Iter>::difference_type;
+  using pointer = typename iterator_traits<Iter>::pointer;
+  using reference = typename iterator_traits<Iter>::reference;
+
+  constexpr vec_reverse_iter() = default;
+  constexpr explicit vec_reverse_iter(Iter it) : cur_(it) {}
+  template <class U, class = enable_if_t<!is_same_v<U, Iter>>>
+  constexpr vec_reverse_iter(const vec_reverse_iter<U>& other) : cur_(other.cur_) {}
+  constexpr Iter base() const { return cur_; }
+
+  constexpr reference operator*() const {
+    Iter tmp = cur_;
+    return *(--tmp);
+  }
+  constexpr pointer operator->() const {
+    Iter tmp = cur_;
+    --tmp;
+    return tmp.operator->();
+  }
+  constexpr vec_reverse_iter& operator++() { --cur_; return *this; }
+  constexpr vec_reverse_iter operator++(int) { vec_reverse_iter t(*this); --cur_; return t; }
+  constexpr vec_reverse_iter& operator--() { ++cur_; return *this; }
+  constexpr vec_reverse_iter operator--(int) { vec_reverse_iter t(*this); ++cur_; return t; }
+};
+
+template <class It1, class It2>
+constexpr bool operator==(const vec_reverse_iter<It1>& a, const vec_reverse_iter<It2>& b) {
+  return a.base() == b.base();
+}
+template <class It1, class It2>
+constexpr bool operator!=(const vec_reverse_iter<It1>& a, const vec_reverse_iter<It2>& b) {
+  return a.base() != b.base();
+}
+
+template <class T>
+class vector {
+  T* data_ = nullptr;
+  size_t size_ = 0;
+  size_t cap_ = 0;
+
+  static T* alloc_raw(size_t n) {
+    if (n == 0) return nullptr;
+    return static_cast<T*>(::operator new(n * sizeof(T)));
+  }
+
+  static void free_raw(T* p) noexcept {
+    if (p) ::operator delete(p);
+  }
+
+  static void destroy_range(T* first, T* last) noexcept {
+    if constexpr (!is_trivially_destructible_v<T>) {
+      for (T* p = first; p != last; ++p) p->~T();
+    }
+  }
+
+  void reallocate(size_t new_cap) {
+    T* new_data = alloc_raw(new_cap);
+    if constexpr (is_trivially_copyable_v<T>) {
+      if (size_ > 0) memcpy(new_data, data_, size_ * sizeof(T));
+    } else {
+      for (size_t i = 0; i < size_; ++i) {
+        ::new (static_cast<void*>(new_data + i)) T(std::move(data_[i]));
+      }
+      destroy_range(data_, data_ + size_);
+    }
+    free_raw(data_);
+    data_ = new_data;
+    cap_ = new_cap;
+  }
+
+  size_t next_cap(size_t min_cap) const noexcept {
+    size_t doubled = cap_ > 0 ? cap_ * 2 : 8;
+    return doubled > min_cap ? doubled : min_cap;
+  }
+
+public:
+  using value_type = T;
+  using size_type = size_t;
+  using difference_type = ptrdiff_t;
+  using reference = T&;
+  using const_reference = const T&;
+  using pointer = T*;
+  using const_pointer = const T*;
+  using iterator = vec_iter<T*>;
+  using const_iterator = vec_iter<const T*>;
+  using reverse_iterator = vec_reverse_iter<iterator>;
+  using const_reverse_iterator = vec_reverse_iter<const_iterator>;
+
+  vector() noexcept = default;
+
+  explicit vector(size_t count) {
+    if (count > 0) {
+      data_ = alloc_raw(count);
+      cap_ = count;
+      for (size_t i = 0; i < count; ++i) ::new (static_cast<void*>(data_ + i)) T();
+      size_ = count;
+    }
+  }
+
+  vector(size_t count, const T& value) {
+    if (count > 0) {
+      data_ = alloc_raw(count);
+      cap_ = count;
+      for (size_t i = 0; i < count; ++i) ::new (static_cast<void*>(data_ + i)) T(value);
+      size_ = count;
+    }
+  }
+
+  vector(initializer_list<T> init) {
+    assign(init.begin(), init.end());
+  }
+
+  template <class InputIt, class = enable_if_t<!is_integral_v<InputIt>>>
+  vector(InputIt first, InputIt last) {
+    assign(first, last);
+  }
+
+  vector(const vector& other) {
+    if (other.size_ > 0) {
+      data_ = alloc_raw(other.size_);
+      cap_ = other.size_;
+      if constexpr (is_trivially_copyable_v<T>) {
+        memcpy(data_, other.data_, other.size_ * sizeof(T));
+      } else {
+        for (size_t i = 0; i < other.size_; ++i) {
+          ::new (static_cast<void*>(data_ + i)) T(other.data_[i]);
+        }
+      }
+      size_ = other.size_;
+    }
+  }
+
+  vector(vector&& other) noexcept : data_(other.data_), size_(other.size_), cap_(other.cap_) {
+    other.data_ = nullptr;
+    other.size_ = 0;
+    other.cap_ = 0;
+  }
+
+  ~vector() {
+    clear();
+    free_raw(data_);
+    data_ = nullptr;
+    cap_ = 0;
+  }
+
+  vector& operator=(const vector& other) {
+    if (this == &other) return *this;
+    if (other.size_ <= cap_) {
+      clear();
+      if constexpr (is_trivially_copyable_v<T>) {
+        if (other.size_ > 0) memcpy(data_, other.data_, other.size_ * sizeof(T));
+      } else {
+        for (size_t i = 0; i < other.size_; ++i) {
+          ::new (static_cast<void*>(data_ + i)) T(other.data_[i]);
+        }
+      }
+      size_ = other.size_;
+    } else {
+      vector tmp(other);
+      swap(tmp);
+    }
+    return *this;
+  }
+
+  vector& operator=(vector&& other) noexcept {
+    if (this != &other) {
+      clear();
+      free_raw(data_);
+      data_ = other.data_;
+      size_ = other.size_;
+      cap_ = other.cap_;
+      other.data_ = nullptr;
+      other.size_ = 0;
+      other.cap_ = 0;
+    }
+    return *this;
+  }
+
+  template <class InputIt, class = enable_if_t<!is_integral_v<InputIt>>>
+  void assign(InputIt first, InputIt last) {
+    clear();
+    for (; first != last; ++first) push_back(*first);
+  }
+
+  void assign(size_t count, const T& value) {
+    clear();
+    reserve(count);
+    for (size_t i = 0; i < count; ++i) ::new (static_cast<void*>(data_ + i)) T(value);
+    size_ = count;
+  }
+
+  void swap(vector& other) noexcept {
+    T* td = data_; data_ = other.data_; other.data_ = td;
+    size_t ts = size_; size_ = other.size_; other.size_ = ts;
+    size_t tc = cap_; cap_ = other.cap_; other.cap_ = tc;
+  }
+
+  T* data() noexcept { return data_; }
+  const T* data() const noexcept { return data_; }
+  size_t size() const noexcept { return size_; }
+  size_t capacity() const noexcept { return cap_; }
+  bool empty() const noexcept { return size_ == 0; }
+
+  T& operator[](size_t i) noexcept { return data_[i]; }
+  const T& operator[](size_t i) const noexcept { return data_[i]; }
+  T& at(size_t i) noexcept { return data_[i]; }
+  const T& at(size_t i) const noexcept { return data_[i]; }
+  T& front() noexcept { return data_[0]; }
+  const T& front() const noexcept { return data_[0]; }
+  T& back() noexcept { return data_[size_ - 1]; }
+  const T& back() const noexcept { return data_[size_ - 1]; }
+
+  iterator begin() noexcept { return iterator(data_); }
+  const_iterator begin() const noexcept { return const_iterator(data_); }
+  const_iterator cbegin() const noexcept { return const_iterator(data_); }
+  iterator end() noexcept { return iterator(data_ + size_); }
+  const_iterator end() const noexcept { return const_iterator(data_ + size_); }
+  const_iterator cend() const noexcept { return const_iterator(data_ + size_); }
+
+  reverse_iterator rbegin() noexcept { return reverse_iterator(end()); }
+  const_reverse_iterator rbegin() const noexcept { return const_reverse_iterator(end()); }
+  const_reverse_iterator crbegin() const noexcept { return const_reverse_iterator(cend()); }
+  reverse_iterator rend() noexcept { return reverse_iterator(begin()); }
+  const_reverse_iterator rend() const noexcept { return const_reverse_iterator(begin()); }
+  const_reverse_iterator crend() const noexcept { return const_reverse_iterator(cbegin()); }
+
+  void reserve(size_t new_cap) {
+    if (new_cap > cap_) reallocate(new_cap);
+  }
+
+  void clear() noexcept {
+    destroy_range(data_, data_ + size_);
+    size_ = 0;
+  }
+
+  void resize(size_t new_size) {
+    if (new_size < size_) {
+      destroy_range(data_ + new_size, data_ + size_);
+      size_ = new_size;
+    } else if (new_size > size_) {
+      reserve(new_size);
+      for (size_t i = size_; i < new_size; ++i) {
+        ::new (static_cast<void*>(data_ + i)) T();
+      }
+      size_ = new_size;
+    }
+  }
+
+  void resize(size_t new_size, const T& value) {
+    if (new_size < size_) {
+      destroy_range(data_ + new_size, data_ + size_);
+      size_ = new_size;
+    } else if (new_size > size_) {
+      reserve(new_size);
+      for (size_t i = size_; i < new_size; ++i) {
+        ::new (static_cast<void*>(data_ + i)) T(value);
+      }
+      size_ = new_size;
+    }
+  }
+
+  template <class... Args>
+  T& emplace_back(Args&&... args) {
+    if (size_ == cap_) {
+      size_t nc = next_cap(size_ + 1);
+      T* new_data = alloc_raw(nc);
+      ::new (static_cast<void*>(new_data + size_)) T(std::forward<Args>(args)...);
+      if constexpr (is_trivially_copyable_v<T>) {
+        if (size_ > 0) memcpy(new_data, data_, size_ * sizeof(T));
+      } else {
+        for (size_t i = 0; i < size_; ++i) {
+          ::new (static_cast<void*>(new_data + i)) T(std::move(data_[i]));
+        }
+        destroy_range(data_, data_ + size_);
+      }
+      free_raw(data_);
+      data_ = new_data;
+      cap_ = nc;
+      size_ += 1;
+      return data_[size_ - 1];
+    }
+    ::new (static_cast<void*>(data_ + size_)) T(std::forward<Args>(args)...);
+    size_ += 1;
+    return data_[size_ - 1];
+  }
+
+  void push_back(const T& value) { emplace_back(value); }
+  void push_back(T&& value) { emplace_back(std::move(value)); }
+
+  void pop_back() noexcept {
+    if (size_ > 0) {
+      size_ -= 1;
+      if constexpr (!is_trivially_destructible_v<T>) {
+        data_[size_].~T();
+      }
+    }
+  }
+
+  iterator erase(const_iterator pos) {
+    size_t idx = static_cast<size_t>(pos.base() - data_);
+    for (size_t i = idx; i + 1 < size_; ++i) {
+      data_[i] = std::move(data_[i + 1]);
+    }
+    pop_back();
+    return iterator(data_ + idx);
+  }
+
+  iterator erase(const_iterator first, const_iterator last) {
+    size_t idx = static_cast<size_t>(first.base() - data_);
+    size_t count = static_cast<size_t>(last.base() - first.base());
+    if (count == 0) return iterator(data_ + idx);
+    for (size_t i = idx; i + count < size_; ++i) {
+      data_[i] = std::move(data_[i + count]);
+    }
+    destroy_range(data_ + size_ - count, data_ + size_);
+    size_ -= count;
+    return iterator(data_ + idx);
+  }
+
+  iterator insert(const_iterator pos, const T& value) {
+    size_t idx = static_cast<size_t>(pos.base() - data_);
+    if (size_ == cap_) {
+      size_t nc = next_cap(size_ + 1);
+      T* new_data = alloc_raw(nc);
+      ::new (static_cast<void*>(new_data + idx)) T(value);
+      for (size_t i = 0; i < idx; ++i) {
+        ::new (static_cast<void*>(new_data + i)) T(std::move(data_[i]));
+      }
+      for (size_t i = idx; i < size_; ++i) {
+        ::new (static_cast<void*>(new_data + i + 1)) T(std::move(data_[i]));
+      }
+      destroy_range(data_, data_ + size_);
+      free_raw(data_);
+      data_ = new_data;
+      cap_ = nc;
+      size_ += 1;
+      return iterator(data_ + idx);
+    }
+    if (idx == size_) {
+      ::new (static_cast<void*>(data_ + size_)) T(value);
+      size_ += 1;
+      return iterator(data_ + idx);
+    }
+    T copy_val(value);
+    ::new (static_cast<void*>(data_ + size_)) T(std::move(data_[size_ - 1]));
+    for (size_t i = size_ - 1; i > idx; --i) {
+      data_[i] = std::move(data_[i - 1]);
+    }
+    data_[idx] = std::move(copy_val);
+    size_ += 1;
+    return iterator(data_ + idx);
+  }
+
+  template <class InputIt, class = enable_if_t<!is_integral_v<InputIt>>>
+  iterator insert(const_iterator pos, InputIt first, InputIt last) {
+    size_t idx = static_cast<size_t>(pos.base() - data_);
+    size_t cur = idx;
+    for (; first != last; ++first, ++cur) {
+      insert(const_iterator(data_ + cur), *first);
+    }
+    return iterator(data_ + idx);
+  }
+
+  friend bool operator==(const vector& a, const vector& b) {
+    if (a.size_ != b.size_) return false;
+    for (size_t i = 0; i < a.size_; ++i) {
+      if (!(a.data_[i] == b.data_[i])) return false;
+    }
+    return true;
+  }
+
+  friend bool operator!=(const vector& a, const vector& b) {
+    return !(a == b);
+  }
+};
+
+}

@@ -17,7 +17,7 @@
 import { findOperationTool } from '../../toolPolicy'
 import type { LinkedRestDomain } from './linkedRest'
 import ClipperLib from 'clipper-lib'
-import { createCurveClipper, offsetPathsWithCurves, sampledCutMove } from './curveChordEvidence'
+import { createCurveClipper, offsetPathsWithCurves, sampledCutMove, type CurveClipperOptions } from './curveChordEvidence'
 import type { ToolpathWarning } from './warningCodes'
 import { appendUniqueWarning } from './warningDedup'
 import { addOpenSubject, openPathsFromPolyTree } from '../clipperOpenPaths'
@@ -305,6 +305,7 @@ function offsetPaths(
   paths: ClipperPath[],
   delta: number,
   joinType: number = ClipperLib.JoinType.jtMiter,
+  options?: CurveClipperOptions,
 ): ClipperPath[] {
   if (paths.length === 0) {
     return []
@@ -315,11 +316,15 @@ function offsetPaths(
     Math.min(MAX_ROUND_JOIN_ARC_TOLERANCE, Math.abs(delta) * ROUND_JOIN_ARC_TOLERANCE_RATIO),
   )
   // Filter near-duplicate vertices (threshold: 1 Clipper unit ≈ 1/scale project units)
-  return offsetPathsWithCurves(paths, delta, joinType, arcTolerance).map(path => cleanClipperPath(path, 1.0))
+  return offsetPathsWithCurves(paths, delta, joinType, arcTolerance, options).map(path => cleanClipperPath(path, 1.0))
 }
 
-export function executeDifference(subjectPaths: ClipperPath[], clipPaths: ClipperPath[]): PolyTreeNode {
-  const clipper = createCurveClipper()
+export function executeDifference(
+  subjectPaths: ClipperPath[],
+  clipPaths: ClipperPath[],
+  options?: CurveClipperOptions,
+): PolyTreeNode {
+  const clipper = createCurveClipper(options)
   if (subjectPaths.length > 0) {
     clipper.AddPaths(subjectPaths, ClipperLib.PolyType.ptSubject, true)
   }
@@ -1487,18 +1492,19 @@ export function buildInsetRegions(
   delta: number,
   outerJoinType: number = ClipperLib.JoinType.jtMiter,
   islandJoinType: number = outerJoinType,
+  options?: CurveClipperOptions,
 ): ResolvedPocketRegion[] {
   const scale = DEFAULT_CLIPPER_SCALE
   const outerPath = toClipperPath(normalizeWinding(region.outer, false), scale)
   const islandPaths = region.islands.map((island) => toClipperPath(normalizeWinding(island, false), scale))
 
-  const insetOuterPaths = offsetPaths([outerPath], -delta * scale, outerJoinType)
+  const insetOuterPaths = offsetPaths([outerPath], -delta * scale, outerJoinType, options)
   if (insetOuterPaths.length === 0) {
     return []
   }
 
-  const expandedIslandPaths = offsetPaths(islandPaths, delta * scale, islandJoinType)
-  const clipped = executeDifference(insetOuterPaths, expandedIslandPaths)
+  const expandedIslandPaths = offsetPaths(islandPaths, delta * scale, islandJoinType, options)
+  const clipped = executeDifference(insetOuterPaths, expandedIslandPaths, options)
   return polyTreeToRegions(clipped, region.targetFeatureIds, region.islandFeatureIds, scale)
     .filter((nextRegion) => nextRegion.outer.length >= 3)
 }
@@ -2383,11 +2389,12 @@ export function buildOffsetRegionTree(
   region: ResolvedPocketRegion,
   stepoverDistance: number,
   islandJoinType: number = ClipperLib.JoinType.jtMiter,
+  options?: CurveClipperOptions,
 ): OffsetRegionNode {
-  const childRegions = buildInsetRegions(region, stepoverDistance, ClipperLib.JoinType.jtMiter, islandJoinType)
+  const childRegions = buildInsetRegions(region, stepoverDistance, ClipperLib.JoinType.jtMiter, islandJoinType, options)
   return {
     region,
-    children: childRegions.map((child) => buildOffsetRegionTree(child, stepoverDistance, islandJoinType)),
+    children: childRegions.map((child) => buildOffsetRegionTree(child, stepoverDistance, islandJoinType, options)),
   }
 }
 
@@ -2424,10 +2431,11 @@ export function appendResidualCoreGuides(
   channelWidth: number,
   toolDiameter: number,
   islandJoinType: number,
+  options?: CurveClipperOptions,
 ): void {
   if (node.children.length > 0) {
     for (const child of node.children) {
-      appendResidualCoreGuides(child, channelWidth, toolDiameter, islandJoinType)
+      appendResidualCoreGuides(child, channelWidth, toolDiameter, islandJoinType, options)
     }
     return
   }
@@ -2437,7 +2445,7 @@ export function appendResidualCoreGuides(
   if (!deepest) return
   const shortfall = deepest.radius - sweptHalfWidth
   if (!(shortfall > 0)) return
-  const extra = buildInsetRegions(node.region, shortfall, ClipperLib.JoinType.jtMiter, islandJoinType)
+  const extra = buildInsetRegions(node.region, shortfall, ClipperLib.JoinType.jtMiter, islandJoinType, options)
   node.children = extra.map((region) => ({ region, children: [] }))
 }
 
