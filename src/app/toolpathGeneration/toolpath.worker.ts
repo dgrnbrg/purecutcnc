@@ -53,12 +53,12 @@
  * left pending with the previous operation's geometry still attached.
  */
 
-import {
-  computeOperationToolpath,
-  computeOperationToolpathAsync,
-} from '../../engine/toolpaths/generateOperation'
+import { computeOperationToolpathAsync } from '../../engine/toolpaths/generateOperation'
 import { initMeshSimdWasm } from '../../engine/meshSimdWasm'
 import type { OperationToolpathEnvelope } from '../../engine/toolpaths/generateOperation'
+import { getRegisteredComputeKernel, type ComputeJob, type ComputeJobResult, type ComputeKernel } from '../../engine/computePool/protocol'
+import '../../engine/toolpaths/surfaceParallelKernels'
+import type { SurfaceComputeBatchOptions, SurfaceComputePoolProvider } from '../../engine/toolpaths/surfaceParallelKernels'
 import { clearImportedModelCaches } from '../../engine/importedMesh'
 import { createRotaryAnglePool } from '../../engine/toolpaths/rotaryAnglePool'
 import type { RotaryAnglePool, RotaryAnglePoolStats } from '../../engine/toolpaths/rotaryAnglePool'
@@ -69,6 +69,10 @@ import { createNestedWorkerTransport } from './nestedWorkerTransport'
 import type { NestedWorkerTransport } from './nestedWorkerTransport'
 import { createRotaryAnglePortTransport } from './rotaryAnglePortTransport'
 import type { RotaryAnglePortTransport } from './rotaryAnglePortTransport'
+import {
+  createToolpathWorkerSnapshotCache,
+  type ToolpathWorkerSnapshotCache,
+} from './toolpathWorkerSnapshotCache'
 import type { Project } from '../../types/project'
 import type {
   CompletedMessage,
@@ -104,6 +108,7 @@ interface InstalledSnapshot {
   snapshotId: number
   project: Project
   validatedFlatBottomClearance: Set<string>
+  completedCache: ToolpathWorkerSnapshotCache
 }
 
 let installed: InstalledSnapshot | null = null
@@ -223,11 +228,13 @@ function handleLoadSnapshot(message: MainToWorker & { kind: 'loadSnapshot' }): v
   // replacing a snapshot has to clear it here or a document's meshes accumulate
   // for the life of the worker.
   clearImportedModelCaches()
+  installed?.completedCache.clear()
   installed = {
     documentKey: message.documentKey,
     snapshotId: message.snapshotId,
     project: message.project,
     validatedFlatBottomClearance: new Set(),
+    completedCache: createToolpathWorkerSnapshotCache(),
   }
   post({ kind: 'snapshotReady', documentKey: message.documentKey, snapshotId: message.snapshotId })
 }
@@ -383,12 +390,43 @@ async function handleGenerate(identity: RequestIdentity, availableParallelism: n
 
   const transport = ensureNestedTransport(availableParallelism)
   transport.setActiveSignal(batchAbort.signal)
+  const snapshotContextKey = `${installed.documentKey}:${installed.snapshotId}`
+  const surfaceBatchPool: SurfaceComputePoolProvider | undefined = transport.supported
+    ? {
+        async runKernelBatch<TSetup, TJob, TResult>(
+          kernelId: string,
+          setup: TSetup,
+          jobs: readonly ComputeJob<TJob>[],
+          batchOptions?: SurfaceComputeBatchOptions,
+        ): Promise<readonly ComputeJobResult<TResult>[] | null> {
+          if (seq !== generation || batchAbort.signal.aborted || batchOptions?.signal?.aborted) {
+            throw new Error('generation superseded')
+          }
+          const kernel = getRegisteredComputeKernel(kernelId) as ComputeKernel<TSetup, TJob, TResult> | undefined
+          if (!kernel) return null
+          const pool = transport.getOrCreatePool(kernel)
+          return pool.runBatch(jobs, {
+            setup,
+            contextKey: batchOptions?.contextKey ?? snapshotContextKey,
+          })
+        },
+      }
+    : undefined
 
-  let envelope
+  const snapshotCache = installed.completedCache
+  let envelope: OperationToolpathEnvelope | null
   try {
-    envelope = computeOperationToolpath(installed.project, operation, {
+    envelope = await computeOperationToolpathAsync(installed.project, operation, {
       trace: identity.traceMode,
       validatedFlatBottomClearance: installed.validatedFlatBottomClearance,
+      signal: batchAbort.signal,
+      ...(surfaceBatchPool ? { surfaceBatchPool } : {}),
+      getCachedOperationResult: snapshotCache.asLookup(),
+      onOperationComputed: (computedOp, computedResult) => {
+        if (!identity.traceMode) {
+          snapshotCache.set(computedOp, computedResult)
+        }
+      },
     })
   } catch (error: unknown) {
     if (seq !== generation) return
@@ -410,6 +448,10 @@ async function handleGenerate(identity: RequestIdentity, availableParallelism: n
   if (!envelope) {
     fail(identity, { category: 'computation', message: 'no generator for operation kind', detail: operation.kind })
     return
+  }
+
+  if (!identity.traceMode) {
+    snapshotCache.set(operation, envelope.result)
   }
 
   postResult(identity, envelope, undefined)

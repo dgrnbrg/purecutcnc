@@ -17,13 +17,43 @@
 import { effectiveToolTipRadius } from '../../taperedBallGeometry'
 import type { Operation, Point } from '../../types/project'
 import type { Units } from '../../utils/units'
-import type { HeightMap } from './finishSurfaceParallel'
+import type { ComputeJob, ComputeKernelInstance } from '../computePool/protocol'
+import { buildExactCutterSupport } from './exactCutterSupport'
+import {
+  queryHeightMapTopZ,
+  safeToolTipZAt,
+  type HeightMap,
+} from './finishSurfaceParallel'
 import { DEFAULT_CLIPPER_SCALE, fromClipperPath } from './geometry'
-import { intersectClipperPaths, unionClipperPaths } from './modelProtection'
+import {
+  intersectClipperPaths,
+  safeSubtractBottomZAtPoint,
+  tabTopZAtPoint,
+  unionClipperPaths,
+  type buildExpandedTabFootprints,
+} from './modelProtection'
+import { buildRetainedMaterialCheck, type RetainedMaterial, type RetainedMaterialCheck } from './retainedMaterial'
 import { finishScallopSpacing, spacingToScallopHeight } from './scallopHeight'
+import {
+  SURFACE_KERNEL_IDS,
+  runSurfaceKernelBatch,
+  type SurfaceComputePoolProvider,
+} from './surfaceParallelKernels'
 import type { SurfaceInProcessStockMap } from './surfaceStockMap'
 import { planSurfaceRest3dPeel, type SurfaceRest3dPeelPlan } from './surfaceRest3dPeel'
 import type { ClipperPath, NormalizedTool } from './types'
+
+export interface PeelRegionRasterMask {
+  readonly width: number
+  readonly height: number
+  readonly originX: number
+  readonly originY: number
+  readonly cellSize: number
+  /** 0 = outside, 1 = strictly inside, 2 = boundary cell */
+  readonly cellClass: Uint8Array
+  /** Per-row sorted X-intervals `[x0_0, x1_0, ...]` for boundary-cell exact check */
+  readonly rowIntervals: readonly Float64Array[]
+}
 
 export interface SurfaceRest3DPlan {
   readonly restRegions: Point[][]
@@ -35,6 +65,55 @@ export interface SurfaceRest3DPlan {
 export interface SurfaceRest3DPlanWithPaths extends SurfaceRest3DPlan {
   readonly restClipperPaths: ClipperPath[]
   readonly peelPlan?: SurfaceRest3dPeelPlan
+  readonly rasterMask?: PeelRegionRasterMask
+}
+
+export type RestExpandedTabFootprint = ReturnType<typeof buildExpandedTabFootprints>[number]
+
+export interface RestFloorConstraintContext {
+  readonly stockFloor: number
+  readonly effectiveBottom: number
+  readonly tabFootprints: readonly RestExpandedTabFootprint[]
+  readonly relatedSubtracts: readonly {
+    readonly paths: ClipperPath[]
+    readonly bottomZ: number
+    readonly clearancePaths?: ClipperPath[]
+  }[]
+}
+
+export interface RestRetainedBand {
+  readonly bottomZ: number
+  readonly topZ: number
+  readonly paths: ClipperPath[]
+}
+
+export interface RestPlanDropSetup {
+  readonly heightMap: HeightMap
+  readonly positions: Float32Array
+  readonly index: Uint32Array
+  readonly tool: NormalizedTool
+  readonly axialLeave: number
+  readonly floor: RestFloorConstraintContext
+  readonly retainedBands: readonly RestRetainedBand[] | null
+}
+
+export interface RestPlanDropJob {
+  /** Flat array of `(row, col)` pairs `[row0, col0, row1, col1, ...]` */
+  readonly cellCoords: Int32Array
+}
+
+export interface RestPlanDropResult {
+  readonly cutZs: Float64Array
+}
+
+export interface PlanSurfaceRest3DAsyncOptions {
+  readonly surfaceBatchPool?: SurfaceComputePoolProvider
+  readonly surfaceMesh?: { readonly positions: Float32Array; readonly index: Uint32Array }
+  readonly axialLeave?: number
+  readonly floor?: RestFloorConstraintContext
+  readonly retainedBands?: readonly RestRetainedBand[] | null
+  readonly contextKey?: string
+  readonly signal?: AbortSignal
 }
 
 export interface AutoBlendOverlapParams {
@@ -305,6 +384,419 @@ function maskToClipperPaths(
   return unionClipperPaths(rectangles)
 }
 
+function pointInRowIntervals(x: number, intervals: Float64Array): boolean {
+  const pairCount = intervals.length >>> 1
+  if (pairCount === 0) return false
+  let lo = 0
+  let hi = pairCount - 1
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1
+    const base = mid << 1
+    if (x < intervals[base]) {
+      hi = mid - 1
+    } else if (x >= intervals[base + 1]) {
+      lo = mid + 1
+    } else {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Build an O(1) 2-bit raster cell mask + per-row sorted X-intervals from closed
+ * `regions` over `(width, height, originX, originY, cellSize)`.
+ */
+export function buildPeelRegionRasterMask(
+  regions: readonly (readonly { readonly x: number; readonly y: number }[])[],
+  width: number,
+  height: number,
+  originX: number,
+  originY: number,
+  cellSize: number,
+): PeelRegionRasterMask {
+  const w = Math.max(0, Math.floor(width))
+  const h = Math.max(0, Math.floor(height))
+  const cellClass = new Uint8Array(w * h)
+  const rowIntervals: Float64Array[] = new Array<Float64Array>(h)
+
+  if (w === 0 || h === 0 || !(cellSize > 0) || regions.length === 0) {
+    const empty = new Float64Array(0)
+    for (let r = 0; r < h; r += 1) rowIntervals[r] = empty
+    return { width: w, height: h, originX, originY, cellSize, cellClass, rowIntervals }
+  }
+
+  // Build Y-bucketed non-horizontal edges for O(rows + E_span) scanline construction.
+  const edgeAx: number[] = []
+  const edgeAy: number[] = []
+  const edgeBx: number[] = []
+  const edgeBy: number[] = []
+  const rowEdgeBuckets: number[][] = Array.from({ length: h }, () => [])
+
+  for (const loop of regions) {
+    const n = loop.length
+    if (n < 3) continue
+    for (let i = 0; i < n; i += 1) {
+      const a = loop[i]
+      const b = loop[(i + 1) % n]
+      if (a.y === b.y) continue
+      const yLo = a.y < b.y ? a.y : b.y
+      const yHi = a.y > b.y ? a.y : b.y
+      const r0 = Math.max(0, Math.floor((yLo - originY) / cellSize - 0.5))
+      const r1 = Math.min(h - 1, Math.ceil((yHi - originY) / cellSize - 0.5))
+      if (r0 > r1) continue
+      const eIdx = edgeAx.length
+      edgeAx.push(a.x)
+      edgeAy.push(a.y)
+      edgeBx.push(b.x)
+      edgeBy.push(b.y)
+      for (let r = r0; r <= r1; r += 1) {
+        rowEdgeBuckets[r].push(eIdx)
+      }
+    }
+  }
+
+  const empty = new Float64Array(0)
+  for (let row = 0; row < h; row += 1) {
+    const bucket = rowEdgeBuckets[row]
+    if (bucket.length === 0) {
+      rowIntervals[row] = empty
+      continue
+    }
+    const y = originY + (row + 0.5) * cellSize
+    const xs: number[] = []
+    for (let k = 0; k < bucket.length; k += 1) {
+      const e = bucket[k]
+      const ay = edgeAy[e]
+      const by = edgeBy[e]
+      const crosses = (ay <= y && by > y) || (by <= y && ay > y)
+      if (!crosses) continue
+      const t = (y - ay) / (by - ay)
+      xs.push(edgeAx[e] + (edgeBx[e] - edgeAx[e]) * t)
+    }
+    if (xs.length < 2) {
+      rowIntervals[row] = empty
+      continue
+    }
+    xs.sort((l, r) => l - r)
+    const evenCount = xs.length & ~1
+    const intervals = new Float64Array(evenCount)
+    for (let i = 0; i < evenCount; i += 1) {
+      intervals[i] = xs[i]
+    }
+    rowIntervals[row] = intervals
+
+    const rowBase = row * w
+    for (let i = 0; i < evenCount; i += 2) {
+      const first = Math.max(0, Math.ceil((intervals[i] - originX) / cellSize - 0.5))
+      const last = Math.min(w - 1, Math.floor((intervals[i + 1] - originX) / cellSize - 0.5))
+      for (let col = first; col <= last; col += 1) {
+        cellClass[rowBase + col] = 1
+      }
+    }
+  }
+
+  // Mark every cell touched or closely grazed by any polygon edge as boundary (2).
+  const markBox = (rLo: number, rHi: number, cLo: number, cHi: number): void => {
+    const r0 = rLo < 0 ? 0 : rLo
+    const r1 = rHi >= h ? h - 1 : rHi
+    const c0 = cLo < 0 ? 0 : cLo
+    const c1 = cHi >= w ? w - 1 : cHi
+    for (let r = r0; r <= r1; r += 1) {
+      const rowBase = r * w
+      for (let c = c0; c <= c1; c += 1) {
+        cellClass[rowBase + c] = 2
+      }
+    }
+  }
+
+  for (const loop of regions) {
+    const n = loop.length
+    if (n < 3) continue
+    for (let i = 0; i < n; i += 1) {
+      const a = loop[i]
+      const b = loop[(i + 1) % n]
+      const gx0 = (a.x - originX) / cellSize
+      const gy0 = (a.y - originY) / cellSize
+      const gx1 = (b.x - originX) / cellSize
+      const gy1 = (b.y - originY) / cellSize
+      if (Math.abs(a.y - b.y) <= 1e-12) {
+        const minGx = gx0 < gx1 ? gx0 : gx1
+        const maxGx = gx0 > gx1 ? gx0 : gx1
+        markBox(Math.floor(gy0 - 0.25), Math.floor(gy0 + 0.25), Math.floor(minGx - 0.25), Math.floor(maxGx + 0.25))
+      } else if (Math.abs(a.x - b.x) <= 1e-12) {
+        const minGy = gy0 < gy1 ? gy0 : gy1
+        const maxGy = gy0 > gy1 ? gy0 : gy1
+        markBox(Math.floor(minGy - 0.25), Math.floor(maxGy + 0.25), Math.floor(gx0 - 0.25), Math.floor(gx0 + 0.25))
+      } else {
+        const steps = Math.max(1, Math.ceil(Math.hypot(gx1 - gx0, gy1 - gy0) * 4))
+        for (let s = 0; s <= steps; s += 1) {
+          const t = s / steps
+          const gx = gx0 + (gx1 - gx0) * t
+          const gy = gy0 + (gy1 - gy0) * t
+          markBox(Math.floor(gy - 0.25), Math.floor(gy + 0.25), Math.floor(gx - 0.25), Math.floor(gx + 0.25))
+        }
+      }
+    }
+  }
+
+  return { width: w, height: h, originX, originY, cellSize, cellClass, rowIntervals }
+}
+
+const RETAINED_BAND_Z_EPSILON = 1e-9
+const UNMACHINABLE_SURFACE_EPSILON = 1e-6
+
+function buildRestFloorPredicates(floor: RestFloorConstraintContext): {
+  readonly minCutZAtPoint: (point: Point) => number
+  readonly hasMachinableSurface: (point: Point, liftedSurfaceZ: number) => boolean
+} {
+  const tabs = floor.tabFootprints as RestExpandedTabFootprint[]
+  const subtracts = floor.relatedSubtracts as Array<{
+    paths: ClipperPath[]
+    bottomZ: number
+    clearancePaths?: ClipperPath[]
+  }>
+  const subtractFloorAtPoint = (point: Point): number =>
+    Math.max(floor.stockFloor, safeSubtractBottomZAtPoint(subtracts, point) ?? floor.effectiveBottom)
+  const minCutZAtPoint = (point: Point): number => {
+    const baseFloor = subtractFloorAtPoint(point)
+    const tabTop = tabTopZAtPoint(tabs, point)
+    return tabTop !== null ? Math.max(baseFloor, tabTop) : baseFloor
+  }
+  const hasMachinableSurface = (point: Point, liftedSurfaceZ: number): boolean =>
+    tabTopZAtPoint(tabs, point) !== null
+    || liftedSurfaceZ >= subtractFloorAtPoint(point) - UNMACHINABLE_SURFACE_EPSILON
+  return { minCutZAtPoint, hasMachinableSurface }
+}
+
+function reconstructRestRetainedCheck(
+  bands: readonly RestRetainedBand[] | null | undefined,
+  tool: NormalizedTool,
+  axialLeave: number,
+): RetainedMaterialCheck | null {
+  if (!bands || bands.length === 0) return null
+  const mutableBands = bands.map((band) => ({
+    bottomZ: band.bottomZ,
+    topZ: band.topZ,
+    paths: band.paths,
+  }))
+  const byTop = [...mutableBands].sort((a, b) => b.topZ - a.topZ)
+  const above: ClipperPath[][] = []
+  let accumulated: ClipperPath[] = []
+  for (const band of byTop) {
+    const next: ClipperPath[] = []
+    for (let i = 0; i < accumulated.length; i += 1) next.push(accumulated[i])
+    for (let i = 0; i < band.paths.length; i += 1) next.push(band.paths[i])
+    accumulated = unionClipperPaths(next)
+    above.push(accumulated)
+  }
+  const material: RetainedMaterial = {
+    bands: mutableBands,
+    footprintAbove(z: number): ClipperPath[] {
+      let count = 0
+      while (count < byTop.length && byTop[count].topZ > z + RETAINED_BAND_Z_EPSILON) count += 1
+      return count === 0 ? [] : above[count - 1]
+    },
+  }
+  return buildRetainedMaterialCheck(material, tool, axialLeave)
+}
+
+export function createRestPlanDropKernelInstance(
+  setup: RestPlanDropSetup,
+): ComputeKernelInstance<RestPlanDropJob, RestPlanDropResult> {
+  const { heightMap, positions, index, tool, axialLeave, floor, retainedBands } = setup
+  const { originX, originY, cellSize } = heightMap
+  const support = buildExactCutterSupport({ positions, index }, heightMap, tool)
+  const floorPredicates = buildRestFloorPredicates(floor)
+  const retainedCheck = reconstructRestRetainedCheck(retainedBands, tool, axialLeave)
+  const minCutZWithRetained = (point: Point): number => {
+    const base = floorPredicates.minCutZAtPoint(point)
+    return retainedCheck ? Math.max(base, retainedCheck.requiredTipZ(point.x, point.y)) : base
+  }
+
+  let scratchCap = 0
+  let batchIndices = new Int32Array(0)
+  let batchXs = new Float64Array(0)
+  let batchYs = new Float64Array(0)
+  let batchMappeds = new Float64Array(0)
+
+  return {
+    run(jobs: readonly ComputeJob<RestPlanDropJob>[]) {
+      return jobs.map((job) => {
+        const cellCoords = job.payload.cellCoords
+        const count = cellCoords.length >>> 1
+        const cutZs = new Float64Array(count)
+        cutZs.fill(Number.NEGATIVE_INFINITY)
+
+        if (count > scratchCap) {
+          scratchCap = Math.max(count, scratchCap * 2, 256)
+          batchIndices = new Int32Array(scratchCap)
+          batchXs = new Float64Array(scratchCap)
+          batchYs = new Float64Array(scratchCap)
+          batchMappeds = new Float64Array(scratchCap)
+        }
+
+        let activeCount = 0
+        for (let i = 0; i < count; i += 1) {
+          const row = cellCoords[i * 2]
+          const col = cellCoords[i * 2 + 1]
+          const cx = originX + (col + 0.5) * cellSize
+          const cy = originY + (row + 0.5) * cellSize
+          if (queryHeightMapTopZ(heightMap, cx, cy) === null) continue
+          const mapped = safeToolTipZAt(cx, cy, heightMap, tool)
+          batchIndices[activeCount] = i
+          batchXs[activeCount] = cx
+          batchYs[activeCount] = cy
+          batchMappeds[activeCount] = mapped
+          activeCount += 1
+        }
+
+        if (activeCount > 0) {
+          if (support?.tipZBatch) {
+            const batchRes = support.tipZBatch(
+              batchXs.subarray(0, activeCount),
+              batchYs.subarray(0, activeCount),
+              batchMappeds.subarray(0, activeCount),
+            )
+            const tipZs = batchRes.tipZs
+            for (let k = 0; k < activeCount; k += 1) {
+              const surfaceZ = tipZs[k]
+              if (!Number.isFinite(surfaceZ)) continue
+              const lifted = surfaceZ + axialLeave
+              const pt = { x: batchXs[k], y: batchYs[k] }
+              if (!floorPredicates.hasMachinableSurface(pt, lifted)) continue
+              cutZs[batchIndices[k]] = Math.max(lifted, minCutZWithRetained(pt))
+            }
+          } else {
+            for (let k = 0; k < activeCount; k += 1) {
+              const cx = batchXs[k]
+              const cy = batchYs[k]
+              const mapped = batchMappeds[k]
+              const surfaceZ = support ? support.tipZAt(cx, cy, mapped) : mapped
+              if (!Number.isFinite(surfaceZ)) continue
+              const lifted = surfaceZ + axialLeave
+              const pt = { x: cx, y: cy }
+              if (!floorPredicates.hasMachinableSurface(pt, lifted)) continue
+              cutZs[batchIndices[k]] = Math.max(lifted, minCutZWithRetained(pt))
+            }
+          }
+        }
+
+        return {
+          jobIndex: job.jobIndex,
+          payload: { cutZs },
+        }
+      })
+    },
+  }
+}
+
+function computeLocalizedMaxResidualFromRasterGrid(
+  rasterMask: PeelRegionRasterMask,
+  stockZ: Float32Array,
+  cellCutZ: Float64Array,
+  minCutZAtPoint?: (point: Point) => number,
+): number {
+  const { width, height, originX, originY, cellSize, cellClass, rowIntervals } = rasterMask
+  let maxResidual = 0
+  for (let row = 0; row < height; row += 1) {
+    const y = originY + (row + 0.5) * cellSize
+    const rowBase = row * width
+    const intervals = rowIntervals[row]
+    for (let col = 0; col < width; col += 1) {
+      const idx = rowBase + col
+      const cls = cellClass[idx]
+      if (cls === 0) continue
+      const x = originX + (col + 0.5) * cellSize
+      if (cls === 2 && !pointInRowIntervals(x, intervals)) continue
+      const stock = stockZ[idx]
+      const rawFinal = cellCutZ[idx]
+      if (!Number.isFinite(stock) || !Number.isFinite(rawFinal)) continue
+      const targetFinal = minCutZAtPoint ? Math.max(rawFinal, minCutZAtPoint({ x, y })) : rawFinal
+      const residual = stock - targetFinal
+      if (residual > maxResidual) maxResidual = residual
+    }
+  }
+  return maxResidual
+}
+
+function finalizeSurfaceRest3dPlan(
+  params: PlanSurfaceRest3DParams,
+  rawMask: Uint8Array,
+  cellCutZ: Float64Array,
+  maxResidualDepth: number,
+  rawCount: number,
+  restMinResidual: number,
+  autoBlendOverlap: number,
+  sFlatDetail: number,
+): SurfaceRest3DPlanWithPaths {
+  const { heightMap, stockMap, detailTool, operation, machinableDomain, finalCutZAt, minCutZAtPoint } = params
+  const { width, height, originX, originY, cellSize } = heightMap
+
+  if (rawCount === 0) {
+    return {
+      restRegions: [],
+      restClipperPaths: [],
+      maxResidualDepth,
+      peelPassCount: 1,
+      autoBlendOverlap,
+    }
+  }
+
+  const opened = morphologicalOpen1Cell(rawMask, width, height)
+  let openedCount = 0
+  for (let i = 0; i < opened.length; i += 1) {
+    if (opened[i] === 1) openedCount += 1
+  }
+  if (openedCount === 0) {
+    return {
+      restRegions: [],
+      restClipperPaths: [],
+      maxResidualDepth,
+      peelPassCount: 1,
+      autoBlendOverlap,
+    }
+  }
+
+  const dilated = dilateMaskByRadiusCells(opened, width, height, autoBlendOverlap / cellSize)
+  const dilatedPaths = maskToClipperPaths(dilated, width, height, originX, originY, cellSize)
+  const restClipperPaths = intersectClipperPaths(dilatedPaths, machinableDomain)
+    .filter((path) => path.length >= 3)
+  const restRegions = restClipperPaths.map((path) => fromClipperPath(path))
+  const rasterMask = buildPeelRegionRasterMask(restRegions, width, height, originX, originY, cellSize)
+
+  const localizedMaxResidual = restRegions.length > 0
+    ? computeLocalizedMaxResidualFromRasterGrid(rasterMask, stockMap.stockZ, cellCutZ, minCutZAtPoint)
+    : 0
+  const resolvedMaxResidual = localizedMaxResidual > 0
+    ? localizedMaxResidual
+    : restRegions.length > 0 && rawCount > 0
+      ? Math.max(restMinResidual, maxResidualDepth)
+      : maxResidualDepth
+
+  const peelPlan = planSurfaceRest3dPeel({
+    stockMap,
+    finalCutZ: finalCutZAt,
+    tool: detailTool,
+    operation,
+    spacing: Math.max(sFlatDetail, 1e-3),
+    regions: restRegions,
+    maxResidualDepth: localizedMaxResidual > 0 ? localizedMaxResidual : undefined,
+    minCutZAtPoint,
+    rasterMask,
+  })
+
+  return {
+    restRegions,
+    restClipperPaths,
+    maxResidualDepth: peelPlan.maxResidualDepth > 0 ? peelPlan.maxResidualDepth : resolvedMaxResidual,
+    peelPassCount: peelPlan.peelPassCount,
+    autoBlendOverlap,
+    peelPlan,
+    rasterMask,
+  }
+}
+
 export function planSurfaceRest3d(params: PlanSurfaceRest3DParams): SurfaceRest3DPlanWithPaths {
   const {
     heightMap,
@@ -318,7 +810,6 @@ export function planSurfaceRest3d(params: PlanSurfaceRest3DParams): SurfaceRest3
     prevOperation,
     prevTool,
     effectiveScallopHeight: explicitScallopHeight,
-    minCutZAtPoint,
   } = params
 
   const { width, height, originX, originY, cellSize } = heightMap
@@ -356,6 +847,8 @@ export function planSurfaceRest3d(params: PlanSurfaceRest3DParams): SurfaceRest3
   markDomainMask(domainMask, width, height, originX, originY, cellSize, machinableDomain)
 
   const rawMask = new Uint8Array(width * height)
+  const cellCutZ = new Float64Array(width * height)
+  cellCutZ.fill(Number.NEGATIVE_INFINITY)
   let maxResidualDepth = 0
   let rawCount = 0
 
@@ -373,6 +866,7 @@ export function planSurfaceRest3d(params: PlanSurfaceRest3DParams): SurfaceRest3
       const x = originX + (col + 0.5) * cellSize
       const cutZ = finalCutZAt(x, y)
       if (!Number.isFinite(cutZ)) continue
+      cellCutZ[idx] = cutZ
       const residual = stockZ - cutZ
       if (residual > maxResidualDepth) maxResidualDepth = residual
       if (residual > restMinResidual) {
@@ -382,52 +876,170 @@ export function planSurfaceRest3d(params: PlanSurfaceRest3DParams): SurfaceRest3
     }
   }
 
-  if (rawCount === 0) {
-    return {
-      restRegions: [],
-      restClipperPaths: [],
-      maxResidualDepth,
-      peelPassCount: 1,
-      autoBlendOverlap,
-    }
+  return finalizeSurfaceRest3dPlan(
+    params,
+    rawMask,
+    cellCutZ,
+    maxResidualDepth,
+    rawCount,
+    restMinResidual,
+    autoBlendOverlap,
+    sFlatDetail,
+  )
+}
+
+export async function planSurfaceRest3dAsync(
+  params: PlanSurfaceRest3DParams,
+  options?: PlanSurfaceRest3DAsyncOptions,
+): Promise<SurfaceRest3DPlanWithPaths> {
+  if (options?.signal?.aborted) {
+    const abortError = new Error('surface rest 3d plan aborted')
+    abortError.name = 'AbortError'
+    throw abortError
   }
 
-  const opened = morphologicalOpen1Cell(rawMask, width, height)
-  let openedCount = 0
-  for (let i = 0; i < opened.length; i += 1) {
-    if (opened[i] === 1) openedCount += 1
-  }
-  if (openedCount === 0) {
-    return {
-      restRegions: [],
-      restClipperPaths: [],
-      maxResidualDepth,
-      peelPassCount: 1,
-      autoBlendOverlap,
-    }
+  if (!options?.surfaceMesh) {
+    return planSurfaceRest3d(params)
   }
 
-  const dilated = dilateMaskByRadiusCells(opened, width, height, autoBlendOverlap / cellSize)
-  const dilatedPaths = maskToClipperPaths(dilated, width, height, originX, originY, cellSize)
-  const restClipperPaths = intersectClipperPaths(dilatedPaths, machinableDomain)
-    .filter((path) => path.length >= 3)
-  const restRegions = restClipperPaths.map((path) => fromClipperPath(path))
-  const peelPlan = planSurfaceRest3dPeel({
+  const {
+    heightMap,
     stockMap,
-    finalCutZ: finalCutZAt,
-    tool: detailTool,
+    detailTool,
+    prevToolTipRadius,
     operation,
-    spacing: Math.max(sFlatDetail, 1e-3),
-    regions: restRegions,
-    minCutZAtPoint,
+    units,
+    machinableDomain,
+    prevOperation,
+    prevTool,
+    effectiveScallopHeight: explicitScallopHeight,
+  } = params
+
+  const { width, height, originX, originY, cellSize } = heightMap
+  const rDetail = effectiveToolTipRadius(detailTool)
+  const sFlatDetail = finishScallopSpacing(operation, detailTool)
+    ?? Math.max(1e-3, (operation.stepover ?? 0.5) * (2 * rDetail))
+  const sMaxDetail = Math.min(0.90 * rDetail, 3.0 * sFlatDetail)
+
+  const detailScallop = operationEffectiveScallopHeight(operation, detailTool)
+  const prevScallop = prevOperation && prevTool
+    ? operationEffectiveScallopHeight(prevOperation, prevTool)
+    : 0
+  const effectiveScallopHeight = explicitScallopHeight ?? Math.max(detailScallop, prevScallop)
+
+  const { restMinResidual, autoBlendOverlap } = computeAutoBlendOverlap({
+    prevTipRadius: prevToolTipRadius,
+    detailTipRadius: rDetail,
+    detailMaxStepover: sMaxDetail,
+    effectiveScallopHeight,
+    cellSize,
+    units,
   })
 
-  return {
-    restRegions,
-    restClipperPaths,
-    maxResidualDepth: peelPlan.maxResidualDepth > 0 ? peelPlan.maxResidualDepth : maxResidualDepth,
-    peelPassCount: peelPlan.peelPassCount,
-    autoBlendOverlap,
-    peelPlan,
+  if (machinableDomain.length === 0 || width <= 0 || height <= 0) {
+    return {
+      restRegions: [],
+      restClipperPaths: [],
+      maxResidualDepth: 0,
+      peelPassCount: 1,
+      autoBlendOverlap,
+    }
   }
+
+  const domainMask = new Uint8Array(width * height)
+  markDomainMask(domainMask, width, height, originX, originY, cellSize, machinableDomain)
+
+  const candidateRows: number[] = []
+  const candidateCols: number[] = []
+  for (let row = 0; row < height; row += 1) {
+    const rowBase = row * width
+    for (let col = 0; col < width; col += 1) {
+      const idx = rowBase + col
+      if (domainMask[idx] === 0) continue
+      const surfaceRawZ = heightMap.data[idx]
+      const stockZ = stockMap.stockZ[idx]
+      if (Number.isFinite(surfaceRawZ) && stockZ - surfaceRawZ <= restMinResidual) {
+        continue
+      }
+      candidateRows.push(row)
+      candidateCols.push(col)
+    }
+  }
+
+  const candidateCount = candidateRows.length
+  const rawMask = new Uint8Array(width * height)
+  const cellCutZ = new Float64Array(width * height)
+  cellCutZ.fill(Number.NEGATIVE_INFINITY)
+  let maxResidualDepth = 0
+  let rawCount = 0
+
+  if (candidateCount > 0) {
+    const floor: RestFloorConstraintContext = options.floor ?? {
+      stockFloor: Number.NEGATIVE_INFINITY,
+      effectiveBottom: Number.NEGATIVE_INFINITY,
+      tabFootprints: [],
+      relatedSubtracts: [],
+    }
+    const setup: RestPlanDropSetup = {
+      heightMap,
+      positions: options.surfaceMesh.positions,
+      index: options.surfaceMesh.index,
+      tool: detailTool,
+      axialLeave: options.axialLeave ?? Math.max(0, operation.stockToLeaveAxial),
+      floor,
+      retainedBands: options.retainedBands ?? null,
+    }
+
+    const batchSize = Math.max(256, Math.ceil(candidateCount / 24))
+    const jobs: ComputeJob<RestPlanDropJob>[] = []
+    for (let start = 0; start < candidateCount; start += batchSize) {
+      const end = Math.min(candidateCount, start + batchSize)
+      const cellCoords = new Int32Array((end - start) * 2)
+      for (let i = start; i < end; i += 1) {
+        const out = (i - start) * 2
+        cellCoords[out] = candidateRows[i]
+        cellCoords[out + 1] = candidateCols[i]
+      }
+      jobs.push({ jobIndex: jobs.length, payload: { cellCoords } })
+    }
+
+    const results = await runSurfaceKernelBatch(
+      options.surfaceBatchPool,
+      SURFACE_KERNEL_IDS.restPlanDrops,
+      setup,
+      jobs,
+      createRestPlanDropKernelInstance,
+      { contextKey: options.contextKey, signal: options.signal },
+    )
+
+    for (let j = 0; j < results.length; j += 1) {
+      const coords = jobs[j].payload.cellCoords
+      const cutZs = results[j].payload.cutZs
+      for (let k = 0; k < cutZs.length; k += 1) {
+        const cutZ = cutZs[k]
+        if (!Number.isFinite(cutZ)) continue
+        const row = coords[k * 2]
+        const col = coords[k * 2 + 1]
+        const idx = row * width + col
+        cellCutZ[idx] = cutZ
+        const residual = stockMap.stockZ[idx] - cutZ
+        if (residual > maxResidualDepth) maxResidualDepth = residual
+        if (residual > restMinResidual) {
+          rawMask[idx] = 1
+          rawCount += 1
+        }
+      }
+    }
+  }
+
+  return finalizeSurfaceRest3dPlan(
+    params,
+    rawMask,
+    cellCutZ,
+    maxResidualDepth,
+    rawCount,
+    restMinResidual,
+    autoBlendOverlap,
+    sFlatDetail,
+  )
 }
