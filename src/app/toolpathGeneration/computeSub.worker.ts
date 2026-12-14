@@ -53,6 +53,7 @@ import type {
 import { AtomicsWorkQueue } from '../../engine/computePool/sharedMemory'
 import { initMeshSimdWasm, isMeshSimdWasmReady } from '../../engine/meshSimdWasm'
 import { initClipper2Wasm, isClipper2WasmReady } from '../../engine/clipper2Wasm'
+import { registerAllSimulationKernels } from '../../engine/simulation/tiledReplay'
 import { registerAllSurfaceParallelKernels } from '../../engine/toolpaths/surfaceParallelKernels'
 import { clearWorkerGeometryCache } from '../../engine/toolpaths/workerGeometryCache'
 
@@ -87,6 +88,7 @@ const ECHO_KERNEL: ComputeKernel<unknown, unknown, unknown> = {
 
 registerComputeKernel(ECHO_KERNEL)
 registerAllSurfaceParallelKernels()
+registerAllSimulationKernels()
 
 function resolveDefaultLocks(): ComputeSubLockManager | null {
   if (typeof navigator === 'undefined') return null

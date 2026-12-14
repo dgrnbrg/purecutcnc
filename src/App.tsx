@@ -37,6 +37,7 @@ import { NewProjectDialog } from './components/project/NewProjectDialog'
 import { ImportGeometryDialog } from './components/project/ImportGeometryDialog'
 import { EmptyStateOverlay } from './components/onboarding/EmptyStateOverlay'
 import { AboutDialog } from './components/about/AboutDialog'
+import { LanComputeDialog } from './components/settings/LanComputeDialog'
 import { MachineUpdateNotice } from './components/machine/MachineUpdateNotice'
 import { toolpathGenerationDeferred, useProjectStore } from './store/projectStore'
 import { useAppDesktopIntegration } from './app/useAppDesktopIntegration'
@@ -44,6 +45,7 @@ import { useLocalStorageState } from './hooks/useLocalStorageState'
 import { useToolpathGeneration } from './app/useToolpathGeneration'
 import { StatusBarExtras } from './components/layout/StatusBarExtras'
 import { useExecutorPreference } from './app/toolpathGeneration/useExecutorPreference'
+import { useLanComputeDialog } from './app/toolpathGeneration/useLanComputeDialog'
 import { useAppSimulationWorkspace } from './app/useAppSimulationWorkspace'
 import { useTreeContextMenu } from './app/useTreeContextMenu'
 import { useFeatureTreeActions } from './app/useFeatureTreeActions'
@@ -184,6 +186,7 @@ function App() {
   // Machine-local, deliberately outside the project and undo history: where a
   // toolpath was computed cannot change what it is (issue #675).
   const generationBackend = useExecutorPreference()
+  const lanComputeDialog = useLanComputeDialog()
 
   // One regeneration per gesture or nest, when it ends — see toolpathGenerationDeferred.
   const deferGeneration = useProjectStore(toolpathGenerationDeferred)
@@ -434,6 +437,7 @@ function App() {
               onStop: stopGeneration,
               onResume: resumeGeneration,
               onRetry: retryGeneration,
+              onOpenLanCompute: lanComputeDialog.openDialog,
             }}
             toolpathWarnings={selectedToolpath?.warnings ?? null} generatedRestRegions={selectedToolpath?.generatedRestRegions} flatBottomPreview={selectedToolpath?.flatBottomPreview}
             generatingOperationIds={generatingOperationIds}
@@ -464,6 +468,9 @@ function App() {
         onShowAbout={() => setShowAboutDialog(true)}
       />
       {showAboutDialog && <AboutDialog onClose={() => setShowAboutDialog(false)} />}
+      {lanComputeDialog.open && (
+        <LanComputeDialog open={lanComputeDialog.open} onClose={lanComputeDialog.closeDialog} />
+      )}
 
       {showImportDialog && <ImportGeometryDialog onClose={() => setShowImportDialog(false)} onImportComplete={handleImportComplete} />}
       {showModelExportDialog && <ModelExportDialog onClose={() => setShowModelExportDialog(false)} />}
