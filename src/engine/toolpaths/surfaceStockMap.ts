@@ -1658,13 +1658,21 @@ export async function buildSurfaceInProcessStockMapAsync(
     tools: passes.map((p) => p.tool),
   }
 
+  const toolsSig = setup.tools
+    .map((t) => `${t.type}:${t.diameter}:${t.radius}:${t.vBitAngle ?? 'none'}:${t.taperedBall ? `${t.taperedBall.outerRadius},${t.taperedBall.tipRadius},${t.taperedBall.taperAngle},${t.taperedBall.cuttingLength ?? 0}` : ''}`)
+    .join(';')
+  const setupSig = `${setup.width}x${setup.fullHeight}:${setup.originX}:${setup.originY}:${setup.cellSize}:${setup.initialStockZ}:${setup.stockFloorZ}:${toolsSig}`
+  const resolvedContextKey = contextKey
+    ? `${contextKey}|sm:${setupSig}`
+    : `stock-map:${setupSig}`
+
   const results = await runSurfaceKernelBatch(
     surfaceBatchPool,
     SURFACE_KERNEL_IDS.stockMapBands,
     setup,
     jobs,
     createStockMapBandKernelInstance,
-    { contextKey, signal },
+    { contextKey: resolvedContextKey, signal },
   )
 
   const map = createSurfaceStockMap({

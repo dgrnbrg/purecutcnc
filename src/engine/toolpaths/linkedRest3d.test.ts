@@ -50,13 +50,13 @@ import { verifyAgainstModel } from '../simulation/modelDeviation'
 import type { SimulationReplayItem } from '../simulation/types'
 import { generateFinishSurfaceToolpath, generateFinishSurfaceToolpathAsync } from './finishSurface'
 import { buildHeightMap } from './finishSurfaceParallel'
-import { computeOperationToolpath } from './generateOperation'
+import { computeOperationToolpath, computeOperationToolpathAsync } from './generateOperation'
 import { normalizeToolForProject } from './geometry'
 import { SURFACE_KERNEL_IDS, type SurfaceComputePoolProvider } from './surfaceParallelKernels'
 import { computeAutoBlendOverlap, planSurfaceRest3d } from './surfaceRest3d'
 import { createSurfaceStockMap } from './surfaceStockMap'
 import { clearWorkerGeometryCache, getWorkerGeometryCacheStats, resetWorkerGeometryCacheStats } from './workerGeometryCache'
-import type { ToolpathResult } from './types'
+import type { PocketToolpathResult, ToolpathResult } from './types'
 
 registerNodeKernelModule(new URL('./surfaceParallelKernels.ts', import.meta.url).href)
 
@@ -805,6 +805,193 @@ test('generateFinishSurfaceToolpathAsync multi-pass 3D rest peel matches sync pt
       assert.equal(a.to.z, s.to.z, `par move[${i}].to.z mismatch`)
     }
     assert.deepEqual(asyncPar.stepLevels, syncPar.stepLevels, 'parallel rest stepLevels mismatch')
+  } finally {
+    for (const pool of pools.values()) {
+      await pool.dispose()
+    }
+  }
+})
+
+test('computeOperationToolpathAsync with shared caller contextKey isolates opRoot (12mm Ball) vs opRest (1.5mm Ball) across ballContact, stockMap, restPlanDrops, and restPeelScanlines', async () => {
+  await initMeshSimdWasm()
+  const base = newProject('SharedContextKeyRest3d', 'mm')
+  const ball12: Tool = {
+    ...defaultTool('mm', 1),
+    id: 'ball-12',
+    name: '12mm Ball',
+    type: 'ball_endmill',
+    diameter: 12,
+    maxCutDepth: 25,
+    defaultStepdown: 2.0,
+    defaultStepover: 0.25,
+  }
+  const ball15: Tool = {
+    ...defaultTool('mm', 2),
+    id: 'ball-1_5',
+    name: '1.5mm Ball',
+    type: 'ball_endmill',
+    diameter: 1.5,
+    maxCutDepth: 25,
+    defaultStepdown: 0.7,
+    defaultStepover: 0.25,
+  }
+
+  // Watertight relief [0..36]x[0..36] at Z=10 with a 9mm-wide flat-bottomed groove [13.5..22.5]x[6..30] at Z=5:
+  // 12mm Ball rides high on the groove walls while 1.5mm Ball peels and finishes the flat groove floor,
+  // producing deadTipDistanceRatio > 0.25 (finishBitFitDeadTipRubbing).
+  const lines: string[] = []
+  const xs = [0, 12.0, 13.5, 22.5, 24.0, 36]
+  const ys = [0, 6.0, 7.5, 28.5, 30.0, 36]
+  const topZ = (ix: number, iy: number): number => (ix >= 2 && ix <= 3 && iy >= 2 && iy <= 3 ? 5.0 : 10.0)
+  for (let iy = 0; iy < ys.length - 1; iy += 1) {
+    for (let ix = 0; ix < xs.length - 1; ix += 1) {
+      const a: Vertex = [xs[ix], ys[iy], topZ(ix, iy)]
+      const b: Vertex = [xs[ix + 1], ys[iy], topZ(ix + 1, iy)]
+      const c: Vertex = [xs[ix + 1], ys[iy + 1], topZ(ix + 1, iy + 1)]
+      const d: Vertex = [xs[ix], ys[iy + 1], topZ(ix, iy + 1)]
+      pushTri(lines, a, b, c)
+      pushTri(lines, a, c, d)
+      const ab: Vertex = [xs[ix], ys[iy], 0]
+      const bb: Vertex = [xs[ix + 1], ys[iy], 0]
+      const cb: Vertex = [xs[ix + 1], ys[iy + 1], 0]
+      const db: Vertex = [xs[ix], ys[iy + 1], 0]
+      pushTri(lines, ab, cb, bb)
+      pushTri(lines, ab, db, cb)
+    }
+  }
+  const meshUrl = `data:model/stl;base64,${Buffer.from(['solid canyon', ...lines, 'endsolid canyon'].join('\n'), 'utf8').toString('base64')}`
+  const modelFeature: SketchFeature = {
+    id: 'canyon-model',
+    name: 'Canyon Relief',
+    kind: 'stl',
+    folderId: null,
+    operation: 'model',
+    z_top: 10,
+    z_bottom: 0,
+    visible: true,
+    locked: false,
+    sketch: {
+      profile: rectProfile(0, 0, 36, 36),
+      origin: { x: 0, y: 0 },
+      orientationAngle: 0,
+      dimensions: [],
+      constraints: [],
+    },
+    stl: {
+      format: 'stl',
+      fileData: meshUrl,
+      scale: 1,
+      axisSwap: 'none',
+      silhouettePaths: [[{ x: 0, y: 0 }, { x: 36, y: 0 }, { x: 36, y: 36 }, { x: 0, y: 36 }]],
+    },
+  }
+  const projBase = projectWithFeatures({
+    ...base,
+    stock: { ...base.stock, shape: 'block', profile: rectProfile(0, 0, 36, 36), thickness: 10 },
+    tools: [ball12, ball15],
+  }, [modelFeature])
+  const target = { source: 'features' as const, featureIds: ['canyon-model'] }
+  const opRoot: Operation = {
+    ...defaultOperationForTarget(projBase, 'finish_surface', 'finish', target, 0),
+    id: 'op-root-12mm',
+    name: '12mm Ball Root',
+    toolRef: ball12.id,
+    pocketPattern: 'parallel',
+    pocketAngle: 0,
+    stepover: 0.08,
+    finishScallopHeight: undefined,
+    stockToLeaveAxial: 0,
+    stockToLeaveRadial: 0,
+  }
+  const opRest: Operation = {
+    ...defaultOperationForTarget(projBase, 'finish_surface', 'finish', target, 1),
+    id: 'op-rest-1_5mm',
+    name: '1.5mm Ball Rest',
+    toolRef: ball15.id,
+    pocketPattern: 'parallel',
+    pocketAngle: 0,
+    stepdown: 0.7,
+    stepover: 0.25,
+    finishScallopHeight: undefined,
+    stockToLeaveAxial: 0,
+    stockToLeaveRadial: 0,
+    chainLink: { rootId: opRoot.id, role: 'rest' },
+  }
+  const fullProject: Project = { ...projBase, operations: [opRoot, opRest] }
+
+  const syncRoot = computeOperationToolpath(fullProject, opRoot)?.result as PocketToolpathResult | undefined
+  const syncRest = computeOperationToolpath(fullProject, opRest)?.result as PocketToolpathResult | undefined
+  assert.ok(syncRoot && syncRest)
+  assert.ok(syncRoot.moves.length >= 128, `expected >= 128 root moves to exercise ballContactChunks pool, got ${syncRoot.moves.length}`)
+  assert.ok(syncRest.moves.length >= 128, `expected >= 128 rest moves to exercise ballContactChunks pool, got ${syncRest.moves.length}`)
+  assert.ok(syncRest.ballContactTelemetry, 'expected ballContactTelemetry on syncRest')
+  assert.ok(
+    syncRest.ballContactTelemetry.deadTipDistanceRatio > 0.25,
+    `expected deadTipDistanceRatio > 0.25 on 1.5mm Ball rest floor, got ${syncRest.ballContactTelemetry.deadTipDistanceRatio}`,
+  )
+  assert.ok(
+    syncRest.warnings.some((w) => w.code === 'finishBitFitDeadTipRubbing'),
+    'expected finishBitFitDeadTipRubbing warning on syncRest',
+  )
+
+  const source = createNodeComputeWorkerSource({ availableParallelism: 6 })
+  const pools = new Map<string, ComputePool<unknown, unknown, unknown>>()
+  const kernelBatches = new Map<string, number>()
+  const provider: SurfaceComputePoolProvider = {
+    async runKernelBatch<TSetup, TJob, TResult>(
+      kernelId: string,
+      setup: TSetup,
+      jobs: readonly ComputeJob<TJob>[],
+      batchOptions?: { readonly contextKey?: string; readonly signal?: AbortSignal },
+    ): Promise<readonly ComputeJobResult<TResult>[] | null> {
+      const kernel = getRegisteredComputeKernel(kernelId) as ComputeKernel<unknown, unknown, unknown> | undefined
+      if (!kernel) return null
+      let pool = pools.get(kernelId)
+      if (!pool) {
+        pool = createComputePool(kernel, source, { maxWorkers: 4 })
+        pools.set(kernelId, pool)
+      }
+      kernelBatches.set(kernelId, (kernelBatches.get(kernelId) ?? 0) + 1)
+      return await pool.runBatch(jobs as readonly ComputeJob<unknown>[], {
+        setup,
+        contextKey: batchOptions?.contextKey,
+        signal: batchOptions?.signal,
+      }) as readonly ComputeJobResult<TResult>[]
+    },
+  }
+
+  try {
+    const sharedContextKey = 'shared-caller-ctx'
+    const asyncRootEnv = await computeOperationToolpathAsync(fullProject, opRoot, {
+      surfaceBatchPool: provider,
+      contextKey: sharedContextKey,
+    })
+    const asyncRestEnv = await computeOperationToolpathAsync(fullProject, opRest, {
+      surfaceBatchPool: provider,
+      contextKey: sharedContextKey,
+    })
+    const asyncRoot = asyncRootEnv?.result as PocketToolpathResult | undefined
+    const asyncRest = asyncRestEnv?.result as PocketToolpathResult | undefined
+    assert.ok(asyncRoot && asyncRest)
+
+    assert.ok((kernelBatches.get(SURFACE_KERNEL_IDS.ballContactChunks) ?? 0) >= 2, 'expected ballContactChunks for both opRoot and opRest')
+    assert.ok((kernelBatches.get(SURFACE_KERNEL_IDS.stockMapBands) ?? 0) >= 1, 'expected stockMapBands to run on pool')
+    assert.ok((kernelBatches.get(SURFACE_KERNEL_IDS.restPlanDrops) ?? 0) >= 1, 'expected restPlanDrops to run on pool')
+    assert.ok((kernelBatches.get(SURFACE_KERNEL_IDS.restPeelScanlines) ?? 0) >= 1, 'expected restPeelScanlines to run on pool')
+    assert.equal(
+      pools.get(SURFACE_KERNEL_IDS.ballContactChunks)?.stats().installs,
+      2,
+      'opRest must not reuse opRoot ballContactChunks worker setup under shared caller contextKey',
+    )
+
+    assert.equal(
+      asyncRest.ballContactTelemetry?.deadTipDistanceRatio,
+      syncRest.ballContactTelemetry.deadTipDistanceRatio,
+      'deadTipDistanceRatio must match sync execution under shared caller contextKey',
+    )
+    assert.deepEqual(asyncRest.warnings, syncRest.warnings, 'warnings (including finishBitFitDeadTipRubbing) must match sync execution')
+    assert.deepEqual(asyncRest.moves, syncRest.moves, 'rest moves must match sync execution')
+    assert.deepEqual(asyncRest.stepLevels, syncRest.stepLevels, 'rest stepLevels must match sync execution')
   } finally {
     for (const pool of pools.values()) {
       await pool.dispose()
