@@ -65,6 +65,8 @@ import type { RotaryAnglePool, RotaryAnglePoolStats } from '../../engine/toolpat
 import { isRotaryOperationKind } from '../../types/project'
 import type { Operation } from '../../types/project'
 import { packResult, transferablesOf } from './moveTransport'
+import { createNestedWorkerTransport } from './nestedWorkerTransport'
+import type { NestedWorkerTransport } from './nestedWorkerTransport'
 import { createRotaryAnglePortTransport } from './rotaryAnglePortTransport'
 import type { RotaryAnglePortTransport } from './rotaryAnglePortTransport'
 import type { Project } from '../../types/project'
@@ -132,6 +134,35 @@ interface GenerationResources {
 }
 
 let current: GenerationResources | null = null
+let nestedTransport: NestedWorkerTransport | null = null
+let activeBatchAbort: AbortController | null = null
+
+function resetBatchAbort(next: AbortController | null = null): void {
+  if (activeBatchAbort !== null) {
+    activeBatchAbort.abort()
+  }
+  activeBatchAbort = next
+}
+
+function resolveParallelism(explicit: number | undefined): number | undefined {
+  if (explicit !== undefined) return explicit
+  if (typeof navigator !== 'undefined' && typeof navigator.hardwareConcurrency === 'number') {
+    return navigator.hardwareConcurrency
+  }
+  return undefined
+}
+
+function ensureNestedTransport(availableParallelism: number | undefined): NestedWorkerTransport {
+  const parallelism = resolveParallelism(availableParallelism)
+  if (nestedTransport === null) {
+    nestedTransport = createNestedWorkerTransport({
+      ...(parallelism !== undefined ? { availableParallelism: parallelism } : {}),
+    })
+  } else {
+    nestedTransport.setAvailableParallelism(parallelism)
+  }
+  return nestedTransport
+}
 
 /** Take ownership away from whoever holds it, so a stale cleanup cannot. */
 function takeCurrent(): GenerationResources | null {
@@ -183,7 +214,10 @@ function handleLoadSnapshot(message: MainToWorker & { kind: 'loadSnapshot' }): v
   // A new snapshot ends whatever the old one was computing: the pool's operation
   // data describes the previous project and must not be sampled again.
   generation += 1
+  resetBatchAbort(null)
   void releaseResources(takeCurrent())
+  nestedTransport?.setActiveSignal(null)
+  nestedTransport?.evictContext()
   // Model assets decode into a module-level cache in this realm. The main
   // thread's `clearProjectMemoryCaches()` cannot see it — different realm — so
   // replacing a snapshot has to clear it here or a document's meshes accumulate
@@ -331,6 +365,8 @@ async function handleGenerate(identity: RequestIdentity, availableParallelism: n
 
   generation += 1
   const seq = generation
+  const batchAbort = new AbortController()
+  resetBatchAbort(batchAbort)
   // A request that arrives while the previous one is waiting on angle workers
   // ends it here: the pool is disposed, which rejects its batch, and the late
   // result is dropped by the counter rather than posted.
@@ -345,6 +381,9 @@ async function handleGenerate(identity: RequestIdentity, availableParallelism: n
     return
   }
 
+  const transport = ensureNestedTransport(availableParallelism)
+  transport.setActiveSignal(batchAbort.signal)
+
   let envelope
   try {
     envelope = computeOperationToolpath(installed.project, operation, {
@@ -352,13 +391,21 @@ async function handleGenerate(identity: RequestIdentity, availableParallelism: n
       validatedFlatBottomClearance: installed.validatedFlatBottomClearance,
     })
   } catch (error: unknown) {
+    if (seq !== generation) return
     fail(identity, {
       category: 'computation',
       message: error instanceof Error ? error.message : String(error),
       detail: error instanceof Error ? error.stack : undefined,
     })
     return
+  } finally {
+    if (activeBatchAbort === batchAbort) {
+      activeBatchAbort = null
+      transport.setActiveSignal(null)
+    }
   }
+
+  if (seq !== generation) return
 
   if (!envelope) {
     fail(identity, { category: 'computation', message: 'no generator for operation kind', detail: operation.kind })
@@ -385,6 +432,13 @@ self.onmessage = (event: MessageEvent<unknown>): void => {
   }
   if (message.kind === 'rotaryWorkerFailed') {
     current?.transport.fail(message.slot, message.message)
+    return
+  }
+  if ((message as { kind?: unknown }).kind === 'probeNestedWorker') {
+    const transport = ensureNestedTransport(undefined)
+    void transport.probe().then((result) => {
+      self.postMessage({ kind: 'nestedWorkerProbe', ...result })
+    })
   }
 }
 
