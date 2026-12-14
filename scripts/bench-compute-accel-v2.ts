@@ -32,6 +32,7 @@
 
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { createServer as createHttpServer } from 'node:http'
 import { availableParallelism, cpus, freemem, hostname, networkInterfaces, platform, release, totalmem } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
@@ -1138,6 +1139,7 @@ async function runGpuSuite(args: CliArgs, engine: RepoEngineContext) {
       ])
       const slimProject = {
         ...bundle.project,
+        modelAssets: {},
         features: [],
         featureDefinitions: {},
         featureTree: [],
@@ -1199,6 +1201,18 @@ async function runGpuSuite(args: CliArgs, engine: RepoEngineContext) {
     logLevel: 'error',
     server: { host: '127.0.0.1', port: 0 },
   })
+  let activeGpuPayloadJson = '{}'
+  const payloadServer = createHttpServer((_req, res) => {
+    res.writeHead(200, {
+      'Content-Type': 'application/json',
+      'Access-Control-Allow-Origin': '*',
+    })
+    res.end(activeGpuPayloadJson)
+  })
+  await new Promise<void>((resolveListen) => payloadServer.listen(0, '127.0.0.1', resolveListen))
+  const payloadAddr = payloadServer.address()
+  const payloadPort = typeof payloadAddr === 'object' && payloadAddr ? payloadAddr.port : 0
+  const payloadUrl = `http://127.0.0.1:${payloadPort}/payload.json`
   await server.listen()
   const address = server.httpServer?.address()
   const port = typeof address === 'object' && address ? address.port : 0
@@ -1212,6 +1226,7 @@ async function runGpuSuite(args: CliArgs, engine: RepoEngineContext) {
   try {
     const context = await browser.newContext()
     const page = await context.newPage()
+    await page.addInitScript('window.__name = window.__name || ((t) => t);')
     await page.route('https://gc.zgo.at/**', (route) =>
       route.fulfill({ status: 204, contentType: 'application/javascript', body: '' }),
     )
@@ -1276,8 +1291,12 @@ async function runGpuSuite(args: CliArgs, engine: RepoEngineContext) {
     console.log(`  GPU Adapter (Worker): ${adapterProbe.workerOffscreenHighPerformance?.renderer ?? 'unavailable'}`)
 
     for (const stl of preparedStls) {
+      activeGpuPayloadJson = JSON.stringify({ project: stl.project, items: stl.items })
       const gpuTiming = await page.evaluate(
-        async ({ project, items, iterations }) => {
+        async ({ payloadUrl, iterations }) => {
+          const payloadResp = await fetch(payloadUrl)
+          if (!payloadResp.ok) throw new Error(`Failed to fetch GPU benchmark payload: ${payloadResp.status}`)
+          const { project, items } = await payloadResp.json()
           const pcImport = (window as any).__pcImport
           const specBase = ['', 'src', 'engine', 'simulation'].join('/')
           const gpuMesh = await pcImport(`${specBase}/gpuMesh.ts`)
@@ -1392,8 +1411,9 @@ async function runGpuSuite(args: CliArgs, engine: RepoEngineContext) {
             gpuMinTopZ: minTopZ,
           }
         },
-        { project: stl.project, items: stl.items, iterations: args.iterations },
+        { payloadUrl, iterations: args.iterations },
       )
+      activeGpuPayloadJson = '{}'
 
       const cpuMed = cpuResults[stl.key].cpuReplayMs.median
       const renderStat = summarizeSamples(gpuTiming.renderOnlySamples)
@@ -1422,6 +1442,7 @@ async function runGpuSuite(args: CliArgs, engine: RepoEngineContext) {
     }
   } finally {
     await browser.close()
+    await new Promise<void>((resolveClose) => payloadServer.close(() => resolveClose()))
     await server.close()
   }
 }
