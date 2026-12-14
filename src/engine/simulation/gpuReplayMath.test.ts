@@ -30,6 +30,7 @@
  */
 
 import assert from 'node:assert/strict'
+import { OUTLINE_PASS_FRAGMENT_GLSL } from './outlineCorners'
 import {
   buildFlatRoundBarSeedTopZ,
   canUseGpuSimulation,
@@ -46,6 +47,8 @@ import {
   getCachedGpuReplayProgramCount,
   GPU_REPLAY_MAX_MOVE_INDEX,
   MOVE_TABLE_MAX_MOVES,
+  prewarmGpuReplayPrograms,
+  scheduleGpuReplayProgramPrewarm,
 } from './gpuReplay'
 import {
   acquireCachedGlProgram,
@@ -383,189 +386,242 @@ function mockWebgl2Context(options: {
   )
 }
 
+interface MockCanvas {
+  addEventListener(type: string, cb: () => void, options?: { once?: boolean }): void
+  dispatchLost(): void
+}
+
+interface CreateMockGlOptions {
+  floatBlend?: boolean
+  colorBufferFloat?: boolean
+  blendMinmax?: boolean
+  renderer?: string
+  clientWaitSyncHandler?: (sync: object, flags: number, timeout: number) => number
+}
+
+function createMockGl(options: CreateMockGlOptions = {}) {
+  const floatBlend = options.floatBlend ?? true
+  const colorBufferFloat = options.colorBufferFloat ?? true
+  const blendMinmax = options.blendMinmax ?? true
+  const renderer = options.renderer ?? 'Apple M2 Pro'
+  let contextLost = false
+  let nextId = 1
+  const livePrograms = new Set<object>()
+  const liveShaders = new Set<object>()
+  const liveSyncs = new Set<object>()
+  const lostListeners: Array<() => void> = []
+  const counters = {
+    compileShader: 0,
+    linkProgram: 0,
+    linkStatusChecks: 0,
+    deleteProgram: 0,
+    deleteShader: 0,
+    checkFramebufferStatus: 0,
+    getUniformLocation: 0,
+    createTexture: 0,
+    createFramebuffer: 0,
+    fenceSync: 0,
+    clientWaitSync: 0,
+    deleteSync: 0,
+  }
+  const canvas: MockCanvas = {
+    addEventListener(type: string, cb: () => void) {
+      if (type === 'webglcontextlost') lostListeners.push(cb)
+    },
+    dispatchLost() {
+      contextLost = true
+      const cbs = lostListeners.splice(0, lostListeners.length)
+      for (const cb of cbs) cb()
+    },
+  }
+  const gl = {
+    VERTEX_SHADER: 0x8b31,
+    FRAGMENT_SHADER: 0x8b30,
+    COMPILE_STATUS: 0x8b81,
+    LINK_STATUS: 0x8b82,
+    RENDERER: 0x1f01,
+    MAX_TEXTURE_SIZE: 0x0d33,
+    IMPLEMENTATION_COLOR_READ_FORMAT: 0x8b9b,
+    IMPLEMENTATION_COLOR_READ_TYPE: 0x8b9a,
+    TEXTURE_2D: 0x0de1,
+    TEXTURE0: 0x84c0,
+    TEXTURE_MIN_FILTER: 0x2801,
+    TEXTURE_MAG_FILTER: 0x2800,
+    TEXTURE_WRAP_S: 0x2802,
+    TEXTURE_WRAP_T: 0x2803,
+    NEAREST: 0x2600,
+    CLAMP_TO_EDGE: 0x812f,
+    UNPACK_FLIP_Y_WEBGL: 0x9240,
+    UNPACK_ALIGNMENT: 0x0cf5,
+    PACK_ALIGNMENT: 0x0d05,
+    PACK_ROW_LENGTH: 0x0d02,
+    PACK_SKIP_PIXELS: 0x0d04,
+    PACK_SKIP_ROWS: 0x0d03,
+    R32F: 0x822e,
+    RED: 0x1903,
+    FLOAT: 0x1406,
+    R32UI: 0x8236,
+    RED_INTEGER: 0x8d94,
+    UNSIGNED_INT: 0x1405,
+    RGBA8: 0x8058,
+    RGBA: 0x1908,
+    UNSIGNED_BYTE: 0x1401,
+    RGBA32F: 0x8814,
+    FRAMEBUFFER: 0x8d40,
+    RENDERBUFFER: 0x8d41,
+    ARRAY_BUFFER: 0x8892,
+    PIXEL_PACK_BUFFER: 0x88eb,
+    STATIC_DRAW: 0x88e4,
+    STREAM_READ: 0x88e1,
+    DEPTH_COMPONENT32F: 0x8cac,
+    COLOR_ATTACHMENT0: 0x8ce0,
+    DEPTH_ATTACHMENT: 0x8d00,
+    COLOR: 0x1800,
+    NONE: 0,
+    FRAMEBUFFER_COMPLETE: 0x8cd5,
+    BLEND: 0x0be2,
+    DEPTH_TEST: 0x0b71,
+    CULL_FACE: 0x0b44,
+    SCISSOR_TEST: 0x0c11,
+    SYNC_GPU_COMMANDS_COMPLETE: 0x9117,
+    ALREADY_SIGNALED: 0x911a,
+    TIMEOUT_EXPIRED: 0x911b,
+    CONDITION_SATISFIED: 0x911c,
+    WAIT_FAILED: 0x911d,
+    canvas,
+    isContextLost: () => contextLost,
+    setContextLost(lost: boolean) {
+      contextLost = lost
+    },
+    getExtension(name: string): unknown {
+      if (name === 'EXT_color_buffer_float') return colorBufferFloat ? {} : null
+      if (name === 'EXT_blend_minmax') return blendMinmax ? { MIN_EXT: 0x8007, MAX_EXT: 0x8008 } : null
+      if (name === 'EXT_float_blend') return floatBlend ? {} : null
+      if (name === 'WEBGL_debug_renderer_info') return { UNMASKED_RENDERER_WEBGL: 0x9246 }
+      return null
+    },
+    getParameter(pname: number): unknown {
+      if (pname === 0x9246 || pname === 0x1f01) return renderer
+      if (pname === 0x0d33) return 4096
+      if (pname === 0x8b9b) return 0x1903
+      if (pname === 0x8b9a) return 0x1406
+      return null
+    },
+    createShader() {
+      const s = { id: nextId++ }
+      liveShaders.add(s)
+      return s
+    },
+    shaderSource() {},
+    compileShader() {
+      counters.compileShader += 1
+    },
+    getShaderParameter(_s: object, pname: number) {
+      return pname === 0x8b81 ? true : null
+    },
+    deleteShader(s: object) {
+      if (liveShaders.delete(s)) counters.deleteShader += 1
+    },
+    createProgram() {
+      const p = { id: nextId++ }
+      livePrograms.add(p)
+      return p
+    },
+    attachShader() {},
+    detachShader() {},
+    linkProgram() {
+      counters.linkProgram += 1
+    },
+    getProgramParameter(_p: object, pname: number) {
+      if (pname === 0x8b82) {
+        counters.linkStatusChecks += 1
+        return true
+      }
+      return null
+    },
+    isProgram(p: object) {
+      return livePrograms.has(p)
+    },
+    deleteProgram(p: object) {
+      if (livePrograms.delete(p)) counters.deleteProgram += 1
+    },
+    getUniformLocation(_p: object, name: string) {
+      counters.getUniformLocation += 1
+      return { name }
+    },
+    createTexture: () => {
+      counters.createTexture += 1
+      return { id: nextId++ }
+    },
+    bindTexture() {},
+    activeTexture() {},
+    texParameteri() {},
+    pixelStorei() {},
+    texImage2D() {},
+    deleteTexture() {},
+    createFramebuffer: () => {
+      counters.createFramebuffer += 1
+      return { id: nextId++ }
+    },
+    bindFramebuffer() {},
+    framebufferTexture2D() {},
+    framebufferRenderbuffer() {},
+    drawBuffers() {},
+    readBuffer() {},
+    readPixels() {},
+    checkFramebufferStatus() {
+      counters.checkFramebufferStatus += 1
+      return 0x8cd5
+    },
+    deleteFramebuffer() {},
+    createRenderbuffer: () => ({ id: nextId++ }),
+    bindRenderbuffer() {},
+    renderbufferStorage() {},
+    deleteRenderbuffer() {},
+    createBuffer: () => ({ id: nextId++ }),
+    bindBuffer() {},
+    bufferData() {},
+    getBufferSubData(_target: number, _offset: number, dst: ArrayBufferView) {
+      if (dst instanceof Float32Array) {
+        dst.fill(10)
+      }
+    },
+    deleteBuffer() {},
+    createVertexArray: () => ({ id: nextId++ }),
+    bindVertexArray() {},
+    enableVertexAttribArray() {},
+    vertexAttribPointer() {},
+    deleteVertexArray() {},
+    fenceSync() {
+      counters.fenceSync += 1
+      const sync = { id: nextId++ }
+      liveSyncs.add(sync)
+      return sync
+    },
+    clientWaitSync(sync: object, flags: number, timeout: number) {
+      counters.clientWaitSync += 1
+      return options.clientWaitSyncHandler ? options.clientWaitSyncHandler(sync, flags, timeout) : 0x911a
+    },
+    deleteSync(sync: object) {
+      if (liveSyncs.delete(sync)) counters.deleteSync += 1
+    },
+    flush() {},
+    disable() {},
+    colorMask() {},
+    depthMask() {},
+    clearBufferfv() {},
+    clearBufferuiv() {},
+    counters,
+    livePrograms,
+    liveShaders,
+    liveSyncs,
+    canvasCtrl: canvas,
+  }
+  return gl
+}
+
 // 6. `gpuProgramCache`, `createGpuReplaySession` caching, and `P0-3` early null in `createGpuPlaybackDriver`.
 {
-  interface MockCanvas {
-    addEventListener(type: string, cb: () => void, options?: { once?: boolean }): void
-    dispatchLost(): void
-  }
-  const createMockGl = (options: { floatBlend?: boolean } = {}) => {
-    const floatBlend = options.floatBlend ?? true
-    let contextLost = false
-    let nextId = 1
-    const livePrograms = new Set<object>()
-    const liveShaders = new Set<object>()
-    const lostListeners: Array<() => void> = []
-    const counters = {
-      compileShader: 0,
-      linkProgram: 0,
-      linkStatusChecks: 0,
-      deleteProgram: 0,
-      deleteShader: 0,
-      checkFramebufferStatus: 0,
-      getUniformLocation: 0,
-      createTexture: 0,
-      createFramebuffer: 0,
-    }
-    const canvas: MockCanvas = {
-      addEventListener(type: string, cb: () => void) {
-        if (type === 'webglcontextlost') lostListeners.push(cb)
-      },
-      dispatchLost() {
-        contextLost = true
-        const cbs = lostListeners.splice(0, lostListeners.length)
-        for (const cb of cbs) cb()
-      },
-    }
-    const gl = {
-      VERTEX_SHADER: 0x8b31,
-      FRAGMENT_SHADER: 0x8b30,
-      COMPILE_STATUS: 0x8b81,
-      LINK_STATUS: 0x8b82,
-      RENDERER: 0x1f01,
-      MAX_TEXTURE_SIZE: 0x0d33,
-      TEXTURE_2D: 0x0de1,
-      TEXTURE0: 0x84c0,
-      TEXTURE_MIN_FILTER: 0x2801,
-      TEXTURE_MAG_FILTER: 0x2800,
-      TEXTURE_WRAP_S: 0x2802,
-      TEXTURE_WRAP_T: 0x2803,
-      NEAREST: 0x2600,
-      CLAMP_TO_EDGE: 0x812f,
-      UNPACK_FLIP_Y_WEBGL: 0x9240,
-      UNPACK_ALIGNMENT: 0x0cf5,
-      R32F: 0x822e,
-      RED: 0x1903,
-      FLOAT: 0x1406,
-      R32UI: 0x8236,
-      RED_INTEGER: 0x8d94,
-      UNSIGNED_INT: 0x1405,
-      RGBA8: 0x8058,
-      RGBA: 0x1908,
-      UNSIGNED_BYTE: 0x1401,
-      RGBA32F: 0x8814,
-      FRAMEBUFFER: 0x8d40,
-      RENDERBUFFER: 0x8d41,
-      ARRAY_BUFFER: 0x8892,
-      PIXEL_PACK_BUFFER: 0x88eb,
-      STATIC_DRAW: 0x88e4,
-      DEPTH_COMPONENT32F: 0x8cac,
-      COLOR_ATTACHMENT0: 0x8ce0,
-      DEPTH_ATTACHMENT: 0x8d00,
-      COLOR: 0x1800,
-      NONE: 0,
-      FRAMEBUFFER_COMPLETE: 0x8cd5,
-      BLEND: 0x0be2,
-      DEPTH_TEST: 0x0b71,
-      CULL_FACE: 0x0b44,
-      SCISSOR_TEST: 0x0c11,
-      canvas,
-      isContextLost: () => contextLost,
-      setContextLost(lost: boolean) {
-        contextLost = lost
-      },
-      getExtension(name: string): unknown {
-        if (name === 'EXT_color_buffer_float') return {}
-        if (name === 'EXT_blend_minmax') return { MIN_EXT: 0x8007, MAX_EXT: 0x8008 }
-        if (name === 'EXT_float_blend') return floatBlend ? {} : null
-        if (name === 'WEBGL_debug_renderer_info') return { UNMASKED_RENDERER_WEBGL: 0x9246 }
-        return null
-      },
-      getParameter(pname: number): unknown {
-        if (pname === 0x9246 || pname === 0x1f01) return 'Apple M2 Pro'
-        if (pname === 0x0d33) return 4096
-        return null
-      },
-      createShader() {
-        const s = { id: nextId++ }
-        liveShaders.add(s)
-        return s
-      },
-      shaderSource() {},
-      compileShader() {
-        counters.compileShader += 1
-      },
-      getShaderParameter(_s: object, pname: number) {
-        return pname === 0x8b81 ? true : null
-      },
-      deleteShader(s: object) {
-        if (liveShaders.delete(s)) counters.deleteShader += 1
-      },
-      createProgram() {
-        const p = { id: nextId++ }
-        livePrograms.add(p)
-        return p
-      },
-      attachShader() {},
-      detachShader() {},
-      linkProgram() {
-        counters.linkProgram += 1
-      },
-      getProgramParameter(_p: object, pname: number) {
-        if (pname === 0x8b82) {
-          counters.linkStatusChecks += 1
-          return true
-        }
-        return null
-      },
-      isProgram(p: object) {
-        return livePrograms.has(p)
-      },
-      deleteProgram(p: object) {
-        if (livePrograms.delete(p)) counters.deleteProgram += 1
-      },
-      getUniformLocation(_p: object, name: string) {
-        counters.getUniformLocation += 1
-        return { name }
-      },
-      createTexture: () => {
-        counters.createTexture += 1
-        return { id: nextId++ }
-      },
-      bindTexture() {},
-      activeTexture() {},
-      texParameteri() {},
-      pixelStorei() {},
-      texImage2D() {},
-      deleteTexture() {},
-      createFramebuffer: () => {
-        counters.createFramebuffer += 1
-        return { id: nextId++ }
-      },
-      bindFramebuffer() {},
-      framebufferTexture2D() {},
-      framebufferRenderbuffer() {},
-      drawBuffers() {},
-      checkFramebufferStatus() {
-        counters.checkFramebufferStatus += 1
-        return 0x8cd5
-      },
-      deleteFramebuffer() {},
-      createRenderbuffer: () => ({ id: nextId++ }),
-      bindRenderbuffer() {},
-      renderbufferStorage() {},
-      deleteRenderbuffer() {},
-      createBuffer: () => ({ id: nextId++ }),
-      bindBuffer() {},
-      bufferData() {},
-      deleteBuffer() {},
-      createVertexArray: () => ({ id: nextId++ }),
-      bindVertexArray() {},
-      enableVertexAttribArray() {},
-      vertexAttribPointer() {},
-      deleteVertexArray() {},
-      disable() {},
-      colorMask() {},
-      depthMask() {},
-      clearBufferfv() {},
-      clearBufferuiv() {},
-      counters,
-      livePrograms,
-      liveShaders,
-      canvasCtrl: canvas,
-    }
-    return gl
-  }
 
   // 6a. `acquireCachedGlProgram` caches programs & uniform locations and cleans up shaders immediately.
   {
@@ -856,6 +912,329 @@ function mockWebgl2Context(options: {
   } finally {
     if (prevDisable === undefined) delete g.__pcDisableGpuCompute
     else g.__pcDisableGpuCompute = prevDisable
+  }
+}
+
+// 8. Stream A3: `prewarmGpuReplayPrograms`, `scheduleGpuReplayProgramPrewarm`, `MessageChannel` fast PBO polling, and `session.dispose()` port cleanup.
+{
+  const proj = newProject('a3-prewarm-test', 'mm')
+  const grid = createSimulationGrid(proj, { targetLongAxisCells: 40 })
+  const table = createMoveTable(4)
+  const slot = moveTableToolSlot(table, { toolType: 'flat_endmill', toolRadius: 3, vBitAngle: null })
+  appendMoveTableEntry(table, { kind: 'cut', from: { x: 5, y: 5, z: 8 }, to: { x: 20, y: 5, z: 8 } }, slot)
+
+  // 8a. `prewarmGpuReplayPrograms` compiles & caches exact replay shaders for both float-blend and depth fallback paths.
+  {
+    const mockBlend = createMockGl({ floatBlend: true })
+    const glBlend = mockBlend as unknown as WebGL2RenderingContext
+    const count = prewarmGpuReplayPrograms(glBlend, { outlinePassFragmentGlsl: OUTLINE_PASS_FRAGMENT_GLSL })
+    assert.equal(count, 5)
+    assert.equal(getCachedGpuReplayProgramCount(glBlend), 5)
+
+    const compiledBeforeSession = mockBlend.counters.compileShader
+    const linkedBeforeSession = mockBlend.counters.linkProgram
+    const session = createGpuReplaySession(glBlend, grid, {
+      moveTable: table,
+      recordWinners: true,
+      outlinePassFragmentGlsl: OUTLINE_PASS_FRAGMENT_GLSL,
+    })
+    assert.ok(session !== null)
+    assert.equal(mockBlend.counters.compileShader, compiledBeforeSession, 'session must reuse prewarmed shaders')
+    assert.equal(mockBlend.counters.linkProgram, linkedBeforeSession, 'session must reuse prewarmed programs')
+    session!.dispose()
+    disposeCachedGpuReplayResources(glBlend)
+
+    const mockDepth = createMockGl({ floatBlend: false })
+    const glDepth = mockDepth as unknown as WebGL2RenderingContext
+    const depthCount = prewarmGpuReplayPrograms(glDepth)
+    assert.equal(depthCount, 5)
+    assert.equal(getCachedGpuReplayProgramCount(glDepth), 5)
+    const depthCompileBefore = mockDepth.counters.compileShader
+    const depthSession = createGpuReplaySession(glDepth, grid, {
+      moveTable: table,
+      recordWinners: true,
+    })
+    assert.ok(depthSession !== null)
+    assert.equal(mockDepth.counters.compileShader, depthCompileBefore, 'depth-fallback session must reuse prewarmed shaders')
+    depthSession!.dispose()
+    disposeCachedGpuReplayResources(glDepth)
+
+    // Gating checks: context lost, missing extensions, software GPU, disabled flag
+    const lostMock = createMockGl()
+    lostMock.setContextLost(true)
+    assert.equal(prewarmGpuReplayPrograms(lostMock as unknown as WebGL2RenderingContext), 0)
+    assert.equal(prewarmGpuReplayPrograms(createMockGl({ colorBufferFloat: false }) as unknown as WebGL2RenderingContext), 0)
+    assert.equal(prewarmGpuReplayPrograms(createMockGl({ blendMinmax: false }) as unknown as WebGL2RenderingContext), 0)
+    const swiftMock = createMockGl({ renderer: 'SwiftShader Device (Subzero)' })
+    assert.equal(prewarmGpuReplayPrograms(swiftMock as unknown as WebGL2RenderingContext), 0)
+    assert.equal(
+      prewarmGpuReplayPrograms(swiftMock as unknown as WebGL2RenderingContext, { forceSoftwareGpu: true }),
+      4,
+    )
+    disposeCachedGpuReplayResources(swiftMock as unknown as WebGL2RenderingContext)
+
+    const g = globalThis as Record<string, unknown>
+    const prevDisable = g.__pcDisableGpuCompute
+    try {
+      g.__pcDisableGpuCompute = true
+      assert.equal(prewarmGpuReplayPrograms(glBlend), 0)
+    } finally {
+      if (prevDisable === undefined) delete g.__pcDisableGpuCompute
+      else g.__pcDisableGpuCompute = prevDisable
+    }
+  }
+
+  // 8b. `scheduleGpuReplayProgramPrewarm` incremental idle compilation & immediate cancellation.
+  {
+    const g = globalThis as Record<string, unknown>
+    const prevRequestIdle = g.requestIdleCallback
+    const prevCancelIdle = g.cancelIdleCallback
+    let nextIdleId = 1
+    const idleQueue = new Map<number, (deadline: { timeRemaining: () => number }) => void>()
+    const cancelledIdleIds: number[] = []
+
+    g.requestIdleCallback = (cb: (deadline: { timeRemaining: () => number }) => void) => {
+      const id = nextIdleId++
+      idleQueue.set(id, cb)
+      return id
+    }
+    g.cancelIdleCallback = (id: number) => {
+      cancelledIdleIds.push(id)
+      idleQueue.delete(id)
+    }
+
+    try {
+      const mock = createMockGl({ floatBlend: true })
+      const gl = mock as unknown as WebGL2RenderingContext
+      const cancel = scheduleGpuReplayProgramPrewarm(gl, { outlinePassFragmentGlsl: OUTLINE_PASS_FRAGMENT_GLSL })
+      assert.equal(getCachedGpuReplayProgramCount(gl), 0, 'prewarm must defer compilation to idle slices')
+      assert.equal(idleQueue.size, 1)
+
+      // Slice 1 with 0 ms remaining compiles 1 program and queues next slice
+      const [id1, cb1] = Array.from(idleQueue.entries())[0]
+      idleQueue.delete(id1)
+      cb1({ timeRemaining: () => 0 })
+      assert.equal(getCachedGpuReplayProgramCount(gl), 1)
+      assert.equal(idleQueue.size, 1)
+
+      // Cancel immediately cancels pending idle callback and stops further compilation
+      const [id2] = Array.from(idleQueue.entries())[0]
+      cancel()
+      assert.deepEqual(cancelledIdleIds, [id2])
+      assert.equal(idleQueue.size, 0)
+      assert.equal(getCachedGpuReplayProgramCount(gl), 1)
+
+      // Slice with >= 4 ms remaining completes all remaining programs
+      const mockFull = createMockGl({ floatBlend: true })
+      const glFull = mockFull as unknown as WebGL2RenderingContext
+      scheduleGpuReplayProgramPrewarm(glFull, { outlinePassFragmentGlsl: OUTLINE_PASS_FRAGMENT_GLSL })
+      const [idFull, cbFull] = Array.from(idleQueue.entries())[0]
+      idleQueue.delete(idFull)
+      cbFull({ timeRemaining: () => 20 })
+      assert.equal(getCachedGpuReplayProgramCount(glFull), 5)
+      assert.equal(idleQueue.size, 0)
+      disposeCachedGpuReplayResources(glFull)
+
+      // Context loss stops remaining slices cleanly
+      const mockLoss = createMockGl({ floatBlend: true })
+      const glLoss = mockLoss as unknown as WebGL2RenderingContext
+      scheduleGpuReplayProgramPrewarm(glLoss)
+      const [idLoss, cbLoss] = Array.from(idleQueue.entries())[0]
+      idleQueue.delete(idLoss)
+      mockLoss.setContextLost(true)
+      cbLoss({ timeRemaining: () => 20 })
+      assert.equal(getCachedGpuReplayProgramCount(glLoss), 0)
+      assert.equal(idleQueue.size, 0)
+    } finally {
+      if (prevRequestIdle === undefined) delete g.requestIdleCallback
+      else g.requestIdleCallback = prevRequestIdle
+      if (prevCancelIdle === undefined) delete g.cancelIdleCallback
+      else g.cancelIdleCallback = prevCancelIdle
+    }
+
+    // `setTimeout(..., 0)` fallback + immediate cancel & AbortSignal
+    const mockTimeout = createMockGl({ floatBlend: true })
+    const glTimeout = mockTimeout as unknown as WebGL2RenderingContext
+    const cancelTimeoutPrewarm = scheduleGpuReplayProgramPrewarm(glTimeout)
+    cancelTimeoutPrewarm()
+    await new Promise((r) => setTimeout(r, 15))
+    assert.equal(getCachedGpuReplayProgramCount(glTimeout), 0)
+
+    const controller = new AbortController()
+    scheduleGpuReplayProgramPrewarm(glTimeout, { signal: controller.signal })
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(getCachedGpuReplayProgramCount(glTimeout), 4)
+    disposeCachedGpuReplayResources(glTimeout)
+  }
+
+  // 8c. `waitSyncNonBlocking` `MessageChannel` fast-poll (visible vs `document.hidden`) & `session.dispose()` port cleanup.
+  {
+    const g = globalThis as Record<string, unknown>
+    const OrigMessageChannel = globalThis.MessageChannel
+    const origSetTimeout = globalThis.setTimeout
+    const origClearTimeout = globalThis.clearTimeout
+    const prevDocument = g.document
+
+    interface TrackedChannel {
+      readonly channel: MessageChannel
+      port1Closed: number
+      port2Closed: number
+    }
+    const trackedChannels: TrackedChannel[] = []
+    const timeoutDelays: number[] = []
+    const clearedTimeouts: unknown[] = []
+
+    class SpyMessageChannel extends OrigMessageChannel {
+      constructor() {
+        super()
+        const entry: TrackedChannel = { channel: this, port1Closed: 0, port2Closed: 0 }
+        trackedChannels.push(entry)
+        const origClose1 = this.port1.close.bind(this.port1)
+        const origClose2 = this.port2.close.bind(this.port2)
+        this.port1.close = () => {
+          entry.port1Closed += 1
+          origClose1()
+        }
+        this.port2.close = () => {
+          entry.port2Closed += 1
+          origClose2()
+        }
+      }
+    }
+
+    g.MessageChannel = SpyMessageChannel
+    g.setTimeout = ((fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+      timeoutDelays.push(delay ?? 0)
+      return origSetTimeout(fn, delay, ...args)
+    }) as typeof setTimeout
+    g.clearTimeout = ((handle: ReturnType<typeof setTimeout>) => {
+      clearedTimeouts.push(handle)
+      return origClearTimeout(handle)
+    }) as typeof clearTimeout
+
+    try {
+      // Visible tab (`document.hidden = false`): 2 `MessageChannel` fast ticks complete before `setTimeout` backoff.
+      g.document = { hidden: false }
+      let pollsVisibleFast = 0
+      const mockVisibleFast = createMockGl({
+        clientWaitSyncHandler: () => {
+          pollsVisibleFast += 1
+          return pollsVisibleFast >= 3 ? 0x911c : 0x911b // TIMEOUT twice, CONDITION_SATISFIED on 3rd (2nd fast tick)
+        },
+      })
+      const sessionVisibleFast = createGpuReplaySession(mockVisibleFast as unknown as WebGL2RenderingContext, grid, {
+        moveTable: table,
+        recordWinners: false,
+      })!
+      assert.ok(sessionVisibleFast !== null)
+      const statsVisibleFast = await sessionVisibleFast.readbackStatsAsync(grid, table.count)
+      assert.ok(statsVisibleFast !== null)
+      assert.equal(pollsVisibleFast, 3)
+      assert.equal(trackedChannels.length, 1, 'visible tab must use MessageChannel fast-poll')
+      assert.equal(timeoutDelays.length, 0, 'fast-poll completing in <= 2 ticks must avoid setTimeout')
+      assert.equal(trackedChannels[0].channel.port1.onmessage, null)
+      assert.equal(trackedChannels[0].port1Closed, 1)
+      assert.equal(trackedChannels[0].port2Closed, 1)
+      assert.equal(mockVisibleFast.liveSyncs.size, 0)
+      sessionVisibleFast.dispose()
+      disposeCachedGpuReplayResources(mockVisibleFast as unknown as WebGL2RenderingContext)
+
+      // Visible tab falling through after 2 `MessageChannel` fast ticks into `1 -> 2 ms` `setTimeout` backoff.
+      trackedChannels.length = 0
+      timeoutDelays.length = 0
+      let pollsFallthrough = 0
+      const mockFallthrough = createMockGl({
+        clientWaitSyncHandler: () => {
+          pollsFallthrough += 1
+          return pollsFallthrough >= 5 ? 0x911c : 0x911b // initial + 2 fast + 1ms + 2ms
+        },
+      })
+      const sessionFallthrough = createGpuReplaySession(mockFallthrough as unknown as WebGL2RenderingContext, grid, {
+        moveTable: table,
+        recordWinners: false,
+      })!
+      const statsFallthrough = await sessionFallthrough.readbackStatsAsync(grid, table.count)
+      assert.ok(statsFallthrough !== null)
+      assert.equal(pollsFallthrough, 5)
+      assert.equal(trackedChannels.length, 1)
+      assert.deepEqual(timeoutDelays, [1, 2])
+      assert.equal(trackedChannels[0].port1Closed, 1)
+      assert.equal(trackedChannels[0].port2Closed, 1)
+      sessionFallthrough.dispose()
+      disposeCachedGpuReplayResources(mockFallthrough as unknown as WebGL2RenderingContext)
+
+      // Hidden tab (`document.hidden === true`): skips `MessageChannel` straight to `setTimeout`.
+      trackedChannels.length = 0
+      timeoutDelays.length = 0
+      g.document = { hidden: true }
+      let pollsHidden = 0
+      const mockHidden = createMockGl({
+        clientWaitSyncHandler: () => {
+          pollsHidden += 1
+          return pollsHidden >= 2 ? 0x911c : 0x911b
+        },
+      })
+      const sessionHidden = createGpuReplaySession(mockHidden as unknown as WebGL2RenderingContext, grid, {
+        moveTable: table,
+        recordWinners: false,
+      })!
+      const statsHidden = await sessionHidden.readbackStatsAsync(grid, table.count)
+      assert.ok(statsHidden !== null)
+      assert.equal(pollsHidden, 2)
+      assert.equal(trackedChannels.length, 0, 'document.hidden must skip MessageChannel fast-poll')
+      assert.deepEqual(timeoutDelays, [1])
+      sessionHidden.dispose()
+      disposeCachedGpuReplayResources(mockHidden as unknown as WebGL2RenderingContext)
+
+      // `session.dispose()` during active `MessageChannel` wait immediately closes/nulls ports and settles waiter.
+      trackedChannels.length = 0
+      timeoutDelays.length = 0
+      g.document = { hidden: false }
+      const mockDisposeChannel = createMockGl({
+        clientWaitSyncHandler: () => 0x911b, // always TIMEOUT_EXPIRED
+      })
+      const sessionDisposeChannel = createGpuReplaySession(mockDisposeChannel as unknown as WebGL2RenderingContext, grid, {
+        moveTable: table,
+        recordWinners: false,
+      })!
+      const pendingChannelRead = sessionDisposeChannel.readbackStatsAsync(grid, table.count)
+      await Promise.resolve()
+      assert.equal(trackedChannels.length, 1)
+      sessionDisposeChannel.dispose()
+      assert.equal(trackedChannels[0].channel.port1.onmessage, null, 'dispose() must null port1.onmessage immediately')
+      assert.equal(trackedChannels[0].port1Closed, 1, 'dispose() must close port1 immediately')
+      assert.equal(trackedChannels[0].port2Closed, 1, 'dispose() must close port2 immediately')
+      assert.equal(mockDisposeChannel.liveSyncs.size, 0, 'dispose() must delete pending WebGLSync immediately')
+      assert.equal(await pendingChannelRead, null, 'dispose() must settle pending sync waiter cleanly')
+      disposeCachedGpuReplayResources(mockDisposeChannel as unknown as WebGL2RenderingContext)
+
+      // `session.dispose()` during active `setTimeout` wait immediately clears timer and settles waiter.
+      trackedChannels.length = 0
+      timeoutDelays.length = 0
+      clearedTimeouts.length = 0
+      g.document = { hidden: true }
+      const mockDisposeTimer = createMockGl({
+        clientWaitSyncHandler: () => 0x911b,
+      })
+      const sessionDisposeTimer = createGpuReplaySession(mockDisposeTimer as unknown as WebGL2RenderingContext, grid, {
+        moveTable: table,
+        recordWinners: false,
+      })!
+      const pendingTimerRead = sessionDisposeTimer.readbackStatsAsync(grid, table.count)
+      await Promise.resolve()
+      assert.deepEqual(timeoutDelays, [1])
+      sessionDisposeTimer.dispose()
+      assert.equal(clearedTimeouts.length, 1, 'dispose() must clearTimeout immediately')
+      assert.equal(mockDisposeTimer.liveSyncs.size, 0)
+      assert.equal(await pendingTimerRead, null)
+      disposeCachedGpuReplayResources(mockDisposeTimer as unknown as WebGL2RenderingContext)
+    } finally {
+      g.MessageChannel = OrigMessageChannel
+      g.setTimeout = origSetTimeout
+      g.clearTimeout = origClearTimeout
+      if (prevDocument === undefined) delete g.document
+      else g.document = prevDocument
+    }
   }
 }
 
