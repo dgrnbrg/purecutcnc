@@ -435,6 +435,7 @@ interface RepoEngineContext {
   readonly repoRoot: string
   readonly isV2: boolean
   readonly meshSimdTier: string
+  readonly clipper2WasmReady: boolean
   readonly hasComputePool: boolean
   readonly hasSnapshotMoveCache: boolean
   readonly hasTiledSim: boolean
@@ -465,6 +466,7 @@ async function loadRepoEngine(repoRoot: string): Promise<RepoEngineContext> {
   const importedMesh = await importRepoModule(repoRoot, 'src/engine/importedMesh.ts')
   const workerGeoCache = await importRepoModule(repoRoot, 'src/engine/toolpaths/workerGeometryCache.ts')
   const meshSimdWasm = await importRepoModule(repoRoot, 'src/engine/meshSimdWasm/index.ts')
+  const clipper2Wasm = await importRepoModule(repoRoot, 'src/engine/clipper2Wasm/index.ts')
   const generateOp = await importRepoModule(repoRoot, 'src/engine/toolpaths/generateOperation.ts')
   const surfaceKernels = await importRepoModule(repoRoot, 'src/engine/toolpaths/surfaceParallelKernels.ts')
   const computeProtocol = await importRepoModule(repoRoot, 'src/engine/computePool/protocol.ts')
@@ -483,6 +485,10 @@ async function loadRepoEngine(repoRoot: string): Promise<RepoEngineContext> {
   if (meshSimdWasm?.initMeshSimdWasm) {
     await meshSimdWasm.initMeshSimdWasm()
     meshSimdTier = meshSimdWasm.getMeshSimdTier?.() ?? 'simd128'
+  }
+  let clipper2WasmReady = false
+  if (clipper2Wasm?.initClipper2Wasm) {
+    clipper2WasmReady = Boolean(await clipper2Wasm.initClipper2Wasm())
   }
   if (surfaceKernels?.registerAllSurfaceParallelKernels) {
     surfaceKernels.registerAllSurfaceParallelKernels()
@@ -522,6 +528,7 @@ async function loadRepoEngine(repoRoot: string): Promise<RepoEngineContext> {
     repoRoot,
     isV2: Boolean(meshSimdWasm || hasComputePool || hasTiledSim),
     meshSimdTier,
+    clipper2WasmReady,
     hasComputePool,
     hasSnapshotMoveCache,
     hasTiledSim,
@@ -533,6 +540,7 @@ async function loadRepoEngine(repoRoot: string): Promise<RepoEngineContext> {
       importedMesh,
       workerGeoCache,
       meshSimdWasm,
+      clipper2Wasm,
       generateOp,
       surfaceKernels,
       computeProtocol,
@@ -551,7 +559,7 @@ async function loadRepoEngine(repoRoot: string): Promise<RepoEngineContext> {
     async createLocalSurfacePool(requestedWorkers?: number) {
       if (!hasComputePool) return null
       const defaultMax = Math.min(6, Math.max(1, availableParallelism() - 2))
-      const maxWorkers = requestedWorkers !== undefined ? Math.max(1, Math.min(6, requestedWorkers)) : defaultMax
+      const maxWorkers = requestedWorkers !== undefined ? Math.max(1, Math.min(8, requestedWorkers)) : defaultMax
       const nodeSource = nodeTransport.createNodeComputeWorkerSource({
         availableParallelism: maxWorkers + 2,
         kernelModules,
@@ -644,7 +652,7 @@ function build3OpRestProject(engine: RepoEngineContext, mesh: BinaryMesh, runTag
   const freshPositions = new Float32Array(mesh.positions)
   const freshIndex = new Uint32Array(mesh.index)
   const { project: p, operation } = surfaceTestProject({ positions: freshPositions, index: freshIndex }, 0.25)
-  p.meta = { ...p.meta, id: `proj-${runTag}`, units: 'in' }
+  p.meta = { ...p.meta, id: `proj-${runTag}`, units: 'inch' }
 
   const oldFid = p.features[0].id
   const newFid = `feat-${runTag}`
@@ -653,8 +661,12 @@ function build3OpRestProject(engine: RepoEngineContext, mesh: BinaryMesh, runTag
   p.features = p.features.map((f: any, idx: number) => (idx === 0
     ? { ...f, id: newFid, ...(newDefId ? { definitionId: newDefId } : {}) }
     : f))
-  if (Array.isArray(p.definitions) && oldDefId && newDefId) {
-    p.definitions = p.definitions.map((d: any) => (d.id === oldDefId ? { ...d, id: newDefId } : d))
+  if (p.featureDefinitions && oldDefId && newDefId && p.featureDefinitions[oldDefId]) {
+    p.featureDefinitions = {
+      ...p.featureDefinitions,
+      [newDefId]: { ...p.featureDefinitions[oldDefId], id: newDefId },
+    }
+    delete p.featureDefinitions[oldDefId]
   }
   if (Array.isArray(p.featureTree)) {
     p.featureTree = p.featureTree.map((entry: any) => (
@@ -662,7 +674,7 @@ function build3OpRestProject(engine: RepoEngineContext, mesh: BinaryMesh, runTag
     ))
   }
 
-  const baseTool = { ...p.tools[0], units: 'in', fluteLength: 1.0, maxCutDepth: 1.0 }
+  const baseTool = { ...p.tools[0], units: 'inch', fluteLength: 1.0, maxCutDepth: 1.0 }
   const flatQuarter = {
     ...baseTool,
     id: 'tool-flat-quarter',
@@ -1127,7 +1139,7 @@ async function runGpuSuite(args: CliArgs, engine: RepoEngineContext) {
       const slimProject = {
         ...bundle.project,
         features: [],
-        definitions: [],
+        featureDefinitions: {},
         featureTree: [],
       }
       preparedStls.push({
@@ -1460,6 +1472,7 @@ async function runLanSuite(args: CliArgs, engine: RepoEngineContext) {
     contextKey: string,
     surfaceBatchPool: any,
     simSource: any,
+    lanBridge?: any,
   ) => {
     const { project, opRough, opRoot, opRest } = bundle
     const moveCache = new Map<string, readonly any[]>()
@@ -1492,15 +1505,23 @@ async function runLanSuite(args: CliArgs, engine: RepoEngineContext) {
       { op: opRoot, result: envRoot.result },
       { op: opRest, result: envRest.result },
     ])
+    const tiledOptions: Record<string, unknown> = {
+      contextKey,
+      ...(simSource ? { workerSource: simSource } : {}),
+      ...(lanBridge ? { lanBridge } : {}),
+    }
     const ver = await verifyAgainstModel({
       project,
       items,
       detailCells: 1200,
-      ...(simSource ? { tiled: { workerSource: simSource } } : {}),
+      ...(simSource || lanBridge ? { tiled: tiledOptions } : {}),
     })
     const t4 = performance.now()
     if (ver.status !== 'verified') {
       throw new Error(`Verify returned unexpected status: ${ver.status}`)
+    }
+    if (ver.summary.gougeCells !== 0) {
+      throw new Error(`Verify reported non-zero gouge cells (${ver.summary.gougeCells}) for ${contextKey}`)
     }
 
     return {
@@ -1629,8 +1650,35 @@ async function runLanSuite(args: CliArgs, engine: RepoEngineContext) {
           firstTag,
           lanSurfaceProvider,
           simPool?.source,
+          bridge,
         )
         const firstTelemetry = bridge.getTelemetrySnapshot()
+
+        const assertLanParity = (phase: string, runRes: typeof firstRun) => {
+          const baseMoves = configs[`local_${w}w_alone`].moves
+          const baseVerify = configs[`local_${w}w_alone`].verifySummary
+          if (
+            runRes.moves.rough !== baseMoves.rough
+            || runRes.moves.root !== baseMoves.root
+            || runRes.moves.rest !== baseMoves.rest
+          ) {
+            throw new Error(
+              `LAN CAM move parity mismatch (${phase}): local=${JSON.stringify(baseMoves)} lan=${JSON.stringify(runRes.moves)}`,
+            )
+          }
+          if (
+            runRes.verifySummary.gougeCells !== baseVerify.gougeCells
+            || runRes.verifySummary.intendedLeftoverCells !== baseVerify.intendedLeftoverCells
+            || runRes.verifySummary.unintendedLeftoverCells !== baseVerify.unintendedLeftoverCells
+            || runRes.verifySummary.scrapCells !== baseVerify.scrapCells
+            || runRes.verifySummary.regionsCount !== baseVerify.regionsCount
+          ) {
+            throw new Error(
+              `LAN Verify parity mismatch (${phase}): local=${JSON.stringify(baseVerify)} lan=${JSON.stringify(runRes.verifySummary)}`,
+            )
+          }
+        }
+        assertLanParity(`local_${w}w_plus_lan-first`, firstRun)
 
         const lcCam: number[] = []
         const lcRough: number[] = []
@@ -1647,7 +1695,9 @@ async function runLanSuite(args: CliArgs, engine: RepoEngineContext) {
             tag,
             lanSurfaceProvider,
             simPool?.source,
+            bridge,
           )
+          assertLanParity(`local_${w}w_plus_lan-cold-${i}`, r)
           lcCam.push(r.camTotalMs)
           lcRough.push(r.roughMs)
           lcRoot.push(r.rootFinishMs)
@@ -1661,7 +1711,8 @@ async function runLanSuite(args: CliArgs, engine: RepoEngineContext) {
         bridge.resetInstalledContexts()
         const lanWarmTag = `lan${w}-warm`
         const lanWarmBundle = build3OpRestProject(engine, mesh, lanWarmTag)
-        await runWorkloadOnce(lanWarmBundle, lanWarmTag, lanSurfaceProvider, simPool?.source)
+        const lanWarmSeed = await runWorkloadOnce(lanWarmBundle, lanWarmTag, lanSurfaceProvider, simPool?.source, bridge)
+        assertLanParity(`local_${w}w_plus_lan-warm-seed`, lanWarmSeed)
 
         const lwCam: number[] = []
         const lwRough: number[] = []
@@ -1670,7 +1721,8 @@ async function runLanSuite(args: CliArgs, engine: RepoEngineContext) {
         const lwVer: number[] = []
         const lwE2e: number[] = []
         for (let i = 0; i < args.iterations; i += 1) {
-          const r = await runWorkloadOnce(lanWarmBundle, lanWarmTag, lanSurfaceProvider, simPool?.source)
+          const r = await runWorkloadOnce(lanWarmBundle, lanWarmTag, lanSurfaceProvider, simPool?.source, bridge)
+          assertLanParity(`local_${w}w_plus_lan-warm-${i}`, r)
           lwCam.push(r.camTotalMs)
           lwRough.push(r.roughMs)
           lwRoot.push(r.rootFinishMs)
@@ -1780,7 +1832,7 @@ async function main(): Promise<void> {
   const host = collectHostMetadata()
   const engine = await loadRepoEngine(args.repoRoot)
   console.log(`Host   : ${host.hostname} (${host.cpuModel}, ${host.logicalCores} cores, ${host.totalMemGiB} GiB RAM)`)
-  console.log(`Target : ${engine.repoRoot} (label=${args.label}, meshSimdTier=${engine.meshSimdTier}, pool=${engine.hasComputePool}, gpuReplay=${engine.hasGpuReplay}, lan=${engine.hasLanCluster})`)
+  console.log(`Target : ${engine.repoRoot} (label=${args.label}, meshSimdTier=${engine.meshSimdTier}, clipper2Wasm=${engine.clipper2WasmReady}, pool=${engine.hasComputePool}, gpuReplay=${engine.hasGpuReplay}, lan=${engine.hasLanCluster})`)
 
   const report: Record<string, any> = {
     label: args.label,
@@ -1790,6 +1842,7 @@ async function main(): Promise<void> {
     capabilities: {
       isV2: engine.isV2,
       meshSimdTier: engine.meshSimdTier,
+      clipper2WasmReady: engine.clipper2WasmReady,
       hasComputePool: engine.hasComputePool,
       hasSnapshotMoveCache: engine.hasSnapshotMoveCache,
       hasTiledSim: engine.hasTiledSim,
