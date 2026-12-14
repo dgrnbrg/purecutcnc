@@ -830,7 +830,7 @@ ${flatRoundBar ? `    // The flat top is part of the bar's silhouette: an outerm
 `
 
 export function createHeightfieldMaterial(
-  heightfieldTexture: THREE.DataTexture,
+  heightfieldTexture: THREE.Texture,
   grid: SimulationGrid,
   stockColor: THREE.Color,
   frame?: AroundFrame,

@@ -229,7 +229,8 @@ export class SweptCutter {
       return tStar < tLo ? tLo : tStar > tHi ? tHi : tStar
     }
     if (this.profile === 5 && this.taperedBall) {
-      if (this.tbSteep) return this.segDz > 0 ? tLo : tHi
+      const tShoulder = this.segDz > 0 ? tLo : tHi
+      if (this.tbSteep) return tShoulder
       const tb = this.taperedBall
       const cSq = crossPerp * crossPerp
       const cotSq = tb.cotBeta * tb.cotBeta
@@ -241,8 +242,15 @@ export class SweptCutter {
       }
       if (sStar < -rSec) sStar = -rSec
       else if (sStar > rSec) sStar = rSec
-      const tStar = (u - sStar) * this.invSegLength
-      return tStar < tLo ? tLo : tStar > tHi ? tHi : tStar
+      const rawT = (u - sStar) * this.invSegLength
+      const tFlute = rawT < tLo ? tLo : rawT > tHi ? tHi : rawT
+      const du = u - this.segLength * tFlute
+      const sweptDistSq = Math.min(this.radiusSq, du * du + cSq)
+      const fluteZ = sweptDistSq <= tb.tanRadius * tb.tanRadius
+        ? this.z0 + this.segDz * tFlute + tb.tipRadius - Math.sqrt(Math.max(0, tb.tipRadius * tb.tipRadius - sweptDistSq))
+        : this.z0 + this.segDz * tFlute + tb.apexOffset + Math.sqrt(sweptDistSq) * tb.cotBeta
+      const shoulderZ = this.z0 + this.segDz * tShoulder + tb.cuttingLength
+      return shoulderZ < fluteZ ? tShoulder : tFlute
     }
     return this.segDz > 0 ? tLo : tHi
   }
@@ -309,9 +317,9 @@ export class SweptCutter {
       let tHi = (u + rSec) * this.invSegLength
       if (tHi < tLo) tHi = tLo
       else if (tHi > 1) tHi = 1
-      let tStar: number
+      let tFlute: number
       if (this.tbSteep) {
-        tStar = this.segDz > 0 ? tLo : tHi
+        tFlute = this.segDz > 0 ? tLo : tHi
       } else {
         const cotSq = tb.cotBeta * tb.cotBeta
         let sStar: number
@@ -323,14 +331,16 @@ export class SweptCutter {
         if (sStar < -rSec) sStar = -rSec
         else if (sStar > rSec) sStar = rSec
         const rawT = (u - sStar) * this.invSegLength
-        tStar = rawT < tLo ? tLo : rawT > tHi ? tHi : rawT
+        tFlute = rawT < tLo ? tLo : rawT > tHi ? tHi : rawT
       }
-      const du = u - this.segLength * tStar
+      const du = u - this.segLength * tFlute
       const sweptDistSq = Math.min(this.radiusSq, du * du + cSq)
-      if (sweptDistSq <= tb.tanRadius * tb.tanRadius) {
-        return this.z0 + this.segDz * tStar + tb.tipRadius - Math.sqrt(Math.max(0, tb.tipRadius * tb.tipRadius - sweptDistSq))
-      }
-      return this.z0 + this.segDz * tStar + tb.apexOffset + Math.sqrt(sweptDistSq) * tb.cotBeta
+      const fluteZ = sweptDistSq <= tb.tanRadius * tb.tanRadius
+        ? this.z0 + this.segDz * tFlute + tb.tipRadius - Math.sqrt(Math.max(0, tb.tipRadius * tb.tipRadius - sweptDistSq))
+        : this.z0 + this.segDz * tFlute + tb.apexOffset + Math.sqrt(sweptDistSq) * tb.cotBeta
+      const tShoulder = this.segDz > 0 ? tLo : tHi
+      const shoulderZ = this.z0 + this.segDz * tShoulder + tb.cuttingLength
+      return Math.min(fluteZ, shoulderZ)
     }
     let tStar = (this.segDz > 0 ? u - rSec : u + rSec) * this.invSegLength
     if (tStar < 0) tStar = 0
@@ -452,8 +462,10 @@ export class SweptCutter {
         reach = 0
       } else if (rise <= this.taperedBall.tanHeight) {
         reach = Math.sqrt(Math.max(0, rise * (2 * this.taperedBall.tipRadius - rise)))
-      } else {
+      } else if (rise <= this.taperedBall.cuttingLength) {
         reach = Math.min(this.radius, this.taperedBall.tanRadius + (rise - this.taperedBall.tanHeight) / this.taperedBall.cotBeta)
+      } else {
+        reach = this.radius
       }
     }
     const dx = nx - ax
@@ -649,6 +661,25 @@ const OUTLINE_SOUTH = 4
 const OUTLINE_NORTH = 8
 
 /**
+ * Window bounds for strip-tiled edge-crossing finalization.
+ * `win*` includes the 1-cell read halo; `int*` is the strip interior whose
+ * owned crossings (`EAST` and `SOUTH`) are resolved.
+ */
+export interface EdgeCrossingWindow {
+  readonly fullCols: number
+  readonly fullRows: number
+  readonly winColStart: number
+  readonly winColEnd: number
+  readonly winRowStart: number
+  readonly winRowEnd: number
+  readonly intColStart: number
+  readonly intColEnd: number
+  readonly intRowStart: number
+  readonly intRowEnd: number
+  readonly stride: number
+}
+
+/**
  * Which neighbours of each cell rise from it by what the shared step test could
  * call a wall: the cheap test `edgeMayBeStep` makes on the GPU — one side on
  * the stock bottom, or a rise steeper than `SHALLOW_SLOPE_CELLS`. One bit per
@@ -686,6 +717,124 @@ export function outlineMasks(topZ: Float32Array, cols: number, rows: number, cel
 }
 
 /**
+ * Strip-windowed counterpart of {@link outlineMasks}: computes outline bits
+ * over a strip's haloed `topZ` buffer for every edge whose owner cell lies
+ * inside `[intColStart..intColEnd] × [intRowStart..intRowEnd]`.
+ */
+export function outlineMasksWindow(
+  topZ: Float32Array,
+  stripWin: EdgeCrossingWindow,
+  cellSize: number,
+  stockBottomZ: number,
+): Uint8Array {
+  const {
+    fullCols, fullRows,
+    winColStart, winColEnd, winRowStart, winRowEnd,
+    intColStart, intColEnd, intRowStart, intRowEnd,
+    stride,
+  } = stripWin
+  const winRows = winRowEnd - winRowStart + 1
+  const masks = new Uint8Array(stride * winRows)
+  const rise = SHALLOW_SLOPE_CELLS * cellSize
+
+  for (let row = winRowStart; row <= winRowEnd; row += 1) {
+    const localRowBase = (row - winRowStart) * stride - winColStart
+    const inRowInterior = row >= intRowStart && row <= intRowEnd
+    const isSouthSeamHalo = row === intRowEnd + 1 && row < fullRows
+    if (!inRowInterior && !isSouthSeamHalo) continue
+
+    for (let col = winColStart; col <= winColEnd; col += 1) {
+      const inColInterior = col >= intColStart && col <= intColEnd
+      const isEastSeamHalo = col === intColEnd + 1 && col < fullCols
+      if (inRowInterior && inColInterior) {
+        const index = localRowBase + col
+        const height = topZ[index]
+        const through = height <= stockBottomZ + 1e-6
+        let mask = 0
+        if (col + 1 < fullCols && col + 1 <= winColEnd) {
+          const next = topZ[index + 1]
+          if (next > height + 1e-9 && (through || next - height > rise)) mask |= OUTLINE_EAST
+        }
+        if (col > intColStart && col - 1 >= winColStart) {
+          const next = topZ[index - 1]
+          if (next > height + 1e-9 && (through || next - height > rise)) mask |= OUTLINE_WEST
+        }
+        if (row + 1 < fullRows && row + 1 <= winRowEnd) {
+          const next = topZ[index + stride]
+          if (next > height + 1e-9 && (through || next - height > rise)) mask |= OUTLINE_SOUTH
+        }
+        if (row > intRowStart && row - 1 >= winRowStart) {
+          const next = topZ[index - stride]
+          if (next > height + 1e-9 && (through || next - height > rise)) mask |= OUTLINE_NORTH
+        }
+        masks[index] = mask
+      } else if (inRowInterior && isEastSeamHalo && col - 1 >= winColStart) {
+        const index = localRowBase + col
+        const height = topZ[index]
+        const through = height <= stockBottomZ + 1e-6
+        const next = topZ[index - 1]
+        if (next > height + 1e-9 && (through || next - height > rise)) {
+          masks[index] = OUTLINE_WEST
+        }
+      } else if (inColInterior && isSouthSeamHalo && row - 1 >= winRowStart) {
+        const index = localRowBase + col
+        const height = topZ[index]
+        const through = height <= stockBottomZ + 1e-6
+        const next = topZ[index - stride]
+        if (next > height + 1e-9 && (through || next - height > rise)) {
+          masks[index] = OUTLINE_NORTH
+        }
+      }
+    }
+  }
+  return masks
+}
+
+function refineEdgeCrossingsAt(
+  crossings: Uint8Array,
+  topZ: Float32Array,
+  winColStart: number,
+  winRowStart: number,
+  stride: number,
+  originX: number,
+  originY: number,
+  cellSize: number,
+  stockBottomZ: number,
+  cutter: SweptCutter,
+  col: number,
+  row: number,
+  heightA: number,
+  mask: number,
+): void {
+  const ax = originX + (col + 0.5) * cellSize
+  const ay = originY + (row + 0.5) * cellSize
+  const throughA = heightA <= stockBottomZ + 1e-6
+  for (let bit = OUTLINE_EAST; bit <= OUTLINE_NORTH; bit <<= 1) {
+    if ((mask & bit) === 0) continue
+    const horizontal = bit === OUTLINE_EAST || bit === OUTLINE_WEST
+    const step = bit === OUTLINE_EAST || bit === OUTLINE_SOUTH ? 1 : -1
+    const nCol = horizontal ? col + step : col
+    const nRow = horizontal ? row : row + step
+    const heightN = topZ[(nRow - winRowStart) * stride + (nCol - winColStart)]
+    const level = throughA ? stockBottomZ + 1e-6 : (heightA + heightN) / 2
+    const nx = horizontal ? ax + step * cellSize : ax
+    const ny = horizontal ? ay : ay + step * cellSize
+    const ownerCol = step > 0 ? col : nCol
+    const ownerRow = step > 0 ? row : nRow
+    const offset = ((ownerRow - winRowStart) * stride + (ownerCol - winColStart)) * EDGE_CROSSING_STRIDE + (horizontal ? EDGE_CROSSING_EAST : EDGE_CROSSING_SOUTH)
+    const existing = crossings[offset]
+    if (existing !== EDGE_CROSSING_NONE) {
+      const existingFromA = step > 0 ? decodeCrossingPosition(existing) : 1 - decodeCrossingPosition(existing)
+      const probe = existingFromA + 1 / 254
+      if (probe >= 1 || cutter.cutAt(ax + (nx - ax) * probe, ay + (ny - ay) * probe) > level) continue
+    }
+    const fraction = cutter.exitFraction(ax, ay, nx, ny, level)
+    crossings[offset] = encodeCrossingPosition(step > 0 ? fraction : 1 - fraction)
+    crossings[offset + 1] = cutter.exitAngleCode
+  }
+}
+
+/**
  * After a replay, the crossings of one outline cell `(col, row)` from one move
  * that cut it to its final height `heightA`: for each rising neighbour in
  * `mask`, where this move's boundary crosses toward it, kept only if it
@@ -708,32 +857,29 @@ export function refineEdgeCrossings(
   heightA: number,
   mask: number,
 ): void {
-  const ax = originX + (col + 0.5) * cellSize
-  const ay = originY + (row + 0.5) * cellSize
-  const throughA = heightA <= stockBottomZ + 1e-6
-  for (let bit = OUTLINE_EAST; bit <= OUTLINE_NORTH; bit <<= 1) {
-    if ((mask & bit) === 0) continue
-    const horizontal = bit === OUTLINE_EAST || bit === OUTLINE_WEST
-    const step = bit === OUTLINE_EAST || bit === OUTLINE_SOUTH ? 1 : -1
-    const nCol = horizontal ? col + step : col
-    const nRow = horizontal ? row : row + step
-    const heightN = topZ[nRow * cols + nCol]
-    const level = throughA ? stockBottomZ + 1e-6 : (heightA + heightN) / 2
-    const nx = horizontal ? ax + step * cellSize : ax
-    const ny = horizontal ? ay : ay + step * cellSize
-    const ownerCol = step > 0 ? col : nCol
-    const ownerRow = step > 0 ? row : nRow
-    const offset = (ownerRow * cols + ownerCol) * EDGE_CROSSING_STRIDE + (horizontal ? EDGE_CROSSING_EAST : EDGE_CROSSING_SOUTH)
-    const existing = crossings[offset]
-    if (existing !== EDGE_CROSSING_NONE) {
-      // Only a move reaching past the crossing already there can change it;
-      // one probe a code step further out says whether this one does.
-      const existingFromA = step > 0 ? decodeCrossingPosition(existing) : 1 - decodeCrossingPosition(existing)
-      const probe = existingFromA + 1 / 254
-      if (probe >= 1 || cutter.cutAt(ax + (nx - ax) * probe, ay + (ny - ay) * probe) > level) continue
-    }
-    const fraction = cutter.exitFraction(ax, ay, nx, ny, level)
-    crossings[offset] = encodeCrossingPosition(step > 0 ? fraction : 1 - fraction)
-    crossings[offset + 1] = cutter.exitAngleCode
-  }
+  refineEdgeCrossingsAt(
+    crossings, topZ, 0, 0, cols, originX, originY, cellSize, stockBottomZ,
+    cutter, col, row, heightA, mask,
+  )
+}
+
+/** Strip-windowed counterpart of {@link refineEdgeCrossings}. */
+export function refineEdgeCrossingsWindow(
+  crossings: Uint8Array,
+  topZ: Float32Array,
+  stripWin: EdgeCrossingWindow,
+  originX: number,
+  originY: number,
+  cellSize: number,
+  stockBottomZ: number,
+  cutter: SweptCutter,
+  col: number,
+  row: number,
+  heightA: number,
+  mask: number,
+): void {
+  refineEdgeCrossingsAt(
+    crossings, topZ, stripWin.winColStart, stripWin.winRowStart, stripWin.stride,
+    originX, originY, cellSize, stockBottomZ, cutter, col, row, heightA, mask,
+  )
 }
