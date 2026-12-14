@@ -1113,8 +1113,22 @@ export async function analyzeBallContactAsync(
   }
 
   const { tool, priorStockMap } = input
+  let priorSig = 'none'
+  if (priorStockMap) {
+    let h = (0x811c9dc5 ^ priorStockMap.length) >>> 0
+    const step = Math.max(1, Math.floor(priorStockMap.length / 32))
+    for (let i = 0; i < priorStockMap.length; i += step) {
+      const v = Math.round((Number.isFinite(priorStockMap[i]) ? priorStockMap[i] : 0) * 1e4) | 0
+      h = Math.imul(h ^ v, 0x01000193) >>> 0
+    }
+    priorSig = `${priorStockMap.length}:${h.toString(16)}`
+  }
+  const tb = tool.taperedBall
+  const taperedSig = tb ? `${tb.outerRadius}:${tb.tipRadius}:${tb.taperAngle}:${tb.cuttingLength ?? 0}` : 'none'
+  const setupSig = `${fingerprintHeightMap(heightMap)}:${tool.type}:${tool.diameter}:${tool.radius}:${taperedSig}:${prepared.setup.stockTopZ}:${Boolean(input.isRestOperation)}:${Boolean(input.hasPrecedingRough)}:${priorSig}`
   const resolvedContextKey = options.contextKey
-    ?? `ball-contact:${fingerprintHeightMap(heightMap)}:${tool.type}:${tool.diameter}:${tool.taperedBall?.tipRadius ?? 0}:${priorStockMap ? priorStockMap.length : 0}`
+    ? `${options.contextKey}|bc:${setupSig}`
+    : `ball-contact:${setupSig}`
 
   const results = await runSurfaceKernelBatch(
     options.surfaceBatchPool,

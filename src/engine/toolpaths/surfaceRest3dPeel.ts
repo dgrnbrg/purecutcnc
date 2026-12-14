@@ -19,7 +19,8 @@ import type { Operation, Point } from '../../types/project'
 import type { Units } from '../../utils/units'
 import type { ComputeJob, ComputeKernelInstance } from '../computePool/protocol'
 import { appendAll } from './appendAll'
-import { buildExactCutterSupport, type ExactCutterSupport } from './exactCutterSupport'
+import { buildExactCutterSupport, fingerprintHeightMap, type ExactCutterSupport } from './exactCutterSupport'
+import { exactMeshBufferFingerprint } from './workerGeometryCache'
 import { queryHeightMapTopZ, safeToolTipZAt, type HeightMap } from './finishSurfaceParallel'
 import { safeSubtractBottomZAtPoint, tabTopZAtPoint, unionClipperPaths } from './modelProtection'
 import { retractToSafe, transitionToCutEntry } from './pocket'
@@ -2229,6 +2230,7 @@ export async function generateSurfaceRest3dPeelMovesAsync(
 
   const runsByPass: SampledCutPoint[][][] = passes.map(() => [])
   let peelSetup: RestPeelScanlineSetup | null = null
+  let peelContextKey: string | undefined
   if (jobs.length >= 2) {
     const surfaceMesh = asyncOptions!.surfaceMesh!
     const heightMap = asyncOptions!.heightMap!
@@ -2259,13 +2261,56 @@ export async function generateSurfaceRest3dPeelMovesAsync(
       residualGrid,
     }
 
+    const meshFp = exactMeshBufferFingerprint(peelSetup.positions, peelSetup.index)
+    const hmFp = fingerprintHeightMap(peelSetup.heightMap)
+    const tb = peelSetup.tool.taperedBall
+    const toolSig = `${peelSetup.tool.type}:${peelSetup.tool.diameter}:${peelSetup.tool.radius}:${peelSetup.tool.vBitAngle ?? 'none'}:${tb ? `${tb.outerRadius},${tb.tipRadius},${tb.taperAngle},${tb.cuttingLength ?? 0}` : 'none'}`
+    let stockHash = (0x811c9dc5 ^ peelSetup.stockZ.length) >>> 0
+    const stockStep = Math.max(1, Math.floor(peelSetup.stockZ.length / 64))
+    for (let i = 0; i < peelSetup.stockZ.length; i += stockStep) {
+      const v = Math.round((Number.isFinite(peelSetup.stockZ[i]) ? peelSetup.stockZ[i] : 0) * 1e4) | 0
+      stockHash = Math.imul(stockHash ^ v, 0x01000193) >>> 0
+    }
+    let contourHash = (0x811c9dc5 ^ peelSetup.rotatedContours.length) >>> 0
+    for (let c = 0; c < peelSetup.rotatedContours.length; c += 1) {
+      const loop = peelSetup.rotatedContours[c]
+      contourHash = Math.imul(contourHash ^ loop.length, 0x01000193) >>> 0
+      const step = Math.max(1, Math.floor(loop.length / 16))
+      for (let p = 0; p < loop.length; p += step) {
+        contourHash = Math.imul(contourHash ^ (Math.round(loop[p].x * 1e4) | 0), 0x01000193) >>> 0
+        contourHash = Math.imul(contourHash ^ (Math.round(loop[p].y * 1e4) | 0), 0x01000193) >>> 0
+      }
+    }
+    const extraSig = JSON.stringify({
+      w: peelSetup.stockMapWidth,
+      h: peelSetup.stockMapHeight,
+      minX: peelSetup.stockMapMinX,
+      minY: peelSetup.stockMapMinY,
+      cs: peelSetup.stockMapCellSize,
+      stockLen: peelSetup.stockZ.length,
+      stockHash: stockHash.toString(16),
+      axialLeave: peelSetup.axialLeave,
+      stepdown: peelSetup.effectiveMaxStepdown,
+      sampleStep: peelSetup.sampleStep,
+      cosPos: peelSetup.cosPos,
+      sinPos: peelSetup.sinPos,
+      contours: peelSetup.rotatedContours.length,
+      contourHash: contourHash.toString(16),
+      hasResidual: Boolean(peelSetup.residualGrid),
+      floor: peelSetup.floor,
+      retainedBands: peelSetup.retainedBands,
+    })
+    peelContextKey = asyncOptions?.contextKey
+      ? `${asyncOptions.contextKey}|rps:${meshFp}:${hmFp}:${toolSig}:${extraSig}`
+      : `rest-peel:${meshFp}:${hmFp}:${toolSig}:${extraSig}`
+
     const results = await runSurfaceKernelBatch(
       asyncOptions?.surfaceBatchPool,
       SURFACE_KERNEL_IDS.restPeelScanlines,
       peelSetup,
       jobs,
       createRestPeelScanlineKernelInstance,
-      { contextKey: asyncOptions?.contextKey, signal: asyncOptions?.signal },
+      { contextKey: peelContextKey, signal: asyncOptions?.signal },
     )
 
     for (let i = 0; i < results.length; i += 1) {
@@ -2398,7 +2443,7 @@ export async function generateSurfaceRest3dPeelMovesAsync(
         peelSetup,
         liftJobs,
         createRestPeelScanlineKernelInstance,
-        { contextKey: asyncOptions?.contextKey, signal: asyncOptions?.signal },
+        { contextKey: peelContextKey, signal: asyncOptions?.signal },
       )
 
       const combinedTipZs = new Float64Array(uniqueCount)

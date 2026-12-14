@@ -18,7 +18,8 @@ import { effectiveToolTipRadius } from '../../taperedBallGeometry'
 import type { Operation, Point } from '../../types/project'
 import type { Units } from '../../utils/units'
 import type { ComputeJob, ComputeKernelInstance } from '../computePool/protocol'
-import { buildExactCutterSupport } from './exactCutterSupport'
+import { buildExactCutterSupport, fingerprintHeightMap } from './exactCutterSupport'
+import { exactMeshBufferFingerprint } from './workerGeometryCache'
 import {
   queryHeightMapTopZ,
   safeToolTipZAt,
@@ -1017,7 +1018,21 @@ export async function planSurfaceRest3dAsync(
       }
     : null
 
+  let restDropContextKey: string | undefined
   if (dropSetup) {
+    const meshFp = exactMeshBufferFingerprint(dropSetup.positions, dropSetup.index)
+    const hmFp = fingerprintHeightMap(dropSetup.heightMap)
+    const tb = dropSetup.tool.taperedBall
+    const toolSig = `${dropSetup.tool.type}:${dropSetup.tool.diameter}:${dropSetup.tool.radius}:${dropSetup.tool.vBitAngle ?? 'none'}:${tb ? `${tb.outerRadius},${tb.tipRadius},${tb.taperAngle},${tb.cuttingLength ?? 0}` : 'none'}`
+    const extraSig = JSON.stringify({
+      axialLeave: dropSetup.axialLeave,
+      floor: dropSetup.floor,
+      retainedBands: dropSetup.retainedBands,
+    })
+    restDropContextKey = options.contextKey
+      ? `${options.contextKey}|rpd:${meshFp}:${hmFp}:${toolSig}:${extraSig}`
+      : `rest-plan-drops:${meshFp}:${hmFp}:${toolSig}:${extraSig}`
+
     const batchSize = candidateCount <= 512
       ? Math.max(1, Math.ceil(candidateCount / 4))
       : Math.max(256, Math.ceil(candidateCount / 24))
@@ -1039,7 +1054,7 @@ export async function planSurfaceRest3dAsync(
       dropSetup,
       jobs,
       createRestPlanDropKernelInstance,
-      { contextKey: options.contextKey, signal: options.signal },
+      { contextKey: restDropContextKey, signal: options.signal },
     )
 
     for (let j = 0; j < results.length; j += 1) {
@@ -1120,7 +1135,7 @@ export async function planSurfaceRest3dAsync(
         dropSetup,
         fringeJobs,
         createRestPlanDropKernelInstance,
-        { contextKey: options.contextKey, signal: options.signal },
+        { contextKey: restDropContextKey, signal: options.signal },
       )
       for (let j = 0; j < fringeResults.length; j += 1) {
         const coords = fringeJobs[j].payload.cellCoords
