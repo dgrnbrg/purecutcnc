@@ -1362,6 +1362,93 @@ async function run(): Promise<void> {
     host.dispose()
   })
 
+  await test('wsTransport 80 MB/s + cold-blob amortization offloads 32 MiB Cold #1 -> PUT_BLOB -> Warm HAVE_BLOB hit while slow peer uploads 0 blobs', async () => {
+    const blobDaemon = await spawnDaemon('amortize-blob-token', 4)
+    try {
+      const client = createLanWsClientPort({
+        peerId: 'ws-amortize-peer',
+        url: blobDaemon.url,
+        token: 'amortize-blob-token',
+        connectTimeoutMs: 5000,
+      })
+      await client.connect()
+      assert.equal(
+        client.getTelemetry().effectiveBandwidthBytesPerSec,
+        80 * 1024 * 1024,
+        'initial WS bandwidth must default to 80 MB/s',
+      )
+
+      const largeMesh = new Float32Array(6 * 1024 * 1024) // 24 MiB (< 32 MiB frame cap, > un-amortized threshold)
+      for (let i = 0; i < 64; i += 1) largeMesh[i] = i + 1
+
+      const breakdown = await client.estimateWireInputBreakdown!({ mesh: largeMesh, mult: 1 })
+      assert.equal(breakdown.uncachedBlobBytes, largeMesh.byteLength)
+      assert.ok(breakdown.inlineBytes < 256)
+
+      const router = new LanCostModelRouter()
+      router.registerPeer(client as unknown as LanPeerPort)
+      const jobs = [
+        { jobIndex: 0, payload: { v: 10 } },
+        { jobIndex: 1, payload: { v: 20 } },
+        { jobIndex: 2, payload: { v: 30 } },
+      ]
+
+      // Cold #1: localCores=1 vs 4-core daemon (~4.0x >= 1.5) amortizes 24 MiB -> PUT_BLOB upload succeeds
+      const cold = await router.executeBatch({
+        kernel: ECHO_KERNEL,
+        setup: { mesh: largeMesh, mult: 2 },
+        contextKey: 'amortize-cold-warm',
+        jobs,
+        estimatedLocalComputeMs: 550,
+        inputBytes: largeMesh.byteLength + 128,
+        jobBytes: 128,
+        outputBytes: 256,
+        localCores: 1,
+      })
+      assert.equal(cold.routing.remoteCompleted, 3)
+      assert.ok(cold.routing.meshBytesTransferred >= largeMesh.byteLength)
+      assert.equal(cold.routing.meshBlobHits, 0)
+
+      // Warm #2 (different contextKey, same 24 MiB blob) -> HAVE_BLOB hit with 0 bytes transferred!
+      const warm = await router.executeBatch({
+        kernel: ECHO_KERNEL,
+        setup: { mesh: largeMesh, mult: 3 },
+        contextKey: 'amortize-warm-replay',
+        jobs,
+        estimatedLocalComputeMs: 550,
+        inputBytes: largeMesh.byteLength + 128,
+        jobBytes: 128,
+        outputBytes: 256,
+        localCores: 1,
+      })
+      assert.equal(warm.routing.remoteCompleted, 3)
+      assert.equal(warm.routing.meshBytesTransferred, 0)
+      assert.ok(warm.routing.meshBlobHits >= 1, `expected Warm HAVE_BLOB hit >= 1, got ${warm.routing.meshBlobHits}`)
+      assert.ok(warm.routing.meshBytesSaved >= largeMesh.byteLength)
+
+      // Slow peer / fast host (localCores=16 vs 4-core daemon => totalSpeedup < 1.0) with fresh uncached blob -> 0 uploads!
+      const uncachedMesh = new Float32Array(6 * 1024 * 1024).fill(9.25)
+      const slowHost = await router.executeBatch({
+        kernel: ECHO_KERNEL,
+        setup: { mesh: uncachedMesh, mult: 1 },
+        contextKey: 'amortize-slow-reject',
+        jobs,
+        estimatedLocalComputeMs: 550,
+        inputBytes: uncachedMesh.byteLength + 128,
+        jobBytes: 128,
+        outputBytes: 256,
+        localCores: 16,
+      })
+      assert.equal(slowHost.routing.remoteDispatched, 0)
+      assert.equal(slowHost.routing.localDispatched, 3)
+      assert.equal(slowHost.routing.meshBytesTransferred, 0)
+
+      client.terminate()
+    } finally {
+      await blobDaemon.stop()
+    }
+  })
+
   console.log(`\n${passed} passed, ${failed} failed`)
   if (failed > 0) process.exit(1)
 }

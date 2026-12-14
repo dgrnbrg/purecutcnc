@@ -71,6 +71,7 @@ import {
   verifyLanAuthMac,
 } from './protocol'
 import {
+  DEFAULT_COLD_HEDGE_DELAY_MS,
   LanCostModelRouter,
   assertFiniteResultPayload,
   computeSetupSignature,
@@ -2104,6 +2105,247 @@ async function run(): Promise<void> {
     assert.equal(installCount, 1, 'concurrent callers must share a single COMPUTE_INSTALL')
     assert.equal(outB.routing.remoteCompleted, 2)
     assert.deepEqual(outB.results.map((r) => r.payload), [8, 12])
+  })
+
+  await test('Cold/uncalibrated hedge delay uses DEFAULT_COLD_HEDGE_DELAY_MS and transfer+compute budget', async () => {
+    const capturedDelays: number[] = []
+    const origSetTimeout = globalThis.setTimeout
+    const trackedSetTimeout = ((fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+      if (typeof delay === 'number') capturedDelays.push(delay)
+      return origSetTimeout(fn, delay, ...args)
+    }) as typeof setTimeout
+
+    const fakeNowMs = 10_000
+    const peer = makeFakeLanPeer({
+      peerId: 'cold-budget-peer',
+      rttMs: 2,
+      bandwidthBytesPerSec: 10 * 1024 * 1024,
+      cores: 8,
+    })
+    const router = new LanCostModelRouter({ now: () => fakeNowMs })
+    router.registerPeer(peer as unknown as LanPeerPort)
+
+    const kernel: ComputeKernel<{ readonly scale: number }, { readonly x: number }, number> = {
+      kernelId: 'test:cold-hedge-budget',
+      create(setup) {
+        return { run: (jobs) => jobs.map((j) => ({ jobIndex: j.jobIndex, payload: j.payload.x * setup.scale })) }
+      },
+    }
+    const jobs = [{ jobIndex: 0, payload: { x: 2 } }, { jobIndex: 1, payload: { x: 3 } }]
+    const setup = { scale: 5 }
+
+    try {
+      globalThis.setTimeout = trackedSetTimeout
+
+      // 1. Cold & uncalibrated batch without minHedgeDelayMs -> floor >= DEFAULT_COLD_HEDGE_DELAY_MS (15s), not 2500ms.
+      capturedDelays.length = 0
+      const coldOut = await router.executeBatch({
+        kernel,
+        setup,
+        contextKey: 'cold-ctx',
+        jobs,
+        estimatedLocalComputeMs: 200,
+        inputBytes: 1024,
+        outputBytes: 512,
+        localCores: 2,
+      })
+      assert.equal(coldOut.routing.fallbackToLocal, false)
+      assert.equal(coldOut.routing.remoteCompleted, 2)
+      assert.ok(
+        capturedDelays.some((d) => d >= DEFAULT_COLD_HEDGE_DELAY_MS),
+        `cold/uncalibrated batch must schedule >= ${DEFAULT_COLD_HEDGE_DELAY_MS}ms hedge timer (got ${capturedDelays.join(',')})`,
+      )
+
+      // 2. Calibrated local + peer timings + warm context -> floor drops to 250ms when transfer is small.
+      router.recordLocalComputeSample(kernel.kernelId, jobs.length, 400)
+      capturedDelays.length = 0
+      const warmOut = await router.executeBatch({
+        kernel,
+        setup,
+        contextKey: 'cold-ctx',
+        jobs,
+        estimatedLocalComputeMs: 200,
+        inputBytes: 1024,
+        outputBytes: 512,
+        localCores: 2,
+      })
+      assert.equal(warmOut.routing.remoteCompleted, 2)
+      assert.ok(
+        capturedDelays.some((d) => d >= 250 && d < DEFAULT_COLD_HEDGE_DELAY_MS),
+        `warm calibrated small batch must lower hedge timer below ${DEFAULT_COLD_HEDGE_DELAY_MS}ms (got ${capturedDelays.join(',')})`,
+      )
+
+      // 3. Large transfer on warm calibrated peer includes txIn + remoteCompute * 1.5 + txOut in hedge budget.
+      capturedDelays.length = 0
+      const largeTransferOut = await router.executeBatch({
+        kernel,
+        setup,
+        contextKey: 'cold-ctx',
+        jobs,
+        estimatedLocalComputeMs: 4_000,
+        inputBytes: 25 * 1024 * 1024,
+        wireInputBytes: 25 * 1024 * 1024,
+        outputBytes: 512,
+        localCores: 2,
+      })
+      assert.equal(largeTransferOut.routing.remoteCompleted, 2)
+      assert.ok(
+        capturedDelays.some((d) => d >= 2_500),
+        `large transfer warm batch must include txIn in hedge budget (got ${capturedDelays.join(',')})`,
+      )
+
+      // 4. Explicit minHedgeDelayMs overrides cold floor cleanly.
+      capturedDelays.length = 0
+      await router.executeBatch({
+        kernel,
+        setup: { scale: 6 },
+        contextKey: 'explicit-hedge-ctx',
+        jobs,
+        estimatedLocalComputeMs: 200,
+        inputBytes: 1024,
+        outputBytes: 512,
+        minHedgeDelayMs: 42,
+      })
+      assert.ok(
+        capturedDelays.includes(42),
+        `explicit minHedgeDelayMs must be honored verbatim (got ${capturedDelays.join(',')})`,
+      )
+    } finally {
+      globalThis.setTimeout = origSetTimeout
+    }
+  })
+
+  await test('executeBatch amortizes uncachedBlobBytes / 4 for totalSpeedup >= 1.5 while keeping inlineBytes and slow peers un-amortized', async () => {
+    const BLOB_40MB = 40 * 1024 * 1024
+    const makeBreakdownPeer = (
+      peerId: string,
+      cores: number,
+      remoteThroughputFactor: number,
+      breakdown: { inlineBytes: number; uncachedBlobBytes: number; totalBlobBytes: number },
+    ) => {
+      let replyHandler: ((reply: ComputeWorkerReply<number>) => void) | null = null
+      let installs = 0
+      const port: LanPeerPort<{ readonly scale: number }, { readonly x: number }, number> = {
+        peerId,
+        label: peerId,
+        connected: true,
+        getTelemetry: () => ({
+          peerId,
+          label: peerId,
+          cores,
+          hasGpu: false,
+          rttMs: 1,
+          effectiveBandwidthBytesPerSec: 80 * 1024 * 1024,
+          remoteThroughputFactor,
+          healthy: true,
+          consecutiveFailures: 0,
+          circuitOpenUntilMs: 0,
+          meshBytesTransferred: 0,
+          meshBytesSaved: 0,
+          meshBlobHits: 0,
+        }),
+        estimateWireInputBreakdown: () => breakdown,
+        post(msg) {
+          if (msg.kind === 'install') {
+            installs += 1
+            queueMicrotask(() => {
+              replyHandler?.({ kind: 'installed', protocolVersion: COMPUTE_POOL_PROTOCOL_VERSION, epoch: msg.epoch })
+            })
+          } else if (msg.kind === 'batch') {
+            queueMicrotask(() => {
+              replyHandler?.({
+                kind: 'result',
+                epoch: msg.epoch,
+                batchId: msg.batchId,
+                results: msg.jobs.map((j) => ({ jobIndex: j.jobIndex, payload: j.payload.x * 2 })),
+              })
+            })
+          }
+        },
+        onReply(h) { replyHandler = h },
+        onFailure() {},
+        terminate() {},
+      }
+      return { port, getInstalls: () => installs }
+    }
+
+    const kernel: ComputeKernel<{ readonly scale: number }, { readonly x: number }, number> = {
+      kernelId: 'test:blob-amortize',
+      create: (s) => ({ run: (jobs) => jobs.map((j) => ({ jobIndex: j.jobIndex, payload: j.payload.x * s.scale })) }),
+    }
+    const jobs = [{ jobIndex: 0, payload: { x: 3 } }, { jobIndex: 1, payload: { x: 5 } }]
+
+    // 1. Fast peer (12 cores vs 2 local => totalSpeedup = 6 >= 1.5), 40MB uncached blob amortized / 4 -> offloads!
+    {
+      const { port, getInstalls } = makeBreakdownPeer('fast-blob-peer', 12, 1.0, {
+        inlineBytes: 64,
+        uncachedBlobBytes: BLOB_40MB,
+        totalBlobBytes: BLOB_40MB,
+      })
+      const router = new LanCostModelRouter()
+      router.registerPeer(port as unknown as LanPeerPort)
+      const out = await router.executeBatch({
+        kernel,
+        setup: { scale: 2 },
+        contextKey: 'amortize-blob',
+        jobs,
+        estimatedLocalComputeMs: 700,
+        inputBytes: BLOB_40MB + 128,
+        jobBytes: 64,
+        outputBytes: 512,
+        localCores: 2,
+      })
+      assert.equal(out.routing.remoteCompleted, 2, 'fast peer must offload large uncached blob on Cold #1 via /4 amortization')
+      assert.equal(getInstalls(), 1)
+    }
+
+    // 2. Fast peer, 40MB inlineBytes (NOT blob bytes) -> must NOT amortize, rejected locally!
+    {
+      const { port, getInstalls } = makeBreakdownPeer('fast-inline-peer', 12, 1.0, {
+        inlineBytes: BLOB_40MB,
+        uncachedBlobBytes: 0,
+        totalBlobBytes: 0,
+      })
+      const router = new LanCostModelRouter()
+      router.registerPeer(port as unknown as LanPeerPort)
+      const out = await router.executeBatch({
+        kernel,
+        setup: { scale: 2 },
+        contextKey: 'no-amortize-inline',
+        jobs,
+        estimatedLocalComputeMs: 700,
+        inputBytes: BLOB_40MB + 64,
+        jobBytes: 64,
+        outputBytes: 512,
+        localCores: 2,
+      })
+      assert.equal(out.routing.remoteDispatched, 0, 'inlineBytes must NEVER be amortized')
+      assert.equal(getInstalls(), 0)
+    }
+
+    // 3. Slow peer (2 cores vs 4 local, factor 0.8 => totalSpeedup = 0.4 < 1.5) -> un-amortized, rejected locally!
+    {
+      const { port, getInstalls } = makeBreakdownPeer('slow-blob-peer', 2, 0.8, {
+        inlineBytes: 64,
+        uncachedBlobBytes: BLOB_40MB,
+        totalBlobBytes: BLOB_40MB,
+      })
+      const router = new LanCostModelRouter()
+      router.registerPeer(port as unknown as LanPeerPort)
+      const out = await router.executeBatch({
+        kernel,
+        setup: { scale: 2 },
+        contextKey: 'slow-no-amortize',
+        jobs,
+        estimatedLocalComputeMs: 700,
+        inputBytes: BLOB_40MB + 128,
+        jobBytes: 64,
+        outputBytes: 512,
+        localCores: 4,
+      })
+      assert.equal(out.routing.remoteDispatched, 0, 'slow peer (< 1.5x) must keep full blob cost un-amortized')
+      assert.equal(getInstalls(), 0)
+    }
   })
 
   console.log(`\n${passed} passed, ${failed} failed`)

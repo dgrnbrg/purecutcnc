@@ -499,7 +499,7 @@ export function createLanWsClientPort<TSetup = unknown, TJob = unknown, TResult 
 
   let capabilities: LanPeerCapabilities = { cores: 2, hasGpu: false, kernels: [] }
   let rttMs = 2
-  let effectiveBandwidthBytesPerSec = options.initialBandwidthBytesPerSec ?? 25 * 1024 * 1024
+  let effectiveBandwidthBytesPerSec = options.initialBandwidthBytesPerSec ?? 80 * 1024 * 1024
   let meshBytesTransferred = 0
   let meshBytesSaved = 0
   let meshBlobHits = 0
@@ -939,6 +939,26 @@ export function createLanWsClientPort<TSetup = unknown, TJob = unknown, TResult 
         meshBytesTransferred,
         meshBytesSaved,
         meshBlobHits,
+      }
+    },
+    async estimateWireInputBreakdown(setup: TSetup): Promise<{
+      readonly inlineBytes: number
+      readonly uncachedBlobBytes: number
+      readonly totalBlobBytes: number
+    }> {
+      const footprint = await measureSetupBlobFootprint(setup, blobThresholdBytes)
+      let uncachedBlobBytes = 0
+      let totalBlobBytes = 0
+      for (const [sha256, byteLength] of footprint.blobs) {
+        totalBlobBytes += byteLength
+        if (!knownResidentHashes.has(sha256)) {
+          uncachedBlobBytes += byteLength
+        }
+      }
+      return {
+        inlineBytes: footprint.inlineBytes,
+        uncachedBlobBytes,
+        totalBlobBytes,
       }
     },
     async estimateWireInputBytes(setup: TSetup): Promise<number> {

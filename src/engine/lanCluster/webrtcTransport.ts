@@ -621,6 +621,26 @@ export function createLanWebRtcClientPort<TSetup = unknown, TJob = unknown, TRes
         meshBlobHits,
       }
     },
+    async estimateWireInputBreakdown(setup: TSetup): Promise<{
+      readonly inlineBytes: number
+      readonly uncachedBlobBytes: number
+      readonly totalBlobBytes: number
+    }> {
+      const footprint = await measureSetupBlobFootprint(setup, blobThresholdBytes)
+      let uncachedBlobBytes = 0
+      let totalBlobBytes = 0
+      for (const [sha256, byteLength] of footprint.blobs) {
+        totalBlobBytes += byteLength
+        if (!knownResidentHashes.has(sha256)) {
+          uncachedBlobBytes += byteLength
+        }
+      }
+      return {
+        inlineBytes: footprint.inlineBytes,
+        uncachedBlobBytes,
+        totalBlobBytes,
+      }
+    },
     async estimateWireInputBytes(setup: TSetup): Promise<number> {
       const footprint = await measureSetupBlobFootprint(setup, blobThresholdBytes)
       let total = footprint.inlineBytes
