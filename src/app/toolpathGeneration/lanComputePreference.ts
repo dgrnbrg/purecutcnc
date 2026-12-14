@@ -81,6 +81,7 @@ interface LiveRtcPeerEntry {
   readonly client: LanWebRtcPeerClient
   status: LanPeerConnectionStatus
   cores: number
+  benchmarkScore?: number
   rttMs: number
   meshBlobHits: number
   meshBytesSaved: number
@@ -92,6 +93,7 @@ export interface LanRtcWorkerBridgeAttachment {
   readonly peerId: string
   readonly label: string
   readonly cores: number
+  readonly benchmarkScore?: number
   readonly port: MessagePort
 }
 
@@ -416,6 +418,7 @@ function emitRtcAttachment(entry: LiveRtcPeerEntry): void {
     peerId: entry.id,
     label: entry.name,
     cores: entry.cores,
+    ...(entry.benchmarkScore !== undefined ? { benchmarkScore: entry.benchmarkScore } : {}),
     port: port2,
   }
   for (const listener of rtcListeners) {
@@ -433,6 +436,7 @@ export function createActiveRtcAttachments(): LanRtcWorkerBridgeAttachment[] {
       peerId: entry.id,
       label: entry.name,
       cores: entry.cores,
+      ...(entry.benchmarkScore !== undefined ? { benchmarkScore: entry.benchmarkScore } : {}),
       port: attachBridgePortToClient(entry),
     })
   }
@@ -524,6 +528,7 @@ export async function createWebRtcPairingSession(label = 'Browser helper'): Prom
   void client.connect().then((caps) => {
     entry.status = 'connected'
     entry.cores = caps.cores
+    entry.benchmarkScore = caps.benchmarkScore
     closeBc()
     if (readStoredConfig().enabled) {
       emitRtcAttachment(entry)

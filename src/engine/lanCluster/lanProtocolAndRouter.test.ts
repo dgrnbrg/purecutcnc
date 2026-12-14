@@ -72,6 +72,7 @@ import {
 } from './protocol'
 import {
   LanCostModelRouter,
+  assertFiniteResultPayload,
   computeSetupSignature,
   type LanPeerPort,
   type LanPeerTelemetry,
@@ -1568,6 +1569,35 @@ async function run(): Promise<void> {
       peer: { ...slowPeerTel, cores: 16, remoteThroughputFactor: 2.0 },
     })
     assert.equal(fastDecision.offload, true)
+
+    let localInvokedCount = 0
+    const fastPeer = makeFakeLanPeer({
+      peerId: 'asymmetric-fast-peer',
+      rttMs: 1,
+      bandwidthBytesPerSec: 100 * 1024 * 1024,
+      cores: 16,
+    })
+    const fastRouter = new LanCostModelRouter()
+    fastRouter.registerPeer(fastPeer as unknown as LanPeerPort)
+    const asymOut = await fastRouter.executeBatch({
+      kernel,
+      setup: { scale: 3 },
+      contextKey: 'asym-local-zero',
+      jobs,
+      createLocalInstance: (setup) => ({
+        run(localJobs) {
+          localInvokedCount += localJobs.length
+          return localJobs.map((j) => ({ jobIndex: j.jobIndex, payload: j.payload.x * setup.scale }))
+        },
+      }),
+      estimatedLocalComputeMs: 1000,
+      inputBytes: 1024,
+      outputBytes: 512,
+      localCores: 4,
+    })
+    assert.equal(asymOut.routing.localDispatched, 0, 'asymmetric fast remote must set localShare = 0 (localDispatched === 0)')
+    assert.equal(asymOut.routing.remoteCompleted, jobs.length)
+    assert.equal(localInvokedCount, 0, 'local execution must not run when localShare === 0 and remote succeeds')
   })
 
   await test('Multi-kernel 16-slot LRU caches interleaved contexts without reinstalls and checks setupSignature', async () => {
@@ -1872,6 +1902,208 @@ async function run(): Promise<void> {
     })
     assert.equal(seenContextKeys.length, 4)
     assert.notEqual(seenContextKeys[2], seenContextKeys[3], 'surfaceStockMap must distinguish tools under shared l4-warm contextKey')
+  })
+
+  await test('assertFiniteResultPayload allows -Infinity in surface:rest-plan-drops surfaceZs and cutZs while rejecting NaN and other kernels', () => {
+    assertFiniteResultPayload(
+      {
+        cutZs: new Float64Array([1.5, Number.NEGATIVE_INFINITY]),
+        surfaceZs: new Float64Array([2.0, Number.NEGATIVE_INFINITY]),
+      },
+      'surface:rest-plan-drops',
+    )
+    assert.throws(
+      () => assertFiniteResultPayload(
+        {
+          cutZs: new Float64Array([1.5]),
+          surfaceZs: new Float64Array([Number.NaN]),
+        },
+        'surface:rest-plan-drops',
+      ),
+      /NaN/,
+    )
+    assert.throws(
+      () => assertFiniteResultPayload(
+        { surfaceZs: new Float64Array([Number.NEGATIVE_INFINITY]) },
+        'surface:parallel-scanlines',
+      ),
+      /non-finite/,
+    )
+  })
+
+  await test('Cold-start localShare = 0 preserves benchmark-calibrated remoteThroughputFactor while recording peerMsPerWorkUnit', async () => {
+    let replyHandler: ((reply: ComputeWorkerReply<number>) => void) | null = null
+    const benchPeer: LanPeerPort<{ readonly scale: number }, { readonly x: number }, number> = {
+      peerId: 'bench-preserved-peer',
+      label: 'Bench Preserved Peer',
+      connected: true,
+      getTelemetry: () => ({
+        peerId: 'bench-preserved-peer',
+        label: 'Bench Preserved Peer',
+        cores: 16,
+        hasGpu: false,
+        rttMs: 1,
+        effectiveBandwidthBytesPerSec: 100 * 1024 * 1024,
+        remoteThroughputFactor: 0.6,
+        benchmarkScore: 60,
+        healthy: true,
+        consecutiveFailures: 0,
+        circuitOpenUntilMs: 0,
+        meshBytesTransferred: 0,
+        meshBytesSaved: 0,
+        meshBlobHits: 0,
+      }),
+      post(msg) {
+        if (msg.kind === 'install') {
+          queueMicrotask(() => {
+            replyHandler?.({
+              kind: 'installed',
+              protocolVersion: COMPUTE_POOL_PROTOCOL_VERSION,
+              epoch: msg.epoch,
+            })
+          })
+        } else if (msg.kind === 'batch') {
+          queueMicrotask(() => {
+            replyHandler?.({
+              kind: 'result',
+              epoch: msg.epoch,
+              batchId: msg.batchId,
+              results: msg.jobs.map((j) => ({ jobIndex: j.jobIndex, payload: j.payload.x * 2 })),
+            })
+          })
+        }
+      },
+      onReply(h) { replyHandler = h },
+      onFailure() {},
+      terminate() {},
+    }
+
+    const router = new LanCostModelRouter()
+    router.registerPeer(benchPeer as unknown as LanPeerPort)
+    const kernel: ComputeKernel<{ readonly scale: number }, { readonly x: number }, number> = {
+      kernelId: 'test:cold-start-preserve',
+      create: () => ({ run: (jobs) => jobs.map((j) => ({ jobIndex: j.jobIndex, payload: j.payload.x * 2 })) }),
+    }
+    const jobs = Array.from({ length: 8 }, (_, i) => ({ jobIndex: i, payload: { x: i + 1 } }))
+    const out = await router.executeBatch({
+      kernel,
+      setup: { scale: 2 },
+      contextKey: 'cold-preserve',
+      jobs,
+      estimatedLocalComputeMs: 5000,
+      inputBytes: 512,
+      outputBytes: 256,
+      localCores: 2,
+    })
+    assert.equal(out.routing.localDispatched, 0)
+    assert.equal(out.routing.remoteCompleted, 8)
+    assert.equal(
+      router.getPeerTelemetry('bench-preserved-peer')!.remoteThroughputFactor,
+      0.6,
+      'cold-start localShare = 0 must NOT corrupt benchmarkScore-calibrated remoteThroughputFactor',
+    )
+    assert.ok(
+      (router.getPeerMsPerWorkUnit('bench-preserved-peer', 'test:cold-start-preserve') ?? 0) > 0,
+      'peerMsPerWorkUnit must still be recorded',
+    )
+  })
+
+  await test('Concurrent pendingInstalls stays alive for caller B when caller A aborts', async () => {
+    let replyHandler: ((reply: ComputeWorkerReply<number>) => void) | null = null
+    let installCount = 0
+    let releaseInstall!: () => void
+    const installGate = new Promise<void>((resolve) => {
+      releaseInstall = resolve
+    })
+    const concurrentPeer: LanPeerPort<{ readonly scale: number }, { readonly x: number }, number> = {
+      peerId: 'concurrent-install-peer',
+      label: 'Concurrent Install Peer',
+      connected: true,
+      getTelemetry: () => ({
+        peerId: 'concurrent-install-peer',
+        label: 'Concurrent Install Peer',
+        cores: 16,
+        hasGpu: false,
+        rttMs: 1,
+        effectiveBandwidthBytesPerSec: 100 * 1024 * 1024,
+        remoteThroughputFactor: 2,
+        healthy: true,
+        consecutiveFailures: 0,
+        circuitOpenUntilMs: 0,
+        meshBytesTransferred: 0,
+        meshBytesSaved: 0,
+        meshBlobHits: 0,
+      }),
+      post(msg) {
+        if (msg.kind === 'install') {
+          installCount += 1
+          void installGate.then(() => {
+            replyHandler?.({
+              kind: 'installed',
+              protocolVersion: COMPUTE_POOL_PROTOCOL_VERSION,
+              epoch: msg.epoch,
+            })
+          })
+        } else if (msg.kind === 'batch') {
+          queueMicrotask(() => {
+            replyHandler?.({
+              kind: 'result',
+              epoch: msg.epoch,
+              batchId: msg.batchId,
+              results: msg.jobs.map((j) => ({ jobIndex: j.jobIndex, payload: j.payload.x * 4 })),
+            })
+          })
+        }
+      },
+      onReply(h) { replyHandler = h },
+      onFailure() {},
+      terminate() {},
+    }
+
+    const router = new LanCostModelRouter()
+    router.registerPeer(concurrentPeer as unknown as LanPeerPort)
+    const kernel: ComputeKernel<{ readonly scale: number }, { readonly x: number }, number> = {
+      kernelId: 'test:concurrent-install',
+      create: () => ({ run: (jobs) => jobs.map((j) => ({ jobIndex: j.jobIndex, payload: j.payload.x * 4 })) }),
+    }
+    const sharedSetup = { scale: 4 }
+    const jobs = [{ jobIndex: 0, payload: { x: 2 } }, { jobIndex: 1, payload: { x: 3 } }]
+    const acA = new AbortController()
+    const acB = new AbortController()
+
+    const promiseA = router.executeBatch({
+      kernel,
+      setup: sharedSetup,
+      contextKey: 'shared-pending',
+      jobs,
+      estimatedLocalComputeMs: 2000,
+      inputBytes: 256,
+      outputBytes: 256,
+      signal: acA.signal,
+      minHedgeDelayMs: 5_000,
+    })
+    const promiseB = router.executeBatch({
+      kernel,
+      setup: sharedSetup,
+      contextKey: 'shared-pending',
+      jobs,
+      estimatedLocalComputeMs: 2000,
+      inputBytes: 256,
+      outputBytes: 256,
+      signal: acB.signal,
+      minHedgeDelayMs: 5_000,
+    })
+
+    // Abort caller A while install is still pending; caller B must finish cleanly once install resolves.
+    await new Promise((r) => setTimeout(r, 10))
+    acA.abort()
+    await assert.rejects(promiseA, (err: unknown) => err instanceof Error && err.name === 'AbortError')
+
+    releaseInstall()
+    const outB = await promiseB
+    assert.equal(installCount, 1, 'concurrent callers must share a single COMPUTE_INSTALL')
+    assert.equal(outB.routing.remoteCompleted, 2)
+    assert.deepEqual(outB.results.map((r) => r.payload), [8, 12])
   })
 
   console.log(`\n${passed} passed, ${failed} failed`)

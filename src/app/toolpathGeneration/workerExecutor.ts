@@ -241,12 +241,13 @@ export function createWorkerExecutor(epoch: number, factory: WorkerFactory = cre
   }
 
   function attachLanRtcPorts(active: WorkerLike): void {
-    const sendAttachment = (att: { peerId: string; label: string; cores: number; port: MessagePort }): void => {
+    const sendAttachment = (att: { peerId: string; label: string; cores: number; benchmarkScore?: number; port: MessagePort }): void => {
       const msg: LanRtcPeerMessage = {
         kind: 'lanRtcPeer',
         peerId: att.peerId,
         label: att.label,
         cores: att.cores,
+        ...(att.benchmarkScore !== undefined ? { benchmarkScore: att.benchmarkScore } : {}),
         port: att.port,
       }
       try {

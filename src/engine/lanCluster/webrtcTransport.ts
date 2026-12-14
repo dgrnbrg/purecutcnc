@@ -790,7 +790,9 @@ export function attachLanWebRtcWorkerHost(options: LanWebRtcHostOptions): {
   interface WebRtcInstalledContext {
     readonly epoch: number
     readonly kernelId: string
+    readonly poolKey: string
     readonly pool: ComputePool<unknown, unknown, unknown> | null
+    readonly ownsPool: boolean
     readonly kernelInstance: ComputeKernelInstance<unknown, unknown> | null
     readonly setup: unknown
     readonly contextKey: string
@@ -802,6 +804,7 @@ export function attachLanWebRtcWorkerHost(options: LanWebRtcHostOptions): {
   let closed = false
   let messageIdSeq = 1
   const installedContexts = new Map<number, WebRtcInstalledContext>()
+  const poolsByKernel = new Map<string, ComputePool<unknown, unknown, unknown>>()
   let sendChain: Promise<void> = Promise.resolve()
   let inboundChain: Promise<void> = Promise.resolve()
 
@@ -826,8 +829,14 @@ export function attachLanWebRtcWorkerHost(options: LanWebRtcHostOptions): {
     } catch {
       // Best-effort kernel cleanup.
     }
-    if (entry.pool) {
-      entry.pool.releaseContext()
+    if (entry.pool && entry.ownsPool) {
+      poolsByKernel.delete(entry.poolKey)
+      try {
+        entry.pool.releaseContext()
+        void entry.pool.dispose()
+      } catch {
+        // Best-effort logical pool disposal (keeps mux workers warm).
+      }
     }
   }
 
@@ -836,6 +845,14 @@ export function attachLanWebRtcWorkerHost(options: LanWebRtcHostOptions): {
       disposeContextEntry(entry)
     }
     installedContexts.clear()
+    for (const pool of poolsByKernel.values()) {
+      try {
+        void pool.dispose()
+      } catch {
+        // Best-effort pool cleanup.
+      }
+    }
+    poolsByKernel.clear()
   }
 
   const closeHost = (reason?: string): void => {
@@ -972,11 +989,22 @@ export function attachLanWebRtcWorkerHost(options: LanWebRtcHostOptions): {
           }
 
           const hydrated = hydrateSetupBlobs(msg.setup, blobCache)
+          const poolKey = `${msg.kernelId}::${msg.epoch}`
           const ctxKey = `rtc:${msg.kernelId}:${msg.epoch}`
           let pool: ComputePool<unknown, unknown, unknown> | null = null
+          let ownsPool = false
           let kernelInstance: ComputeKernelInstance<unknown, unknown> | null = null
           if (workerTransport && workerTransport.supported) {
-            pool = workerTransport.getOrCreatePool(kernel, { maxWorkers })
+            if (workerTransport.createLogicalPool) {
+              pool = poolsByKernel.get(poolKey) ?? null
+              if (!pool) {
+                pool = workerTransport.createLogicalPool(kernel, { maxWorkers })
+                poolsByKernel.set(poolKey, pool)
+              }
+              ownsPool = true
+            } else {
+              pool = workerTransport.getOrCreatePool(kernel, { maxWorkers })
+            }
             await pool.installContext(hydrated, ctxKey, maxWorkers)
           } else {
             kernelInstance = kernel.create(hydrated)
@@ -984,7 +1012,9 @@ export function attachLanWebRtcWorkerHost(options: LanWebRtcHostOptions): {
           installedContexts.set(msg.epoch, {
             epoch: msg.epoch,
             kernelId: msg.kernelId,
+            poolKey,
             pool,
+            ownsPool,
             kernelInstance,
             setup: hydrated,
             contextKey: ctxKey,

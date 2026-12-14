@@ -234,7 +234,8 @@ export function assertFiniteResultPayload(
   if (typeof value !== 'object') return
 
   if (value instanceof Float32Array || value instanceof Float64Array) {
-    const allowNegInfSentinel = kernelId === 'surface:rest-plan-drops' && propertyKey === 'cutZs'
+    const allowNegInfSentinel = kernelId === 'surface:rest-plan-drops'
+      && (propertyKey === 'cutZs' || propertyKey === 'surfaceZs')
     for (let i = 0; i < value.length; i += 1) {
       const n = value[i]
       if (Number.isNaN(n)) {
@@ -481,6 +482,18 @@ interface InstalledPeerContext {
   readonly setupRef: unknown
 }
 
+interface PendingInstallEntry {
+  readonly promise: Promise<InstalledPeerContext>
+  readonly activeWaiters: Set<symbol>
+  readonly abortInternal: AbortController
+  readonly metrics: {
+    meshBytesTransferred: number
+    meshBytesSaved: number
+    meshBlobHits: number
+  }
+  metricsClaimed: boolean
+}
+
 interface InternalPeerRecord {
   readonly port: LanPeerPort<unknown, unknown, unknown>
   cores: number
@@ -498,7 +511,7 @@ interface InternalPeerRecord {
   consecutiveFailures: number
   circuitOpenUntilMs: number
   readonly installedContexts: Map<string, InstalledPeerContext>
-  readonly pendingInstalls: Map<string, Promise<InstalledPeerContext>>
+  readonly pendingInstalls: Map<string, PendingInstallEntry>
   meshBytesTransferred: number
   meshBytesSaved: number
   meshBlobHits: number
@@ -914,150 +927,186 @@ export class LanCostModelRouter {
     }
 
     const pendingKey = `${lruKey}::${setupSignature}`
-    const pendingInstall = rec.pendingInstalls.get(pendingKey)
-    if (pendingInstall) {
-      const ctx = await Promise.race([
-        pendingInstall,
+    const raceCallerSignal = <T>(promise: Promise<T>): Promise<T> => {
+      if (signal.aborted) return Promise.reject(makeAbortError())
+      let onAbort: (() => void) | null = null
+      return Promise.race([
+        promise,
         new Promise<never>((_, reject) => {
-          if (signal.aborted) {
+          onAbort = (): void => reject(makeAbortError())
+          signal.addEventListener('abort', onAbort, { once: true })
+        }),
+      ]).finally(() => {
+        if (onAbort !== null) {
+          signal.removeEventListener('abort', onAbort)
+          onAbort = null
+        }
+      })
+    }
+
+    let pendingEntry = rec.pendingInstalls.get(pendingKey)
+    if (!pendingEntry) {
+      const abortInternal = new AbortController()
+      const activeWaiters = new Set<symbol>()
+      const metrics = {
+        meshBytesTransferred: 0,
+        meshBytesSaved: 0,
+        meshBlobHits: 0,
+      }
+      const installEpoch = (this.epochCounter += 1)
+
+      const installPromise = (async (): Promise<InstalledPeerContext> => {
+        let outboundSetup = setup
+        if (port.prepareInstall) {
+          const prepared = await port.prepareInstall(setup)
+          if (abortInternal.signal.aborted) throw makeAbortError()
+          outboundSetup = prepared.preparedSetup
+          metrics.meshBytesTransferred += prepared.meshBytesTransferred
+          metrics.meshBytesSaved += prepared.meshBytesSaved
+          metrics.meshBlobHits += prepared.meshBlobHits
+          rec.meshBytesTransferred += prepared.meshBytesTransferred
+          rec.meshBytesSaved += prepared.meshBytesSaved
+          rec.meshBlobHits += prepared.meshBlobHits
+        }
+
+        await new Promise<void>((resolve, reject) => {
+          if (abortInternal.signal.aborted) {
             reject(makeAbortError())
             return
           }
-          const onAbort = (): void => reject(makeAbortError())
-          signal.addEventListener('abort', onAbort, { once: true })
-        }),
-      ])
+          let settled = false
+          const onAbort = (): void => {
+            if (settled) return
+            settled = true
+            rec.installWaiters.delete(installEpoch)
+            reject(makeAbortError())
+          }
+          const cleanup = (): void => {
+            abortInternal.signal.removeEventListener('abort', onAbort)
+          }
+          rec.installWaiters.set(installEpoch, {
+            resolve: () => {
+              if (settled) return
+              settled = true
+              cleanup()
+              resolve()
+            },
+            reject: (err) => {
+              if (settled) return
+              settled = true
+              cleanup()
+              reject(err)
+            },
+            cleanup,
+          })
+          abortInternal.signal.addEventListener('abort', onAbort, { once: true })
+          try {
+            port.post(
+              {
+                kind: 'install',
+                kernelId: kernel.kernelId,
+                protocolVersion: COMPUTE_POOL_PROTOCOL_VERSION,
+                epoch: installEpoch,
+                setup: outboundSetup,
+              },
+              [],
+            )
+          } catch (err) {
+            const waiter = rec.installWaiters.get(installEpoch)
+            rec.installWaiters.delete(installEpoch)
+            waiter?.cleanup()
+            if (!settled) {
+              settled = true
+              reject(err instanceof Error ? err : new Error(String(err)))
+            }
+          }
+        })
+
+        const previousForKey = rec.installedContexts.get(lruKey)
+        if (previousForKey) {
+          rec.installedContexts.delete(lruKey)
+          try {
+            if (port.connected) {
+              port.post({ kind: 'releaseContext', epoch: previousForKey.epoch }, [])
+            }
+          } catch {
+            // Best-effort release of overwritten context.
+          }
+        }
+
+        const installedEntry: InstalledPeerContext = {
+          epoch: installEpoch,
+          kernelId: kernel.kernelId,
+          contextKey: contextKey ?? null,
+          setupSignature,
+          setupRef: setup,
+        }
+        rec.installedContexts.set(lruKey, installedEntry)
+
+        while (rec.installedContexts.size > MAX_REMOTE_CONTEXTS) {
+          const oldestKey = rec.installedContexts.keys().next().value
+          if (oldestKey === undefined) break
+          const evicted = rec.installedContexts.get(oldestKey)!
+          rec.installedContexts.delete(oldestKey)
+          try {
+            if (port.connected) {
+              port.post({ kind: 'releaseContext', epoch: evicted.epoch }, [])
+            }
+          } catch {
+            // Best-effort release of LRU-evicted context.
+          }
+        }
+
+        return installedEntry
+      })()
+
+      pendingEntry = {
+        promise: installPromise,
+        activeWaiters,
+        abortInternal,
+        metrics,
+        metricsClaimed: false,
+      }
+      rec.pendingInstalls.set(pendingKey, pendingEntry)
+      void installPromise
+        .finally(() => {
+          if (rec.pendingInstalls.get(pendingKey) === pendingEntry) {
+            rec.pendingInstalls.delete(pendingKey)
+          }
+        })
+        .catch(() => {})
+    }
+
+    const waiterToken = Symbol('installWaiter')
+    pendingEntry.activeWaiters.add(waiterToken)
+    try {
+      const ctx = await raceCallerSignal(pendingEntry.promise)
+      if (!pendingEntry.metricsClaimed) {
+        pendingEntry.metricsClaimed = true
+        return {
+          epoch: ctx.epoch,
+          meshBytesTransferred: pendingEntry.metrics.meshBytesTransferred,
+          meshBytesSaved: pendingEntry.metrics.meshBytesSaved,
+          meshBlobHits: pendingEntry.metrics.meshBlobHits,
+        }
+      }
       return {
         epoch: ctx.epoch,
         meshBytesTransferred: 0,
         meshBytesSaved: 0,
         meshBlobHits: 0,
       }
-    }
-
-    let meshBytesTransferred = 0
-    let meshBytesSaved = 0
-    let meshBlobHits = 0
-    const installEpoch = (this.epochCounter += 1)
-
-    const installPromise = (async (): Promise<InstalledPeerContext> => {
-      let outboundSetup = setup
-      if (port.prepareInstall) {
-        const prepared = await port.prepareInstall(setup)
-        if (signal.aborted) throw makeAbortError()
-        outboundSetup = prepared.preparedSetup
-        meshBytesTransferred += prepared.meshBytesTransferred
-        meshBytesSaved += prepared.meshBytesSaved
-        meshBlobHits += prepared.meshBlobHits
-        rec.meshBytesTransferred += prepared.meshBytesTransferred
-        rec.meshBytesSaved += prepared.meshBytesSaved
-        rec.meshBlobHits += prepared.meshBlobHits
-      }
-
-      await new Promise<void>((resolve, reject) => {
-        if (signal.aborted) {
-          reject(makeAbortError())
-          return
-        }
-        let settled = false
-        const onAbort = (): void => {
-          if (settled) return
-          settled = true
-          rec.installWaiters.delete(installEpoch)
-          reject(makeAbortError())
-        }
-        const cleanup = (): void => {
-          signal.removeEventListener('abort', onAbort)
-        }
-        rec.installWaiters.set(installEpoch, {
-          resolve: () => {
-            if (settled) return
-            settled = true
-            cleanup()
-            resolve()
-          },
-          reject: (err) => {
-            if (settled) return
-            settled = true
-            cleanup()
-            reject(err)
-          },
-          cleanup,
-        })
-        signal.addEventListener('abort', onAbort, { once: true })
-        try {
-          port.post(
-            {
-              kind: 'install',
-              kernelId: kernel.kernelId,
-              protocolVersion: COMPUTE_POOL_PROTOCOL_VERSION,
-              epoch: installEpoch,
-              setup: outboundSetup,
-            },
-            [],
-          )
-        } catch (err) {
-          const waiter = rec.installWaiters.get(installEpoch)
-          rec.installWaiters.delete(installEpoch)
-          waiter?.cleanup()
-          if (!settled) {
-            settled = true
-            reject(err instanceof Error ? err : new Error(String(err)))
-          }
-        }
-      })
-
-      const previousForKey = rec.installedContexts.get(lruKey)
-      if (previousForKey) {
-        rec.installedContexts.delete(lruKey)
-        try {
-          if (port.connected) {
-            port.post({ kind: 'releaseContext', epoch: previousForKey.epoch }, [])
-          }
-        } catch {
-          // Best-effort release of overwritten context.
+    } catch (err) {
+      pendingEntry.activeWaiters.delete(waiterToken)
+      if (pendingEntry.activeWaiters.size === 0) {
+        pendingEntry.abortInternal.abort(makeAbortError())
+        if (rec.pendingInstalls.get(pendingKey) === pendingEntry) {
+          rec.pendingInstalls.delete(pendingKey)
         }
       }
-
-      const installedEntry: InstalledPeerContext = {
-        epoch: installEpoch,
-        kernelId: kernel.kernelId,
-        contextKey: contextKey ?? null,
-        setupSignature,
-        setupRef: setup,
-      }
-      rec.installedContexts.set(lruKey, installedEntry)
-
-      while (rec.installedContexts.size > MAX_REMOTE_CONTEXTS) {
-        const oldestKey = rec.installedContexts.keys().next().value
-        if (oldestKey === undefined) break
-        const evicted = rec.installedContexts.get(oldestKey)!
-        rec.installedContexts.delete(oldestKey)
-        try {
-          if (port.connected) {
-            port.post({ kind: 'releaseContext', epoch: evicted.epoch }, [])
-          }
-        } catch {
-          // Best-effort release of LRU-evicted context.
-        }
-      }
-
-      return installedEntry
-    })()
-
-    rec.pendingInstalls.set(pendingKey, installPromise)
-    try {
-      const ctx = await installPromise
-      return {
-        epoch: ctx.epoch,
-        meshBytesTransferred,
-        meshBytesSaved,
-        meshBlobHits,
-      }
+      throw err
     } finally {
-      if (rec.pendingInstalls.get(pendingKey) === installPromise) {
-        rec.pendingInstalls.delete(pendingKey)
-      }
+      pendingEntry.activeWaiters.delete(waiterToken)
     }
   }
 
@@ -1376,8 +1425,15 @@ export class LanCostModelRouter {
               meshBlobHits += res.meshBlobHits
               const elapsed = Math.max(1, res.computeMs)
               this.recordPeerComputeSample(rec.port.peerId, kernelId, chunk.length, elapsed)
-              const shareEstMs = (input.estimatedLocalComputeMs * chunk.length) / jobs.length
-              this.recordComputeSample(rec.port.peerId, shareEstMs, elapsed, localCores)
+              const calibratedLocalMsPerUnit = this.localMsPerUnitByKernel.get(kernelId)
+              if (
+                calibratedLocalMsPerUnit !== undefined
+                && Number.isFinite(calibratedLocalMsPerUnit)
+                && calibratedLocalMsPerUnit > 0
+              ) {
+                const calibratedShareEstMs = calibratedLocalMsPerUnit * chunk.length
+                this.recordComputeSample(rec.port.peerId, calibratedShareEstMs, elapsed, localCores)
+              }
               for (const item of res.results) {
                 if (!collected.has(item.jobIndex)) {
                   collected.set(item.jobIndex, item)
@@ -1435,7 +1491,20 @@ export class LanCostModelRouter {
           })()
         : Promise.resolve()
 
-      const defaultHedgeMs = Math.max(250, Math.round(input.estimatedLocalComputeMs * DEFAULT_HEDGE_STRAGGLER_FACTOR))
+      const installLruKey = `${input.kernel.kernelId}::${input.contextKey ?? '__default__'}`
+      const installSetupSig = computeSetupSignature(input.setup)
+      const hasColdPeerInstall = qualifyingPeers.some((peer) => {
+        const rec = this.peers.get(peer.peerId)
+        if (!rec) return false
+        if (!rec.hasMeasuredCompute) return true
+        const installed = rec.installedContexts.get(installLruKey)
+        return !installed || installed.setupSignature !== installSetupSig
+      })
+      const defaultHedgeFloorMs = hasColdPeerInstall ? 2_500 : 250
+      const defaultHedgeMs = Math.max(
+        defaultHedgeFloorMs,
+        Math.round(input.estimatedLocalComputeMs * DEFAULT_HEDGE_STRAGGLER_FACTOR),
+      )
       const hedgeDelayMs = input.minHedgeDelayMs ?? defaultHedgeMs
       let hedgeTimer: ReturnType<typeof setTimeout> | null = null
       const allPeersSettled = Promise.all(peerPromises)
