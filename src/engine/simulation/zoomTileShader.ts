@@ -142,6 +142,7 @@ export const ZOOM_TILE_STAMP_FRAGMENT_GLSL = /* glsl */ `#version 300 es
 
   uniform highp sampler2D uMoveTable;
   uniform vec4 uMoveTools[${MOVE_TABLE_MAX_TOOLS}];
+  uniform vec4 uMoveToolAux[${MOVE_TABLE_MAX_TOOLS}];
   uniform int uMoveCurrent;
   uniform float uMoveElapsed;
   uniform vec2 uTileOrigin;
@@ -169,13 +170,15 @@ export const ZOOM_TILE_STAMP_FRAGMENT_GLSL = /* glsl */ `#version 300 es
 
     vec4 from = zoomMoveTableTexel(2 * vMoveIndex);
     vec4 to = zoomMoveTableTexel(2 * vMoveIndex + 1);
-    vec4 tool = uMoveTools[clamp(int(from.w + 0.5), 0, ${MOVE_TABLE_MAX_TOOLS - 1})];
+    int slot = clamp(int(from.w + 0.5), 0, ${MOVE_TABLE_MAX_TOOLS - 1});
+    vec4 tool = uMoveTools[slot];
+    vec4 aux = uMoveToolAux[slot];
     float maxT = vMoveIndex == uMoveCurrent ? uMoveElapsed : 1.0;
 
-    float cut = winnerCutZ(
+    float cut = winnerCutZAux(
       from.x, from.y, from.z,
       to.x, to.y, to.z,
-      tool.x, tool.y, tool.z, tool.w,
+      tool.x, tool.y, tool.z, tool.w, aux.x, aux.y,
       px, py, uStockBottomZ, maxT
     );
     if (!zoomTileShouldCut(cut, uStockTopZ)) {
@@ -265,6 +268,7 @@ const ZOOM_TILE_DISPLAY_FRAGMENT_GLSL = /* glsl */ `
   uniform highp usampler2D uTileWinner;
   uniform highp sampler2D uMoveTable;
   uniform vec4 uMoveTools[${MOVE_TABLE_MAX_TOOLS}];
+  uniform vec4 uMoveToolAux[${MOVE_TABLE_MAX_TOOLS}];
   uniform int uMoveCount;
   uniform int uMoveCurrent;
   uniform float uMoveElapsed;
@@ -291,19 +295,23 @@ const ZOOM_TILE_DISPLAY_FRAGMENT_GLSL = /* glsl */ `
   float zoomTileEntryCut(int entry, vec2 p, float bottom) {
     vec4 from = zoomMoveTableTexel(2 * entry);
     vec4 to = zoomMoveTableTexel(2 * entry + 1);
-    vec4 tool = uMoveTools[clamp(int(from.w + 0.5), 0, ${MOVE_TABLE_MAX_TOOLS - 1})];
+    int slot = clamp(int(from.w + 0.5), 0, ${MOVE_TABLE_MAX_TOOLS - 1});
+    vec4 tool = uMoveTools[slot];
+    vec4 aux = uMoveToolAux[slot];
     float maxT = entry == uMoveCurrent ? uMoveElapsed : 1.0;
-    return winnerCutZ(from.x, from.y, from.z, to.x, to.y, to.z, tool.x, tool.y, tool.z, tool.w, p.x, p.y, bottom, maxT);
+    return winnerCutZAux(from.x, from.y, from.z, to.x, to.y, to.z, tool.x, tool.y, tool.z, tool.w, aux.x, aux.y, p.x, p.y, bottom, maxT);
   }
 
   vec2 zoomTileEntrySlope(int entry, vec2 p, float bottom) {
     vec4 from = zoomMoveTableTexel(2 * entry);
     vec4 to = zoomMoveTableTexel(2 * entry + 1);
-    vec4 tool = uMoveTools[clamp(int(from.w + 0.5), 0, ${MOVE_TABLE_MAX_TOOLS - 1})];
+    int slot = clamp(int(from.w + 0.5), 0, ${MOVE_TABLE_MAX_TOOLS - 1});
+    vec4 tool = uMoveTools[slot];
+    vec4 aux = uMoveToolAux[slot];
     float maxT = entry == uMoveCurrent ? uMoveElapsed : 1.0;
     return vec2(
-      winnerCutSlope(from.x, from.y, from.z, to.x, to.y, to.z, tool.x, tool.y, tool.z, tool.w, p.x, p.y, bottom, maxT, true),
-      winnerCutSlope(from.x, from.y, from.z, to.x, to.y, to.z, tool.x, tool.y, tool.z, tool.w, p.x, p.y, bottom, maxT, false)
+      winnerCutSlopeAux(from.x, from.y, from.z, to.x, to.y, to.z, tool.x, tool.y, tool.z, tool.w, aux.x, aux.y, p.x, p.y, bottom, maxT, true),
+      winnerCutSlopeAux(from.x, from.y, from.z, to.x, to.y, to.z, tool.x, tool.y, tool.z, tool.w, aux.x, aux.y, p.x, p.y, bottom, maxT, false)
     );
   }
 
@@ -426,6 +434,7 @@ export interface ZoomTileDisplayMaterialUniforms {
   uTileWinner: THREE.IUniform<THREE.Texture | null>
   uMoveTable: THREE.IUniform<THREE.Texture | null>
   uMoveTools: THREE.IUniform<THREE.Vector4[]>
+  uMoveToolAux: THREE.IUniform<THREE.Vector4[]>
   uMoveCount: THREE.IUniform<number>
   uMoveCurrent: THREE.IUniform<number>
   uMoveElapsed: THREE.IUniform<number>
@@ -443,18 +452,22 @@ export function createZoomTileDisplayMaterial(params: {
   winnerTexture: THREE.Texture
   moveTableTexture: THREE.Texture
   moveTools: THREE.Vector4[]
+  moveToolAux?: THREE.Vector4[]
   moveCount: number
   stockColor: THREE.Color
   stockBottomZ: number
   stockTopZ: number
   skirtDepth: number
 }): THREE.ShaderMaterial {
+  const moveToolAux = params.moveToolAux
+    ?? Array.from({ length: MOVE_TABLE_MAX_TOOLS }, (_, i) => new THREE.Vector4(1e30, params.moveTools[i]?.y ?? 0, 0, 0))
   const uniforms: Record<string, THREE.IUniform> = {
     ...sceneLightUniforms,
     uTileHeight: { value: params.heightTexture },
     uTileWinner: { value: params.winnerTexture },
     uMoveTable: { value: params.moveTableTexture },
     uMoveTools: { value: params.moveTools },
+    uMoveToolAux: { value: moveToolAux },
     uMoveCount: { value: params.moveCount },
     uMoveCurrent: { value: params.moveCount },
     uMoveElapsed: { value: 1 },

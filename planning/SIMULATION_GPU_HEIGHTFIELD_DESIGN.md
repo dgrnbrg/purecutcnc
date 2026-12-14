@@ -1,23 +1,57 @@
 ---
 status: current
-authoritative-for: GPU heightfield simulation rendering and playback update design
-last-verified: 2026-12-09
+authoritative-for: GPU heightfield simulation execution, rendering, and dual-engine parity design
+last-verified: 2026-12-13
 ---
 
 # Simulation GPU Heightfield Design
 
 ## Purpose
 
-Simulation keeps material-removal state in a CPU height grid and renders that
-state through a GPU heightfield. Playback updates texture regions instead of
-rebuilding a full JavaScript mesh after every move.
+Simulation supports a dual-engine execution model with strict parity against the
+CPU reference oracle (`replay.ts` and 8-worker `tiledReplayDispatch.ts`).
+Eligible flat blocks and `#1049` flat round bars run chunked material removal,
+`#1209` winner selection, and `#973` outline crossings directly on WebGL2 into
+canonical GPU textures rendered via `THREE.ExternalTexture` (`gpuReplay.ts`),
+while the CPU strip-tiled engine remains the oracle and executes wrapped/radial,
+profiled-cutter, oversized, WebGL-unavailable sessions, and 8-worker `Verify`
+checks (`tiledVerify.ts`).
 
 The shipped implementation plan and playback experiments are preserved in
 [`archive/SIMULATION_GPU_HEIGHTFIELD_Plan.md`](archive/SIMULATION_GPU_HEIGHTFIELD_Plan.md).
 
 ## Responsibilities
 
-- The CPU grid is the canonical simulation state and owns removal math.
+- **Dual-engine parity contract (Plan C2):**
+  - Flat blocks and `#1049` flat round bars (`<= MOVE_TABLE_MAX_MOVES` =
+    `2,097,152` moves, `<= 8` tool slots, non-profiled cutters, WebGL2 +
+    `EXT_color_buffer_float` + `EXT_blend_minmax`, non-blacklisted GPU) may
+    execute material removal directly on GPU (`gpuReplay.ts`) into canonical
+    textures (`topZ` `R32F` via `MIN_EXT` or float32 relative-padded
+    `DEPTH_COMPONENT32F` fallback, `winners` `R32UI` via IEEE-754 mantissa
+    packing, `#973` `edgeCrossings` `RGBA8`) shared with `winnerShading.ts`
+    (`WINNER_CUT_GLSL`, `uMoveTools[8]`, `uMoveToolAux[8]` tapered-ball
+    `cuttingLength` shank shoulder clamping, `SimulationMoveTable`).
+  - `gpuDeferredReplay.ts` builds deferred grids with `deferCpuBuffers: true`
+    (leaving `topZ`, `winners`, and `edgeCrossings` unallocated while preserving
+    `initialTopZ` on flat round bars), seeds GPU textures directly via
+    `clearBufferfv`/`clearBufferuiv` (or seeds `flatRoundBar` from `initialTopZ`),
+    and materializes CPU arrays lazily only on CPU fallback or export.
+  - Non-blocking async `PIXEL_PACK_BUFFER` readbacks (`gl.fenceSync` +
+    `getBufferSubData` with `1 -> 2 -> 4 ms` backoff and `gl.RED` 4 B/px
+    fast-path when supported, reusing persistent capacity-grown PBOs) hydrate
+    stats on pause/completion/seek-settle without per-frame polling intervals.
+  - `zoomTileCache.ts` shares `gpuSession.moveTableTex` when available instead
+    of uploading a duplicate `RGBA32F` move-table texture.
+  - CPU strip-tiled `tiledReplayDispatch.ts` / `tiledVerify.ts` remains the
+    reference oracle and handles wrapped `around` setups, `#1016` square radial
+    grids, `> MOVE_TABLE_MAX_MOVES`, profiled cutters (`bowl_tray`,
+    `point_roundover`), 8-worker `Verify` runs, and WebGL-unavailable /
+    software-renderer fallback sessions (with async profiled-cutter prewarm).
+- Playback advances incrementally on forward seeks (`[prevMove..nextMove)`) and
+  updates FBO textures without CPU `texSubImage2D` uploads on GPU-eligible
+  setups, falling back gracefully on 9th-tool or subdivided move overflow.
+- The CPU grid is the canonical simulation state when GPU execution is ineligible and owns removal math.
 - Playback reports the dirty grid region changed by applied moves.
 - A texture mirrors height values for rendering.
 - An instanced row template supplies an independent flat top quad for each
@@ -215,8 +249,11 @@ scenes are unchanged; cutting, playback, reset and uploads stay the shared ones.
   removes the flat underside quad, clips the surface and walls to the bar's
   silhouette, and lands its walls on that lower half, with no effect on
   simulation state.
-- GPU data is derived render state; it never becomes the simulation source of
-  truth.
+- On the CPU fallback path, GPU mirror textures are derived from CPU arrays;
+  on the GPU-compute path, the FBO-owned `topZ`, `winners`, and `edgeCrossings`
+  textures are authoritative render state and async PBO readback keeps CPU stats
+  parity-checked within `1e-4 mm`. `Verify` runs through the 8-worker CPU
+  `tiledVerify.ts` pipeline.
 - Texture updates use the smallest valid dirty rectangle when practical.
 - Empty/cut-away cells do not create false top surfaces or invalid normals.
 - Stock top, bottom, units, grid transforms, and tool pose use one coordinate

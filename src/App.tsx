@@ -26,7 +26,7 @@ import { PropertiesPanel } from './components/feature-tree/PropertiesPanel'
 import { AppShell } from './components/layout/AppShell'
 import { isTabletMode, useShellMode } from './components/layout/useShellMode'
 import { CreationToolbar, GlobalToolbar } from './components/layout/Toolbar'
-import { SimulationViewport, type SimulationViewportHandle } from './components/simulation/SimulationViewport'
+import { SimulationViewport } from './components/simulation/SimulationViewport'
 import { Viewport3D, type Viewport3DHandle } from './components/viewport3d/Viewport3D'
 import { type ToolpathVisibility, DEFAULT_TOOLPATH_VISIBILITY, ALL_TOOLPATH_HIDDEN } from './components/toolpathVisibility'
 import { useToolpathLevelSelection } from './components/useToolpathLevelSelection'
@@ -44,8 +44,7 @@ import { useLocalStorageState } from './hooks/useLocalStorageState'
 import { useToolpathGeneration } from './app/useToolpathGeneration'
 import { StatusBarExtras } from './components/layout/StatusBarExtras'
 import { useExecutorPreference } from './app/toolpathGeneration/useExecutorPreference'
-import { useSimulationModel } from './app/useSimulationModel'
-import { useVerifyModel } from './app/verify/useVerifyModel'
+import { useAppSimulationWorkspace } from './app/useAppSimulationWorkspace'
 import { useTreeContextMenu } from './app/useTreeContextMenu'
 import { useFeatureTreeActions } from './app/useFeatureTreeActions'
 import { useSnapSettings } from './app/useSnapSettings'
@@ -70,8 +69,6 @@ function App() {
   // The selection and its one write: selecting an operation of another face
   // turns the workspace over to that face (issue #1112 F3).
   const { selectedOperationId, selectOperation } = useOperationSelection()
-  const [simulationDetailCells, setSimulationDetailCells] = useState(280)
-  const [simulationMode, setSimulationMode] = useState<'selected' | 'visible'>('selected')
   // Non-null opens the Export G-code dialog; operationIds narrows the
   // pre-checked set to specific operations (per-operation export, issue #274).
   const [exportDialogRequest, setExportDialogRequest] = useState<{ operationIds?: string[] } | null>(null)
@@ -114,7 +111,6 @@ function App() {
   )
   const sketchCanvasRef = useRef<SketchCanvasHandle>(null)
   const viewport3dRef = useRef<Viewport3DHandle>(null)
-  const simulationViewportRef = useRef<SimulationViewportHandle>(null)
   const hasAutoFramed3DRef = useRef(false)
   const {
     project,
@@ -127,42 +123,7 @@ function App() {
     pendingAdd,
   } = useProjectStore()
 
-  const {
-    treeContextMenu,
-    menuRef,
-    resolvedMenuPosition,
-    menuFeature,
-    menuTab,
-    menuClamp,
-    menuQuickOperations,
-    menuFeatureTargetableFromFace,
-    quickOpsSubmenu,
-    setQuickOpsSubmenu,
-    addToFolderSubmenu,
-    setAddToFolderSubmenu,
-    menuFeatureFolders,
-    menuAddToOperationCandidates,
-    menuRemoveFromOperationCandidates,
-    addToOperationSubmenu,
-    setAddToOperationSubmenu,
-    removeFromOperationSubmenu,
-    setRemoveFromOperationSubmenu,
-    menuSelectionInGroupedFolder,
-    menuSelectionSectionsMixed,
-    menuSelectionIsGroup,
-    menuHasMultipleSelection,
-    menuCanUseAsStock,
-    menuHasLockedSelection,
-    menuFeatureHasLinkedInstances,
-    openFeatureContextMenu,
-    openClampContextMenu,
-    openTabContextMenu,
-    closeTreeContextMenu,
-    openQuickOpsSubmenu,
-    openAddToFolderSubmenu,
-    openAddToOperationSubmenu,
-    openRemoveFromOperationSubmenu,
-  } = useTreeContextMenu({ project })
+  const treeMenu = useTreeContextMenu({ project })
 
   // Selection follows the face (issue #1102): an operation of the setup the
   // workspace is not on is selected nowhere — not in the CAM list, the sketch
@@ -181,7 +142,7 @@ function App() {
 
   const selectedClampId = selection.selectedNode?.type === 'clamp' ? selection.selectedNode.clampId : null
 
-  const { onWorkspaceViewChange, ...modelPlacement } = useModelPlacementCommands(project, projectKey, setCenterTab, closeTreeContextMenu)
+  const { onWorkspaceViewChange, ...modelPlacement } = useModelPlacementCommands(project, projectKey, setCenterTab, treeMenu.closeTreeContextMenu)
   const handleCenterTabChange = useCallback((tab: 'sketch' | 'preview3d' | 'simulation') => {
     // The tab update is deliberately urgent: the simulation hook commits the
     // panel with a loading state and builds its heightfield afterwards, so a
@@ -199,7 +160,7 @@ function App() {
   const featureActions = useFeatureTreeActions({
     setCenterTab,
     setRightTab,
-    closeTreeContextMenu,
+    closeTreeContextMenu: treeMenu.closeTreeContextMenu,
     onSelectedOperationIdChange: handleSelectedOperationIdChange,
   })
 
@@ -251,18 +212,22 @@ function App() {
 
   const toolpathLevelSelection = useToolpathLevelSelection(selectedOperation, selectedToolpath)
 
-  const { simulationResult, simulationChainWarning, simulationOperationCount, simulationInputPending, simulationPlaybackInput, simulationSetup, simulationClamps, simulationStock, simulationBar, simulationFlatRoundBar } = useSimulationModel({
+  const {
+    simulationViewportRef,
+    simulationViewportProps,
+    zoomToModel: zoomSimulationToModel,
+  } = useAppSimulationWorkspace({
     project,
+    projectKey,
     centerTab,
-    simulationMode,
-    simulationDetailCells,
     selectedOperation,
     selectedToolpath,
+    selectedClampId,
+    collidingClampIds,
+    zoomWindowActive,
+    onZoomWindowComplete,
     requestToolpath,
   })
-
-  // The simulation viewport's Verify mode (issue #1269): runs only on demand.
-  const verifyModel = useVerifyModel({ project, selectedOperationId: selectedOperation?.id ?? null, detailCells: simulationDetailCells, requestToolpath })
 
   // Surface a one-time warning when a loaded file is newer than this build supports.
   useEffect(() => {
@@ -351,7 +316,7 @@ function App() {
     }
 
     if (centerTab === 'simulation') {
-      simulationViewportRef.current?.zoomToModel()
+      zoomSimulationToModel()
       return
     }
 
@@ -396,9 +361,9 @@ function App() {
               isActive={centerTab === 'sketch'}
               modelPlacementBack={modelPlacement.sketchBack}
               ref={sketchCanvasRef}
-              onFeatureContextMenu={openFeatureContextMenu}
-              onTabContextMenu={openTabContextMenu}
-              onClampContextMenu={openClampContextMenu}
+              onFeatureContextMenu={treeMenu.openFeatureContextMenu}
+              onTabContextMenu={treeMenu.openTabContextMenu}
+              onClampContextMenu={treeMenu.openClampContextMenu}
               toolpaths={visibleToolpaths}
               selectedOperationId={effectiveSelectedOperationId}
               collidingClampIds={collidingClampIds}
@@ -447,35 +412,8 @@ function App() {
             onToolpathLevelChange={toolpathLevelSelection.setLevel}
           />
         }
-        simulationViewport={
-          <SimulationViewport
-            ref={simulationViewportRef}
-            operation={selectedOperation}
-            simulation={simulationResult}
-            isActive={centerTab === 'simulation'}
-            detailCells={simulationDetailCells}
-            onDetailCellsChange={setSimulationDetailCells}
-            isComputing={simulationInputPending} chainWarning={simulationChainWarning}
-            mode={simulationMode}
-            onModeChange={setSimulationMode}
-            operationCount={simulationOperationCount}
-            clamps={simulationClamps}
-            bar={simulationBar}
-            flatRoundBar={simulationFlatRoundBar}
-            setup={simulationSetup}
-            selectedClampId={selectedClampId}
-            collidingClampIds={collidingClampIds}
-            origin={project.origin} units={project.meta.units} stock={simulationStock}
-            stockColor={project.stock.color}
-            stockHasProfile={!!project.stock.sourceFeatureId}
-            zoomWindowActive={zoomWindowActive && centerTab === 'simulation'}
-            onZoomWindowComplete={onZoomWindowComplete}
-            playbackInput={simulationPlaybackInput}
-            projectKey={projectKey}
-            verify={verifyModel}
-          />
-        }
-        featureTree={<FeatureTree onFeatureContextMenu={openFeatureContextMenu} onTabContextMenu={openTabContextMenu} onClampContextMenu={openClampContextMenu} />}
+        simulationViewport={<SimulationViewport ref={simulationViewportRef} {...simulationViewportProps} />}
+        featureTree={<FeatureTree onFeatureContextMenu={treeMenu.openFeatureContextMenu} onTabContextMenu={treeMenu.openTabContextMenu} onClampContextMenu={treeMenu.openClampContextMenu} />}
         propertiesPanel={<PropertiesPanel onEditModelPlacement={modelPlacement.openEditor} />}
         camPanel={
           <CAMPanel
@@ -510,10 +448,7 @@ function App() {
         statusBarExtras={(
           <>
             {modelPlacement.notice}
-            <StatusBarExtras
-            showDepthLegend={centerTab === 'sketch' && depthLegendCollapsed}
-            onExpandDepthLegend={() => setDepthLegendCollapsed(false)}
-            />
+            <StatusBarExtras showDepthLegend={centerTab === 'sketch' && depthLegendCollapsed} onExpandDepthLegend={() => setDepthLegendCollapsed(false)} />
           </>
         )}
         onZoomToModel={handleZoomToModel}
@@ -530,16 +465,8 @@ function App() {
       />
       {showAboutDialog && <AboutDialog onClose={() => setShowAboutDialog(false)} />}
 
-      {showImportDialog && (
-        <ImportGeometryDialog
-          onClose={() => setShowImportDialog(false)}
-          onImportComplete={handleImportComplete}
-        />
-      )}
-
-      {showModelExportDialog && (
-        <ModelExportDialog onClose={() => setShowModelExportDialog(false)} />
-      )}
+      {showImportDialog && <ImportGeometryDialog onClose={() => setShowImportDialog(false)} onImportComplete={handleImportComplete} />}
+      {showModelExportDialog && <ModelExportDialog onClose={() => setShowModelExportDialog(false)} />}
 
       {showPrintDialog && (
         <PrintDesignDialog
@@ -588,39 +515,39 @@ function App() {
 
       <FeatureContextMenu
         onModelPlacement={modelPlacement.run}
-        menuRef={menuRef}
-        position={resolvedMenuPosition}
-        menuFeature={menuFeature}
-        menuTab={menuTab}
-        menuClamp={menuClamp}
-        menuHasMultipleSelection={menuHasMultipleSelection}
-        menuCanUseAsStock={menuCanUseAsStock}
-        menuHasLockedSelection={menuHasLockedSelection}
-        menuFeatureHasLinkedInstances={menuFeatureHasLinkedInstances}
-        menuQuickOperations={menuQuickOperations}
-        menuFeatureTargetableFromFace={menuFeatureTargetableFromFace}
-        quickOpsSubmenu={quickOpsSubmenu}
-        menuFeatureFolders={menuFeatureFolders}
-        menuAddToOperationCandidates={menuAddToOperationCandidates}
-        menuRemoveFromOperationCandidates={menuRemoveFromOperationCandidates}
-        addToOperationSubmenu={addToOperationSubmenu}
-        removeFromOperationSubmenu={removeFromOperationSubmenu}
-        addToFolderSubmenu={addToFolderSubmenu}
-        menuSelectionInGroupedFolder={menuSelectionInGroupedFolder}
-        menuSelectionSectionsMixed={menuSelectionSectionsMixed}
-        menuSelectionIsGroup={menuSelectionIsGroup}
+        menuRef={treeMenu.menuRef}
+        position={treeMenu.resolvedMenuPosition}
+        menuFeature={treeMenu.menuFeature}
+        menuTab={treeMenu.menuTab}
+        menuClamp={treeMenu.menuClamp}
+        menuHasMultipleSelection={treeMenu.menuHasMultipleSelection}
+        menuCanUseAsStock={treeMenu.menuCanUseAsStock}
+        menuHasLockedSelection={treeMenu.menuHasLockedSelection}
+        menuFeatureHasLinkedInstances={treeMenu.menuFeatureHasLinkedInstances}
+        menuQuickOperations={treeMenu.menuQuickOperations}
+        menuFeatureTargetableFromFace={treeMenu.menuFeatureTargetableFromFace}
+        quickOpsSubmenu={treeMenu.quickOpsSubmenu}
+        menuFeatureFolders={treeMenu.menuFeatureFolders}
+        menuAddToOperationCandidates={treeMenu.menuAddToOperationCandidates}
+        menuRemoveFromOperationCandidates={treeMenu.menuRemoveFromOperationCandidates}
+        addToOperationSubmenu={treeMenu.addToOperationSubmenu}
+        removeFromOperationSubmenu={treeMenu.removeFromOperationSubmenu}
+        addToFolderSubmenu={treeMenu.addToFolderSubmenu}
+        menuSelectionInGroupedFolder={treeMenu.menuSelectionInGroupedFolder}
+        menuSelectionSectionsMixed={treeMenu.menuSelectionSectionsMixed}
+        menuSelectionIsGroup={treeMenu.menuSelectionIsGroup}
         tabletShell={tabletShell}
-        primaryId={treeContextMenu?.primaryId ?? null}
-        ids={treeContextMenu?.ids ?? []}
+        primaryId={treeMenu.treeContextMenu?.primaryId ?? null}
+        ids={treeMenu.treeContextMenu?.ids ?? []}
         actions={featureActions}
-        onOpenQuickOpsSubmenu={openQuickOpsSubmenu}
-        onCloseQuickOpsSubmenu={() => setQuickOpsSubmenu(null)}
-        onOpenAddToFolderSubmenu={openAddToFolderSubmenu}
-        onCloseAddToFolderSubmenu={() => setAddToFolderSubmenu(null)}
-        onOpenAddToOperationSubmenu={openAddToOperationSubmenu}
-        onCloseAddToOperationSubmenu={() => setAddToOperationSubmenu(null)}
-        onOpenRemoveFromOperationSubmenu={openRemoveFromOperationSubmenu}
-        onCloseRemoveFromOperationSubmenu={() => setRemoveFromOperationSubmenu(null)}
+        onOpenQuickOpsSubmenu={treeMenu.openQuickOpsSubmenu}
+        onCloseQuickOpsSubmenu={() => treeMenu.setQuickOpsSubmenu(null)}
+        onOpenAddToFolderSubmenu={treeMenu.openAddToFolderSubmenu}
+        onCloseAddToFolderSubmenu={() => treeMenu.setAddToFolderSubmenu(null)}
+        onOpenAddToOperationSubmenu={treeMenu.openAddToOperationSubmenu}
+        onCloseAddToOperationSubmenu={() => treeMenu.setAddToOperationSubmenu(null)}
+        onOpenRemoveFromOperationSubmenu={treeMenu.openRemoveFromOperationSubmenu}
+        onCloseRemoveFromOperationSubmenu={() => treeMenu.setRemoveFromOperationSubmenu(null)}
       />
     </>
   )

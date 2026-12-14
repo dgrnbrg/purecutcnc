@@ -33,7 +33,15 @@
 import * as THREE from 'three'
 import type { AroundFrame } from '../aroundFrame'
 import { createFlatRoundBarLowerHalf } from './flatRoundBarLowerHalf'
-import { createHeightfieldTexture, createStockPlaneGeometries } from './gpuMesh'
+import { isGpuDeferredGrid, materializeGpuDeferredGrid } from './gpuDeferredReplay'
+import {
+  createHeightfieldTexture,
+  createStockPlaneGeometries,
+  disposeGpuBoundStockTextures,
+  makeNearestExternalTexture,
+  type GpuBoundStockTextures,
+} from './gpuMesh'
+import type { GpuReplaySession } from './gpuReplay'
 import { createHeightfieldMaterial } from './heightfieldShader'
 import { createInstancedBoundaryGroup } from './instancedBoundary'
 import { createOutlineCorners, type OutlineCorners } from './outlineCorners'
@@ -51,7 +59,12 @@ export interface SimulationStockScene {
   /** The static lower half of a flat round bar, already mounted, or null. */
   lowerHalf: THREE.Mesh | null
   /** The grid's height texture; dispose it with the scene. */
-  heightfieldTexture: THREE.DataTexture
+  heightfieldTexture: THREE.Texture
+  /**
+   * GPU-bound external textures created directly from `GpuReplaySession` when
+   * `gpuSession` is provided, avoiding CPU `DataTexture` allocations.
+   */
+  readonly externalTextures: GpuBoundStockTextures | null
   /**
    * The wall-outline corner pass (issue #973), or null for a wrapped grid,
    * whose walls stay on cell edges. Invalidate it with every heightfield
@@ -102,12 +115,61 @@ export function buildSimulationStockScene(
   flatRoundBar?: FlatRoundBarDescriptor,
   squareBlankSide?: number,
   cellTint?: THREE.Texture,
+  gpuSession?: GpuReplaySession | null,
 ): SimulationStockScene {
-  const heightfieldTexture = createHeightfieldTexture(grid)
-  const outline = frame === undefined ? createOutlineCorners(heightfieldTexture, grid) : null
-  const winners = frame === undefined && !flatRoundBar && squareBlankSide === undefined ? createWinnerShading(grid) : null
+  let heightfieldTexture: THREE.Texture
+  let outline: OutlineCorners | null = null
+  let outlineTexture: THREE.ExternalTexture | null = null
+  let winnerTexture: THREE.ExternalTexture | null = null
+  let moveTableTexture: THREE.ExternalTexture | null = null
+  let winners: WinnerShading | null = null
+  let externalTextures: GpuBoundStockTextures | null = null
+
+  const supportsWinners = frame === undefined && !flatRoundBar && squareBlankSide === undefined
+  if (gpuSession) {
+    const extHeightTex = makeNearestExternalTexture(gpuSession.topZTex, 'gpuSimTopZ')
+    heightfieldTexture = extHeightTex
+    outlineTexture = gpuSession.outlineCornersTex
+      ? makeNearestExternalTexture(gpuSession.outlineCornersTex, 'gpuSimOutlineCorners')
+      : null
+    if (supportsWinners && gpuSession.hasWinners && gpuSession.winnersTex) {
+      winnerTexture = makeNearestExternalTexture(gpuSession.winnersTex, 'gpuSimWinners')
+      moveTableTexture = makeNearestExternalTexture(gpuSession.moveTableTex, 'gpuSimMoveTable')
+      winners = createWinnerShading(grid, {
+        externalWinnerTexture: winnerTexture,
+        externalMoveTableTexture: moveTableTexture,
+      })
+    }
+    externalTextures = {
+      heightTexture: extHeightTex,
+      outlineTexture,
+      winnerTexture,
+      moveTableTexture,
+      dispose() {
+        disposeGpuBoundStockTextures(this)
+      },
+    }
+  } else {
+    if (isGpuDeferredGrid(grid) || grid.topZ.length === 0) {
+      materializeGpuDeferredGrid(grid)
+    }
+    const cpuHeightTex = createHeightfieldTexture(grid)
+    heightfieldTexture = cpuHeightTex
+    outline = frame === undefined ? createOutlineCorners(cpuHeightTex, grid) : null
+    winners = supportsWinners ? createWinnerShading(grid) : null
+  }
+
+  const boundaryOutline = outline ?? (outlineTexture ? { texture: outlineTexture } : undefined)
   const material = createHeightfieldMaterial(
-    heightfieldTexture, grid, stockColor, frame, flatRoundBar, squareBlankSide, outline?.texture, winners, cellTint,
+    heightfieldTexture,
+    grid,
+    stockColor,
+    frame,
+    flatRoundBar,
+    squareBlankSide,
+    outline?.texture ?? outlineTexture ?? undefined,
+    winners,
+    cellTint,
   )
   const surface = buildHeightfieldSurfaceObject(grid, material, frame)
   const boundary = createInstancedBoundaryGroup(
@@ -118,7 +180,7 @@ export function buildSimulationStockScene(
     flatRoundBar?.pivot,
     flatRoundBar,
     squareBlankSide,
-    outline ?? undefined,
+    boundaryOutline,
   )
   const lowerHalf = createFlatRoundBarLowerHalf(grid, flatRoundBar, stockColor)
 
@@ -128,5 +190,5 @@ export function buildSimulationStockScene(
   group.add(boundary)
   if (lowerHalf) group.add(lowerHalf)
 
-  return { group, surface, boundary, lowerHalf, heightfieldTexture, outline, winners }
+  return { group, surface, boundary, lowerHalf, heightfieldTexture, externalTextures, outline, winners }
 }

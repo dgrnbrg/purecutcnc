@@ -20,6 +20,7 @@ import type { ToolType } from '../../types/project'
 import type { ToolpathMove } from '../toolpaths/types'
 import { effectiveFeed } from '../toolpaths/feed'
 import { appendMoveTableEntry, extendMoveTable, moveTableToolSlot } from './moveTable'
+import { isGpuDeferredGrid, materializeGpuDeferredGrid } from './gpuDeferredReplay'
 import { applyMoveToGrid } from './replay'
 import { createTileSegmentArena, type TileSegmentArena } from './tileSegmentArena'
 import type { DirtyRegion, SimulationGrid } from './types'
@@ -219,6 +220,9 @@ export class PlaybackController {
     tool: PlaybackToolInfo,
     options: PlaybackOptions = {},
   ) {
+    if (isGpuDeferredGrid(baseGrid) || baseGrid.topZ.length === 0) {
+      materializeGpuDeferredGrid(baseGrid)
+    }
     this.baseGrid = baseGrid
     this.liveGrid = cloneSimulationGrid(baseGrid)
     if (tool.bowlTray || tool.toolType === 'point_roundover') this.liveGrid.profiledCutterReplay = true
