@@ -52,6 +52,7 @@ import type {
 } from '../../engine/computePool/protocol'
 import { AtomicsWorkQueue } from '../../engine/computePool/sharedMemory'
 import { initMeshSimdWasm, isMeshSimdWasmReady } from '../../engine/meshSimdWasm'
+import { registerAllSurfaceParallelKernels } from '../../engine/toolpaths/surfaceParallelKernels'
 import { clearWorkerGeometryCache } from '../../engine/toolpaths/workerGeometryCache'
 
 export interface ComputeSubWorkerScope {
@@ -84,6 +85,7 @@ const ECHO_KERNEL: ComputeKernel<unknown, unknown, unknown> = {
 }
 
 registerComputeKernel(ECHO_KERNEL)
+registerAllSurfaceParallelKernels()
 
 function resolveDefaultLocks(): ComputeSubLockManager | null {
   if (typeof navigator === 'undefined') return null

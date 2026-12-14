@@ -22,6 +22,8 @@ import {
 } from '../../taperedBallGeometry'
 import type { Tool } from '../../types/project'
 import type { Units } from '../../utils/units'
+import type { ComputeJob, ComputeJobResult, ComputeKernelInstance } from '../computePool/protocol'
+import { fingerprintHeightMap } from './exactCutterSupport'
 import {
   chooseHeightMapCellSize,
   computeXYBounds,
@@ -29,6 +31,11 @@ import {
   type FinishSurfaceParallelCacheHost,
   type HeightMap,
 } from './finishSurfaceParallel'
+import {
+  SURFACE_KERNEL_IDS,
+  runSurfaceKernelBatch,
+  type SurfaceComputePoolProvider,
+} from './surfaceParallelKernels'
 import { getCachedHeightBlockPyramid, type BlockSummaryPyramid } from './surfacePyramid'
 import type { ToolpathMove } from './types'
 import type { ToolpathWarning } from './warningCodes'
@@ -486,6 +493,641 @@ function percentileSorted(sorted: number[], fraction: number): number {
   return sorted[idx]
 }
 
+export interface BallContactChunkSetup {
+  readonly heightMap: HeightMap
+  readonly tool: BallContactToolInput
+  readonly stockTopZ: number
+  readonly priorStockMap?: Float32Array
+  readonly isRestOperation: boolean
+  readonly hasPrecedingRough: boolean
+  readonly computeRemainingStockRatio: boolean
+}
+
+export interface BallContactChunkJob {
+  readonly startIndex: number
+  readonly kinds: Uint8Array
+  readonly coords: Float64Array
+}
+
+export interface BallContactChunkResult {
+  readonly startIndex: number
+  readonly moveContactAngles: Uint8Array
+  readonly moveRemainingStockRatio?: Uint8Array
+  readonly bins: readonly [number, number, number, number, number, number, number, number, number]
+  readonly taperFlankDistance: number
+  readonly totalCutDistance: number
+  readonly deadTipDistance: number
+  readonly downhillDistance: number
+  readonly climbDistance: number
+  readonly conventionalDistance: number
+  readonly maxDepthExcessUnits: number
+  readonly shankLiftHit: boolean
+  readonly maxResidualUnits: number
+  readonly minCutZ: number
+}
+
+export interface AnalyzeBallContactAsyncOptions {
+  readonly surfaceBatchPool?: SurfaceComputePoolProvider
+  readonly contextKey?: string
+  readonly signal?: AbortSignal
+}
+
+function resolveToolContactParams(tool: BallContactToolInput): {
+  readonly tapered: TaperedBallProfile | null
+  readonly rTip: number
+  readonly rOuter: number
+  readonly deadTipAngle: number
+  readonly cuttingLength: number | undefined
+} {
+  const tapered = tool.type === 'tapered_ball_endmill' ? (tool.taperedBall ?? null) : null
+  const rTip = Math.max(1e-6, tapered ? tapered.tipRadius : effectiveToolTipRadius(tool))
+  const rOuter = Math.max(rTip, tapered ? tapered.outerRadius : tool.radius)
+  const deadTipAngle = toolDeadTipAngleDeg(tool)
+  const cuttingLength = tool.cuttingLength !== undefined && tool.cuttingLength > 0
+    ? tool.cuttingLength
+    : undefined
+  return { tapered, rTip, rOuter, deadTipAngle, cuttingLength }
+}
+
+function evaluateBallContactPacked(
+  startIndex: number,
+  kinds: Uint8Array,
+  coords: Float64Array,
+  heightMap: HeightMap,
+  pyramid: BlockSummaryPyramid,
+  tool: BallContactToolInput,
+  stockTopZ: number,
+  priorStockMap: Float32Array | undefined,
+  isRestOperation: boolean,
+  hasPrecedingRough: boolean,
+  computeRemainingStockRatio: boolean,
+): BallContactChunkResult {
+  const count = kinds.length
+  const moveContactAngles = new Uint8Array(count)
+  moveContactAngles.fill(RAPID_CONTACT_SENTINEL)
+  const moveRemainingStockRatio = computeRemainingStockRatio && priorStockMap
+    ? new Uint8Array(count).fill(RAPID_CONTACT_SENTINEL)
+    : undefined
+
+  const { tapered, rTip, rOuter, deadTipAngle, cuttingLength } = resolveToolContactParams(tool)
+  const bins: [number, number, number, number, number, number, number, number, number] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+  let taperFlankDistance = 0
+  let totalCutDistance = 0
+  let deadTipDistance = 0
+  let downhillDistance = 0
+  let climbDistance = 0
+  let conventionalDistance = 0
+  let maxDepthExcessUnits = 0
+  let shankLiftHit = false
+  let maxResidualUnits = 0
+  let minCutZ = Infinity
+
+  const sampleStep = Math.max(heightMap.cellSize, 0.5 * rTip)
+
+  for (let i = 0; i < count; i += 1) {
+    if (kinds[i] === 0) continue
+    const off = i * 6
+    const fromX = coords[off]
+    const fromY = coords[off + 1]
+    const fromZ = coords[off + 2]
+    const dx = coords[off + 3] - fromX
+    const dy = coords[off + 4] - fromY
+    const dz = coords[off + 5] - fromZ
+    const segLen3D = Math.hypot(dx, dy, dz)
+    if (!(segLen3D > 1e-9)) continue
+
+    const xyLen = Math.hypot(dx, dy)
+    const vx = xyLen > 1e-9 ? dx / xyLen : 0
+    const vy = xyLen > 1e-9 ? dy / xyLen : 0
+    const isDownhill = xyLen > 1e-9 && dz < -DOWNHILL_SLOPE_EPS * segLen3D
+
+    const sampleCount = Math.min(64, Math.max(1, Math.ceil(segLen3D / sampleStep)))
+    const ds = segLen3D / sampleCount
+
+    let angleWeightSum = 0
+    let angleDistSum = 0
+    let residualWeightSum = 0
+    let residualDistSum = 0
+
+    for (let s = 0; s < sampleCount; s += 1) {
+      const t = (s + 0.5) / sampleCount
+      const px = fromX + dx * t
+      const py = fromY + dy * t
+      const pz = fromZ + dz * t
+      if (pz < minCutZ) minCutZ = pz
+
+      const contact = findContactAt(
+        px,
+        py,
+        pz,
+        heightMap,
+        pyramid,
+        rTip,
+        rOuter,
+        tapered,
+        cuttingLength,
+      )
+      if (!contact.hasContact) continue
+
+      totalCutDistance += ds
+      if (isDownhill) downhillDistance += ds
+
+      if (contact.isTaperFlank) {
+        taperFlankDistance += ds
+      } else {
+        const binIndex = Math.min(8, Math.max(0, Math.floor(contact.angleDeg / 10)))
+        bins[binIndex] += ds
+        if (contact.angleDeg < deadTipAngle) {
+          deadTipDistance += ds
+        }
+      }
+
+      if (contact.hasDirection && xyLen > 1e-9) {
+        const cross = vx * contact.uy - vy * contact.ux
+        if (cross < -CLIMB_DIRECTION_SIN_THRESHOLD) {
+          climbDistance += ds
+        } else if (cross > CLIMB_DIRECTION_SIN_THRESHOLD) {
+          conventionalDistance += ds
+        }
+      }
+
+      if (cuttingLength !== undefined && Number.isFinite(contact.maxFootprintSurfZ)) {
+        const localDepth = contact.maxFootprintSurfZ - pz
+        if (localDepth > cuttingLength + 1e-4) {
+          const excess = localDepth - cuttingLength
+          if (excess > maxDepthExcessUnits) maxDepthExcessUnits = excess
+        } else if (
+          tapered !== null
+          && localDepth >= cuttingLength - 1e-4
+          && contact.contactD >= tapered.fluteTopRadius - 0.5 * heightMap.cellSize
+        ) {
+          shankLiftHit = true
+        }
+      }
+
+      if (priorStockMap) {
+        const localStockTop = sampleGridArrayAt(priorStockMap, heightMap, px, py)
+        if (Number.isFinite(localStockTop)) {
+          const residual = localStockTop - pz
+          if (!isRestOperation && residual > maxResidualUnits) {
+            maxResidualUnits = residual
+          }
+          if (moveRemainingStockRatio) {
+            residualWeightSum += Math.max(0, residual) * ds
+            residualDistSum += ds
+          }
+        }
+      } else if (!isRestOperation && !hasPrecedingRough && Number.isFinite(stockTopZ)) {
+        const residual = stockTopZ - pz
+        if (residual > maxResidualUnits) maxResidualUnits = residual
+      }
+
+      angleWeightSum += contact.angleDeg * ds
+      angleDistSum += ds
+    }
+
+    if (angleDistSum > 0) {
+      const meanAngle = angleWeightSum / angleDistSum
+      moveContactAngles[i] = Math.min(254, Math.max(0, Math.round((meanAngle / 90) * 254)))
+    }
+    if (moveRemainingStockRatio && residualDistSum > 0) {
+      const meanResidual = residualWeightSum / residualDistSum
+      const ratio = Math.min(1, Math.max(0, meanResidual / (3 * rTip)))
+      moveRemainingStockRatio[i] = Math.min(254, Math.max(0, Math.round(ratio * 254)))
+    }
+  }
+
+  return {
+    startIndex,
+    moveContactAngles,
+    ...(moveRemainingStockRatio ? { moveRemainingStockRatio } : {}),
+    bins,
+    taperFlankDistance,
+    totalCutDistance,
+    deadTipDistance,
+    downhillDistance,
+    climbDistance,
+    conventionalDistance,
+    maxDepthExcessUnits,
+    shankLiftHit,
+    maxResidualUnits,
+    minCutZ,
+  }
+}
+
+export function createBallContactChunkKernelInstance(
+  setup: BallContactChunkSetup,
+): ComputeKernelInstance<BallContactChunkJob, BallContactChunkResult> {
+  const pyramid = getCachedHeightBlockPyramid(setup.heightMap)
+  return {
+    run(jobs: readonly ComputeJob<BallContactChunkJob>[]) {
+      return jobs.map((job) => ({
+        jobIndex: job.jobIndex,
+        payload: evaluateBallContactPacked(
+          job.payload.startIndex,
+          job.payload.kinds,
+          job.payload.coords,
+          setup.heightMap,
+          pyramid,
+          setup.tool,
+          setup.stockTopZ,
+          setup.priorStockMap,
+          setup.isRestOperation,
+          setup.hasPrecedingRough,
+          setup.computeRemainingStockRatio,
+        ),
+      }))
+    },
+  }
+}
+
+function finalizeBallContactTelemetry(
+  input: BallContactAnalysisInput,
+  heightMap: HeightMap,
+  pyramid: BlockSummaryPyramid,
+  bins: [number, number, number, number, number, number, number, number, number],
+  taperFlankDistance: number,
+  totalCutDistance: number,
+  deadTipDistance: number,
+  downhillDistance: number,
+  climbDistance: number,
+  conventionalDistance: number,
+  maxDepthExcessUnits: number,
+  shankLiftHit: boolean,
+  maxResidualUnits: number,
+  minCutZ: number,
+  moveContactAngles: Uint8Array,
+  computedStepoverRatio: Uint8Array | null,
+  resolvedMoveChipLoadRatio: Uint8Array | undefined,
+  computedRemainingStockRatio: Uint8Array | null,
+): BallContactTelemetry {
+  const units: Units = input.units ?? 'mm'
+  const mmPerUnit = units === 'inch' ? 25.4 : 1
+  const { tapered, rTip, cuttingLength } = resolveToolContactParams(input.tool)
+  const isRestOperation = Boolean(input.isRestOperation)
+
+  const deadTipDistanceRatio = totalCutDistance > 0 ? deadTipDistance / totalCutDistance : 0
+  const downhillDistanceRatio = totalCutDistance > 0 ? downhillDistance / totalCutDistance : 0
+  const climbDistanceRatio = totalCutDistance > 0 ? climbDistance / totalCutDistance : 0
+  const conventionalDistanceRatio = totalCutDistance > 0 ? conventionalDistance / totalCutDistance : 0
+
+  let wearUniformityIndex = 0
+  if (totalCutDistance > 0) {
+    const zoneCount = tapered ? 10 : 9
+    let entropy = 0
+    for (let b = 0; b < 9; b += 1) {
+      const p = bins[b] / totalCutDistance
+      if (p > 1e-12) entropy -= p * Math.log(p)
+    }
+    if (tapered) {
+      const pTaper = taperFlankDistance / totalCutDistance
+      if (pTaper > 1e-12) entropy -= pTaper * Math.log(pTaper)
+    }
+    wearUniformityIndex = Math.max(0, Math.min(100, (entropy / Math.log(zoneCount)) * 100))
+  }
+
+  const kappa2 = input.precomputedCurvature?.kappa2 ?? computeSmoothedConcavityKappa2(heightMap)
+  const cellAreaMm2 = heightMap.cellSize * heightMap.cellSize * mmPerUnit * mmPerUnit
+  const rTipTol = rTip * 1.05
+  const concaveLimit = -1 / rTipTol
+  const minUnreachedAreaMm2 = 4 * Math.PI * rTip * rTip * mmPerUnit * mmPerUnit
+
+  let unreachedAreaMm2 = 0
+  const unreachedRadii: number[] = []
+  let validCurvatureCells = 0
+  let lowCurvatureCells = 0
+
+  const totalCells = heightMap.width * heightMap.height
+  for (let idx = 0; idx < totalCells; idx += 1) {
+    const k = kappa2[idx]
+    if (!Number.isFinite(k)) continue
+    validCurvatureCells += 1
+
+    const kPerMm = k / mmPerUnit
+    if (Math.abs(kPerMm) <= LOW_CURVATURE_LIMIT_PER_MM) {
+      lowCurvatureCells += 1
+    }
+
+    if (k < concaveLimit) {
+      const ix = idx % heightMap.width
+      const iy = (idx - ix) / heightMap.width
+      const areaFactor = cellSurfaceAreaFactor(heightMap, ix, iy)
+      unreachedAreaMm2 += cellAreaMm2 * areaFactor
+      unreachedRadii.push(-1 / k)
+    }
+  }
+
+  const advisories: ToolFitAdvisory[] = []
+
+  if (cuttingLength !== undefined && (maxDepthExcessUnits > 1e-4 || shankLiftHit)) {
+    const topRef = input.modelTopZ ?? (Number.isFinite(pyramid.maxFiniteZ) ? pyramid.maxFiniteZ : 0)
+    const bottomRef = Number.isFinite(minCutZ) ? minCutZ : (input.effectiveBottom ?? topRef)
+    const spanExcess = Math.max(0, topRef - bottomRef - cuttingLength)
+    const excessUnits = maxDepthExcessUnits > 1e-4 ? maxDepthExcessUnits : spanExcess
+    advisories.push({
+      kind: 'exceeds_cutting_length',
+      severity: 'warning',
+      maxDepthExcessMm: Number((excessUnits * mmPerUnit).toFixed(3)),
+    })
+  }
+
+  if (!isRestOperation && totalCutDistance > 0 && maxResidualUnits > 3 * rTip + 1e-4) {
+    advisories.push({
+      kind: 'deep_unroughed_plug',
+      severity: 'warning',
+      maxDepthExcessMm: Number(((maxResidualUnits - 3 * rTip) * mmPerUnit).toFixed(3)),
+    })
+  }
+
+  if (unreachedAreaMm2 >= minUnreachedAreaMm2 && unreachedRadii.length > 0) {
+    unreachedRadii.sort((a, b) => a - b)
+    const recommendedRaw = percentileSorted(unreachedRadii, 0.25)
+    const recommendedMaxTipRadius = Math.max(
+      heightMap.cellSize * 0.5,
+      Math.min(rTip * 0.5, recommendedRaw),
+    )
+    advisories.push({
+      kind: 'unreached_concave_detail',
+      severity: 'info',
+      unreachedAreaMm2: Number(unreachedAreaMm2.toFixed(2)),
+      recommendedMaxTipRadius: Number(recommendedMaxTipRadius.toFixed(4)),
+    })
+  }
+
+  if (totalCutDistance > 0 && deadTipDistanceRatio > DEAD_TIP_RATIO_THRESHOLD) {
+    advisories.push({
+      kind: 'dead_tip_rubbing',
+      severity: 'warning',
+      deadTipPercent: Math.round(deadTipDistanceRatio * 1000) / 10,
+    })
+  }
+
+  const rTipMm = rTip * mmPerUnit
+  if (
+    !isRestOperation
+    && totalCutDistance > 0
+    && rTipMm <= UNDERSIZED_TIP_RADIUS_MM
+    && validCurvatureCells > 0
+    && lowCurvatureCells / validCurvatureCells > UNDERSIZED_LOW_CURVATURE_SHARE
+  ) {
+    advisories.push({
+      kind: 'undersized_primary_ball',
+      severity: 'info',
+    })
+  }
+
+  const moveStepoverRatio = input.moveStepoverRatio ?? computedStepoverRatio ?? undefined
+  const moveRemainingStockRatio = input.moveRemainingStockRatio ?? computedRemainingStockRatio ?? undefined
+
+  const telemetry: BallContactTelemetry = {
+    latitudeBins: bins,
+    taperFlankDistance,
+    totalCutDistance,
+    deadTipDistanceRatio,
+    downhillDistanceRatio,
+    climbDistanceRatio,
+    conventionalDistanceRatio,
+    wearUniformityIndex,
+    advisories,
+    moveContactAngles,
+    ...(moveStepoverRatio ? { moveStepoverRatio } : {}),
+    ...(resolvedMoveChipLoadRatio ? { moveChipLoadRatio: resolvedMoveChipLoadRatio } : {}),
+    ...(moveRemainingStockRatio ? { moveRemainingStockRatio } : {}),
+  }
+  const {
+    moves: _moves,
+    moveRemainingStockRatio: _moveRemainingStockRatio,
+    moveChipLoadRatio: _moveChipLoadRatio,
+    ...restContext
+  } = input
+  const refreshContext: BallContactRefreshContext = {
+    ...restContext,
+    ...(input.moveChipLoadRatio !== undefined && restContext.chipLoadMaxBoostScale === undefined
+      ? { chipLoadMaxBoostScale: 2.5 }
+      : {}),
+  }
+  ballContactRefreshContextMap.set(telemetry, refreshContext)
+  return telemetry
+}
+
+interface PreparedBallContactBatch {
+  readonly pyramid: BlockSummaryPyramid
+  readonly setup: BallContactChunkSetup
+  readonly jobs: ComputeJob<BallContactChunkJob>[]
+  readonly resolvedMoveChipLoadRatio: Uint8Array | undefined
+  readonly computedStepoverRatio: Uint8Array | null
+  readonly computeRemainingStockRatio: boolean
+}
+
+function prepareBallContactChunks(
+  input: BallContactAnalysisInput,
+  heightMap: HeightMap,
+): PreparedBallContactBatch | null {
+  const { moves, tool } = input
+  if (moves.length < 128) return null
+
+  const chunkSize = Math.max(64, Math.ceil(moves.length / 24))
+  if (moves.length <= chunkSize) return null
+
+  const chipLoadMaxScale = input.chipLoadMaxBoostScale !== undefined
+    && Number.isFinite(input.chipLoadMaxBoostScale)
+    && input.chipLoadMaxBoostScale > 0
+    ? input.chipLoadMaxBoostScale
+    : 2.5
+  const computedChipLoadRatio = !input.moveChipLoadRatio && input.chipLoadMaxBoostScale !== undefined
+    ? (() => {
+        const out = new Uint8Array(moves.length)
+        for (let i = 0; i < moves.length; i += 1) {
+          const move = moves[i]
+          if (move.kind !== 'cut' && move.kind !== 'lead_in' && move.kind !== 'lead_out') {
+            out[i] = RAPID_CONTACT_SENTINEL
+          } else {
+            const scale = move.feedScale ?? 1
+            const ratio = Math.min(1, Math.max(0, scale / chipLoadMaxScale))
+            out[i] = Math.min(254, Math.max(0, Math.round(ratio * 254)))
+          }
+        }
+        return out
+      })()
+    : null
+  const resolvedMoveChipLoadRatio = input.moveChipLoadRatio ?? computedChipLoadRatio ?? undefined
+
+  const computedStepoverRatio = !input.moveStepoverRatio && input.stepoverRatioAtMove
+    ? (() => {
+        const out = new Uint8Array(moves.length).fill(RAPID_CONTACT_SENTINEL)
+        const fn = input.stepoverRatioAtMove!
+        for (let i = 0; i < moves.length; i += 1) {
+          const move = moves[i]
+          if (move.kind === 'rapid' || move.kind === 'plunge') continue
+          const segLen3D = Math.hypot(move.to.x - move.from.x, move.to.y - move.from.y, move.to.z - move.from.z)
+          if (!(segLen3D > 1e-9)) continue
+          const rawStepoverRatio = fn(move)
+          if (rawStepoverRatio !== undefined && Number.isFinite(rawStepoverRatio)) {
+            const clampedRatio = Math.min(1, Math.max(0, rawStepoverRatio))
+            out[i] = Math.min(254, Math.max(0, Math.round(clampedRatio * 254)))
+          }
+        }
+        return out
+      })()
+    : null
+
+  const pyramid = getCachedHeightBlockPyramid(heightMap)
+  const stockTopZ = input.stockTopZ ?? input.modelTopZ ?? (Number.isFinite(pyramid.maxFiniteZ) ? pyramid.maxFiniteZ : 0)
+  const priorStockMap = input.priorStockMap
+  const isRestOperation = Boolean(input.isRestOperation)
+  const hasPrecedingRough = Boolean(input.hasPrecedingRough)
+  const computeRemainingStockRatio = Boolean(!input.moveRemainingStockRatio && priorStockMap)
+
+  const jobs: ComputeJob<BallContactChunkJob>[] = []
+  for (let start = 0; start < moves.length; start += chunkSize) {
+    const end = Math.min(moves.length, start + chunkSize)
+    const count = end - start
+    const kinds = new Uint8Array(count)
+    const coords = new Float64Array(count * 6)
+    for (let k = 0; k < count; k += 1) {
+      const m = moves[start + k]
+      kinds[k] = m.kind === 'rapid' || m.kind === 'plunge' ? 0 : 1
+      const off = k * 6
+      coords[off] = m.from.x
+      coords[off + 1] = m.from.y
+      coords[off + 2] = m.from.z
+      coords[off + 3] = m.to.x
+      coords[off + 4] = m.to.y
+      coords[off + 5] = m.to.z
+    }
+    jobs.push({
+      jobIndex: jobs.length,
+      payload: { startIndex: start, kinds, coords },
+    })
+  }
+
+  if (jobs.length < 2) return null
+
+  return {
+    pyramid,
+    setup: {
+      heightMap,
+      tool,
+      stockTopZ,
+      ...(priorStockMap ? { priorStockMap } : {}),
+      isRestOperation,
+      hasPrecedingRough,
+      computeRemainingStockRatio,
+    },
+    jobs,
+    resolvedMoveChipLoadRatio,
+    computedStepoverRatio,
+    computeRemainingStockRatio,
+  }
+}
+
+function assembleBallContactChunks(
+  input: BallContactAnalysisInput,
+  heightMap: HeightMap,
+  prepared: PreparedBallContactBatch,
+  results: readonly ComputeJobResult<BallContactChunkResult>[],
+): BallContactTelemetry {
+  const moveContactAngles = new Uint8Array(input.moves.length)
+  moveContactAngles.fill(RAPID_CONTACT_SENTINEL)
+  const computedRemainingStockRatio = prepared.computeRemainingStockRatio
+    ? new Uint8Array(input.moves.length).fill(RAPID_CONTACT_SENTINEL)
+    : null
+
+  const bins: [number, number, number, number, number, number, number, number, number] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+  let taperFlankDistance = 0
+  let totalCutDistance = 0
+  let deadTipDistance = 0
+  let downhillDistance = 0
+  let climbDistance = 0
+  let conventionalDistance = 0
+  let maxDepthExcessUnits = 0
+  let shankLiftHit = Boolean(input.shankClearanceHit)
+  let maxResidualUnits = 0
+  let minCutZ = Infinity
+
+  for (let r = 0; r < results.length; r += 1) {
+    const chunk = results[r].payload
+    moveContactAngles.set(chunk.moveContactAngles, chunk.startIndex)
+    if (computedRemainingStockRatio && chunk.moveRemainingStockRatio) {
+      computedRemainingStockRatio.set(chunk.moveRemainingStockRatio, chunk.startIndex)
+    }
+    for (let b = 0; b < 9; b += 1) {
+      bins[b] += chunk.bins[b]
+    }
+    taperFlankDistance += chunk.taperFlankDistance
+    totalCutDistance += chunk.totalCutDistance
+    deadTipDistance += chunk.deadTipDistance
+    downhillDistance += chunk.downhillDistance
+    climbDistance += chunk.climbDistance
+    conventionalDistance += chunk.conventionalDistance
+    if (chunk.maxDepthExcessUnits > maxDepthExcessUnits) maxDepthExcessUnits = chunk.maxDepthExcessUnits
+    if (chunk.shankLiftHit) shankLiftHit = true
+    if (chunk.maxResidualUnits > maxResidualUnits) maxResidualUnits = chunk.maxResidualUnits
+    if (chunk.minCutZ < minCutZ) minCutZ = chunk.minCutZ
+  }
+
+  return finalizeBallContactTelemetry(
+    input,
+    heightMap,
+    prepared.pyramid,
+    bins,
+    taperFlankDistance,
+    totalCutDistance,
+    deadTipDistance,
+    downhillDistance,
+    climbDistance,
+    conventionalDistance,
+    maxDepthExcessUnits,
+    shankLiftHit,
+    maxResidualUnits,
+    minCutZ,
+    moveContactAngles,
+    prepared.computedStepoverRatio,
+    prepared.resolvedMoveChipLoadRatio,
+    computedRemainingStockRatio,
+  )
+}
+
+export async function analyzeBallContactAsync(
+  input: BallContactAnalysisInput,
+  options?: AnalyzeBallContactAsyncOptions,
+): Promise<BallContactTelemetry> {
+  if (options?.signal?.aborted) {
+    const abortError = new Error('ball contact analysis aborted')
+    abortError.name = 'AbortError'
+    throw abortError
+  }
+
+  if (!options?.surfaceBatchPool || input.moves.length < 128) {
+    return analyzeBallContact(input)
+  }
+
+  const heightMap = resolveHeightMap(input)
+  if (!heightMap) {
+    return analyzeBallContact(input)
+  }
+
+  const prepared = prepareBallContactChunks(input, heightMap)
+  if (!prepared) {
+    return analyzeBallContact(input)
+  }
+
+  const { tool, priorStockMap } = input
+  const resolvedContextKey = options.contextKey
+    ?? `ball-contact:${fingerprintHeightMap(heightMap)}:${tool.type}:${tool.diameter}:${tool.taperedBall?.tipRadius ?? 0}:${priorStockMap ? priorStockMap.length : 0}`
+
+  const results = await runSurfaceKernelBatch(
+    options.surfaceBatchPool,
+    SURFACE_KERNEL_IDS.ballContactChunks,
+    prepared.setup,
+    prepared.jobs,
+    createBallContactChunkKernelInstance,
+    { contextKey: resolvedContextKey, signal: options.signal },
+  )
+
+  return assembleBallContactChunks(input, heightMap, prepared, results)
+}
+
 export function analyzeBallContact(input: BallContactAnalysisInput): BallContactTelemetry {
   const units: Units = input.units ?? 'mm'
   const mmPerUnit = units === 'inch' ? 25.4 : 1
@@ -556,6 +1198,17 @@ export function analyzeBallContact(input: BallContactAnalysisInput): BallContact
     }
     ballContactRefreshContextMap.set(emptyTelemetry, refreshContext)
     return emptyTelemetry
+  }
+
+  const prepared = prepareBallContactChunks(input, heightMap)
+  if (prepared) {
+    const instance = createBallContactChunkKernelInstance(prepared.setup)
+    try {
+      const results = instance.run(prepared.jobs)
+      return assembleBallContactChunks(input, heightMap, prepared, results)
+    } finally {
+      instance.dispose?.()
+    }
   }
 
   const pyramid = getCachedHeightBlockPyramid(heightMap)

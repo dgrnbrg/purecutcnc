@@ -270,6 +270,156 @@ function buildExactCutterSupportUncached(
   const nearBlockCols = (hmWidth + 3) >> 2
   let nearBlock: Uint8Array | null = null
   let lastQueryShankHit = false
+  const radiusSq = radius * radius
+
+  const buildSpatialBucketIndex = () => {
+    const triangleMaxZ = new Float64Array(triangleCount)
+    // Each triangle's plan box, for a bound on its contact before the exact test.
+    const box = new Float64Array(triangleCount * 4)
+    // Triangles bucketed by plan box; use finer buckets on dense meshes so queries
+    // skip distant or low-Z buckets at the bucket header before walking triangles.
+    const counts = new Int32Array(cols * rows + 1)
+    // Each triangle's bucket span (first column, last column, first row, last
+    // row), kept from the counting pass for the filling pass.
+    const spans = new Int32Array(triangleCount * 4)
+    for (let t = 0; t < triangleCount; t += 1) {
+      const a = index[t * 3] * 3, b = index[t * 3 + 1] * 3, c = index[t * 3 + 2] * 3
+      const x0 = Math.min(positions[a], positions[b], positions[c])
+      const x1 = Math.max(positions[a], positions[b], positions[c])
+      const y0 = Math.min(positions[a + 1], positions[b + 1], positions[c + 1])
+      const y1 = Math.max(positions[a + 1], positions[b + 1], positions[c + 1])
+      triangleMaxZ[t] = Math.max(positions[a + 2], positions[b + 2], positions[c + 2])
+      box[t * 4] = x0
+      box[t * 4 + 1] = y0
+      box[t * 4 + 2] = x1
+      box[t * 4 + 3] = y1
+      const c0 = Math.max(0, Math.min(cols - 1, Math.floor((x0 - minX) / bucket)))
+      const c1 = Math.max(0, Math.min(cols - 1, Math.floor((x1 - minX) / bucket)))
+      const r0 = Math.max(0, Math.min(rows - 1, Math.floor((y0 - minY) / bucket)))
+      const r1 = Math.max(0, Math.min(rows - 1, Math.floor((y1 - minY) / bucket)))
+      spans[t * 4] = c0
+      spans[t * 4 + 1] = c1
+      spans[t * 4 + 2] = r0
+      spans[t * 4 + 3] = r1
+      for (let r = r0; r <= r1; r += 1) for (let col = c0; col <= c1; col += 1) counts[r * cols + col + 1] += 1
+    }
+    for (let i = 1; i < counts.length; i += 1) counts[i] += counts[i - 1]
+    const members = new Int32Array(counts[counts.length - 1])
+    const fill = counts.slice(0, cols * rows)
+    // Highest first in each bucket: a query stops at the first triangle whose top
+    // cannot lift the tip it already has. Filling in that order sorts every
+    // bucket at once, with one sort of the triangles instead of one per bucket.
+    const byHeight = trianglesHighestFirst(triangleMaxZ)
+    for (let k = 0; k < triangleCount; k += 1) {
+      const t = byHeight[k]
+      const c0 = spans[t * 4], c1 = spans[t * 4 + 1], r0 = spans[t * 4 + 2], r1 = spans[t * 4 + 3]
+      for (let r = r0; r <= r1; r += 1) for (let col = c0; col <= c1; col += 1) members[fill[r * cols + col]++] = t
+    }
+
+    const seen = new Int32Array(triangleCount).fill(-1)
+    let query = 0
+
+    const byteSize = (
+      256
+      + triangleMaxZ.byteLength
+      + box.byteLength
+      + counts.byteLength
+      + spans.byteLength
+      + members.byteLength
+      + seen.byteLength
+      + nearBlockCols * ((hmHeight + 3) >> 2)
+    )
+
+    const queryTipZAt = (x: number, y: number, atLeast: number): number => {
+      query += 1
+      let best = atLeast
+      const c0 = Math.max(0, Math.floor((x - radius - minX) / bucket))
+      const c1 = Math.min(cols - 1, Math.floor((x + radius - minX) / bucket))
+      const r0 = Math.max(0, Math.floor((y - radius - minY) / bucket))
+      const r1 = Math.min(rows - 1, Math.floor((y + radius - minY) / bucket))
+      for (let r = r0; r <= r1; r += 1) {
+        const bY0 = minY + r * bucket
+        const bDy = bY0 > y ? bY0 - y : y > bY0 + bucket ? y - (bY0 + bucket) : 0
+        const bDySq = bDy * bDy
+        if (bDySq > radiusSq) continue
+        for (let col = c0; col <= c1; col += 1) {
+          const cell = r * cols + col
+          const start = counts[cell]
+          const end = counts[cell + 1]
+          if (start >= end) continue
+          const bX0 = minX + col * bucket
+          const bDx = bX0 > x ? bX0 - x : x > bX0 + bucket ? x - (bX0 + bucket) : 0
+          const bDSq = bDx * bDx + bDySq
+          if (bDSq > radiusSq) continue
+          const topTriMaxZ = triangleMaxZ[members[start]]
+          if (topTriMaxZ <= best) continue
+          if (bDSq > 0) {
+            let bucketBound: number
+            if (isBall) {
+              bucketBound = topTriMaxZ - radius + Math.sqrt(radiusSq - bDSq)
+            } else if (taperedBall) {
+              const bd = Math.sqrt(bDSq)
+              bucketBound = bd <= taperedBall.fluteTopRadius
+                ? topTriMaxZ - taperedBallSurfaceOffset(taperedBall, bd)
+                : topTriMaxZ - taperedBall.cuttingLength
+            } else if (isVBit) {
+              bucketBound = topTriMaxZ - vBitInvSlope * Math.sqrt(bDSq)
+            } else {
+              bucketBound = topTriMaxZ
+            }
+            if (bucketBound <= best) continue
+          }
+          for (let k = start; k < end; k += 1) {
+            const t = members[k]
+            // A tip already at or above a triangle's top cannot be lifted by it,
+            // nor by any after it in this bucket.
+            if (triangleMaxZ[t] <= best) break
+            if (seen[t] === query) continue
+            seen[t] = query
+            // Its top at the nearest point of its plan box bounds the contact.
+            const dx = Math.max(box[t * 4] - x, 0, x - box[t * 4 + 2])
+            const dy = Math.max(box[t * 4 + 1] - y, 0, y - box[t * 4 + 3])
+            const dSq = dx * dx + dy * dy
+            if (dSq > radiusSq) continue
+            let bound: number
+            if (isBall) {
+              bound = triangleMaxZ[t] - radius + Math.sqrt(radiusSq - dSq)
+            } else if (taperedBall) {
+              const d = Math.sqrt(dSq)
+              bound = d <= taperedBall.fluteTopRadius
+                ? triangleMaxZ[t] - taperedBallSurfaceOffset(taperedBall, d)
+                : triangleMaxZ[t] - taperedBall.cuttingLength
+            } else if (isVBit) {
+              bound = triangleMaxZ[t] - vBitInvSlope * Math.sqrt(dSq)
+            } else {
+              bound = triangleMaxZ[t]
+            }
+            if (bound <= best) continue
+            const z = isBall
+              ? ballContact(positions, index, t, x, y, radius)
+              : taperedBall
+                ? taperedBallContact(positions, index, t, x, y, taperedBall)
+                : isVBit
+                  ? vBitContact(positions, index, t, x, y, radius, vBitInvSlope)
+                  : flatContact(positions, index, t, x, y, radius)
+            if (z > best) {
+              best = z
+              if (taperedBall) lastQueryShankHit = lastTaperedBallShankHit
+            }
+          }
+        }
+      }
+      return best
+    }
+
+    return {
+      triangleMaxZ,
+      counts,
+      members,
+      byteSize,
+      queryTipZAt,
+    }
+  }
 
   const buildNearBlock = (): Uint8Array => {
     if (nearBlock === null) {
@@ -368,22 +518,12 @@ function buildExactCutterSupportUncached(
 
     const wasmBytes = getSoaMeshHandleBytes(wasmHandle)
     const byteSize = 256 + wasmBytes + bucketTopZ.byteLength + nearBlockCols * ((hmHeight + 3) >> 2)
+    let lazyBucketIndex: ReturnType<typeof buildSpatialBucketIndex> | null = null
     const evalFallbackSingle = (x: number, y: number, atLeast: number): number => {
-      let best = atLeast
-      for (let t = 0; t < triangleCount; t += 1) {
-        const z = isBall
-          ? ballContact(positions, index, t, x, y, radius)
-          : taperedBall
-            ? taperedBallContact(positions, index, t, x, y, taperedBall)
-            : isVBit
-              ? vBitContact(positions, index, t, x, y, radius, vBitInvSlope)
-              : flatContact(positions, index, t, x, y, radius)
-        if (z > best) {
-          best = z
-          if (taperedBall) lastQueryShankHit = lastTaperedBallShankHit
-        }
+      if (lazyBucketIndex === null) {
+        lazyBucketIndex = buildSpatialBucketIndex()
       }
-      return best
+      return lazyBucketIndex.queryTipZAt(x, y, atLeast)
     }
 
     const oneOut = { tipZ: 0, shankHit: false }
@@ -484,63 +624,8 @@ function buildExactCutterSupportUncached(
     return { support, byteSize, wasmHandle }
   }
 
-  const triangleMaxZ = new Float64Array(triangleCount)
-  // Each triangle's plan box, for a bound on its contact before the exact test.
-  const box = new Float64Array(triangleCount * 4)
-  // Triangles bucketed by plan box; use finer buckets on dense meshes so queries
-  // skip distant or low-Z buckets at the bucket header before walking triangles.
-  const counts = new Int32Array(cols * rows + 1)
-  // Each triangle's bucket span (first column, last column, first row, last
-  // row), kept from the counting pass for the filling pass.
-  const spans = new Int32Array(triangleCount * 4)
-  for (let t = 0; t < triangleCount; t += 1) {
-    const a = index[t * 3] * 3, b = index[t * 3 + 1] * 3, c = index[t * 3 + 2] * 3
-    const x0 = Math.min(positions[a], positions[b], positions[c])
-    const x1 = Math.max(positions[a], positions[b], positions[c])
-    const y0 = Math.min(positions[a + 1], positions[b + 1], positions[c + 1])
-    const y1 = Math.max(positions[a + 1], positions[b + 1], positions[c + 1])
-    triangleMaxZ[t] = Math.max(positions[a + 2], positions[b + 2], positions[c + 2])
-    box[t * 4] = x0
-    box[t * 4 + 1] = y0
-    box[t * 4 + 2] = x1
-    box[t * 4 + 3] = y1
-    const c0 = Math.floor((x0 - minX) / bucket)
-    const c1 = Math.floor((x1 - minX) / bucket)
-    const r0 = Math.floor((y0 - minY) / bucket)
-    const r1 = Math.floor((y1 - minY) / bucket)
-    spans[t * 4] = c0
-    spans[t * 4 + 1] = c1
-    spans[t * 4 + 2] = r0
-    spans[t * 4 + 3] = r1
-    for (let r = r0; r <= r1; r += 1) for (let col = c0; col <= c1; col += 1) counts[r * cols + col + 1] += 1
-  }
-  for (let i = 1; i < counts.length; i += 1) counts[i] += counts[i - 1]
-  const members = new Int32Array(counts[counts.length - 1])
-  const fill = counts.slice(0, cols * rows)
-  // Highest first in each bucket: a query stops at the first triangle whose top
-  // cannot lift the tip it already has. Filling in that order sorts every
-  // bucket at once, with one sort of the triangles instead of one per bucket.
-  const byHeight = trianglesHighestFirst(triangleMaxZ)
-  for (let k = 0; k < triangleCount; k += 1) {
-    const t = byHeight[k]
-    const c0 = spans[t * 4], c1 = spans[t * 4 + 1], r0 = spans[t * 4 + 2], r1 = spans[t * 4 + 3]
-    for (let r = r0; r <= r1; r += 1) for (let col = c0; col <= c1; col += 1) members[fill[r * cols + col]++] = t
-  }
-
-  const seen = new Int32Array(triangleCount).fill(-1)
-  const radiusSq = radius * radius
-  let query = 0
-
-  const byteSize = (
-    256
-    + triangleMaxZ.byteLength
-    + box.byteLength
-    + counts.byteLength
-    + spans.byteLength
-    + members.byteLength
-    + seen.byteLength
-    + nearBlockCols * ((hmHeight + 3) >> 2)
-  )
+  const spatialIndex = buildSpatialBucketIndex()
+  const { triangleMaxZ, counts, members, byteSize, queryTipZAt } = spatialIndex
 
   const support: ExactCutterSupport = {
     lastTipHitShank(): boolean {
@@ -574,85 +659,7 @@ function buildExactCutterSupportUncached(
     tipZAt(x: number, y: number, atLeast: number): number {
       lastQueryShankHit = false
       if (Number.isFinite(atLeast) && !near(x, y)) return atLeast
-      query += 1
-      let best = atLeast
-      const c0 = Math.max(0, Math.floor((x - radius - minX) / bucket))
-      const c1 = Math.min(cols - 1, Math.floor((x + radius - minX) / bucket))
-      const r0 = Math.max(0, Math.floor((y - radius - minY) / bucket))
-      const r1 = Math.min(rows - 1, Math.floor((y + radius - minY) / bucket))
-      for (let r = r0; r <= r1; r += 1) {
-        const bY0 = minY + r * bucket
-        const bDy = bY0 > y ? bY0 - y : y > bY0 + bucket ? y - (bY0 + bucket) : 0
-        const bDySq = bDy * bDy
-        if (bDySq > radiusSq) continue
-        for (let col = c0; col <= c1; col += 1) {
-          const cell = r * cols + col
-          const start = counts[cell]
-          const end = counts[cell + 1]
-          if (start >= end) continue
-          const bX0 = minX + col * bucket
-          const bDx = bX0 > x ? bX0 - x : x > bX0 + bucket ? x - (bX0 + bucket) : 0
-          const bDSq = bDx * bDx + bDySq
-          if (bDSq > radiusSq) continue
-          const topTriMaxZ = triangleMaxZ[members[start]]
-          if (topTriMaxZ <= best) continue
-          if (bDSq > 0) {
-            let bucketBound: number
-            if (isBall) {
-              bucketBound = topTriMaxZ - radius + Math.sqrt(radiusSq - bDSq)
-            } else if (taperedBall) {
-              const bd = Math.sqrt(bDSq)
-              bucketBound = bd <= taperedBall.fluteTopRadius
-                ? topTriMaxZ - taperedBallSurfaceOffset(taperedBall, bd)
-                : topTriMaxZ - taperedBall.cuttingLength
-            } else if (isVBit) {
-              bucketBound = topTriMaxZ - vBitInvSlope * Math.sqrt(bDSq)
-            } else {
-              bucketBound = topTriMaxZ
-            }
-            if (bucketBound <= best) continue
-          }
-          for (let k = start; k < end; k += 1) {
-            const t = members[k]
-            // A tip already at or above a triangle's top cannot be lifted by it,
-            // nor by any after it in this bucket.
-            if (triangleMaxZ[t] <= best) break
-            if (seen[t] === query) continue
-            seen[t] = query
-            // Its top at the nearest point of its plan box bounds the contact.
-            const dx = Math.max(box[t * 4] - x, 0, x - box[t * 4 + 2])
-            const dy = Math.max(box[t * 4 + 1] - y, 0, y - box[t * 4 + 3])
-            const dSq = dx * dx + dy * dy
-            if (dSq > radiusSq) continue
-            let bound: number
-            if (isBall) {
-              bound = triangleMaxZ[t] - radius + Math.sqrt(radiusSq - dSq)
-            } else if (taperedBall) {
-              const d = Math.sqrt(dSq)
-              bound = d <= taperedBall.fluteTopRadius
-                ? triangleMaxZ[t] - taperedBallSurfaceOffset(taperedBall, d)
-                : triangleMaxZ[t] - taperedBall.cuttingLength
-            } else if (isVBit) {
-              bound = triangleMaxZ[t] - vBitInvSlope * Math.sqrt(dSq)
-            } else {
-              bound = triangleMaxZ[t]
-            }
-            if (bound <= best) continue
-            const z = isBall
-              ? ballContact(positions, index, t, x, y, radius)
-              : taperedBall
-                ? taperedBallContact(positions, index, t, x, y, taperedBall)
-                : isVBit
-                  ? vBitContact(positions, index, t, x, y, radius, vBitInvSlope)
-                  : flatContact(positions, index, t, x, y, radius)
-            if (z > best) {
-              best = z
-              if (taperedBall) lastQueryShankHit = lastTaperedBallShankHit
-            }
-          }
-        }
-      }
-      return best
+      return queryTipZAt(x, y, atLeast)
     },
   }
   return { support, byteSize, wasmHandle: null }

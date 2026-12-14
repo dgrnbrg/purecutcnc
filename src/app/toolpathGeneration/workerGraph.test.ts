@@ -79,6 +79,7 @@ const ALLOWED_EXCEPTIONS = new Map<string, string>([
   ['app/toolpathGeneration/types.ts', 'types only'],
   ['app/toolpathGeneration/moveTransport.ts', 'pure move packing, shared by both ends of the wire; no DOM, no framework'],
   ['app/toolpathGeneration/rotaryAnglePortTransport.ts', 'the coordinator half of the angle-pool channel (#1115 p-d3): ports and protocol predicates only — it is what connects this worker to the pool'],
+  ['app/toolpathGeneration/toolpathWorkerSnapshotCache.ts', 'pure snapshot-scoped cache mapping (operation.id, settingsFingerprint) to ToolpathResult for toolpath.worker.ts; zero DOM, no framework'],
 ])
 
 /** Bare package specifiers a worker must never pull in. */
