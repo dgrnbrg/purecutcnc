@@ -40,48 +40,57 @@ Equal-weighted averages (geometric mean in parentheses) across `ONLAY_10`, `JOIN
 
 ---
 
-## 4. Cross-Architecture Comparison (`v2 04` vs. `base`)
+## 4. Cross-Architecture Comparison (`v4 04` vs. Matched `base`)
 
-Measured before the `v4` pass on two distinct CPU/OS tiers (`v4` Windows desktop re-benchmark pending).
+100% matched move-count parity across macOS ARM64 (`n = 5`) and Windows 11 x64 (`n = 5` `v4 04` vs. `n = 3` matched `base`).
 
-| Machine & Architecture | WASM Tier / Workers | Overall Cold | Overall Warm | `opRest` Warm |
+| Machine & Architecture | Workers / SIMD | Overall Cold (Avg / Wall) | Overall Warm (Avg / Wall) | `opRough` / `opRoot` / `opRest` Warm |
 | :--- | :---: | :---: | :---: | :---: |
-| **Apple M4 Max** (macOS ARM64, `16` cores) | Relaxed SIMD / `6w` | `3.05x` | `4.97x` | `18.06x` |
-| **Intel Core i5-9600K** (Win11 x64, `6` cores) | SIMD128 fallback / `4w` | `1.67x` | `2.33x` | `2.80x` |
-
-*(Note: Table 4 reflects the earlier pre-inch-fix `v2` cross-machine baseline harness; see [plans/v2-cross-machine-report.md](plans/v2-cross-machine-report.md) for methodology.)*
+| **Apple M4 Max** (macOS ARM64, `16` cores) | `6w` / Relaxed | **`11.09x` / `10.13x`** | **`15.77x` / `12.40x`** | `5.19x` / `4.11x` / `17.71x` |
+| **Intel Core i5-9600K** (Win11 x64, `6` cores) | `4w` / Relaxed | **`10.71x` / `9.82x`** | **`13.56x` / `11.06x`** | `4.89x` / `4.51x` / `14.96x` |
 
 ---
 
-## 5. WebGL2 GPU Heightfield Replay vs. CPU (Detail 1200)
+## 5. WebGL2 GPU Heightfield Replay vs. Local CPU (`v4 04`, Detail 1200)
 
 | GPU Architecture (Backend) | 4-STL Avg Render | 4-STL Avg Readback (`gl.RED`) | `minTopZ` Parity |
 | :--- | :---: | :---: | :---: |
-| **Apple M4 Max** (ANGLE Metal, `v4 04`) | **`34.66x`** (`29.50x` geom) | **`34.23x`** (`29.77x` geom) | `100%` exact |
-| **NVIDIA RTX 2070 SUPER** (ANGLE D3D11, `v2 04`) | **`48.90x`** | **`47.52x`** | `100%` exact |
+| **Apple M4 Max** (ANGLE Metal) | **`34.66x`** (`29.50x` geom) | **`34.23x`** (`29.77x` geom) | `100%` exact |
+| **NVIDIA RTX 2070 SUPER** (ANGLE D3D11) | **`84.85x`** (`154.19x` peak) | **`88.00x`** (`147.70x` peak) | `100%` exact |
 
 ---
 
-## 6. Synthetic `B1`–`B8` Matrix (`v4 04`, Apple M4 Max)
+## 6. Synthetic `B1`–`B8` Matrix (`v4 04` vs. `base`)
 
-| Workload | `v4 04` vs. `base` | `v4 04` vs. `v2 04` | Move Parity |
+| Workload | Apple M4 Max (`6w`) | Intel Core i5-9600K (`4w`) | Move Parity |
 | :--- | :---: | :---: | :---: |
-| `B1` Parallel (`53k`) / `B2` Scallop (`53k`) | `3.07x` / `3.02x` | `1.69x` / `1.54x` | Exact |
-| `B3` Waterline (`53k`) / `B4` V-bit 60° WL (`53k`) | `1.92x` / `1.36x` | `1.43x` / `1.08x` | Exact |
-| `B5` Undercut Rough (`94k`) / `B8` Cone 401 | `1.74x` / `2.65x` | `1.20x` / `1.11x` | Exact (`B8`) |
-| `B6` Sim Replay D1200 / `B7` Sim Verify D1200 | `4.46x` / `3.27x` | `1.01x` / `1.06x` | Exact |
-| **Equal-Weighted Avg (`B1`–`B8`)** | **`2.69x`** (`2.52x` geom) | **`1.27x`** (`1.25x` geom) | — |
+| `B1` Parallel (`53k`) / `B2` Scallop (`53k`) | `3.07x` / `3.02x` | `2.58x` / `2.77x` | Exact |
+| `B3` Waterline (`53k`) / `B4` V-bit 60° WL (`53k`) | `1.92x` / `1.36x` | `1.80x` / `1.31x` | Exact |
+| `B5` Undercut Rough (`94k`) / `B8` Cone 401 | `1.74x` / `2.65x` | `1.34x` / `2.13x` | Exact (`B8`) |
+| `B6` Sim Replay D1200 / `B7` Sim Verify D1200 | `4.46x` / `3.27x` | `2.03x` / `2.06x` | Exact |
+| **Equal-Weighted Avg (`B1`–`B8`)** | **`2.69x`** (`2.52x` geom) | **`2.00x`** (`1.94x` geom) | — |
 
 ---
 
-## 7. LAN Cluster Scaling & Amdahl Serial Floor (`JOIN_29+30`, Apple M4 Max Loopback)
+## 7. LAN Cluster Scaling & Bidirectional Physical Gigabit LAN (`JOIN_29+30`)
 
-Measured over single-host loopback against a `12`-worker daemon; physical two-machine Ethernet/Wi-Fi runs (using `7%` `opRoot` / `8%` `opRest` stepovers) are the next validation step.
+### 7.1 Loopback Amdahl Progression (`12%` `opRoot` / `15%` `opRest`, Apple M4 Max)
 
-| Metric (`JOIN_29+30` Warm, Apple M4 Max) | `v2 05` | `v3 05` | **`v4 05`** |
+| Metric (`JOIN_29+30` Warm, Apple M4 Max Loopback) | `v2 05` | `v3 05` | **`v4 05`** |
 | :--- | :---: | :---: | :---: |
 | Local worker scaling (`6w` vs. `2w` solo CAM) | `1.09x` | `1.29x` | **`1.88x`** (`2.00x` `opRest`) |
 | LAN offload (`2w + 12w` vs. `2w` solo CAM) | `1.00x` | `1.20x` | **`1.32x`** (`1.36x` `opRest`) |
-| LAN overload guard (`6w + 12w` vs. `6w` solo) | `0.91x` (regressed) | `0.99x` (gated) | **`0.96x`–`1.01x`** (0 blobs sent) |
+| LAN overload guard (`6w + 12w` vs. `6w` solo) | `0.91x` (regressed) | `0.99x` (gated) | **`0.96x`–`1.01x`** (`0` blobs) |
 | Coordinator serial floor reduction (vs. `v2 05`) | `1.00x` | `1.44x` lower | **`6.87x` lower** (`4.77x` vs. `v3`) |
-| Cumulative CAM (`2w+12w` / `6w+12w` vs. `base`) | `3.00x` / `2.98x` | `3.96x` / `4.23x` | **`9.35x` / `12.75x`** |
+
+### 7.2 Bidirectional Physical Gigabit LAN (`7%` `opRoot` / `8%` `opRest`, `1.23M` Moves)
+
+100% exact cross-OS (`Win11 x64` ↔ `macOS ARM64`) move-count and Verify cell parity across every run.
+
+| Direction & Config (`v4 05` Physical LAN) | CAM Cold / Warm | `opRough` / `opRoot` / `opRest` Warm | Verify Warm | E2E Warm |
+| :--- | :---: | :---: | :---: | :---: |
+| **Desktop `i5-9600K` `2w` → `M4 Max` `12w`** vs. `2w` solo | `0.96x` / **`1.10x`** | `1.22x` / `1.10x` / `1.09x` | `0.94x` | **`1.06x`** |
+| **Desktop `i5-9600K` `4w` → `M4 Max` `12w`** vs. `4w` solo | `0.91x` / `0.93x` | `0.99x` / `0.97x` / `0.92x` | **`1.07x`** | `0.96x` |
+| **Laptop `M4 Max` `2w` → `i5-9600K` `6w`** vs. `2w` solo | `0.98x` / `0.98x` | gated (`0` blobs) | `1.11x` | **`1.01x`** |
+| **Laptop `M4 Max` `6w` → `i5-9600K` `6w`** vs. `6w` solo | **`1.01x` / `1.00x`** | gated (`0` blobs) | `0.82x` | `0.96x` |
+| **Local scaling on `1.23M` moves** (`M4 6w/2w` \| `i5 4w/2w`) | `1.73x` \| `1.45x` | `M4` Warm: **`1.83x`** (`1.94x` Rest) | — | `i5` Warm: **`1.57x`** |

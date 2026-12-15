@@ -21,12 +21,13 @@ We reached `v4` through four distinct iterations—each driven by profiling real
 
 | Subsystem (`v4` vs. Baseline) | Relative Multiple | Hardware Architecture |
 | :--- | :---: | :--- |
-| 4-STL 3D CAM (Cold / Warm wall-time) | **`10.1x` / `12.4x`** | Apple M4 Max (`16` cores, Relaxed SIMD) |
-| 4-STL 3D `opRest` / `opRough` / `opRoot` (Warm avg) | **`17.7x` / `5.2x` / `4.1x`** | Apple M4 Max (`6` sub-workers) |
-| Coordinator Serial Floor Reduction (`v3` → `v4`) | **`4.8x` lower** | Apple M4 Max (`JOIN_29+30`) |
+| 4-STL 3D CAM (Cold / Warm wall-time) | **`10.1x` / `12.4x`** (`15.8x` avg) | Apple M4 Max (`16` cores, `6w`, Relaxed SIMD) |
+| 4-STL 3D CAM (Cold / Warm wall-time) | **`9.8x` / `11.1x`** (`13.6x` avg) | Intel Core i5-9600K (`6` cores, `4w`, Relaxed SIMD) |
+| 4-STL `opRest` / `opRough` / `opRoot` (Warm avg) | **`17.7x` / `5.2x` / `4.1x`** | Apple M4 Max (`6w`) |
+| 4-STL `opRest` / `opRough` / `opRoot` (Warm avg) | **`15.0x` / `4.9x` / `4.5x`** | Intel Core i5-9600K (`4w`) |
 | WebGL2 GPU Heightfield Replay (Render / Readback) | **`34.7x` / `34.2x`** | Apple M4 Max (ANGLE Metal WebGL2) |
-| WebGL2 GPU Heightfield Replay (Render / Readback, `v2`) | **`48.9x` / `47.5x`** | NVIDIA RTX 2070 SUPER (ANGLE D3D11) |
-| LAN Offload (`2w + 12w` vs. `2w` solo / vs. `base`) | **`1.32x` / `9.35x`** | Apple M4 Max (loopback; physical LAN pending) |
+| WebGL2 GPU Heightfield Replay (Render / Readback) | **`84.9x` / `88.0x`** | NVIDIA RTX 2070 SUPER (ANGLE D3D11 WebGL2) |
+| Physical LAN (`i5-9600K` `2w`→`M4 Max` `12w`, `7%/8%`) | **`1.10x` Warm** (`0.93x` at `4w`) | Gigabit Ethernet (`1.00x` reverse) |
 
 ---
 
@@ -47,7 +48,7 @@ The turning point was the [v1 Staff Audit](plans/v1-staff-audit.md): `v1` added 
 - **Algorithmic & cache waste beat raw parallelism first:** Replacing `O(N·V)` brute-force `pointInPeelRegions` with an `O(1)` 2-bit raster mask and caching completed prior operations per snapshot (`linkedRest`) delivered the single largest jump from `v1` to `v2`.
 - **Amdahl's Law hid in coordinator post-processing:** Even after parallelizing scanlines, serial roughing emission and peel pass linking capped worker and LAN scaling until `v4` moved both into workers with flat TypedArray buffers (`4.8x` lower serial floor).
 - **Surprising wins:** WebGL2 GPU heightfield replay hit `35x–49x` with exact parity; cutting ~half of `v1`'s LoC made the app dramatically faster; zero-alloc JS beat WASM FFI for single-point predicates.
-- **Surprising traps:** Naive LAN offloading *slowed down* fast hosts (`0.70x` in `v2`) until EWMA throughput calibration, multimodal kernel keys, and `<=12 MiB` sub-batching were added; stride-sampled cache hashes silently poisoned warm worker caches until replaced with exact 64-bit full-buffer signatures.
+- **Surprising traps:** Naive LAN offloading *slowed down* fast hosts (`0.70x` in `v2`) until EWMA calibration was added; even after fixing reverse offload (`1.00x` M4→i5), **making local `v4` 11x–16x faster shrank the compute-to-byte ratio** so physical Gigabit LAN (`i5-9600K` → `M4 Max` on `1.23M` moves) yielded only **`1.10x` Warm at `2w`** and **`0.93x` at `4w`** (`1.07x` on Verify)—confirming local `Streams 01–04` deliver almost all practical value on desktop hardware. Stride-sampled cache hashes also silently poisoned warm worker caches until replaced with exact 64-bit signatures.
 
 ---
 
@@ -67,9 +68,9 @@ Remaining opportunities carry modest local Amdahl ceilings compared to the `12.4
 | **Cold-start parallelization** (HeightMap + BVH) — heavy STLs Cold | `13.5%–14%` of Cold (`0%` Warm) | `1.09x–1.10x` Cold | `1.16x` Cold |
 | **Coordinator post-processing** (`optimizeLinearMoves`, chip-load, tiny fringes) | `40%–65%` of remaining `56%` serial floor | `1.23x–1.44x` Warm (`1.7x–2.2x` at `12w`) | `2.28x` (at `∞` cores, `0` serial) |
 
-1. **Physical two-machine LAN validation:** Run bidirectional `v4 05` LAN benchmarks (`7%` `opRoot` / `8%` `opRest` stepovers) between Apple M4 Max and Intel i5-9600K over real Ethernet/Wi-Fi to validate EWMA adaptation under physical RTT.
+1. **Ship `Streams 01–04` first (Road-to-1.0 clean):** Local WASM SIMD + `<=6w` pool + WebGL2 GPU replay already deliver `11x–16x` CAM and `35x–88x` GPU replay across both ARM64 and x64 with zero network overhead; keep `Stream 05` LAN opt-in/post-1.0 for `1–2w` tablets or tighter break-even thresholds.
 2. **Cold-start parallelization:** Parallelize initial heightmap rasterization and `ExactCutterSupport` BVH construction to improve first-load responsiveness on light STLs (`~1.26x–1.36x` Cold; `1.00x` Warm).
-3. **Coordinator post-processing:** Vectorize or chunk `optimizeLinearMoves` and `applyFinishSurfaceChipLoadFeed` on `500k+`-move rest passes, and threshold tiny `fringeJobs` in `planSurfaceRest3dAsync` (`~1.23x–1.44x` local `6w` Warm; unlocks better `12w` LAN scaling).
+3. **Coordinator post-processing:** Vectorize or chunk `optimizeLinearMoves` and `applyFinishSurfaceChipLoadFeed` on `500k+`-move rest passes, and threshold tiny `fringeJobs` in `planSurfaceRest3dAsync` (`~1.23x–1.44x` local `6w` Warm; also needed before LAN offload can beat `4w` desktop local cores).
 4. **Future WebGPU grid sweeps:** Revisit GPU offload only for dense unpruned grid sweeps (`restPlanDrops`) if WebGPU becomes a baseline browser/Tauri requirement.
 
 ---
