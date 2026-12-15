@@ -59,9 +59,17 @@ We did **not** introduce run-to-run nondeterminism or a nondeterminism toggle. A
 
 ## 5. Next Steps & Lower-Hanging Fruit
 
+Remaining opportunities carry modest local Amdahl ceilings compared to the `12.4x` already captured (derived from measured Cold/Warm deltas and `2w` vs. `6w` serial-floor shares on Apple M4 Max):
+
+| Next-Step Opportunity | Measured Target Share (M4 Max) | Realistic `6w` Gain | Theoretical Ceiling |
+| :--- | :---: | :---: | :---: |
+| **Cold-start parallelization** (HeightMap + BVH) — light STLs Cold | `33%–43%` of Cold (`0%` Warm) | `1.26x–1.36x` Cold | `1.49x–1.74x` Cold |
+| **Cold-start parallelization** (HeightMap + BVH) — heavy STLs Cold | `13.5%–14%` of Cold (`0%` Warm) | `1.09x–1.10x` Cold | `1.16x` Cold |
+| **Coordinator post-processing** (`optimizeLinearMoves`, chip-load, tiny fringes) | `40%–65%` of remaining `56%` serial floor | `1.23x–1.44x` Warm (`1.7x–2.2x` at `12w`) | `2.28x` (at `∞` cores, `0` serial) |
+
 1. **Physical two-machine LAN validation:** Run bidirectional `v4 05` LAN benchmarks (`7%` `opRoot` / `8%` `opRest` stepovers) between Apple M4 Max and Intel i5-9600K over real Ethernet/Wi-Fi to validate EWMA adaptation under physical RTT.
-2. **Cold-start parallelization:** Parallelize initial heightmap rasterization and `ExactCutterSupport` BVH construction (the main remaining cold overhead on `opRoot` and `opRest`).
-3. **Coordinator post-processing:** Vectorize or worker-offload `optimizeLinearMoves` and `applyFinishSurfaceChipLoadFeed` on `500k+`-move rest passes, and threshold tiny `fringeJobs` in `planSurfaceRest3dAsync`.
+2. **Cold-start parallelization:** Parallelize initial heightmap rasterization and `ExactCutterSupport` BVH construction to improve first-load responsiveness on light STLs (`~1.26x–1.36x` Cold; `1.00x` Warm).
+3. **Coordinator post-processing:** Vectorize or chunk `optimizeLinearMoves` and `applyFinishSurfaceChipLoadFeed` on `500k+`-move rest passes, and threshold tiny `fringeJobs` in `planSurfaceRest3dAsync` (`~1.23x–1.44x` local `6w` Warm; unlocks better `12w` LAN scaling).
 4. **Future WebGPU grid sweeps:** Revisit GPU offload only for dense unpruned grid sweeps (`restPlanDrops`) if WebGPU becomes a baseline browser/Tauri requirement.
 
 ---

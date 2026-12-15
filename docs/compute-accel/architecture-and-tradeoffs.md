@@ -66,8 +66,15 @@ Several optimization techniques used in desktop-only industrial CAM suites are i
 
 ## 5. Prioritized Next Steps & Lower-Hanging Fruit
 
+Measured on Apple M4 Max (`v4 04` Cold vs. Warm deltas and `v4 05` `2w` vs. `6w` Amdahl serial floor, which is `56.1%` of `6w` Warm time on `JOIN_29+30`):
+
+| Opportunity | Scope | Realistic `6w` Amdahl Gain | Absolute Ceiling |
+| :--- | :--- | :---: | :---: |
+| **Cold HeightMap + BVH parallelization** | Cold first-load only (`1.00x` Warm) | `1.26x–1.36x` (light) / `1.09x–1.10x` (heavy) | `1.49x–1.74x` (light) / `1.16x` (heavy) |
+| **Coordinator post-processing offload** (`optimizeLinearMoves`, chip-load, tiny fringes) | Heavy Warm & Cold (`40%–65%` of serial floor parallelizable) | `1.23x–1.44x` (`6w`) / `1.74x–2.24x` (`12w`) | `2.28x` (zero serial floor) |
+
 1. **Physical Two-Machine LAN Benchmarks (`v4 05`):** Measure bidirectional Ethernet/Wi-Fi performance between Apple M4 Max and Intel Core i5-9600K at realistic production finish stepovers (`7%` `opRoot`, `8%` `opRest`) to verify EWMA adaptation under real network RTT.
-2. **Parallelize Cold HeightMap Rasterization & BVH Setup:** Cold `opRoot` and `opRest` still spend a noticeable fraction of startup time building the heightmap and `ExactCutterSupport` on one thread.
-3. **Optimize Coordinator Post-Processing (`500k+` moves):** Vectorize or chunk `optimizeLinearMoves` and `applyFinishSurfaceChipLoadFeed` across workers when move counts exceed a threshold.
+2. **Parallelize Cold HeightMap Rasterization & BVH Setup:** Cold-minus-Warm setup is `33%–43%` of Cold time on light STLs (`ONLAY_10`, `ONLAY_01`) and `13.5%–14%` on heavy STLs (`JOIN_04+05`, `JOIN_29+30`). Assuming `~75%` of that setup parallelizes cleanly across `6` workers (with `~25%` serial tree-merge/allocation), realistic Cold gains are `1.26x–1.36x` on light STLs and `1.09x–1.10x` on heavy STLs (`1.00x` Warm).
+3. **Optimize Coordinator Post-Processing (`500k+` moves):** On `JOIN_29+30` Warm, `56.1%` of `6w` runtime remains in the coordinator serial floor (`optimizeLinearMoves`, `applyFinishSurfaceChipLoadFeed`, `buildRestRegionsAndMask`, IPC stitching, and JS GC). Offloading `40%–65%` of that serial share yields a realistic `1.23x–1.44x` local `6w` gain—and matters most for `12w+` LAN scaling (`1.74x–2.24x` vs. current `6w`).
 4. **Eliminate Tiny `fringeJobs` Round-Trips:** Inline small `< 2,048`-cell fringes in `planSurfaceRest3dAsync` when coordinator support is already warm.
 5. **Re-Evaluate WebGPU Compute Later:** Once WebGPU is universally stable across Safari/iPadOS, Chromium, and Tauri WebViews, dense grid sweeps (`restPlanDrops`) are the cleanest candidate for a future GPU CAM kernel.
