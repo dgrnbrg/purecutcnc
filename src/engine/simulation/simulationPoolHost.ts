@@ -30,17 +30,17 @@ import {
   type ComputeWorkerSource,
 } from '../computePool/pool'
 import {
-  COMPUTE_LEASE_PING_INTERVAL_MS,
   collectTransferables,
   estimateSetupBytes,
   getRegisteredComputeKernel,
-  isComputeWorkerReply,
   registerComputeKernel,
-  type ComputeWorkerPort,
-  type ComputeWorkerReply,
-  type ComputeWorkerRequest,
 } from '../computePool/protocol'
 import { isSharedMemoryAvailable } from '../computePool/sharedMemory'
+import type { ComputeSubWorkerLockManager } from '../computePool/subWorkerRunner'
+import {
+  createWebLockPoolHost,
+  type PoolHostWorkerLike,
+} from '../computePool/webLockPoolHost'
 import { createHash64, mixTypedViewHash } from '../bufferHash'
 import { moveIsMaterialRemoving } from './replayKernel'
 import type { ReplayStripJob, ReplayStripResult, ReplayStripSetup } from './tiledReplayDispatch'
@@ -115,9 +115,7 @@ function poolOptionsCacheKey(options?: ComputePoolOptions): string {
   return `${mw}|${mb}|${pw}|${es}`
 }
 
-export interface SimulationLockManager {
-  request(name: string, callback: () => void | Promise<void>): Promise<void>
-}
+export type SimulationLockManager = ComputeSubWorkerLockManager
 
 export interface SimulationWorkerSourceOptions {
   readonly locks?: SimulationLockManager | null
@@ -128,266 +126,43 @@ export interface SimulationWorkerSourceOptions {
 const sourceCleanupMap = new WeakMap<GenericComputeWorkerSource, () => void>()
 const activeSourceCleanups = new Set<() => void>()
 
-function generateSimulationParentLockName(): string {
-  const cryptoObj = typeof crypto !== 'undefined' ? crypto : undefined
-  if (cryptoObj && typeof cryptoObj.randomUUID === 'function') {
-    return `purecut-sim-parent-${cryptoObj.randomUUID()}`
-  }
-  return `purecut-sim-parent-${Math.random().toString(36).slice(2)}-${Date.now().toString(36)}`
-}
-
-function resolveDefaultSimulationLocks(): SimulationLockManager | null {
-  if (typeof navigator === 'undefined') return null
-  const locks = (navigator as { locks?: unknown }).locks
-  if (locks !== null && typeof locks === 'object' && typeof (locks as SimulationLockManager).request === 'function') {
-    return locks as SimulationLockManager
-  }
-  return null
-}
-
-export interface SimulationWorkerLike {
-  postMessage(message: unknown, transfer?: Transferable[]): void
-  onmessage: ((event: { data: unknown }) => void) | null
-  onmessageerror?: ((event: unknown) => void) | null
-  onerror?: ((event: unknown) => void) | null
-  terminate(): void
-}
+export type SimulationWorkerLike = PoolHostWorkerLike
 
 /**
  * Wrap a browser `Worker` factory in a `ComputeWorkerSource` without referencing
  * global `Worker` directly inside `src/engine/simulation/`.
  *
- * Awaits `navigator.locks.request` grant BEFORE marking `parentLockActive = true`
- * or posting any `install` carrying `parentLockName`, and mints a fresh lock
- * name on each lock cycle.
+ * Delegates Web-Lock grant awaiting, heartbeat ping fallback, and port buffering
+ * to `createWebLockPoolHost()`.
  */
 export function createSimulationWorkerSource(
   workerFactory: () => SimulationWorkerLike,
   availableParallelism?: number,
   options: SimulationWorkerSourceOptions = {},
 ): ComputeWorkerSource<unknown, unknown, unknown> {
-  const locks = options.locks !== undefined ? options.locks : resolveDefaultSimulationLocks()
-  const leasePingIntervalMs = options.leasePingIntervalMs ?? COMPUTE_LEASE_PING_INTERVAL_MS
-
-  let lockCycle = 0
-  let currentParentLockName = options.parentLockName ?? generateSimulationParentLockName()
-  let releaseParentLock: (() => void) | null = null
-  let parentLockActive = false
-  let parentLockPromise: Promise<void> | null = null
-  let lockGen = 0
-  let pingTimer: ReturnType<typeof setInterval> | null = null
-  const livePorts = new Set<{ sendPing(): void; terminate(): void }>()
-
-  const stopPingLoop = (): void => {
-    if (pingTimer !== null) {
-      clearInterval(pingTimer)
-      pingTimer = null
-    }
-  }
-
-  const startPingLoop = (): void => {
-    if (pingTimer !== null || livePorts.size === 0) return
-    pingTimer = setInterval(() => {
-      for (const port of livePorts) {
-        port.sendPing()
-      }
-    }, leasePingIntervalMs)
-    ;(pingTimer as unknown as { unref?: () => void }).unref?.()
-  }
-
-  const releaseLockAndStopPings = (): void => {
-    lockGen += 1
-    parentLockPromise = null
-    stopPingLoop()
-    if (releaseParentLock !== null) {
-      const release = releaseParentLock
-      releaseParentLock = null
-      release()
-    }
-    parentLockActive = false
-  }
-
   const cleanup = (): void => {
-    releaseLockAndStopPings()
-    for (const port of [...livePorts]) {
-      port.terminate()
-    }
-    livePorts.clear()
+    host.cleanup()
     activeSourceCleanups.delete(cleanup)
   }
 
-  const ensureParentLock = (): Promise<void> => {
-    if (parentLockActive) return Promise.resolve()
-    if (parentLockPromise !== null) return parentLockPromise
-    if (locks === null) {
-      startPingLoop()
-      return Promise.resolve()
-    }
-    const nextLockName = lockCycle === 0 && options.parentLockName !== undefined
-      ? options.parentLockName
-      : generateSimulationParentLockName()
-    lockCycle += 1
-    currentParentLockName = nextLockName
-    const myGen = lockGen
-    let settled = false
-    let resolveGranted!: () => void
-    const granted = new Promise<void>((resolve) => {
-      resolveGranted = () => {
-        if (settled) return
-        settled = true
-        resolve()
-      }
-    })
-    parentLockPromise = (async () => {
-      try {
-        const lockRequest = Promise.resolve(locks.request(nextLockName, () => new Promise<void>((resolveRelease) => {
-          if (myGen !== lockGen || livePorts.size === 0) {
-            resolveGranted()
-            resolveRelease()
-            return
-          }
-          parentLockActive = true
-          releaseParentLock = resolveRelease
-          stopPingLoop()
-          resolveGranted()
-        })))
-        void lockRequest.catch(() => {
-          if (myGen === lockGen) {
-            parentLockActive = false
-            releaseParentLock = null
-            startPingLoop()
-          }
-          resolveGranted()
-        })
-        await granted
-      } catch {
-        if (myGen === lockGen) {
-          parentLockActive = false
-          releaseParentLock = null
-          startPingLoop()
-        }
-        resolveGranted()
-      } finally {
-        parentLockPromise = null
-      }
-    })()
-    return parentLockPromise
-  }
+  const host = createWebLockPoolHost({
+    locks: options.locks,
+    parentLockName: options.parentLockName,
+    lockNamePrefix: 'purecut-sim-parent',
+    leasePingIntervalMs: options.leasePingIntervalMs,
+    workerLabel: 'simulation sub-worker',
+    releaseLockWhenIdle: true,
+    onAllPortsClosed: () => {
+      activeSourceCleanups.delete(cleanup)
+    },
+  })
 
   const source: ComputeWorkerSource<unknown, unknown, unknown> = {
     availableParallelism,
     supportsSharedMemory: isSharedMemoryAvailable(),
-    create: <TSetup, TJob, TResult>(): ComputeWorkerPort<TSetup, TJob, TResult> => {
+    create: <TSetup, TJob, TResult>() => {
       activeSourceCleanups.add(cleanup)
-      const worker = workerFactory()
-      let replyHandler: ((reply: ComputeWorkerReply<TResult>) => void) | null = null
-      let failureHandler: ((error: Error) => void) | null = null
-      const bufferedReplies: ComputeWorkerReply<TResult>[] = []
-      let bufferedFailure: Error | null = null
-      let terminated = false
-      let outboundPending = false
-      let outboundChain: Promise<void> = Promise.resolve()
-
-      const managed = {
-        sendPing(): void {
-          if (terminated) return
-          try {
-            worker.postMessage({ kind: 'ping', epoch: 0 })
-          } catch {
-            // Best-effort lease heartbeat.
-          }
-        },
-        terminate(): void {
-          if (terminated) return
-          terminated = true
-          livePorts.delete(managed)
-          if (livePorts.size === 0) {
-            releaseLockAndStopPings()
-            activeSourceCleanups.delete(cleanup)
-          }
-          try {
-            worker.terminate()
-          } catch {
-            // Best-effort worker termination.
-          }
-        },
-      }
-
-      const shutdown = (error: Error): void => {
-        if (terminated) return
-        managed.terminate()
-        if (failureHandler !== null) failureHandler(error)
-        else bufferedFailure = error
-      }
-
-      livePorts.add(managed)
-      if (locks === null) startPingLoop()
-      else void ensureParentLock()
-
-      worker.onmessage = (event: { data: unknown }) => {
-        if (terminated) return
-        if (!isComputeWorkerReply(event.data)) {
-          shutdown(new Error('simulation sub-worker sent malformed reply'))
-          return
-        }
-        const reply = event.data as ComputeWorkerReply<TResult>
-        if (replyHandler !== null) replyHandler(reply)
-        else bufferedReplies.push(reply)
-      }
-      worker.onerror = (event) => {
-        const msg = event && typeof event === 'object' && 'message' in event
-          ? String((event as { message?: unknown }).message)
-          : 'simulation sub-worker error'
-        shutdown(new Error(msg))
-      }
-      worker.onmessageerror = () => {
-        shutdown(new Error('simulation sub-worker message deserialisation failed'))
-      }
-
-      return {
-        post(message: ComputeWorkerRequest<TSetup, TJob>, transfer: readonly ArrayBuffer[]): void {
-          if (terminated) throw new Error('simulation sub-worker is terminated')
-          const waitForLock = message.kind === 'install'
-          const needsAsyncLock = waitForLock && !parentLockActive && locks !== null
-          if (!needsAsyncLock && !outboundPending) {
-            const outbound = waitForLock && parentLockActive
-              ? { ...message, parentLockName: currentParentLockName }
-              : message
-            worker.postMessage(outbound, transfer as Transferable[])
-            return
-          }
-          outboundPending = true
-          const nextChain = outboundChain.then(async () => {
-            if (waitForLock) await ensureParentLock()
-            if (terminated) return
-            const outbound = waitForLock && parentLockActive
-              ? { ...message, parentLockName: currentParentLockName }
-              : message
-            worker.postMessage(outbound, transfer as Transferable[])
-          }).then(() => {
-            if (outboundChain === nextChain) outboundPending = false
-          }, (err: unknown) => {
-            if (outboundChain === nextChain) outboundPending = false
-            shutdown(err instanceof Error ? err : new Error(String(err)))
-          })
-          outboundChain = nextChain
-        },
-        onReply(handler) {
-          replyHandler = handler
-          while (bufferedReplies.length > 0) handler(bufferedReplies.shift()!)
-        },
-        onFailure(handler) {
-          failureHandler = handler
-          if (bufferedFailure !== null) {
-            const err = bufferedFailure
-            bufferedFailure = null
-            handler(err)
-          }
-        },
-        terminate() {
-          managed.terminate()
-        },
-      }
+      return host.wrapWorker<TSetup, TJob, TResult>(workerFactory())
     },
   }
 
