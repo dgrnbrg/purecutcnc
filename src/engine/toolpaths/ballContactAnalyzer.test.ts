@@ -938,4 +938,84 @@ test('computeOperationToolpath refreshes ballContactTelemetry after optimizeLine
   }
 })
 
+test('analyzeBallContact invalidates curvature cache when heightMap.data Float32Array is mutated between 32-stride points', () => {
+  const width = 256
+  const height = 256
+  const data = new Float32Array(width * height).fill(5.0)
+  const hm1 = { width, height, originX: 0, originY: 0, cellSize: 0.25, data }
+  const tool = {
+    id: 't-cache',
+    name: 'Ball 8',
+    type: 'ball_endmill' as const,
+    diameter: 8,
+    radius: 4,
+    fluteLength: 20,
+    maxCutDepth: 20,
+    defaultFeed: 1000,
+    defaultPlungeFeed: 300,
+    defaultRpm: 18000,
+    defaultStepover: 0.2,
+    defaultStepdown: 1,
+  }
+  const moves: ToolpathMove[] = [{ kind: 'cut', from: { x: 2, y: 2, z: 5 }, to: { x: 10, y: 2, z: 5 } }]
+  const before = analyzeBallContact({
+    moves,
+    tool,
+    heightMap: hm1,
+    units: 'mm',
+    modelTopZ: 5,
+    effectiveBottom: 0,
+    stockTopZ: 10,
+    isRestOperation: false,
+    hasPrecedingRough: false,
+    shankClearanceHit: false,
+  })
+  assert.ok(!before.advisories.some((a) => a.kind === 'unreached_concave_detail'))
+
+  // Mutate `data` in place (avoiding every 32-sample stride index) to carve parallel floral grooves,
+  // then pass a new HeightMap wrapper sharing the SAME Float32Array `data` to hit `cachedKappa2ByData`.
+  const oldStride = Math.floor((width * height) / 32)
+  for (let r = 12; r < 244; r += 1) {
+    for (let c = 12; c < 244; c += 1) {
+      const idx = r * width + c
+      if (idx % oldStride === 0 || idx === width * height - 1) continue
+      const x = c * 0.25
+      const local = ((x - 3) % 4.0) - 2.0
+      if (Math.abs(local) < 0.75) {
+        data[idx] = 5.0 - Math.sqrt(Math.max(0, 0.75 * 0.75 - local * local))
+      }
+    }
+  }
+
+  const afterMutateSameBuffer = analyzeBallContact({
+    moves,
+    tool,
+    heightMap: { ...hm1, data },
+    units: 'mm',
+    modelTopZ: 5,
+    effectiveBottom: 0,
+    stockTopZ: 10,
+    isRestOperation: false,
+    hasPrecedingRough: false,
+    shankClearanceHit: false,
+  })
+  const freshBufferCopy = analyzeBallContact({
+    moves,
+    tool,
+    heightMap: { ...hm1, data: new Float32Array(data) },
+    units: 'mm',
+    modelTopZ: 5,
+    effectiveBottom: 0,
+    stockTopZ: 10,
+    isRestOperation: false,
+    hasPrecedingRough: false,
+    shankClearanceHit: false,
+  })
+  assert.ok(
+    freshBufferCopy.advisories.some((a) => a.kind === 'unreached_concave_detail'),
+    'expected narrow concave groove to trigger unreached_concave_detail',
+  )
+  assert.deepEqual(afterMutateSameBuffer.advisories, freshBufferCopy.advisories)
+})
+
 console.log('All ballContactAnalyzer tests passed!')

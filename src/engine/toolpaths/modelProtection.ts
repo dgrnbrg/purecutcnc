@@ -452,12 +452,13 @@ export function segmentInsideClipperPaths(
   const tx = Math.round(to.x * DEFAULT_CLIPPER_SCALE)
   const ty = Math.round(to.y * DEFAULT_CLIPPER_SCALE)
 
-  // Narrow candidate rings once against the segment's AABB so multi-island
-  // levels do not re-test disjoint rings at every interior sample point.
-  const segMinX = fx < tx ? fx : tx
-  const segMaxX = fx > tx ? fx : tx
-  const segMinY = fy < ty ? fy : ty
-  const segMaxY = fy > ty ? fy : ty
+  // Narrow candidate rings once against the segment's AABB (+/-1 grid unit for
+  // Float64 interpolation rounding) so multi-island levels do not re-test
+  // disjoint rings at every interior sample point.
+  const segMinX = (fx < tx ? fx : tx) - 1
+  const segMaxX = (fx > tx ? fx : tx) + 1
+  const segMinY = (fy < ty ? fy : ty) - 1
+  const segMaxY = (fy > ty ? fy : ty) + 1
   let activePaths: ClipperPath[] = paths
   if (paths.length > 4) {
     const filtered: ClipperPath[] = []
