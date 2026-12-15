@@ -1,6 +1,6 @@
 # PureCutCNC Compute Acceleration (`compute-accel`)
 
-A concise engineering retrospective on accelerating PureCutCNC's 3D CAM, simulation, and verification pipeline from baseline to **12x+ wall-time reduction** (and **35x–49x** GPU heightfield replay) without sacrificing determinism or browser portability.
+A concise engineering retrospective on accelerating PureCutCNC's 3D CAM, simulation, and verification pipeline from baseline to **14.6x wall-time reduction** (`17.7x` 4-STL Warm avg) and **35x–88x** GPU heightfield replay without sacrificing determinism or browser portability.
 
 - **PR-by-PR shipping recommendation (`01`–`04` + LoC & per-op breakdowns):** [shipping-recommendation.md](shipping-recommendation.md)
 - **Relative-multiple benchmark breakdown:** [benchmarks-summary.md](benchmarks-summary.md)
@@ -18,17 +18,16 @@ We reached `v4` through four distinct iterations—each driven by profiling real
 | **`v1` (`wave5`)** | 11-PR exploration: WASM SIMD, custom C Clipper, per-kernel pools, GPU C1/C2, SAB | `1.5x–1.8x` | [v1-profiling-and-loc.md](plans/v1-profiling-and-loc.md) |
 | **`v2` (`01`–`05`)** | Pruned ~half of `v1` LoC; unified pyramid, shared `<=6w` pool, `O(1)` peel mask, snapshot cache, WebGL2 GPU replay | `7.4x` geom / `9.9x` avg | [v2-benchmarks.md](plans/v2-benchmarks.md) |
 | **`v3` (`03`–`05`)** | Vendored upstream Boost-1.0 Clipper2 WASM SIMD; calibrated LAN router fixing reverse offload | `7.1x` geom / `8.6x` avg | [v4-benchmark-and-pr-report.md](plans/v4-benchmark-and-pr-report.md) |
-| **`v4` (`03`–`05`)** | Zero-alloc JS PIP, `CLIPPER2_HI_PRECISION=0`, parallel rough emission, zero-mesh peel setup, packed peel pass linking, async ball-contact, LAN sub-batching | **`12.4x` wall / `15.8x` avg** | [v4-surgical-fix-plan.md](plans/v4-surgical-fix-plan.md) |
+| **`v4` (`03`–`05`)** | Zero-alloc JS PIP, `CLIPPER2_HI_PRECISION=0`, parallel rough emission, zero-mesh peel setup, packed peel pass linking, async ball-contact, LAN sub-batching | `12.4x` wall / `15.8x` avg | [v4-surgical-fix-plan.md](plans/v4-surgical-fix-plan.md) |
+| **`v5` (`03`–`05`)** | Deferred single-pass ball-contact telemetry, parallel `optimizeLinearMoves` & `applyFinishSurfaceChipLoadFeed`, inline warm `< 2,048`-cell `fringeJobs`, parallel SAB `buildHeightMapAsync`, shared `SoaMeshHandle` + `bucketTopZ` reuse | **`14.6x` wall / `17.7x` avg** | [benchmarks-summary.md](benchmarks-summary.md) |
 
-| Subsystem (`v4` vs. Baseline) | Relative Multiple | Hardware Architecture |
+| Subsystem (`v5` vs. Baseline) | Relative Multiple | Hardware Architecture |
 | :--- | :---: | :--- |
-| 4-STL 3D CAM (Cold / Warm wall-time) | **`10.1x` / `12.4x`** (`15.8x` avg) | Apple M4 Max (`16` cores, `6w`, Relaxed SIMD) |
-| 4-STL 3D CAM (Cold / Warm wall-time) | **`9.8x` / `11.1x`** (`13.6x` avg) | Intel Core i5-9600K (`6` cores, `4w`, Relaxed SIMD) |
-| 4-STL `opRest` / `opRough` / `opRoot` (Warm avg) | **`17.7x` / `5.2x` / `4.1x`** | Apple M4 Max (`6w`) |
-| 4-STL `opRest` / `opRough` / `opRoot` (Warm avg) | **`15.0x` / `4.9x` / `4.5x`** | Intel Core i5-9600K (`4w`) |
-| WebGL2 GPU Heightfield Replay (Render / Readback) | **`34.7x` / `34.2x`** | Apple M4 Max (ANGLE Metal WebGL2) |
-| WebGL2 GPU Heightfield Replay (Render / Readback) | **`84.9x` / `88.0x`** | NVIDIA RTX 2070 SUPER (ANGLE D3D11 WebGL2) |
-| Physical LAN (`i5-9600K` `2w`→`M4 Max` `12w`, `7%/8%`) | **`1.10x` Warm** (`0.93x` at `4w`) | Gigabit Ethernet (`1.00x` reverse) |
+| 4-STL 3D CAM (Cold / Warm wall-time) | **`11.2x` / `14.6x`** (`12.1x` / `17.7x` avg; `1.11x` / `1.17x` wall over `v4`) | Apple M4 Max (`16` cores, `6w`, Relaxed SIMD) |
+| 4-STL 3D CAM (`v4` cross-arch reference, Cold / Warm wall-time) | **`9.8x` / `11.1x`** (`13.6x` avg) | Intel Core i5-9600K (`6` cores, `4w`, Relaxed SIMD) |
+| WebGL2 GPU Heightfield Replay (Render / Readback) | **`35.2x` / `35.0x`** | Apple M4 Max (ANGLE Metal WebGL2) |
+| WebGL2 GPU Heightfield Replay (`v4` cross-arch reference) | **`84.9x` / `88.0x`** | NVIDIA RTX 2070 SUPER (ANGLE D3D11 WebGL2) |
+| Physical LAN (`v4`, `i5-9600K` `2w`→`M4 Max` `12w`, `7%/8%`) | **`1.10x` Warm** (`0.93x` at `4w`) | Gigabit Ethernet (`1.00x` reverse) |
 
 ---
 

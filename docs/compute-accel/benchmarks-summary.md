@@ -4,7 +4,7 @@ All figures below are **relative multiples** against baseline (`agentco/compute-
 
 ---
 
-## 1. 4-STL CAM Progression (`base` → `v4`, Apple M4 Max)
+## 1. 4-STL CAM Progression (`base` → `v5`, Apple M4 Max)
 
 Equal-weighted averages (geometric mean in parentheses) across `ONLAY_10`, `JOIN_04+05`, `JOIN_29+30`, and `ONLAY_01`.
 
@@ -15,7 +15,9 @@ Equal-weighted averages (geometric mean in parentheses) across `ONLAY_10`, `JOIN
 | **`v2 03`** (Parallel CAM + `O(1)` peel + snapshot cache) | `6.98x` (`5.84x`) | `9.69x` (`7.31x`) | `3.82x` / `4.11x` |
 | **`v2 04`** (+ Tiled CPU Sim & GPU Replay) | `7.30x` (`6.05x`) | `9.88x` (`7.43x`) | `3.90x` / `4.17x` |
 | **`v3 04`** (Pre-`v4` Clipper2 + peel lift) | `6.28x` (`5.67x`) | `8.58x` (`7.08x`) | `4.30x` / `4.70x` |
-| **`v4 04`** (Surgical regression & serial-wall pass) | **`11.09x`** (`10.82x`) | **`15.77x`** (`14.85x`) | **`10.13x` / `12.40x`** |
+| **`v4 04`** (Surgical regression & serial-wall pass) | `11.09x` (`10.82x`) | `15.77x` (`14.85x`) | `10.13x` / `12.40x` |
+| **`v5 04`** (Post-processing offload, parallel SAB heightmap & shared SoA) | **`12.12x`** (`11.77x`) | **`17.65x`** (`16.75x`) | **`11.21x` / `14.56x`** |
+| **`v5 04` vs. `v4 04`** *(Incremental delta)* | **`1.09x`** (`1.09x`) | **`1.13x`** (`1.13x`) | **`1.11x` / `1.17x`** |
 
 ---
 
@@ -29,14 +31,15 @@ Equal-weighted averages (geometric mean in parentheses) across `ONLAY_10`, `JOIN
 
 ---
 
-## 3. Per-Model 4-STL Speedups (`v4 04` vs. `base`, Apple M4 Max)
+## 3. Per-Model 4-STL Speedups (`v5 04` vs. `base` and `v5 04` vs. `v4 04`, Apple M4 Max)
 
-| Production STL (`Triangles`) | Overall (Cold / Warm) | `opRough` Warm | `opRoot` Warm | `opRest` Warm |
-| :--- | :---: | :---: | :---: | :---: |
-| **`ONLAY_10`** (`347k`) | `12.14x` / `21.29x` | `5.14x` | `4.83x` | `23.39x` |
-| **`JOIN_04+05`** (`396k`) | `7.41x` / `8.77x` | `3.49x` | `3.33x` | `11.08x` |
-| **`JOIN_29+30`** (`750k`) | `11.21x` / `13.05x` | `8.94x` | `2.98x` | `14.54x` |
-| **`ONLAY_01`** (`750k`) | `13.61x` / `19.97x` | `3.19x` | `5.31x` | `21.85x` |
+| Production STL (`Triangles`) | `v5 04` vs. `base` (Cold / Warm) | `v5 04` vs. `v4 04` (Cold / Warm) | Move Parity vs. `v4 04` |
+| :--- | :---: | :---: | :---: |
+| **`ONLAY_10`** (`347k`) | **`12.40x` / `21.65x`** | `1.02x` / `1.02x` | Exact (`100%`) |
+| **`JOIN_04+05`** (`396k`) | **`7.78x` / `9.64x`** | `1.05x` / `1.10x` | Exact (`100%`) |
+| **`JOIN_29+30`** (`750k`) | **`13.15x` / `16.68x`** | **`1.17x` / `1.28x`** | Exact (`100%`) |
+| **`ONLAY_01`** (`750k`) | **`15.15x` / `22.63x`** | `1.11x` / `1.13x` | Exact (`100%`) |
+| **Equal-Weighted Avg (Geom)** | **`12.12x` (`11.77x`) / `17.65x` (`16.75x`)** | **`1.09x` (`1.09x`) / `1.13x` (`1.13x`)** | **Exact (`100%`)** |
 
 ---
 
@@ -55,7 +58,7 @@ Equal-weighted averages (geometric mean in parentheses) across `ONLAY_10`, `JOIN
 
 | GPU Architecture (Backend) | 4-STL Avg Render | 4-STL Avg Readback (`gl.RED`) | `minTopZ` Parity |
 | :--- | :---: | :---: | :---: |
-| **Apple M4 Max** (ANGLE Metal) | **`34.66x`** (`29.50x` geom) | **`34.23x`** (`29.77x` geom) | `100%` exact |
+| **Apple M4 Max** (ANGLE Metal, **`v5 04`**) | **`35.19x`** (`29.93x` geom) | **`34.95x`** (`30.13x` geom) | `100%` exact |
 | **NVIDIA RTX 2070 SUPER** (ANGLE D3D11) | **`84.85x`** (`154.19x` peak) | **`88.00x`** (`147.70x` peak) | `100%` exact |
 
 ---
