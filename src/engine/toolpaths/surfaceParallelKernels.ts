@@ -26,7 +26,7 @@ import {
   type SurfaceFloorConstraintContext,
   type SurfaceFloorPredicates,
 } from './surfaceFloorRetained'
-import type { ClipperPath } from './types'
+import type { ClipperPath, NormalizedTool } from './types'
 import {
   createConstantScallopKernelInstance,
   type ConstantScallopContourJob,
@@ -209,6 +209,48 @@ export async function runSurfaceKernelBatch<TSetup, TJob, TResult>(
   }
 }
 
+export const EMPTY_SURFACE_FLOOR_CONTEXT: SurfaceFloorConstraintContext = {
+  stockFloor: Number.NEGATIVE_INFINITY,
+  effectiveBottom: Number.NEGATIVE_INFINITY,
+  tabFootprints: [],
+  relatedSubtracts: [],
+}
+
+export function formatSurfaceToolSignature(tool: NormalizedTool): string {
+  const tb = tool.taperedBall
+  return `${tool.type}:${tool.diameter}:${tool.radius}:${tool.vBitAngle ?? 'none'}:${tb ? `${tb.outerRadius},${tb.tipRadius},${tb.taperAngle},${tb.cuttingLength ?? 0}` : 'none'}`
+}
+
+export function createChunkedSurfaceJobs<TItem, TJob>(
+  items: readonly TItem[],
+  maxBatches: number,
+  makePayload: (slice: TItem[]) => TJob,
+  minBatchSize = 1,
+): ComputeJob<TJob>[] {
+  if (items.length === 0) return []
+  const batchSize = Math.max(minBatchSize, Math.ceil(items.length / maxBatches))
+  const jobs: ComputeJob<TJob>[] = []
+  for (let start = 0; start < items.length; start += batchSize) {
+    jobs.push({
+      jobIndex: jobs.length,
+      payload: makePayload(items.slice(start, start + batchSize)),
+    })
+  }
+  return jobs
+}
+
+export async function runOrderedPoolKernelBatch<TSetup, TJob, TResult>(
+  pool: SurfaceComputePoolProvider,
+  kernelId: string,
+  setup: TSetup,
+  jobs: readonly ComputeJob<TJob>[],
+  options?: SurfaceComputeBatchOptions,
+): Promise<readonly ComputeJobResult<TResult>[] | null> {
+  const raw = await pool.runKernelBatch<TSetup, TJob, TResult>(kernelId, setup, jobs, options)
+  if (raw === null) return null
+  return raw.slice().sort((a, b) => a.jobIndex - b.jobIndex)
+}
+
 export {
   buildSurfaceFloorPredicates,
   reconstructRetainedMaterial,
@@ -280,38 +322,67 @@ function hasValidEnvelope<TResult>(
   )
 }
 
-export function registerAllSurfaceParallelKernels(): void {
-  registerComputeKernel<ParallelScanlineWorkerSetup, ParallelScanlineWorkerJob, ParallelScanlineWorkerResult>({
-    kernelId: SURFACE_KERNEL_IDS.parallelScanlines,
-    estimateSetupBytes(setup) {
-      return (
-        512
-        + estimateHeightMapBytes(setup.heightMap)
-        + estimateMeshBytes(setup.positions, setup.index)
-        + estimateFloorBytes(setup.floor)
-        + estimateRetainedBandsBytes(setup.retainedBands)
-      )
-    },
-    estimatePerWorkerBytes(setup) {
-      return (
-        2 * 1024 * 1024
-        + estimateHeightMapBytes(setup.heightMap)
-        + estimateMeshBytes(setup.positions, setup.index)
-      )
-    },
-    create(setup) {
-      return createParallelScanlineKernelInstance(setup)
-    },
+const MIB_2 = 2 * 1024 * 1024
+const MIB_4 = 4 * 1024 * 1024
+
+interface HeightMapMeshFloorSetup {
+  readonly heightMap: HeightMap
+  readonly positions: Float32Array
+  readonly index: Uint32Array
+  readonly floor: SurfaceFloorConstraintContext
+  readonly retainedBands: readonly RetainedMaterialBand[] | null
+}
+
+function estimateHeightMapMeshSetupBytes(setup: HeightMapMeshFloorSetup, extraBytes = 0): number {
+  return (
+    512
+    + extraBytes
+    + estimateHeightMapBytes(setup.heightMap)
+    + estimateMeshBytes(setup.positions, setup.index)
+    + estimateFloorBytes(setup.floor)
+    + estimateRetainedBandsBytes(setup.retainedBands)
+  )
+}
+
+function estimateHeightMapMeshWorkerBytes(setup: Pick<HeightMapMeshFloorSetup, 'heightMap' | 'positions' | 'index'>): number {
+  return MIB_2 + estimateHeightMapBytes(setup.heightMap) + estimateMeshBytes(setup.positions, setup.index)
+}
+
+function registerSurfaceKernel<TSetup, TJob, TResult>(
+  kernelId: string,
+  create: (setup: TSetup) => ComputeKernelInstance<TJob, TResult>,
+  estimateSetup: number | ((setup: TSetup) => number),
+  estimatePerWorker: number | ((setup: TSetup) => number),
+  validatePayload: (payload: Record<string, unknown>, expectedJob: ComputeJob<TJob>) => boolean,
+  workStealing?: { readonly enabled: boolean; readonly chunkSize: number },
+): void {
+  registerComputeKernel<TSetup, TJob, TResult>({
+    kernelId,
+    ...(workStealing ? { workStealing } : {}),
+    estimateSetupBytes: typeof estimateSetup === 'number' ? () => estimateSetup : estimateSetup,
+    estimatePerWorkerBytes: typeof estimatePerWorker === 'number' ? () => estimatePerWorker : estimatePerWorker,
+    create,
     validateResult(result, expectedJob) {
-      if (!hasValidEnvelope(result, expectedJob)) return false
-      const p = result.payload
-      if (!Array.isArray(p.rows) || p.rows.length !== expectedJob.payload.rows.length) return false
-      if (typeof p.shankClearanceHit !== 'boolean') return false
+      return hasValidEnvelope(result, expectedJob) && validatePayload(result.payload, expectedJob)
+    },
+  })
+}
+
+export function registerAllSurfaceParallelKernels(): void {
+  registerSurfaceKernel<ParallelScanlineWorkerSetup, ParallelScanlineWorkerJob, ParallelScanlineWorkerResult>(
+    SURFACE_KERNEL_IDS.parallelScanlines,
+    createParallelScanlineKernelInstance,
+    (s) => estimateHeightMapMeshSetupBytes(s),
+    estimateHeightMapMeshWorkerBytes,
+    (p, job) => {
+      if (!Array.isArray(p.rows) || p.rows.length !== job.payload.rows.length || typeof p.shankClearanceHit !== 'boolean') {
+        return false
+      }
       for (let i = 0; i < p.rows.length; i += 1) {
         const row = p.rows[i] as unknown
-        if (!isObjectRecord(row)) return false
         if (
-          !Array.isArray(row.runs)
+          !isObjectRecord(row)
+          || !Array.isArray(row.runs)
           || !Array.isArray(row.runIntervalIndices)
           || !Array.isArray(row.floorSegments)
           || !Array.isArray(row.stepLevels)
@@ -321,126 +392,54 @@ export function registerAllSurfaceParallelKernels(): void {
       }
       return true
     },
-  })
+  )
 
-  registerComputeKernel<ConstantScallopWorkerSetup, ConstantScallopContourJob, ConstantScallopContourResult>({
-    kernelId: SURFACE_KERNEL_IDS.constantScallopContours,
-    estimateSetupBytes(setup) {
-      return (
-        512
-        + estimateHeightMapBytes(setup.heightMap)
-        + estimateMeshBytes(setup.positions, setup.index)
-        + estimateClipperPathsBytes(setup.domain)
-        + estimateFloorBytes(setup.floor)
-        + estimateRetainedBandsBytes(setup.retainedBands)
-      )
-    },
-    estimatePerWorkerBytes(setup) {
-      return (
-        2 * 1024 * 1024
-        + estimateHeightMapBytes(setup.heightMap)
-        + estimateMeshBytes(setup.positions, setup.index)
-      )
-    },
-    create(setup) {
-      return createConstantScallopKernelInstance(setup)
-    },
-    validateResult(result, expectedJob) {
-      if (!hasValidEnvelope(result, expectedJob)) return false
-      const p = result.payload
-      return Array.isArray(p.pieces) && typeof p.shankClearanceHit === 'boolean'
-    },
-  })
+  registerSurfaceKernel<ConstantScallopWorkerSetup, ConstantScallopContourJob, ConstantScallopContourResult>(
+    SURFACE_KERNEL_IDS.constantScallopContours,
+    createConstantScallopKernelInstance,
+    (s) => estimateHeightMapMeshSetupBytes(s, estimateClipperPathsBytes(s.domain)),
+    estimateHeightMapMeshWorkerBytes,
+    (p) => Array.isArray(p.pieces) && typeof p.shankClearanceHit === 'boolean',
+  )
 
-  registerComputeKernel<WaterlineSliceWorkerSetup, WaterlineSliceWorkerJob, WaterlineSliceWorkerResult>({
-    kernelId: SURFACE_KERNEL_IDS.waterlineSlices,
-    workStealing: { enabled: true, chunkSize: 4 },
-    estimateSetupBytes(setup) {
-      return 256 + estimateMeshBytes(setup.positions, setup.index)
-    },
-    estimatePerWorkerBytes(setup) {
-      return 4 * 1024 * 1024 + estimateMeshBytes(setup.positions, setup.index) * 2
-    },
-    create(setup) {
-      return createWaterlineSliceKernelInstance(setup)
-    },
-    validateResult(result, expectedJob) {
-      if (!hasValidEnvelope(result, expectedJob)) return false
-      const p = result.payload
-      return (
-        p.z === expectedJob.payload.z
-        && typeof p.clampedZ === 'number'
-        && Number.isFinite(p.clampedZ)
-        && Array.isArray(p.meshPaths)
-        && typeof p.sliceVerts === 'number'
-        && p.sliceVerts >= 0
-      )
-    },
-  })
+  registerSurfaceKernel<WaterlineSliceWorkerSetup, WaterlineSliceWorkerJob, WaterlineSliceWorkerResult>(
+    SURFACE_KERNEL_IDS.waterlineSlices,
+    createWaterlineSliceKernelInstance,
+    (s) => 256 + estimateMeshBytes(s.positions, s.index),
+    (s) => MIB_4 + estimateMeshBytes(s.positions, s.index) * 2,
+    (p, job) =>
+      p.z === job.payload.z
+      && typeof p.clampedZ === 'number'
+      && Number.isFinite(p.clampedZ)
+      && Array.isArray(p.meshPaths)
+      && typeof p.sliceVerts === 'number'
+      && p.sliceVerts >= 0,
+    { enabled: true, chunkSize: 4 },
+  )
 
-  registerComputeKernel<WaterlineOffsetWorkerSetup, WaterlineOffsetWorkerJob, WaterlineOffsetWorkerResult>({
-    kernelId: SURFACE_KERNEL_IDS.waterlineOffsets,
-    estimateSetupBytes() {
-      return 64
-    },
-    estimatePerWorkerBytes() {
-      return 4 * 1024 * 1024
-    },
-    create(setup) {
-      return createWaterlineOffsetKernelInstance(setup)
-    },
-    validateResult(result, expectedJob) {
-      if (!hasValidEnvelope(result, expectedJob)) return false
-      return Array.isArray(result.payload.contourPaths)
-    },
-  })
+  registerSurfaceKernel<WaterlineOffsetWorkerSetup, WaterlineOffsetWorkerJob, WaterlineOffsetWorkerResult>(
+    SURFACE_KERNEL_IDS.waterlineOffsets,
+    createWaterlineOffsetKernelInstance,
+    64,
+    MIB_4,
+    (p) => Array.isArray(p.contourPaths),
+  )
 
-  registerComputeKernel<WaterlineBandWorkerSetup, WaterlineBandWorkerJob, WaterlineBandWorkerResult>({
-    kernelId: SURFACE_KERNEL_IDS.waterlineBands,
-    estimateSetupBytes(setup) {
-      let bytes = 256
-      for (const add of setup.intersectingAdds) {
-        bytes += 48 + estimateClipperPathsBytes(add.paths)
-      }
-      return bytes
-    },
-    estimatePerWorkerBytes() {
-      return 4 * 1024 * 1024
-    },
-    create(setup) {
-      return createWaterlineBandKernelInstance(setup)
-    },
-    validateResult(result, expectedJob) {
-      if (!hasValidEnvelope(result, expectedJob)) return false
-      const p = result.payload
-      return Array.isArray(p.items) && p.items.length === expectedJob.payload.tasks.length
-    },
-  })
+  registerSurfaceKernel<WaterlineBandWorkerSetup, WaterlineBandWorkerJob, WaterlineBandWorkerResult>(
+    SURFACE_KERNEL_IDS.waterlineBands,
+    createWaterlineBandKernelInstance,
+    (s) => s.intersectingAdds.reduce((acc, add) => acc + 48 + estimateClipperPathsBytes(add.paths), 256),
+    MIB_4,
+    (p, job) => Array.isArray(p.items) && p.items.length === job.payload.tasks.length,
+  )
 
-  registerComputeKernel<StepdownSliceWorkerSetup, StepdownSliceWorkerJob, StepdownSliceWorkerResult>({
-    kernelId: SURFACE_KERNEL_IDS.stepdownSlices,
-    workStealing: { enabled: true, chunkSize: 4 },
-    estimateSetupBytes(setup) {
-      let bytes = 512
-      for (const m of setup.models) {
-        bytes += 128 + estimateMeshBytes(m.positions, m.index)
-      }
-      return bytes
-    },
-    estimatePerWorkerBytes(setup) {
-      let meshBytes = 0
-      for (const m of setup.models) {
-        meshBytes += estimateMeshBytes(m.positions, m.index)
-      }
-      return 8 * 1024 * 1024 + meshBytes * 2
-    },
-    create(setup) {
-      return createStepdownSliceKernelInstance(setup)
-    },
-    validateResult(result, expectedJob) {
-      if (!hasValidEnvelope(result, expectedJob)) return false
-      const p = result.payload
-      if (p.levelIndex !== expectedJob.payload.levelIndex || !Array.isArray(p.models)) return false
+  registerSurfaceKernel<StepdownSliceWorkerSetup, StepdownSliceWorkerJob, StepdownSliceWorkerResult>(
+    SURFACE_KERNEL_IDS.stepdownSlices,
+    createStepdownSliceKernelInstance,
+    (s) => s.models.reduce((acc, m) => acc + 128 + estimateMeshBytes(m.positions, m.index), 512),
+    (s) => 8 * 1024 * 1024 + s.models.reduce((acc, m) => acc + estimateMeshBytes(m.positions, m.index), 0) * 2,
+    (p, job) => {
+      if (p.levelIndex !== job.payload.levelIndex || !Array.isArray(p.models)) return false
       for (let i = 0; i < p.models.length; i += 1) {
         const modelOut = p.models[i] as unknown
         if (!isObjectRecord(modelOut) || !isObjectRecord(modelOut.section) || !Array.isArray(modelOut.section.paths)) {
@@ -449,77 +448,40 @@ export function registerAllSurfaceParallelKernels(): void {
       }
       return true
     },
-  })
+    { enabled: true, chunkSize: 4 },
+  )
 
-  registerComputeKernel<StepdownLevelWorkerSetup, StepdownLevelWorkerJob, StepdownLevelWorkerResult>({
-    kernelId: SURFACE_KERNEL_IDS.stepdownLevels,
-    estimateSetupBytes() {
-      return 256
-    },
-    estimatePerWorkerBytes() {
-      return 4 * 1024 * 1024
-    },
-    create(setup) {
-      return createStepdownLevelKernelInstance(setup)
-    },
-    validateResult(result, expectedJob) {
-      if (!hasValidEnvelope(result, expectedJob)) return false
-      const p = result.payload
-      return Array.isArray(p.items) && p.items.length === expectedJob.payload.items.length
-    },
-  })
+  registerSurfaceKernel<StepdownLevelWorkerSetup, StepdownLevelWorkerJob, StepdownLevelWorkerResult>(
+    SURFACE_KERNEL_IDS.stepdownLevels,
+    createStepdownLevelKernelInstance,
+    256,
+    MIB_4,
+    (p, job) => Array.isArray(p.items) && p.items.length === job.payload.items.length,
+  )
 
-  registerComputeKernel<CleanupLevelWorkerSetup, CleanupLevelWorkerJob, CleanupLevelWorkerResult>({
-    kernelId: SURFACE_KERNEL_IDS.cleanupLevels,
-    estimateSetupBytes() {
-      return 512
-    },
-    estimatePerWorkerBytes() {
-      return 4 * 1024 * 1024
-    },
-    create(setup) {
-      return createCleanupLevelKernelInstance(setup)
-    },
-    validateResult(result, expectedJob) {
-      if (!hasValidEnvelope(result, expectedJob)) return false
-      const p = result.payload
-      return Array.isArray(p.plans) && p.plans.length === expectedJob.payload.items.length
-    },
-  })
+  registerSurfaceKernel<CleanupLevelWorkerSetup, CleanupLevelWorkerJob, CleanupLevelWorkerResult>(
+    SURFACE_KERNEL_IDS.cleanupLevels,
+    createCleanupLevelKernelInstance,
+    512,
+    MIB_4,
+    (p, job) => Array.isArray(p.plans) && p.plans.length === job.payload.items.length,
+  )
 
-  registerComputeKernel<RoughLevelWorkerSetup, RoughLevelWorkerJob, RoughLevelWorkerResult>({
-    kernelId: SURFACE_KERNEL_IDS.roughLevels,
-    estimateSetupBytes() {
-      return 512
-    },
-    estimatePerWorkerBytes() {
-      return 4 * 1024 * 1024
-    },
-    create(setup) {
-      return createRoughLevelKernelInstance(setup)
-    },
-    validateResult(result, expectedJob) {
-      if (!hasValidEnvelope(result, expectedJob)) return false
-      const p = result.payload
-      return Array.isArray(p.items) && p.items.length === expectedJob.payload.items.length
-    },
-  })
+  registerSurfaceKernel<RoughLevelWorkerSetup, RoughLevelWorkerJob, RoughLevelWorkerResult>(
+    SURFACE_KERNEL_IDS.roughLevels,
+    createRoughLevelKernelInstance,
+    512,
+    MIB_4,
+    (p, job) => Array.isArray(p.items) && p.items.length === job.payload.items.length,
+  )
 
-  registerComputeKernel<RoughLevelWorkerSetup, RoughLevelWorkerJob, RoughLevelWorkerResult>({
-    kernelId: SURFACE_KERNEL_IDS.roughLevelClear,
-    estimateSetupBytes() {
-      return 512
-    },
-    estimatePerWorkerBytes() {
-      return 4 * 1024 * 1024
-    },
-    create(setup) {
-      return createRoughLevelKernelInstance(setup)
-    },
-    validateResult(result, expectedJob) {
-      if (!hasValidEnvelope(result, expectedJob)) return false
-      const p = result.payload
-      if (!Array.isArray(p.items) || p.items.length !== expectedJob.payload.items.length) return false
+  registerSurfaceKernel<RoughLevelWorkerSetup, RoughLevelWorkerJob, RoughLevelWorkerResult>(
+    SURFACE_KERNEL_IDS.roughLevelClear,
+    createRoughLevelKernelInstance,
+    512,
+    MIB_4,
+    (p, job) => {
+      if (!Array.isArray(p.items) || p.items.length !== job.payload.items.length) return false
       for (let i = 0; i < p.items.length; i += 1) {
         const item = p.items[i]
         if (!isObjectRecord(item)) return false
@@ -530,111 +492,57 @@ export function registerAllSurfaceParallelKernels(): void {
       }
       return true
     },
-  })
+  )
 
-  registerComputeKernel<LinkedRestSweepSetup, LinkedRestSweepJob, LinkedRestSweepResult>({
-    kernelId: SURFACE_KERNEL_IDS.linkedRestSweep,
-    estimateSetupBytes(setup) {
-      let bytes = 256
-      for (const pass of setup.priorPasses) {
-        bytes += 64 + pass.moves.length * 96
-      }
-      return bytes
-    },
-    estimatePerWorkerBytes(setup) {
-      let bytes = 2 * 1024 * 1024
-      for (const pass of setup.priorPasses) {
-        bytes += pass.moves.length * 96
-      }
-      return bytes
-    },
-    create(setup) {
-      return createLinkedRestSweepKernelInstance(setup)
-    },
-    validateResult(result, expectedJob) {
-      if (!hasValidEnvelope(result, expectedJob)) return false
-      const p = result.payload
-      return (
-        p.priorPassIndex === expectedJob.payload.priorPassIndex
-        && p.z === expectedJob.payload.z
-        && Array.isArray(p.swept)
-      )
-    },
-  })
+  registerSurfaceKernel<LinkedRestSweepSetup, LinkedRestSweepJob, LinkedRestSweepResult>(
+    SURFACE_KERNEL_IDS.linkedRestSweep,
+    createLinkedRestSweepKernelInstance,
+    (s) => s.priorPasses.reduce((acc, pass) => acc + 64 + pass.moves.length * 96, 256),
+    (s) => s.priorPasses.reduce((acc, pass) => acc + pass.moves.length * 96, MIB_2),
+    (p, job) => p.priorPassIndex === job.payload.priorPassIndex && p.z === job.payload.z && Array.isArray(p.swept),
+  )
 
-  registerComputeKernel<RestPlanDropSetup, RestPlanDropJob, RestPlanDropResult>({
-    kernelId: SURFACE_KERNEL_IDS.restPlanDrops,
-    estimateSetupBytes(setup) {
-      return (
-        512
-        + estimateHeightMapBytes(setup.heightMap)
-        + estimateMeshBytes(setup.positions, setup.index)
-        + estimateFloorBytes(setup.floor)
-        + estimateRetainedBandsBytes(setup.retainedBands)
-      )
-    },
-    estimatePerWorkerBytes(setup) {
-      return (
-        2 * 1024 * 1024
-        + estimateHeightMapBytes(setup.heightMap)
-        + estimateMeshBytes(setup.positions, setup.index)
-      )
-    },
-    create(setup) {
-      return createRestPlanDropKernelInstance(setup)
-    },
-    validateResult(result, expectedJob) {
-      if (!hasValidEnvelope(result, expectedJob)) return false
-      if (expectedJob.payload.mode === 'liftEndpoints') {
-        const tipZs = result.payload.mode === 'liftEndpoints' ? result.payload.tipZs : undefined
-        return isNumericSequence(tipZs) && tipZs.length === expectedJob.payload.xs.length
+  registerSurfaceKernel<RestPlanDropSetup, RestPlanDropJob, RestPlanDropResult>(
+    SURFACE_KERNEL_IDS.restPlanDrops,
+    createRestPlanDropKernelInstance,
+    (s) => estimateHeightMapMeshSetupBytes(s),
+    estimateHeightMapMeshWorkerBytes,
+    (p, job) => {
+      if (job.payload.mode === 'liftEndpoints') {
+        const tipZs = p.mode === 'liftEndpoints' ? p.tipZs : undefined
+        return isNumericSequence(tipZs) && tipZs.length === job.payload.xs.length
       }
-      const cutZs = result.payload.mode !== 'liftEndpoints' ? result.payload.cutZs : undefined
-      return isNumericSequence(cutZs) && cutZs.length === (expectedJob.payload.cellCoords.length >>> 1)
+      const cutZs = p.mode !== 'liftEndpoints' ? p.cutZs : undefined
+      return isNumericSequence(cutZs) && cutZs.length === (job.payload.cellCoords.length >>> 1)
     },
-  })
+  )
 
-  registerComputeKernel<RestPeelScanlineSetup, RestPeelScanlineJob, RestPeelScanlineResult>({
-    kernelId: SURFACE_KERNEL_IDS.restPeelScanlines,
-    estimateSetupBytes(setup) {
+  registerSurfaceKernel<RestPeelScanlineSetup, RestPeelScanlineJob, RestPeelScanlineResult>(
+    SURFACE_KERNEL_IDS.restPeelScanlines,
+    createRestPeelScanlineKernelInstance,
+    (s) => {
       let contourBytes = 64
-      for (let i = 0; i < setup.rotatedContours.length; i += 1) {
-        contourBytes += 32 + setup.rotatedContours[i].length * 16
+      for (let i = 0; i < s.rotatedContours.length; i += 1) contourBytes += 32 + s.rotatedContours[i].length * 16
+      if (s.regions) {
+        for (let i = 0; i < s.regions.length; i += 1) contourBytes += 32 + s.regions[i].length * 16
       }
-      if (setup.regions) {
-        for (let i = 0; i < setup.regions.length; i += 1) {
-          contourBytes += 32 + setup.regions[i].length * 16
-        }
-      }
-      const maskBytes = setup.rasterMask ? setup.rasterMask.cellClass.byteLength * 2 : 0
       return (
         512
-        + setup.stockZ.byteLength
-        + setup.surfaceZWindow.byteLength
-        + (setup.residualGrid?.cellUpperResidual.byteLength ?? 0)
+        + s.stockZ.byteLength
+        + s.surfaceZWindow.byteLength
+        + (s.residualGrid?.cellUpperResidual.byteLength ?? 0)
         + contourBytes
-        + maskBytes
-        + estimateFloorBytes(setup.floor)
-        + estimateRetainedBandsBytes(setup.retainedBands)
+        + (s.rasterMask ? s.rasterMask.cellClass.byteLength * 2 : 0)
+        + estimateFloorBytes(s.floor)
+        + estimateRetainedBandsBytes(s.retainedBands)
       )
     },
-    estimatePerWorkerBytes(setup) {
-      return (
-        2 * 1024 * 1024
-        + setup.stockZ.byteLength
-        + setup.surfaceZWindow.byteLength
-      )
-    },
-    create(setup) {
-      return createRestPeelScanlineKernelInstance(setup)
-    },
-    validateResult(result, expectedJob) {
-      if (!hasValidEnvelope(result, expectedJob)) return false
-      const p = result.payload
-      if (expectedJob.payload.mode === 'linkPass') {
+    (s) => MIB_2 + s.stockZ.byteLength + s.surfaceZWindow.byteLength,
+    (p, job) => {
+      if (job.payload.mode === 'linkPass') {
         return (
           p.mode === 'linkPass'
-          && p.passArrayIndex === expectedJob.payload.passArrayIndex
+          && p.passArrayIndex === job.payload.passArrayIndex
           && isNumericSequence(p.packedKinds)
           && isNumericSequence(p.packedCoords)
           && p.packedCoords.length === p.packedKinds.length * 6
@@ -643,58 +551,34 @@ export function registerAllSurfaceParallelKernels(): void {
       }
       return (
         p.mode !== 'linkPass'
-        && p.passArrayIndex === expectedJob.payload.passArrayIndex
+        && p.passArrayIndex === job.payload.passArrayIndex
         && isNumericSequence(p.runLengths)
         && isNumericSequence(p.runCoords)
         && p.runCoords.length % 4 === 0
       )
     },
-  })
+  )
 
-  registerComputeKernel<StockMapBandSetup, StockMapBandJob, StockMapBandResult>({
-    kernelId: SURFACE_KERNEL_IDS.stockMapBands,
-    estimateSetupBytes(setup) {
-      return 256 + setup.tools.length * 256
-    },
-    estimatePerWorkerBytes(setup) {
-      return 2 * 1024 * 1024 + setup.width * setup.fullHeight * 4
-    },
-    create(setup) {
-      return createStockMapBandKernelInstance(setup)
-    },
-    validateResult(result, expectedJob) {
-      if (!hasValidEnvelope(result, expectedJob)) return false
-      const p = result.payload
-      const bandRows = Math.max(0, expectedJob.payload.rowEnd - expectedJob.payload.rowStart + 1)
-      if (p.rowStart !== expectedJob.payload.rowStart || !isNumericSequence(p.stockZ)) return false
+  registerSurfaceKernel<StockMapBandSetup, StockMapBandJob, StockMapBandResult>(
+    SURFACE_KERNEL_IDS.stockMapBands,
+    createStockMapBandKernelInstance,
+    (s) => 256 + s.tools.length * 256,
+    (s) => MIB_2 + s.width * s.fullHeight * 4,
+    (p, job) => {
+      const bandRows = Math.max(0, job.payload.rowEnd - job.payload.rowStart + 1)
+      if (p.rowStart !== job.payload.rowStart || !isNumericSequence(p.stockZ)) return false
       return bandRows === 0 ? p.stockZ.length === 0 : p.stockZ.length > 0 && p.stockZ.length % bandRows === 0
     },
-  })
+  )
 
-  registerComputeKernel<BallContactChunkSetup, BallContactChunkJob, BallContactChunkResult>({
-    kernelId: SURFACE_KERNEL_IDS.ballContactChunks,
-    estimateSetupBytes(setup) {
-      return (
-        512
-        + estimateHeightMapBytes(setup.heightMap)
-        + (setup.priorStockMap?.byteLength ?? 0)
-      )
-    },
-    estimatePerWorkerBytes(setup) {
-      return (
-        2 * 1024 * 1024
-        + estimateHeightMapBytes(setup.heightMap)
-        + setup.heightMap.data.byteLength * 2
-      )
-    },
-    create(setup) {
-      return createBallContactChunkKernelInstance(setup)
-    },
-    validateResult(result, expectedJob) {
-      if (!hasValidEnvelope(result, expectedJob)) return false
-      const p = result.payload
-      const moveCount = expectedJob.payload.kinds.length
-      if (p.startIndex !== expectedJob.payload.startIndex) return false
+  registerSurfaceKernel<BallContactChunkSetup, BallContactChunkJob, BallContactChunkResult>(
+    SURFACE_KERNEL_IDS.ballContactChunks,
+    createBallContactChunkKernelInstance,
+    (s) => 512 + estimateHeightMapBytes(s.heightMap) + (s.priorStockMap?.byteLength ?? 0),
+    (s) => MIB_2 + estimateHeightMapBytes(s.heightMap) + s.heightMap.data.byteLength * 2,
+    (p, job) => {
+      const moveCount = job.payload.kinds.length
+      if (p.startIndex !== job.payload.startIndex) return false
       if (!isNumericSequence(p.moveContactAngles) || p.moveContactAngles.length !== moveCount) return false
       if (
         p.moveRemainingStockRatio !== undefined
@@ -702,97 +586,58 @@ export function registerAllSurfaceParallelKernels(): void {
       ) {
         return false
       }
-      if (!isNumericSequence(p.bins) || p.bins.length !== 9) return false
-      return typeof p.totalCutDistance === 'number' && Number.isFinite(p.totalCutDistance) && typeof p.shankLiftHit === 'boolean'
+      return isNumericSequence(p.bins) && p.bins.length === 9
+        && typeof p.totalCutDistance === 'number' && Number.isFinite(p.totalCutDistance)
+        && typeof p.shankLiftHit === 'boolean'
     },
-  })
+  )
 
-  registerComputeKernel<LinearMoveOptimizeSetup, LinearMoveOptimizeJob, LinearMoveOptimizeResult>({
-    kernelId: SURFACE_KERNEL_IDS.linearMoveOptimize,
-    estimateSetupBytes() {
-      return 64
-    },
-    estimatePerWorkerBytes() {
-      return 2 * 1024 * 1024
-    },
-    create(setup) {
-      return createLinearMoveOptimizeKernelInstance(setup)
-    },
-    validateResult(result, expectedJob) {
-      if (!hasValidEnvelope(result, expectedJob)) return false
-      const p = result.payload
-      if (p.startIndex !== expectedJob.payload.startIndex) return false
-      if (!isNumericSequence(p.keptFromIdx) || !isNumericSequence(p.keptToIdx)) return false
-      return p.keptFromIdx.length === p.keptToIdx.length && p.keptFromIdx.length <= expectedJob.payload.count
-    },
-  })
+  registerSurfaceKernel<LinearMoveOptimizeSetup, LinearMoveOptimizeJob, LinearMoveOptimizeResult>(
+    SURFACE_KERNEL_IDS.linearMoveOptimize,
+    createLinearMoveOptimizeKernelInstance,
+    64,
+    MIB_2,
+    (p, job) =>
+      p.startIndex === job.payload.startIndex
+      && isNumericSequence(p.keptFromIdx)
+      && isNumericSequence(p.keptToIdx)
+      && p.keptFromIdx.length === p.keptToIdx.length
+      && p.keptFromIdx.length <= job.payload.count,
+  )
 
-  registerComputeKernel<ChipLoadFeedSetup, ChipLoadFeedJob, ChipLoadFeedResult>({
-    kernelId: SURFACE_KERNEL_IDS.chipLoadFeed,
-    estimateSetupBytes(setup) {
-      return (
-        512
-        + (setup.heightMap ? estimateHeightMapBytes(setup.heightMap) : 0)
-        + (setup.stockMap ? setup.stockMap.stockZ.byteLength : 0)
-      )
-    },
-    estimatePerWorkerBytes(setup) {
-      return (
-        2 * 1024 * 1024
-        + (setup.heightMap ? estimateHeightMapBytes(setup.heightMap) : 0)
-        + (setup.stockMap ? setup.stockMap.stockZ.byteLength : 0)
-      )
-    },
-    create(setup) {
-      return createChipLoadFeedKernelInstance(setup)
-    },
-    validateResult(result, expectedJob) {
-      if (!hasValidEnvelope(result, expectedJob)) return false
-      const p = result.payload
-      const count = expectedJob.payload.count
-      if (p.startIndex !== expectedJob.payload.startIndex) return false
-      if (p.quantized !== expectedJob.payload.quantizeInWorker) return false
+  registerSurfaceKernel<ChipLoadFeedSetup, ChipLoadFeedJob, ChipLoadFeedResult>(
+    SURFACE_KERNEL_IDS.chipLoadFeed,
+    createChipLoadFeedKernelInstance,
+    (s) => 512 + (s.heightMap ? estimateHeightMapBytes(s.heightMap) : 0) + (s.stockMap ? s.stockMap.stockZ.byteLength : 0),
+    (s) => MIB_2 + (s.heightMap ? estimateHeightMapBytes(s.heightMap) : 0) + (s.stockMap ? s.stockMap.stockZ.byteLength : 0),
+    (p, job) => {
+      const count = job.payload.count
+      if (p.startIndex !== job.payload.startIndex || p.quantized !== job.payload.quantizeInWorker) return false
       if (p.quantized) {
-        return (
-          isNumericSequence(p.finalScales)
-          && p.finalScales.length === count
-          && isNumericSequence(p.moveChipLoadRatio)
-          && p.moveChipLoadRatio.length === count
-        )
+        return isNumericSequence(p.finalScales) && p.finalScales.length === count
+          && isNumericSequence(p.moveChipLoadRatio) && p.moveChipLoadRatio.length === count
       }
-      return (
-        isNumericSequence(p.rawContinuousScales)
-        && p.rawContinuousScales.length === count
-        && isNumericSequence(p.moveLengths)
-        && p.moveLengths.length === count
-      )
+      return isNumericSequence(p.rawContinuousScales) && p.rawContinuousScales.length === count
+        && isNumericSequence(p.moveLengths) && p.moveLengths.length === count
     },
-  })
+  )
 
-  registerComputeKernel<HeightMapBandSetup, HeightMapBandJob, HeightMapBandResult>({
-    kernelId: SURFACE_KERNEL_IDS.heightMapBands,
-    estimateSetupBytes(setup) {
-      return 512 + setup.positions.byteLength + setup.index.byteLength
-    },
-    estimatePerWorkerBytes(setup) {
+  registerSurfaceKernel<HeightMapBandSetup, HeightMapBandJob, HeightMapBandResult>(
+    SURFACE_KERNEL_IDS.heightMapBands,
+    createHeightMapBandKernelInstance,
+    (s) => 512 + s.positions.byteLength + s.index.byteLength,
+    (s) => {
       const isSharedMesh = typeof SharedArrayBuffer === 'function'
-        && setup.positions.buffer instanceof SharedArrayBuffer
-        && setup.index.buffer instanceof SharedArrayBuffer
-      const meshBytes = isSharedMesh ? 0 : (setup.positions.byteLength + setup.index.byteLength)
-      return 2 * 1024 * 1024 + meshBytes
+        && s.positions.buffer instanceof SharedArrayBuffer
+        && s.index.buffer instanceof SharedArrayBuffer
+      return MIB_2 + (isSharedMesh ? 0 : (s.positions.byteLength + s.index.byteLength))
     },
-    create(setup) {
-      return createHeightMapBandKernelInstance(setup)
-    },
-    validateResult(result, expectedJob) {
-      if (!hasValidEnvelope(result, expectedJob)) return false
-      const p = result.payload
-      if (p.bandMinRow !== expectedJob.payload.bandMinRow || p.bandMaxRow !== expectedJob.payload.bandMaxRow) {
-        return false
-      }
-      return typeof p.cellRise === 'number' && Number.isFinite(p.cellRise)
-    },
-  })
+    (p, job) =>
+      p.bandMinRow === job.payload.bandMinRow
+      && p.bandMaxRow === job.payload.bandMaxRow
+      && typeof p.cellRise === 'number'
+      && Number.isFinite(p.cellRise),
+  )
 }
 
 registerAllSurfaceParallelKernels()

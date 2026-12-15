@@ -27,7 +27,10 @@ import { packToolpathMoves6, unpackToolpathMoves6 } from './packedMoveBuffers'
 import { retractToSafe, transitionToCutEntry } from './pocket'
 import { buildSurfaceFloorPredicates, reconstructRetainedMaterialCheck } from './surfaceFloorRetained'
 import {
+  EMPTY_SURFACE_FLOOR_CONTEXT,
   SURFACE_KERNEL_IDS,
+  formatSurfaceToolSignature,
+  runOrderedPoolKernelBatch,
   runSurfaceKernelBatch,
   type SurfaceComputePoolProvider,
 } from './surfaceParallelKernels'
@@ -1326,19 +1329,17 @@ export function createRestPeelScanlineKernelInstance(
           }
         }
         const { passArrayIndex, layerIndex, isFinalPass, minResidual, rows } = job.payload
-        const isPointPossiblyActive = (x: number, y: number): boolean => {
-          if (!residualGrid || isFinalPass) return true
-          const c = Math.floor((x - stockMapMinX) / stockMapCellSize)
-          const r = Math.floor((y - stockMapMinY) / stockMapCellSize)
-          if (c < residualGrid.cStart || c > residualGrid.cEnd || r < residualGrid.rStart || r > residualGrid.rEnd) {
-            return true
-          }
-          const idx = (r - residualGrid.rStart) * residualGrid.gridW + (c - residualGrid.cStart)
-          return residualGrid.cellUpperResidual[idx] > minResidual
+        const flushRun = (): void => {
+          if (currentRunPts >= 2) runLengthsList.push(currentRunPts)
+          else coordCursor = runStartCursor
+          runStartCursor = coordCursor
+          currentRunPts = 0
         }
 
         const runLengthsList: number[] = []
         let coordCursor = 0
+        let runStartCursor = 0
+        let currentRunPts = 0
         const pushSampleCoord = (x: number, y: number, z: number, rotX: number): void => {
           if (coordCursor + 4 > scanCoordScratch.length) {
             const next = new Float64Array(Math.max(scanCoordScratch.length * 2, coordCursor + 4096))
@@ -1363,76 +1364,29 @@ export function createRestPeelScanlineKernelInstance(
             const x2 = rawX2 < rowSpec.xMaxClip ? rawX2 : rowSpec.xMaxClip
             if (!(x2 - x1 > 1e-9)) continue
             const count = Math.min(MAX_SAMPLES_PER_INTERVAL, Math.max(2, Math.ceil((x2 - x1) / sampleStep)))
-            let runStartCursor = coordCursor
-            let currentRunPts = 0
+            runStartCursor = coordCursor
+            currentRunPts = 0
 
             for (let i = 0; i <= count; i += 1) {
               const rotX = x1 + ((x2 - x1) * i) / count
               const x = rotX * cosPos - rotY * sinPos
               const y = rotX * sinPos + rotY * cosPos
-              if (!isPointPossiblyActive(x, y)) {
-                if (currentRunPts >= 2) runLengthsList.push(currentRunPts)
-                else coordCursor = runStartCursor
-                runStartCursor = coordCursor
-                currentRunPts = 0
+              if (
+                (!isFinalPass && !isPeelResidualPointActive(residualGrid, stockMapMinX, stockMapMinY, stockMapCellSize, minResidual, x, y))
+              ) {
+                flushRun()
                 continue
               }
-              const stock = sampleStockMapRaw(
-                stockZ,
-                stockMapWidth,
-                stockMapHeight,
-                stockMapMinX,
-                stockMapMinY,
-                stockMapCellSize,
-                x,
-                y,
-              )
-              if (!Number.isFinite(stock)) {
-                if (currentRunPts >= 2) runLengthsList.push(currentRunPts)
-                else coordCursor = runStartCursor
-                runStartCursor = coordCursor
-                currentRunPts = 0
-                continue
-              }
-              const surfaceZ = readCachedSurfaceZAt(x, y)
-              if (!Number.isFinite(surfaceZ)) {
-                if (currentRunPts >= 2) runLengthsList.push(currentRunPts)
-                else coordCursor = runStartCursor
-                runStartCursor = coordCursor
-                currentRunPts = 0
-                continue
-              }
-              const lifted = surfaceZ + axialLeave
-              const pt = { x, y }
-              if (!floorPredicates.hasMachinableSurface(pt, lifted)) {
-                if (currentRunPts >= 2) runLengthsList.push(currentRunPts)
-                else coordCursor = runStartCursor
-                runStartCursor = coordCursor
-                currentRunPts = 0
-                continue
-              }
-              const targetFinal = Math.max(lifted, minCutZWithRetained(pt))
-              if (isFinalPass) {
-                pushSampleCoord(x, y, targetFinal, rotX)
-                currentRunPts += 1
-                continue
-              }
-              const zPeel = peelLayerTargetZ(stock, targetFinal, layerIndex, effectiveMaxStepdown)
-              const refStock = layerIndex <= 1
-                ? stock
-                : peelLayerTargetZ(stock, targetFinal, layerIndex - 1, effectiveMaxStepdown)
-              if (isPeelAirPoint(zPeel, stock) || isPeelAirPoint(zPeel, refStock)) {
-                if (currentRunPts >= 2) runLengthsList.push(currentRunPts)
-                else coordCursor = runStartCursor
-                runStartCursor = coordCursor
-                currentRunPts = 0
-                continue
-              }
-              pushSampleCoord(x, y, zPeel, rotX)
+              const stock = sampleStockMapRaw(stockZ, stockMapWidth, stockMapHeight, stockMapMinX, stockMapMinY, stockMapCellSize, x, y)
+              if (!Number.isFinite(stock)) { flushRun(); continue }
+              const targetFinal = workerFinalCutZ(x, y)
+              if (!Number.isFinite(targetFinal)) { flushRun(); continue }
+              const zOut = evalPeelSampleZ(stock, targetFinal, isFinalPass, layerIndex, effectiveMaxStepdown)
+              if (zOut === null) { flushRun(); continue }
+              pushSampleCoord(x, y, zOut, rotX)
               currentRunPts += 1
             }
-            if (currentRunPts >= 2) runLengthsList.push(currentRunPts)
-            else coordCursor = runStartCursor
+            flushRun()
           }
         }
 
@@ -1863,6 +1817,39 @@ function linkCollectedRunsToPassMoves(options: {
   return moves
 }
 
+function isPeelResidualPointActive(
+  residualGrid: PeelResidualGrid | null | undefined,
+  minX: number,
+  minY: number,
+  cellSize: number,
+  minResidual: number,
+  x: number,
+  y: number,
+): boolean {
+  if (!residualGrid) return true
+  const c = Math.floor((x - minX) / cellSize)
+  const r = Math.floor((y - minY) / cellSize)
+  if (c < residualGrid.cStart || c > residualGrid.cEnd || r < residualGrid.rStart || r > residualGrid.rEnd) {
+    return true
+  }
+  return residualGrid.cellUpperResidual[(r - residualGrid.rStart) * residualGrid.gridW + (c - residualGrid.cStart)] > minResidual
+}
+
+function evalPeelSampleZ(
+  stock: number,
+  targetFinal: number,
+  isFinalPass: boolean,
+  layerIndex: number,
+  effectiveMaxStepdown: number,
+): number | null {
+  if (isFinalPass) return targetFinal
+  const zPeel = peelLayerTargetZ(stock, targetFinal, layerIndex, effectiveMaxStepdown)
+  const refStock = layerIndex <= 1
+    ? stock
+    : peelLayerTargetZ(stock, targetFinal, layerIndex - 1, effectiveMaxStepdown)
+  return (isPeelAirPoint(zPeel, stock) || isPeelAirPoint(zPeel, refStock)) ? null : zPeel
+}
+
 function generateSinglePassMoves(options: {
   readonly stockMap: SurfaceStockMapLike
   readonly finalCutZ: (x: number, y: number) => number
@@ -1915,17 +1902,6 @@ function generateSinglePassMoves(options: {
 
   if (activeWindow?.empty) return []
 
-  const isPointPossiblyActive = (x: number, y: number): boolean => {
-    if (!residualGrid || !activeWindow) return true
-    const c = Math.floor((x - stockMap.minX) / stockMap.cellSize)
-    const r = Math.floor((y - stockMap.minY) / stockMap.cellSize)
-    if (c < residualGrid.cStart || c > residualGrid.cEnd || r < residualGrid.rStart || r > residualGrid.rEnd) {
-      return true
-    }
-    const idx = (r - residualGrid.rStart) * residualGrid.gridW + (c - residualGrid.cStart)
-    return residualGrid.cellUpperResidual[idx] > activeWindow.minResidual
-  }
-
   const phase = (spacing * 0.5 + staggerOffset) % spacing
   const baseStartRotY = rotMinY + phase
   const firstLineIndex = activeWindow
@@ -1950,7 +1926,7 @@ function generateSinglePassMoves(options: {
         const rotX = x1 + ((x2 - x1) * i) / count
         const x = rotX * cosPos - rotY * sinPos
         const y = rotX * sinPos + rotY * cosPos
-        if (!isPointPossiblyActive(x, y)) {
+        if (activeWindow && !isPeelResidualPointActive(residualGrid, stockMap.minX, stockMap.minY, stockMap.cellSize, activeWindow.minResidual, x, y)) {
           if (currentRun.length >= 2) collectedRuns.push(currentRun)
           currentRun = []
           continue
@@ -1963,21 +1939,13 @@ function generateSinglePassMoves(options: {
           continue
         }
         const targetFinal = minCutZAtPoint ? Math.max(rawFinal, minCutZAtPoint({ x, y })) : rawFinal
-        if (isFinalPass) {
-          currentRun.push({ x, y, z: targetFinal, rotX })
-          continue
-        }
-
-        const zPeel = peelLayerTargetZ(stock, targetFinal, layerIndex, effectiveMaxStepdown)
-        const refStock = layerIndex <= 1
-          ? stock
-          : peelLayerTargetZ(stock, targetFinal, layerIndex - 1, effectiveMaxStepdown)
-        if (isPeelAirPoint(zPeel, stock) || isPeelAirPoint(zPeel, refStock)) {
+        const zOut = evalPeelSampleZ(stock, targetFinal, isFinalPass, layerIndex, effectiveMaxStepdown)
+        if (zOut === null) {
           if (currentRun.length >= 2) collectedRuns.push(currentRun)
           currentRun = []
           continue
         }
-        currentRun.push({ x, y, z: zPeel, rotX })
+        currentRun.push({ x, y, z: zOut, rotX })
       }
       if (currentRun.length >= 2) collectedRuns.push(currentRun)
     }
@@ -2140,10 +2108,26 @@ export function liftPeelMovesWithSupportBatch(
  * When integrating with `[S2a]` (`finishSurface.ts`), pass `includeFinalPass: false`
  * to emit only the `K - 1` peel layers prior to running the full-detail finishing strategy.
  */
-export function generateSurfaceRest3dPeelMoves(
+interface PreparedSurfaceRest3dPeel {
+  readonly plan: SurfaceRest3dPeelPlan
+  readonly bbox: BBox2D
+  readonly includeFinalPass: boolean
+  readonly cosNeg: number
+  readonly sinNeg: number
+  readonly cosPos: number
+  readonly sinPos: number
+  readonly rotatedContours: PeelPoint2D[][]
+  readonly rotMinY: number
+  readonly rotMaxY: number
+  readonly sampleStep: number
+  readonly convexRefineEpsilon: number
+  readonly residualGrid: PeelResidualGrid | null
+  readonly isInsideRegions: (x: number, y: number) => boolean
+}
+
+function prepareSurfaceRest3dPeel(
   options: SurfaceRest3dPeelOptions,
-): SurfaceRest3dPeelResult {
-  const stepLevels = new Set<number>()
+): { readonly plan: SurfaceRest3dPeelPlan; readonly ready: PreparedSurfaceRest3dPeel | null } {
   const plan = planSurfaceRest3dPeel({
     stockMap: options.stockMap,
     finalCutZ: options.finalCutZ,
@@ -2160,7 +2144,7 @@ export function generateSurfaceRest3dPeelMoves(
   const bbox = computeRegionsBBox(options.regions)
   const includeFinalPass = options.includeFinalPass ?? true
   if (!bbox || !(options.spacing > 0) || !Number.isFinite(options.spacing)) {
-    return { plan, layers: [], moves: [], stepLevels }
+    return { plan, ready: null }
   }
 
   const angleRad = ((options.angleDeg ?? 0) * Math.PI) / 180
@@ -2186,7 +2170,7 @@ export function generateSurfaceRest3dPeelMoves(
   }
 
   if (!Number.isFinite(rotMinY) || !Number.isFinite(rotMaxY) || rotMaxY <= rotMinY) {
-    return { plan, layers: [], moves: [], stepLevels }
+    return { plan, ready: null }
   }
 
   const tipRadius = effectiveToolTipRadius(options.tool)
@@ -2218,8 +2202,52 @@ export function generateSurfaceRest3dPeelMoves(
         options.precomputedCellFinal,
       )
     : null
-  const rotatedRowEdges = getOrBuildRowEdgeIndex(rotatedContours, options.stockMap.cellSize)
   const isInsideRegions = createPeelRegionContainment(options.regions, options.rasterMask, options.stockMap.cellSize)
+
+  return {
+    plan,
+    ready: {
+      plan,
+      bbox,
+      includeFinalPass,
+      cosNeg,
+      sinNeg,
+      cosPos,
+      sinPos,
+      rotatedContours,
+      rotMinY,
+      rotMaxY,
+      sampleStep,
+      convexRefineEpsilon,
+      residualGrid,
+      isInsideRegions,
+    },
+  }
+}
+
+export function generateSurfaceRest3dPeelMoves(
+  options: SurfaceRest3dPeelOptions,
+): SurfaceRest3dPeelResult {
+  const stepLevels = new Set<number>()
+  const { plan, ready } = prepareSurfaceRest3dPeel(options)
+  if (!ready) {
+    return { plan, layers: [], moves: [], stepLevels }
+  }
+  const {
+    includeFinalPass,
+    cosNeg,
+    sinNeg,
+    cosPos,
+    sinPos,
+    rotatedContours,
+    rotMinY,
+    rotMaxY,
+    sampleStep,
+    convexRefineEpsilon,
+    residualGrid,
+    isInsideRegions,
+  } = ready
+  const rotatedRowEdges = getOrBuildRowEdgeIndex(rotatedContours, options.stockMap.cellSize)
 
   const layerResults: SurfaceRest3dPeelLayerMoves[] = []
   const allMoves: ToolpathMove[] = []
@@ -2334,81 +2362,25 @@ export async function generateSurfaceRest3dPeelMovesAsync(
   }
 
   const stepLevels = new Set<number>()
-  const plan = planSurfaceRest3dPeel({
-    stockMap: options.stockMap,
-    finalCutZ: options.finalCutZ,
-    tool: options.tool,
-    operation: options.operation,
-    effectiveMaxStepdown: options.effectiveMaxStepdown,
-    spacing: options.spacing,
-    regions: options.regions,
-    maxResidualDepth: options.maxResidualDepth,
-    minCutZAtPoint: options.minCutZAtPoint,
-    rasterMask: options.rasterMask,
-  })
-
-  const bbox = computeRegionsBBox(options.regions)
-  const includeFinalPass = options.includeFinalPass ?? true
-  if (!bbox || !(options.spacing > 0) || !Number.isFinite(options.spacing)) {
+  const { plan, ready } = prepareSurfaceRest3dPeel(options)
+  if (!ready) {
     return { plan, layers: [], moves: [], stepLevels }
   }
-
-  const angleRad = ((options.angleDeg ?? 0) * Math.PI) / 180
-  const cosNeg = Math.cos(-angleRad)
-  const sinNeg = Math.sin(-angleRad)
-  const cosPos = Math.cos(angleRad)
-  const sinPos = Math.sin(angleRad)
-
-  const rotatedContours = options.regions.map((loop) =>
-    loop.map((pt) => ({
-      x: pt.x * cosNeg - pt.y * sinNeg,
-      y: pt.x * sinNeg + pt.y * cosNeg,
-    })),
-  )
-
-  let rotMinY = Infinity
-  let rotMaxY = -Infinity
-  for (const loop of rotatedContours) {
-    for (const pt of loop) {
-      if (pt.y < rotMinY) rotMinY = pt.y
-      if (pt.y > rotMaxY) rotMaxY = pt.y
-    }
-  }
-
-  if (!Number.isFinite(rotMinY) || !Number.isFinite(rotMaxY) || rotMaxY <= rotMinY) {
-    return { plan, layers: [], moves: [], stepLevels }
-  }
-
-  const tipRadius = effectiveToolTipRadius(options.tool)
-  const defaultSample = Math.max(
-    1e-4,
-    Math.min(
-      options.stockMap.cellSize * 0.5,
-      options.spacing * 0.5,
-      Math.max(1e-4, tipRadius * 0.5),
-    ),
-  )
-  const sampleStep =
-    options.sampleSpacing && options.sampleSpacing > 0 && Number.isFinite(options.sampleSpacing)
-      ? Math.max(1e-4, options.sampleSpacing)
-      : defaultSample
-
-  const convexRefineEpsilon = computeConvexRefineEpsilon(
-    options.stockMap.cellSize,
-    plan.effectiveMaxStepdown,
-    options.units ?? 'mm',
-  )
-  const residualGrid = plan.layers.length > 0
-    ? buildPeelResidualGrid(
-        options.stockMap,
-        options.finalCutZ,
-        bbox,
-        options.regions,
-        options.rasterMask,
-        options.precomputedCellFinal,
-      )
-    : null
-  const isInsideRegions = createPeelRegionContainment(options.regions, options.rasterMask, options.stockMap.cellSize)
+  const {
+    bbox,
+    includeFinalPass,
+    cosNeg,
+    sinNeg,
+    cosPos,
+    sinPos,
+    rotatedContours,
+    rotMinY,
+    rotMaxY,
+    sampleStep,
+    convexRefineEpsilon,
+    residualGrid,
+    isInsideRegions,
+  } = ready
 
   interface PassDescriptor {
     readonly layerIndex: number
@@ -2502,12 +2474,7 @@ export async function generateSurfaceRest3dPeelMovesAsync(
   if (jobs.length >= 2) {
     const surfaceMesh = asyncOptions!.surfaceMesh!
     const heightMap = asyncOptions!.heightMap!
-    const resolvedFloor: RestFloorConstraintContext = asyncOptions?.floor ?? {
-      stockFloor: Number.NEGATIVE_INFINITY,
-      effectiveBottom: Number.NEGATIVE_INFINITY,
-      tabFootprints: [],
-      relatedSubtracts: [],
-    }
+    const resolvedFloor: RestFloorConstraintContext = asyncOptions?.floor ?? EMPTY_SURFACE_FLOOR_CONTEXT
     dropSetupForLift = {
       heightMap,
       positions: surfaceMesh.positions,
@@ -2647,8 +2614,7 @@ export async function generateSurfaceRest3dPeelMovesAsync(
 
     const meshFp = exactMeshBufferFingerprint(surfaceMesh.positions, surfaceMesh.index)
     const hmFp = fingerprintHeightMap(heightMap)
-    const tb = peelSetup.tool.taperedBall
-    const toolSig = `${peelSetup.tool.type}:${peelSetup.tool.diameter}:${peelSetup.tool.radius}:${peelSetup.tool.vBitAngle ?? 'none'}:${tb ? `${tb.outerRadius},${tb.tipRadius},${tb.taperAngle},${tb.cuttingLength ?? 0}` : 'none'}`
+    const toolSig = formatSurfaceToolSignature(peelSetup.tool)
     const stockSig = exactTypedViewSignature(peelSetup.stockZ)
     const winSig = exactTypedViewSignature(peelSetup.surfaceZWindow)
     const contourSig = exactContoursSignature(peelSetup.rotatedContours)
@@ -2738,20 +2704,20 @@ export async function generateSurfaceRest3dPeelMovesAsync(
       }
     })
 
-    const rawLinkResults = await asyncOptions.surfaceBatchPool.runKernelBatch<
+    const orderedLink = await runOrderedPoolKernelBatch<
       RestPeelScanlineSetup,
       RestPeelScanlineJob,
       RestPeelScanlineResult
     >(
+      asyncOptions.surfaceBatchPool,
       SURFACE_KERNEL_IDS.restPeelScanlines,
       peelSetup,
       linkJobs,
       { contextKey: peelContextKey, signal: asyncOptions?.signal },
     )
 
-    if (rawLinkResults !== null) {
+    if (orderedLink !== null) {
       linkedMovesByPass = passes.map(() => null)
-      const orderedLink = rawLinkResults.slice().sort((a, b) => a.jobIndex - b.jobIndex)
       for (let j = 0; j < orderedLink.length; j += 1) {
         const res = orderedLink[j].payload
         if (res.mode !== 'linkPass') continue
@@ -2841,19 +2807,19 @@ export async function generateSurfaceRest3dPeelMovesAsync(
           })
         }
 
-        const rawLiftResults = await asyncOptions.surfaceBatchPool.runKernelBatch<
+        const orderedLift = await runOrderedPoolKernelBatch<
           RestPlanDropSetup,
           RestPlanDropJob,
           RestPlanDropResult
         >(
+          asyncOptions.surfaceBatchPool,
           SURFACE_KERNEL_IDS.restPlanDrops,
           dropSetupForLift,
           liftJobs,
           { contextKey: restDropContextKey, signal: asyncOptions?.signal },
         )
 
-        if (rawLiftResults !== null) {
-          const orderedLift = rawLiftResults.slice().sort((a, b) => a.jobIndex - b.jobIndex)
+        if (orderedLift !== null) {
           combinedTipZs = new Float64Array(uniqueCount)
           let writeOffset = 0
           for (let j = 0; j < orderedLift.length; j += 1) {

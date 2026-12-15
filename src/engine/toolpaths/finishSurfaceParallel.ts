@@ -30,8 +30,11 @@ import { finishScallopSpacing, hasConfiguredFinishScallopHeight } from './scallo
 import type { RetainedMaterialBand, RetainedMaterialCheck } from './retainedMaterial'
 import type { ComputeJob, ComputeJobResult, ComputeKernelInstance } from '../computePool/protocol'
 import {
+  EMPTY_SURFACE_FLOOR_CONTEXT,
   SURFACE_KERNEL_IDS,
   buildSurfaceFloorPredicates,
+  createChunkedSurfaceJobs,
+  formatSurfaceToolSignature,
   reconstructRetainedMaterialCheck,
   runSurfaceKernelBatch,
   type SurfaceComputePoolProvider,
@@ -773,15 +776,12 @@ export function buildHeightMap(
   }
 
   const wallStartIndex = wallStart !== undefined ? wallStart * 3 : Infinity
-  const peakThreshold = thinFeaturePeakThreshold(cellSize)
   // #1050 slice C: a no-centre triangle is collected with its global maximum
   // and the cell box it overlaps. Once every centre sample is in place, a
   // precomputed 3x3 neighbourhood-max map lets the clip pass reject it with one
   // comparison per overlapped cell, so only the handful of genuine local peaks
   // is ever projected and clipped. The cheap rejection is what keeps a fine
   // smooth mesh near the centre-sampled raster's cost.
-  let peakLimit: Float32Array | undefined
-  let modelPeakLimit: Float32Array | undefined
   let candidates: Int32Array | undefined
   let candidateMax: Float64Array | undefined
   let candidateCell: Int32Array | undefined
@@ -931,86 +931,120 @@ export function buildHeightMap(
   const cells = candidateCell
   const boxes = candidateBBox
   if (tris !== undefined && maxes !== undefined && cells !== undefined && boxes !== undefined) {
-    peakLimit = buildPeakLimitMap(data, width, height, minRow, maxRow, minCol, maxCol,
-      wallCoverage !== undefined ? 2 : 1, wallCoverage, modelOnly)
-    if (wallCoverage !== undefined) {
-      modelPeakLimit = buildPeakLimitMap(data, width, height, minRow, maxRow, minCol, maxCol,
-        1, wallCoverage, modelOnly)
-    }
-    const raiseCell = (idx: number, z: number, coverageBit: CoverageBit): void => {
-      if (wallCoverage !== undefined && modelOnly !== undefined) {
-        const coverage = wallCoverage[idx]
-        if (coverageBit === 2) {
-          // A clipped wall contribution never changes the model-only height: the
-          // centre samples already recorded it, and `data` may hold an earlier
-          // clipped raise (issue #1095 slice D).
-          wallCoverage[idx] = coverage | 2
-        } else {
-          if ((coverage & 2) !== 0 && z > modelOnly[idx]) modelOnly[idx] = z
-          wallCoverage[idx] |= 1
-        }
-      }
-      if (z > data[idx]) data[idx] = z
-    }
-    for (let k = 0; k < candidateCount; k++) {
-      const i = tris[k]
-      const coverageBit: CoverageBit = i >= wallStartIndex ? 2 : 1
-      const limit = coverageBit === 1 && modelPeakLimit !== undefined ? modelPeakLimit : peakLimit
-      const z = maxes[k]
-      const cell = cells[k]
-      if (cell >= 0) {
-        // The whole triangle lies in one cell, so its clipped maximum is its
-        // global maximum and most fine-mesh triangles take this path.
-        if (z > limit[cell] + peakThreshold) raiseCell(cell, z, coverageBit)
-        continue
-      }
-      const b = k * 4
-      const colStart = boxes[b]
-      const colEnd = boxes[b + 1]
-      const rowStart = boxes[b + 2]
-      const rowEnd = boxes[b + 3]
-      // The global maximum is an upper bound for every clipped maximum. One
-      // comparison per overlapped cell rejects the smooth-surface candidates
-      // before any projection is paid for.
-      let possible = false
-      for (let row = rowStart; row <= rowEnd && !possible; row++) {
-        for (let col = colStart; col <= colEnd; col++) {
-          if (z > limit[row * width + col] + peakThreshold) {
-            possible = true
-            break
-          }
-        }
-      }
-      if (!possible) continue
-      const i0 = index[i] * 3
-      const i1 = index[i + 1] * 3
-      const i2 = index[i + 2] * 3
-      const v0x = positions[i0], v0y = positions[i0 + 1], v0z = positions[i0 + 2]
-      const v1x = positions[i1], v1y = positions[i1 + 1], v1z = positions[i1 + 2]
-      const v2x = positions[i2], v2y = positions[i2 + 1], v2z = positions[i2 + 2]
-      const e0x = v1x - v0x, e0y = v1y - v0y
-      const e1x = v2x - v0x, e1y = v2y - v0y
-      if (Math.abs(e0x * e1y - e0y * e1x) < 1e-15) continue
-      for (let row = rowStart; row <= rowEnd; row++) {
-        for (let col = colStart; col <= colEnd; col++) {
-          const idx = row * width + col
-          if (!(z > limit[idx] + peakThreshold)) continue
-          const cellMinX = bbox.minX + col * cellSize
-          const cellMinY = bbox.minY + row * cellSize
-          const exact = triangleMaxZInCell(v0x, v0y, v0z, v1x, v1y, v1z, v2x, v2y, v2z,
-            cellMinX, cellMinY, cellMinX + cellSize, cellMinY + cellSize)
-          if (exact === Number.NEGATIVE_INFINITY) continue
-          if (!(exact > limit[idx] + peakThreshold)) continue
-          raiseCell(idx, exact, coverageBit)
-        }
-      }
-    }
+    applyNoCentrePeakCandidates(
+      [{ tris, maxes, cells, boxes, count: candidateCount }],
+      positions, index, data, width, height, bbox.minX, bbox.minY, cellSize,
+      minRow, maxRow, minCol, maxCol, wallStartIndex, wallCoverage, modelOnly, false,
+    )
   }
   return {
     data, width, height, originX: bbox.minX, originY: bbox.minY, cellSize,
     ...(options?.trackCellRise ? { cellRise } : null),
     ...(wallCoverage !== undefined ? { wallCoverage } : null),
     ...(modelOnly !== undefined ? { modelOnly } : null),
+  }
+}
+
+interface NoCentrePeakCandidateChunk {
+  readonly tris: ArrayLike<number>
+  readonly maxes: ArrayLike<number>
+  readonly cells: ArrayLike<number>
+  readonly boxes: ArrayLike<number>
+  readonly count: number
+}
+
+function applyNoCentrePeakCandidates(
+  chunks: readonly NoCentrePeakCandidateChunk[],
+  positions: Float32Array,
+  index: Uint32Array,
+  data: Float32Array,
+  width: number,
+  height: number,
+  originX: number,
+  originY: number,
+  cellSize: number,
+  minRow: number,
+  maxRow: number,
+  minCol: number,
+  maxCol: number,
+  wallStartIndex: number,
+  wallCoverage: Uint8Array | undefined,
+  modelOnly: Float32Array | undefined,
+  twoPassByCoverage: boolean,
+): void {
+  const peakThreshold = thinFeaturePeakThreshold(cellSize)
+  const peakLimit = buildPeakLimitMap(data, width, height, minRow, maxRow, minCol, maxCol,
+    wallCoverage !== undefined ? 2 : 1, wallCoverage, modelOnly)
+  const modelPeakLimit = wallCoverage !== undefined
+    ? buildPeakLimitMap(data, width, height, minRow, maxRow, minCol, maxCol, 1, wallCoverage, modelOnly)
+    : undefined
+  const raiseCell = (idx: number, z: number, coverageBit: CoverageBit): void => {
+    if (wallCoverage !== undefined && modelOnly !== undefined) {
+      const coverage = wallCoverage[idx]
+      if (coverageBit === 2) {
+        wallCoverage[idx] = coverage | 2
+      } else {
+        if ((coverage & 2) !== 0 && z > modelOnly[idx]) modelOnly[idx] = z
+        wallCoverage[idx] |= 1
+      }
+    }
+    if (z > data[idx]) data[idx] = z
+  }
+  const passCount = twoPassByCoverage && wallCoverage !== undefined ? 2 : 1
+  for (let pass = 0; pass < passCount; pass += 1) {
+    const targetCoverageBit: CoverageBit | 0 = passCount === 2 ? (pass === 0 ? 1 : 2) : 0
+    for (let cIdx = 0; cIdx < chunks.length; cIdx += 1) {
+      const { tris, maxes, cells, boxes, count } = chunks[cIdx]
+      for (let k = 0; k < count; k += 1) {
+        const i = tris[k]
+        const coverageBit: CoverageBit = i >= wallStartIndex ? 2 : 1
+        if (targetCoverageBit !== 0 && coverageBit !== targetCoverageBit) continue
+        const limit = coverageBit === 1 && modelPeakLimit !== undefined ? modelPeakLimit : peakLimit
+        const z = maxes[k]
+        const cell = cells[k]
+        if (cell >= 0) {
+          if (z > limit[cell] + peakThreshold) raiseCell(cell, z, coverageBit)
+          continue
+        }
+        const bo = k * 4
+        const colStart = boxes[bo]
+        const colEnd = boxes[bo + 1]
+        const rowStart = boxes[bo + 2]
+        const rowEnd = boxes[bo + 3]
+        let possible = false
+        for (let row = rowStart; row <= rowEnd && !possible; row += 1) {
+          for (let col = colStart; col <= colEnd; col += 1) {
+            if (z > limit[row * width + col] + peakThreshold) {
+              possible = true
+              break
+            }
+          }
+        }
+        if (!possible) continue
+        const i0 = index[i] * 3
+        const i1 = index[i + 1] * 3
+        const i2 = index[i + 2] * 3
+        const v0x = positions[i0], v0y = positions[i0 + 1], v0z = positions[i0 + 2]
+        const v1x = positions[i1], v1y = positions[i1 + 1], v1z = positions[i1 + 2]
+        const v2x = positions[i2], v2y = positions[i2 + 1], v2z = positions[i2 + 2]
+        const e0x = v1x - v0x, e0y = v1y - v0y
+        const e1x = v2x - v0x, e1y = v2y - v0y
+        if (Math.abs(e0x * e1y - e0y * e1x) < 1e-15) continue
+        for (let row = rowStart; row <= rowEnd; row += 1) {
+          for (let col = colStart; col <= colEnd; col += 1) {
+            const idx = row * width + col
+            if (!(z > limit[idx] + peakThreshold)) continue
+            const cellMinX = originX + col * cellSize
+            const cellMinY = originY + row * cellSize
+            const exact = triangleMaxZInCell(v0x, v0y, v0z, v1x, v1y, v1z, v2x, v2y, v2z,
+              cellMinX, cellMinY, cellMinX + cellSize, cellMinY + cellSize)
+            if (exact === Number.NEGATIVE_INFINITY) continue
+            if (!(exact > limit[idx] + peakThreshold)) continue
+            raiseCell(idx, exact, coverageBit)
+          }
+        }
+      }
+    }
   }
 }
 
@@ -1417,86 +1451,24 @@ export async function buildHeightMapAsync(
   }
 
   if (totalCandidates > 0) {
-    const wallStartIndex = wallStart !== undefined ? wallStart * 3 : Infinity
-    const peakThreshold = thinFeaturePeakThreshold(cellSize)
-    const peakLimit = buildPeakLimitMap(data, width, height, minRow, maxRow, minCol, maxCol,
-      wallCoverage !== undefined ? 2 : 1, wallCoverage, modelOnly)
-    const modelPeakLimit = wallCoverage !== undefined
-      ? buildPeakLimitMap(data, width, height, minRow, maxRow, minCol, maxCol, 1, wallCoverage, modelOnly)
-      : undefined
-    const raiseCell = (idx: number, z: number, coverageBit: CoverageBit): void => {
-      if (wallCoverage !== undefined && modelOnly !== undefined) {
-        const coverage = wallCoverage[idx]
-        if (coverageBit === 2) {
-          wallCoverage[idx] = coverage | 2
-        } else {
-          if ((coverage & 2) !== 0 && z > modelOnly[idx]) modelOnly[idx] = z
-          wallCoverage[idx] |= 1
-        }
-      }
-      if (z > data[idx]) data[idx] = z
-    }
-    const passCount = wallCoverage !== undefined ? 2 : 1
-    for (let pass = 0; pass < passCount; pass += 1) {
-      const targetCoverageBit: CoverageBit | 0 = passCount === 2 ? (pass === 0 ? 1 : 2) : 0
-      for (let b = 0; b < bandResults.length; b += 1) {
-        const res = bandResults[b].payload
-        const tris = res.candidateTris
-        const maxes = res.candidateMaxZ
-        const cells = res.candidateCells
-        const boxes = res.candidateBoxes
-        if (!tris || !maxes || !cells || !boxes) continue
-        for (let k = 0; k < tris.length; k += 1) {
-          const i = tris[k]
-          const coverageBit: CoverageBit = i >= wallStartIndex ? 2 : 1
-          if (targetCoverageBit !== 0 && coverageBit !== targetCoverageBit) continue
-          const limit = coverageBit === 1 && modelPeakLimit !== undefined ? modelPeakLimit : peakLimit
-          const z = maxes[k]
-          const cell = cells[k]
-          if (cell >= 0) {
-            if (z > limit[cell] + peakThreshold) raiseCell(cell, z, coverageBit)
-            continue
-          }
-          const bo = k * 4
-          const colStart = boxes[bo]
-          const colEnd = boxes[bo + 1]
-          const rowStart = boxes[bo + 2]
-          const rowEnd = boxes[bo + 3]
-          let possible = false
-          for (let row = rowStart; row <= rowEnd && !possible; row += 1) {
-            for (let col = colStart; col <= colEnd; col += 1) {
-              if (z > limit[row * width + col] + peakThreshold) {
-                possible = true
-                break
-              }
-            }
-          }
-          if (!possible) continue
-          const i0 = index[i] * 3
-          const i1 = index[i + 1] * 3
-          const i2 = index[i + 2] * 3
-          const v0x = positions[i0], v0y = positions[i0 + 1], v0z = positions[i0 + 2]
-          const v1x = positions[i1], v1y = positions[i1 + 1], v1z = positions[i1 + 2]
-          const v2x = positions[i2], v2y = positions[i2 + 1], v2z = positions[i2 + 2]
-          const e0x = v1x - v0x, e0y = v1y - v0y
-          const e1x = v2x - v0x, e1y = v2y - v0y
-          if (Math.abs(e0x * e1y - e0y * e1x) < 1e-15) continue
-          for (let row = rowStart; row <= rowEnd; row += 1) {
-            for (let col = colStart; col <= colEnd; col += 1) {
-              const idx = row * width + col
-              if (!(z > limit[idx] + peakThreshold)) continue
-              const cellMinX = bbox.minX + col * cellSize
-              const cellMinY = bbox.minY + row * cellSize
-              const exact = triangleMaxZInCell(v0x, v0y, v0z, v1x, v1y, v1z, v2x, v2y, v2z,
-                cellMinX, cellMinY, cellMinX + cellSize, cellMinY + cellSize)
-              if (exact === Number.NEGATIVE_INFINITY) continue
-              if (!(exact > limit[idx] + peakThreshold)) continue
-              raiseCell(idx, exact, coverageBit)
-            }
-          }
-        }
+    const chunks: NoCentrePeakCandidateChunk[] = []
+    for (let b = 0; b < bandResults.length; b += 1) {
+      const res = bandResults[b].payload
+      if (res.candidateTris && res.candidateMaxZ && res.candidateCells && res.candidateBoxes) {
+        chunks.push({
+          tris: res.candidateTris,
+          maxes: res.candidateMaxZ,
+          cells: res.candidateCells,
+          boxes: res.candidateBoxes,
+          count: res.candidateTris.length,
+        })
       }
     }
+    applyNoCentrePeakCandidates(
+      chunks, positions, index, data, width, height, bbox.minX, bbox.minY, cellSize,
+      minRow, maxRow, minCol, maxCol, wallStart !== undefined ? wallStart * 3 : Infinity,
+      wallCoverage, modelOnly, true,
+    )
   }
 
   return {
@@ -2988,16 +2960,7 @@ export function createParallelScanlineKernelInstance(
 function batchParallelScanlineRowJobs(
   rows: readonly ParallelScanlineRowInput[],
 ): ComputeJob<ParallelScanlineWorkerJob>[] {
-  if (rows.length === 0) return []
-  const batchSize = Math.max(1, Math.ceil(rows.length / 24))
-  const jobs: ComputeJob<ParallelScanlineWorkerJob>[] = []
-  for (let start = 0; start < rows.length; start += batchSize) {
-    jobs.push({
-      jobIndex: jobs.length,
-      payload: { rows: rows.slice(start, start + batchSize) },
-    })
-  }
-  return jobs
+  return createChunkedSurfaceJobs(rows, 24, (slice) => ({ rows: slice }))
 }
 
 export function generateFinishSurfaceParallel(
@@ -4067,12 +4030,7 @@ function runFinishSurfaceParallelPipeline(
   }
 
   const planned = planScanlineEmission(clippedContours, clippedBounds, scanIndex)
-  const floorContext: SurfaceFloorConstraintContext = parallelContext?.floorContext ?? {
-    stockFloor: Number.NEGATIVE_INFINITY,
-    effectiveBottom: Number.NEGATIVE_INFINITY,
-    tabFootprints: [],
-    relatedSubtracts: [],
-  }
+  const floorContext: SurfaceFloorConstraintContext = parallelContext?.floorContext ?? EMPTY_SURFACE_FLOOR_CONTEXT
   const retainedBands = parallelContext?.retainedBands ?? null
   const buildWorkerSetup = (): ParallelScanlineWorkerSetup => ({
     heightMap,
@@ -4100,8 +4058,7 @@ function runFinishSurfaceParallelPipeline(
     const jobs = batchParallelScanlineRowJobs(planned.rows)
     const meshFp = exactMeshBufferFingerprint(transformedPos, index)
     const hmFp = fingerprintHeightMap(heightMap)
-    const tb = tool.taperedBall
-    const toolSig = `${tool.type}:${tool.diameter}:${tool.vBitAngle ?? 'none'}:${tb ? `${tb.tipRadius},${tb.taperAngle},${tb.cuttingLength}` : ''}`
+    const toolSig = formatSurfaceToolSignature(tool)
     const extraKey = JSON.stringify({
       axialLeave,
       topSurfaceSampleDistance,

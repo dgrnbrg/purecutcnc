@@ -22,6 +22,12 @@
 
 import ClipperLib from 'clipper-lib'
 import type { ClipperPath } from '../toolpaths/types'
+import {
+  createSimdWasmController,
+  getWasmBaseMemoryStats,
+  type WasmBaseMemoryStats,
+  type WasmSource,
+} from '../wasmLoader'
 
 export interface ClipperPolyTreeNode {
   IsHole(): boolean
@@ -30,13 +36,7 @@ export interface ClipperPolyTreeNode {
   m_Childs: ClipperPolyTreeNode[]
 }
 
-export interface Clipper2WasmMemoryStats {
-  readonly ready: boolean
-  readonly simd128Supported: boolean
-  readonly byteLength: number
-  readonly heapBase: number
-  readonly allocatedBytes: number
-}
+export type Clipper2WasmMemoryStats = WasmBaseMemoryStats
 
 interface Clipper2WasmExports {
   memory: WebAssembly.Memory
@@ -80,15 +80,25 @@ interface Clipper2WasmExports {
   ) => number
 }
 
-/** Minimal valid WASM module containing `f32x4.add` (0xfd 0xe4 0x01) for SIMD128 probing. */
-const SIMD128_PROBE_BYTES = new Uint8Array([
-  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-  0x01, 0x06, 0x01, 0x60, 0x01, 0x7b, 0x01, 0x7b,
-  0x03, 0x02, 0x01, 0x00,
-  0x0a, 0x0b, 0x01, 0x09, 0x00, 0x20, 0x00, 0x20, 0x00, 0xfd, 0xe4, 0x01, 0x0b,
-])
+const CLIPPER2_REQUIRED_EXPORTS = [
+  'wasm_heap_base',
+  'wasm_allocated_bytes',
+  'wasm_memory_bytes',
+  'wasm_alloc',
+  'wasm_free',
+  'wasm_clipper_free_result',
+  'wasm_clipper_boolean',
+  'wasm_clipper_offset',
+  'wasm_clipper_point_in_polygon',
+  'wasm_clipper_area',
+] as const
 
-const DEFAULT_CLIPPER2_WASM_URL = new URL('./clipper2_simd128.wasm', import.meta.url)
+const wasmController = createSimdWasmController<Clipper2WasmExports>({
+  defaultUrl: new URL('./clipper2_simd128.wasm', import.meta.url),
+  baseUrl: import.meta.url,
+  label: 'Clipper2 WASM',
+  requiredExports: CLIPPER2_REQUIRED_EXPORTS,
+})
 
 // With CLIPPER2_HI_PRECISION=0, coordinates in [-2^30, +2^30] (+/-10,737 mm at
 // DEFAULT_CLIPPER_SCALE=1e5) retain 23 bits of spare IEEE-754 mantissa precision
@@ -110,11 +120,7 @@ const ABI_FILL_NON_ZERO = 1
 const ABI_FILL_POSITIVE = 2
 const ABI_FILL_NEGATIVE = 3
 
-let wasmExports: Clipper2WasmExports | null = null
-let initPromise: Promise<boolean> | null = null
-let cachedSimd128Supported: boolean | null = null
 let disabledForTest = false
-let autoInitDisabledForTest = false
 
 interface WasmStagingScratch {
   ptr: number
@@ -123,177 +129,16 @@ interface WasmStagingScratch {
 
 const stagingScratchMap = new WeakMap<Clipper2WasmExports, WasmStagingScratch>()
 
-function validateSimd128(): boolean {
-  if (cachedSimd128Supported !== null) {
-    return cachedSimd128Supported
-  }
-  if (typeof WebAssembly !== 'object' || typeof WebAssembly.validate !== 'function') {
-    cachedSimd128Supported = false
-    return false
-  }
-  try {
-    cachedSimd128Supported = WebAssembly.validate(SIMD128_PROBE_BYTES)
-  } catch {
-    cachedSimd128Supported = false
-  }
-  return cachedSimd128Supported
-}
-
-function asValidExports(raw: WebAssembly.Exports): Clipper2WasmExports | null {
-  if (
-    raw.memory instanceof WebAssembly.Memory
-    && typeof raw.wasm_heap_base === 'function'
-    && typeof raw.wasm_allocated_bytes === 'function'
-    && typeof raw.wasm_memory_bytes === 'function'
-    && typeof raw.wasm_alloc === 'function'
-    && typeof raw.wasm_free === 'function'
-    && typeof raw.wasm_clipper_free_result === 'function'
-    && typeof raw.wasm_clipper_boolean === 'function'
-    && typeof raw.wasm_clipper_offset === 'function'
-    && typeof raw.wasm_clipper_point_in_polygon === 'function'
-    && typeof raw.wasm_clipper_area === 'function'
-  ) {
-    return raw as unknown as Clipper2WasmExports
-  }
-  return null
-}
-
-async function loadWasmBytes(source: Uint8Array | ArrayBuffer | URL | string): Promise<ArrayBuffer> {
-  if (source instanceof Uint8Array) {
-    const copy = new Uint8Array(source.byteLength)
-    copy.set(source)
-    return copy.buffer
-  }
-  if (source instanceof ArrayBuffer) {
-    return source
-  }
-  const url = source instanceof URL ? source : new URL(source, import.meta.url)
-  if (url.protocol === 'file:') {
-    const proc = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process
-    const fsSync = proc?.getBuiltinModule?.('node:fs') as { readFileSync?: (path: URL) => Uint8Array } | undefined
-    if (fsSync && typeof fsSync.readFileSync === 'function') {
-      const buf = fsSync.readFileSync(url)
-      const copy = new Uint8Array(buf.byteLength)
-      copy.set(buf)
-      return copy.buffer
-    }
-    const fs = await import(/* @vite-ignore */ 'node:fs/promises')
-    const buf = await fs.readFile(url)
-    return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
-  }
-  const response = await fetch(url)
-  if (!response.ok) {
-    throw new Error(`Failed to fetch Clipper2 WASM (${response.status}): ${url.href}`)
-  }
-  return await response.arrayBuffer()
-}
-
-function instantiateSync(bytes: Uint8Array | ArrayBuffer): boolean {
-  if (!validateSimd128()) return false
-  try {
-    const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
-    const mod = new WebAssembly.Module(new Uint8Array(view))
-    const instance = new WebAssembly.Instance(mod, {})
-    const valid = asValidExports(instance.exports)
-    if (!valid) return false
-    wasmExports = valid
-    return true
-  } catch {
-    return false
-  }
-}
-
-async function instantiateAsync(target: Uint8Array | ArrayBuffer | URL | string): Promise<boolean> {
-  if (!validateSimd128()) return false
-  try {
-    let instance: WebAssembly.Instance
-    if (
-      typeof WebAssembly.instantiateStreaming === 'function'
-      && (target instanceof URL || typeof target === 'string')
-    ) {
-      const url = target instanceof URL ? target : new URL(target, import.meta.url)
-      if (url.protocol !== 'file:') {
-        try {
-          const response = await fetch(url)
-          if (!response.ok) throw new Error(`HTTP ${response.status}`)
-          const streamed = await WebAssembly.instantiateStreaming(response, {})
-          instance = streamed.instance
-        } catch {
-          const bytes = await loadWasmBytes(url)
-          const compiled = await WebAssembly.instantiate(bytes, {})
-          instance = compiled.instance
-        }
-      } else {
-        const bytes = await loadWasmBytes(url)
-        const compiled = await WebAssembly.instantiate(bytes, {})
-        instance = compiled.instance
-      }
-    } else {
-      const bytes = await loadWasmBytes(target)
-      const compiled = await WebAssembly.instantiate(bytes, {})
-      instance = compiled.instance
-    }
-    const valid = asValidExports(instance.exports)
-    if (!valid) return false
-    wasmExports = valid
-    return true
-  } catch {
-    return false
-  }
-}
-
-function tryAutoInitNodeSync(): boolean {
-  if (wasmExports !== null) return true
-  if (disabledForTest || autoInitDisabledForTest) return false
-  if (DEFAULT_CLIPPER2_WASM_URL.protocol !== 'file:') return false
-  try {
-    const proc = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process
-    const fs = proc?.getBuiltinModule?.('node:fs') as { readFileSync?: (path: URL) => Uint8Array } | undefined
-    if (!fs || typeof fs.readFileSync !== 'function') return false
-    const bytes = fs.readFileSync(DEFAULT_CLIPPER2_WASM_URL)
-    return instantiateSync(bytes)
-  } catch {
-    return false
-  }
-}
-
-export async function initClipper2Wasm(
-  source?: Uint8Array | ArrayBuffer | URL | string,
-): Promise<boolean> {
-  if (source !== undefined) {
-    const ok = await instantiateAsync(source)
-    if (ok) {
-      autoInitDisabledForTest = false
-    }
-    return ok && !disabledForTest
-  }
-  if (disabledForTest) return false
-  if (wasmExports !== null) return true
-  if (initPromise !== null) return await initPromise
-
-  autoInitDisabledForTest = false
-  initPromise = instantiateAsync(DEFAULT_CLIPPER2_WASM_URL)
-  try {
-    return await initPromise
-  } finally {
-    initPromise = null
-  }
+export async function initClipper2Wasm(source?: WasmSource): Promise<boolean> {
+  return wasmController.initAsync(source, disabledForTest)
 }
 
 export function initClipper2WasmSync(bytes: Uint8Array | ArrayBuffer): boolean {
-  const ok = instantiateSync(bytes)
-  if (ok) {
-    autoInitDisabledForTest = false
-  }
-  return ok && !disabledForTest
+  return wasmController.initSync(bytes) && !disabledForTest
 }
 
 export function isClipper2WasmReady(): boolean {
-  if (disabledForTest) return false
-  if (wasmExports === null && !autoInitDisabledForTest) {
-    tryAutoInitNodeSync()
-  }
-  return wasmExports !== null
+  return wasmController.getExports(disabledForTest) !== null
 }
 
 export function setClipper2WasmDisabledForTest(disabled: boolean): void {
@@ -301,46 +146,24 @@ export function setClipper2WasmDisabledForTest(disabled: boolean): void {
 }
 
 export function resetClipper2WasmForTest(): void {
-  if (wasmExports !== null) {
-    const scratch = stagingScratchMap.get(wasmExports)
+  const active = wasmController.peekExports()
+  if (active !== null) {
+    const scratch = stagingScratchMap.get(active)
     if (scratch && scratch.ptr !== 0) {
-      wasmExports.wasm_free(scratch.ptr)
+      active.wasm_free(scratch.ptr)
     }
-    stagingScratchMap.delete(wasmExports)
+    stagingScratchMap.delete(active)
   }
-  wasmExports = null
-  initPromise = null
+  wasmController.reset()
   disabledForTest = false
-  autoInitDisabledForTest = true
 }
 
 export function getClipper2WasmMemoryStats(): Clipper2WasmMemoryStats {
-  const simd128Supported = validateSimd128()
-  const wasm = resolveActiveWasm()
-  if (!wasm) {
-    return {
-      ready: false,
-      simd128Supported,
-      byteLength: 0,
-      heapBase: 0,
-      allocatedBytes: 0,
-    }
-  }
-  return {
-    ready: true,
-    simd128Supported,
-    byteLength: wasm.memory.buffer.byteLength,
-    heapBase: wasm.wasm_heap_base(),
-    allocatedBytes: wasm.wasm_allocated_bytes(),
-  }
+  return getWasmBaseMemoryStats(resolveActiveWasm())
 }
 
 function resolveActiveWasm(): Clipper2WasmExports | null {
-  if (disabledForTest) return null
-  if (wasmExports === null && !autoInitDisabledForTest) {
-    tryAutoInitNodeSync()
-  }
-  return wasmExports
+  return wasmController.getExports(disabledForTest)
 }
 
 function acquireStaging(
