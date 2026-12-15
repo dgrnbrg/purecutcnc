@@ -25,14 +25,14 @@ import {
   type HeightMap,
 } from './finishSurfaceParallel'
 import { DEFAULT_CLIPPER_SCALE, fromClipperPath } from './geometry'
+import { intersectClipperPaths, unionClipperPaths } from './modelProtection'
+import type { RetainedMaterialBand } from './retainedMaterial'
 import {
-  intersectClipperPaths,
-  safeSubtractBottomZAtPoint,
-  tabTopZAtPoint,
-  unionClipperPaths,
-  type buildExpandedTabFootprints,
-} from './modelProtection'
-import { buildRetainedMaterialCheck, type RetainedMaterial, type RetainedMaterialCheck } from './retainedMaterial'
+  buildSurfaceFloorPredicates,
+  reconstructRetainedMaterialCheck,
+  type ExpandedTabFootprint,
+  type SurfaceFloorConstraintContext,
+} from './surfaceFloorRetained'
 import { finishScallopSpacing, spacingToScallopHeight } from './scallopHeight'
 import {
   SURFACE_KERNEL_IDS,
@@ -75,24 +75,9 @@ export interface SurfaceRest3DPlanWithPaths extends SurfaceRest3DPlan {
   readonly cellSurfaceZ?: Float64Array
 }
 
-export type RestExpandedTabFootprint = ReturnType<typeof buildExpandedTabFootprints>[number]
-
-export interface RestFloorConstraintContext {
-  readonly stockFloor: number
-  readonly effectiveBottom: number
-  readonly tabFootprints: readonly RestExpandedTabFootprint[]
-  readonly relatedSubtracts: readonly {
-    readonly paths: ClipperPath[]
-    readonly bottomZ: number
-    readonly clearancePaths?: ClipperPath[]
-  }[]
-}
-
-export interface RestRetainedBand {
-  readonly bottomZ: number
-  readonly topZ: number
-  readonly paths: ClipperPath[]
-}
+export type RestExpandedTabFootprint = ExpandedTabFootprint
+export type RestFloorConstraintContext = SurfaceFloorConstraintContext
+export type RestRetainedBand = RetainedMaterialBand
 
 export interface RestPlanDropSetup {
   readonly heightMap: HeightMap
@@ -568,72 +553,14 @@ export function buildPeelRegionRasterMask(
   return { width: w, height: h, originX, originY, cellSize, cellClass, rowIntervals }
 }
 
-const RETAINED_BAND_Z_EPSILON = 1e-9
-const UNMACHINABLE_SURFACE_EPSILON = 1e-6
-
-function buildRestFloorPredicates(floor: RestFloorConstraintContext): {
-  readonly minCutZAtPoint: (point: Point) => number
-  readonly hasMachinableSurface: (point: Point, liftedSurfaceZ: number) => boolean
-} {
-  const tabs = floor.tabFootprints as RestExpandedTabFootprint[]
-  const subtracts = floor.relatedSubtracts as Array<{
-    paths: ClipperPath[]
-    bottomZ: number
-    clearancePaths?: ClipperPath[]
-  }>
-  const subtractFloorAtPoint = (point: Point): number =>
-    Math.max(floor.stockFloor, safeSubtractBottomZAtPoint(subtracts, point) ?? floor.effectiveBottom)
-  const minCutZAtPoint = (point: Point): number => {
-    const baseFloor = subtractFloorAtPoint(point)
-    const tabTop = tabTopZAtPoint(tabs, point)
-    return tabTop !== null ? Math.max(baseFloor, tabTop) : baseFloor
-  }
-  const hasMachinableSurface = (point: Point, liftedSurfaceZ: number): boolean =>
-    tabTopZAtPoint(tabs, point) !== null
-    || liftedSurfaceZ >= subtractFloorAtPoint(point) - UNMACHINABLE_SURFACE_EPSILON
-  return { minCutZAtPoint, hasMachinableSurface }
-}
-
-function reconstructRestRetainedCheck(
-  bands: readonly RestRetainedBand[] | null | undefined,
-  tool: NormalizedTool,
-  axialLeave: number,
-): RetainedMaterialCheck | null {
-  if (!bands || bands.length === 0) return null
-  const mutableBands = bands.map((band) => ({
-    bottomZ: band.bottomZ,
-    topZ: band.topZ,
-    paths: band.paths,
-  }))
-  const byTop = [...mutableBands].sort((a, b) => b.topZ - a.topZ)
-  const above: ClipperPath[][] = []
-  let accumulated: ClipperPath[] = []
-  for (const band of byTop) {
-    const next: ClipperPath[] = []
-    for (let i = 0; i < accumulated.length; i += 1) next.push(accumulated[i])
-    for (let i = 0; i < band.paths.length; i += 1) next.push(band.paths[i])
-    accumulated = unionClipperPaths(next)
-    above.push(accumulated)
-  }
-  const material: RetainedMaterial = {
-    bands: mutableBands,
-    footprintAbove(z: number): ClipperPath[] {
-      let count = 0
-      while (count < byTop.length && byTop[count].topZ > z + RETAINED_BAND_Z_EPSILON) count += 1
-      return count === 0 ? [] : above[count - 1]
-    },
-  }
-  return buildRetainedMaterialCheck(material, tool, axialLeave)
-}
-
 export function createRestPlanDropKernelInstance(
   setup: RestPlanDropSetup,
 ): ComputeKernelInstance<RestPlanDropJob, RestPlanDropResult> {
   const { heightMap, positions, index, tool, axialLeave, floor, retainedBands } = setup
   const { originX, originY, cellSize } = heightMap
   const support = buildExactCutterSupport({ positions, index }, heightMap, tool)
-  const floorPredicates = buildRestFloorPredicates(floor)
-  const retainedCheck = reconstructRestRetainedCheck(retainedBands, tool, axialLeave)
+  const floorPredicates = buildSurfaceFloorPredicates(floor)
+  const retainedCheck = reconstructRetainedMaterialCheck(retainedBands, tool, axialLeave)
   const minCutZWithRetained = (point: Point): number => {
     const base = floorPredicates.minCutZAtPoint(point)
     return retainedCheck ? Math.max(base, retainedCheck.requiredTipZ(point.x, point.y)) : base

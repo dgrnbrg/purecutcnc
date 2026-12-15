@@ -23,6 +23,7 @@ import {
 import type { Tool } from '../../types/project'
 import type { Units } from '../../utils/units'
 import type { ComputeJob, ComputeJobResult, ComputeKernelInstance } from '../computePool/protocol'
+import { exactTypedViewSignature } from '../bufferHash'
 import { fingerprintHeightMap } from './exactCutterSupport'
 import {
   chooseHeightMapCellSize,
@@ -402,29 +403,6 @@ interface CachedKappa2Entry {
 const cachedKappa2ByData = new WeakMap<Float32Array, CachedKappa2Entry>()
 const cachedSummariesByExternalKappa2 = new WeakMap<Float32Array, Map<string, CurvatureDiagnosticsSummary>>()
 
-function exactFloat32Signature(arr: Float32Array): string {
-  const len = arr.length
-  if (len === 0) return '0'
-  let h1 = (0x811c9dc5 ^ len) | 0
-  let h2 = (0x9e3779b9 ^ len) | 0
-  if ((arr.byteOffset & 3) === 0) {
-    const words = new Uint32Array(arr.buffer, arr.byteOffset, len)
-    for (let i = 0; i < len; i += 1) {
-      const w = words[i]
-      h1 = Math.imul(h1 ^ w, 0x01000193)
-      h2 = Math.imul(h2 ^ (w + i), 0x85ebca6b)
-    }
-  } else {
-    const view = new DataView(arr.buffer, arr.byteOffset, arr.byteLength)
-    for (let i = 0; i < len; i += 1) {
-      const w = view.getUint32(i * 4, true)
-      h1 = Math.imul(h1 ^ w, 0x01000193)
-      h2 = Math.imul(h2 ^ (w + i), 0x85ebca6b)
-    }
-  }
-  return `${len}:${(h1 >>> 0).toString(16)}-${(h2 >>> 0).toString(16)}`
-}
-
 function computeCurvatureDiagnosticsSummary(
   heightMap: HeightMap,
   kappa2: Float32Array,
@@ -500,14 +478,14 @@ function getCachedCurvatureDiagnostics(
   mmPerUnit: number,
   rTip: number,
 ): CurvatureDiagnosticsSummary {
-  const dataSig = exactFloat32Signature(heightMap.data)
+  const dataSig = exactTypedViewSignature(heightMap.data)
   if (externalKappa2) {
     let map = cachedSummariesByExternalKappa2.get(externalKappa2)
     if (!map) {
       map = new Map()
       cachedSummariesByExternalKappa2.set(externalKappa2, map)
     }
-    const extSig = exactFloat32Signature(externalKappa2)
+    const extSig = exactTypedViewSignature(externalKappa2)
     const key = `${heightMap.width}:${heightMap.height}:${heightMap.cellSize}:${dataSig}:${extSig}:${mmPerUnit}:${rTip}`
     let summary = map.get(key)
     if (!summary) {

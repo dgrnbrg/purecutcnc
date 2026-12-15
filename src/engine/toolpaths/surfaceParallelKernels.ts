@@ -14,22 +14,19 @@
  * limitations under the License.
  */
 
-import type { Point } from '../../types/project'
 import type { ComputeJob, ComputeJobResult, ComputeKernelInstance } from '../computePool/protocol'
 import { registerComputeKernel } from '../computePool/protocol'
+import type { RetainedMaterialBand } from './retainedMaterial'
 import {
-  buildExpandedTabFootprints,
-  safeSubtractBottomZAtPoint,
-  tabTopZAtPoint,
-  unionClipperPaths,
-} from './modelProtection'
-import {
-  buildRetainedMaterialCheck,
-  type RetainedMaterial,
-  type RetainedMaterialBand,
-  type RetainedMaterialCheck,
-} from './retainedMaterial'
-import type { ClipperPath, NormalizedTool } from './types'
+  buildSurfaceFloorPredicates,
+  reconstructRetainedMaterial,
+  reconstructRetainedMaterialCheck,
+  type ExpandedTabFootprint,
+  type RelatedSubtractFloorSpan,
+  type SurfaceFloorConstraintContext,
+  type SurfaceFloorPredicates,
+} from './surfaceFloorRetained'
+import type { ClipperPath } from './types'
 import {
   createConstantScallopKernelInstance,
   type ConstantScallopContourJob,
@@ -212,84 +209,14 @@ export async function runSurfaceKernelBatch<TSetup, TJob, TResult>(
   }
 }
 
-export type ExpandedTabFootprint = ReturnType<typeof buildExpandedTabFootprints>[number]
-
-export interface RelatedSubtractFloorSpan {
-  readonly paths: ClipperPath[]
-  readonly bottomZ: number
-  readonly clearancePaths?: ClipperPath[]
-}
-
-export interface SurfaceFloorConstraintContext {
-  readonly stockFloor: number
-  readonly effectiveBottom: number
-  readonly tabFootprints: readonly ExpandedTabFootprint[]
-  readonly relatedSubtracts: readonly RelatedSubtractFloorSpan[]
-}
-
-const UNMACHINABLE_SURFACE_EPSILON = 1e-6
-
-export interface SurfaceFloorPredicates {
-  readonly subtractFloorAtPoint: (point: Point) => number
-  readonly minCutZAtPoint: (point: Point) => number
-  readonly hasMachinableSurface: (point: Point, liftedSurfaceZ: number) => boolean
-}
-
-export function buildSurfaceFloorPredicates(ctx: SurfaceFloorConstraintContext): SurfaceFloorPredicates {
-  const tabs = ctx.tabFootprints as ExpandedTabFootprint[]
-  const subtracts = ctx.relatedSubtracts as Array<{
-    paths: ClipperPath[]
-    bottomZ: number
-    clearancePaths?: ClipperPath[]
-  }>
-  const subtractFloorAtPoint = (point: Point): number =>
-    Math.max(ctx.stockFloor, safeSubtractBottomZAtPoint(subtracts, point) ?? ctx.effectiveBottom)
-  const minCutZAtPoint = (point: Point): number => {
-    const floor = subtractFloorAtPoint(point)
-    const tabTop = tabTopZAtPoint(tabs, point)
-    return tabTop !== null ? Math.max(floor, tabTop) : floor
-  }
-  const hasMachinableSurface = (point: Point, liftedSurfaceZ: number): boolean =>
-    tabTopZAtPoint(tabs, point) !== null
-    || liftedSurfaceZ >= subtractFloorAtPoint(point) - UNMACHINABLE_SURFACE_EPSILON
-  return { subtractFloorAtPoint, minCutZAtPoint, hasMachinableSurface }
-}
-
-const RETAINED_BAND_Z_EPSILON = 1e-9
-
-export function reconstructRetainedMaterial(
-  bands: readonly RetainedMaterialBand[] | null | undefined,
-): RetainedMaterial | null {
-  if (!bands || bands.length === 0) return null
-  const mutableBands = bands.map((band) => ({
-    bottomZ: band.bottomZ,
-    topZ: band.topZ,
-    paths: band.paths,
-  }))
-  const byTop = [...mutableBands].sort((a, b) => b.topZ - a.topZ)
-  const above: ClipperPath[][] = []
-  let accumulated: ClipperPath[] = []
-  for (const band of byTop) {
-    accumulated = unionClipperPaths([...accumulated, ...band.paths])
-    above.push(accumulated)
-  }
-  return {
-    bands: mutableBands,
-    footprintAbove(z: number): ClipperPath[] {
-      let count = 0
-      while (count < byTop.length && byTop[count].topZ > z + RETAINED_BAND_Z_EPSILON) count += 1
-      return count === 0 ? [] : above[count - 1]
-    },
-  }
-}
-
-export function reconstructRetainedMaterialCheck(
-  bands: readonly RetainedMaterialBand[] | null | undefined,
-  tool: NormalizedTool,
-  axialLeave: number,
-): RetainedMaterialCheck | null {
-  const material = reconstructRetainedMaterial(bands)
-  return material ? buildRetainedMaterialCheck(material, tool, axialLeave) : null
+export {
+  buildSurfaceFloorPredicates,
+  reconstructRetainedMaterial,
+  reconstructRetainedMaterialCheck,
+  type ExpandedTabFootprint,
+  type RelatedSubtractFloorSpan,
+  type SurfaceFloorConstraintContext,
+  type SurfaceFloorPredicates,
 }
 
 function estimateClipperPathsBytes(paths: readonly ClipperPath[] | null | undefined): number {
@@ -704,9 +631,6 @@ export function registerAllSurfaceParallelKernels(): void {
     validateResult(result, expectedJob) {
       if (!hasValidEnvelope(result, expectedJob)) return false
       const p = result.payload
-      if (expectedJob.payload.mode === 'liftEndpoints') {
-        return p.mode === 'liftEndpoints' && isNumericSequence(p.tipZs) && p.tipZs.length === expectedJob.payload.xs.length
-      }
       if (expectedJob.payload.mode === 'linkPass') {
         return (
           p.mode === 'linkPass'
@@ -717,16 +641,13 @@ export function registerAllSurfaceParallelKernels(): void {
           && isNumericSequence(p.stepLevelsArr)
         )
       }
-      if (p.mode === 'liftEndpoints' || p.mode === 'linkPass') return false
-      if (p.passArrayIndex !== expectedJob.payload.passArrayIndex) return false
-      if (p.runLengths !== undefined || p.runCoords !== undefined) {
-        return (
-          isNumericSequence(p.runLengths)
-          && isNumericSequence(p.runCoords)
-          && p.runCoords.length % 4 === 0
-        )
-      }
-      return Array.isArray(p.runs)
+      return (
+        p.mode !== 'linkPass'
+        && p.passArrayIndex === expectedJob.payload.passArrayIndex
+        && isNumericSequence(p.runLengths)
+        && isNumericSequence(p.runCoords)
+        && p.runCoords.length % 4 === 0
+      )
     },
   })
 

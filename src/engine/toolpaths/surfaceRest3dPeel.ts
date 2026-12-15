@@ -18,13 +18,14 @@ import { effectiveToolTipRadius } from '../../taperedBallGeometry'
 import type { Operation, Point } from '../../types/project'
 import type { Units } from '../../utils/units'
 import type { ComputeJob, ComputeKernelInstance } from '../computePool/protocol'
+import { createHash64, exactTypedViewSignature, formatHash64, mixFloat64Hash, mixU32Hash } from '../bufferHash'
 import { appendAll } from './appendAll'
 import { fingerprintHeightMap, type ExactCutterSupport } from './exactCutterSupport'
 import { exactMeshBufferFingerprint } from './workerGeometryCache'
 import type { HeightMap } from './finishSurfaceParallel'
-import { safeSubtractBottomZAtPoint, tabTopZAtPoint, unionClipperPaths } from './modelProtection'
+import { packToolpathMoves6, unpackToolpathMoves6 } from './packedMoveBuffers'
 import { retractToSafe, transitionToCutEntry } from './pocket'
-import { buildRetainedMaterialCheck, type RetainedMaterial, type RetainedMaterialCheck } from './retainedMaterial'
+import { buildSurfaceFloorPredicates, reconstructRetainedMaterialCheck } from './surfaceFloorRetained'
 import {
   SURFACE_KERNEL_IDS,
   runSurfaceKernelBatch,
@@ -32,14 +33,13 @@ import {
 } from './surfaceParallelKernels'
 import type {
   PeelRegionRasterMask,
-  RestExpandedTabFootprint,
   RestFloorConstraintContext,
   RestPlanDropJob,
   RestPlanDropResult,
   RestPlanDropSetup,
   RestRetainedBand,
 } from './surfaceRest3d'
-import type { ClipperPath, NormalizedTool, ToolpathMove, ToolpathPoint } from './types'
+import type { NormalizedTool, ToolpathMove, ToolpathPoint } from './types'
 
 /**
  * Air-skip threshold for progressive 3D rest peel layers:
@@ -171,78 +171,19 @@ function unpackPackedPeelRuns(
   return out
 }
 
-function packPeelRunsToBuffers(
-  runs: readonly (readonly SampledCutPoint[])[],
-): { runLengths: Int32Array; runCoords: Float64Array } {
-  const runLengths = new Int32Array(runs.length)
-  let totalPts = 0
-  for (let r = 0; r < runs.length; r += 1) {
-    runLengths[r] = runs[r].length
-    totalPts += runs[r].length
-  }
-  const runCoords = new Float64Array(totalPts * 4)
-  let cursor = 0
-  for (let r = 0; r < runs.length; r += 1) {
-    const run = runs[r]
-    for (let i = 0; i < run.length; i += 1) {
-      const pt = run[i]
-      const off = cursor * 4
-      runCoords[off] = pt.x
-      runCoords[off + 1] = pt.y
-      runCoords[off + 2] = pt.z
-      runCoords[off + 3] = pt.rotX
-      cursor += 1
-    }
-  }
-  return { runLengths, runCoords }
-}
-
-function exactTypedViewSignature(bytesView: ArrayBufferView): string {
-  const byteLen = bytesView.byteLength
-  if (byteLen === 0) return '0'
-  let h1 = (0x811c9dc5 ^ byteLen) | 0
-  let h2 = (0x9e3779b9 ^ byteLen) | 0
-  const wordLen = byteLen >>> 2
-  if ((bytesView.byteOffset & 3) === 0 && wordLen * 4 === byteLen) {
-    const words = new Uint32Array(bytesView.buffer, bytesView.byteOffset, wordLen)
-    for (let i = 0; i < wordLen; i += 1) {
-      const w = words[i]
-      h1 = Math.imul(h1 ^ w, 0x01000193)
-      h2 = Math.imul(h2 ^ (w + i), 0x85ebca6b)
-    }
-  } else {
-    const u8 = new Uint8Array(bytesView.buffer, bytesView.byteOffset, byteLen)
-    for (let i = 0; i < byteLen; i += 1) {
-      const b = u8[i]
-      h1 = Math.imul(h1 ^ b, 0x01000193)
-      h2 = Math.imul(h2 ^ (b + i), 0x85ebca6b)
-    }
-  }
-  return `${byteLen}:${(h1 >>> 0).toString(16)}-${(h2 >>> 0).toString(16)}`
-}
-
-const PEEL_HASH_F64 = new Float64Array(1)
-const PEEL_HASH_U32 = new Uint32Array(PEEL_HASH_F64.buffer)
-
 function exactContoursSignature(contours: readonly (readonly PeelPoint2D[])[]): string {
-  let h1 = (0x811c9dc5 ^ contours.length) | 0
-  let h2 = (0x9e3779b9 ^ contours.length) | 0
+  const state = createHash64(0x811c9dc5 ^ contours.length, 0x9e3779b9 ^ contours.length)
   let totalPts = 0
   for (let c = 0; c < contours.length; c += 1) {
     const loop = contours[c]
     totalPts += loop.length
-    h1 = Math.imul(h1 ^ loop.length, 0x01000193)
-    h2 = Math.imul(h2 ^ (loop.length + c), 0x85ebca6b)
+    mixU32Hash(state, loop.length, c)
     for (let p = 0; p < loop.length; p += 1) {
-      PEEL_HASH_F64[0] = loop[p].x
-      h1 = Math.imul(h1 ^ PEEL_HASH_U32[0], 0x01000193)
-      h2 = Math.imul(h2 ^ PEEL_HASH_U32[1], 0x85ebca6b)
-      PEEL_HASH_F64[0] = loop[p].y
-      h1 = Math.imul(h1 ^ PEEL_HASH_U32[1], 0x01000193)
-      h2 = Math.imul(h2 ^ PEEL_HASH_U32[0], 0x85ebca6b)
+      mixFloat64Hash(state, loop[p].x)
+      mixFloat64Hash(state, loop[p].y)
     }
   }
-  return `${contours.length}:${totalPts}:${(h1 >>> 0).toString(16)}-${(h2 >>> 0).toString(16)}`
+  return `${contours.length}:${totalPts}:${formatHash64(state)}`
 }
 
 function doesMinCutZMatchWorkerFloor(
@@ -253,8 +194,8 @@ function doesMinCutZMatchWorkerFloor(
   if (asyncOptions?.floor === undefined) return false
   const bbox = computeRegionsBBox(options.regions)
   if (!bbox) return true
-  const floorPreds = buildPeelFloorPredicates(asyncOptions.floor)
-  const retainedCheck = reconstructPeelRetainedCheck(
+  const floorPreds = buildSurfaceFloorPredicates(asyncOptions.floor)
+  const retainedCheck = reconstructRetainedMaterialCheck(
     asyncOptions.retainedBands ?? null,
     options.tool as NormalizedTool,
     asyncOptions.axialLeave ?? 0,
@@ -387,27 +328,18 @@ export interface RestPeelScanlineRunJob {
   readonly rows: readonly RestPeelScanlineRowSpec[]
 }
 
-export interface RestPeelLiftEndpointsJob {
-  readonly mode: 'liftEndpoints'
-  readonly xs: Float64Array
-  readonly ys: Float64Array
-  readonly atLeasts: Float64Array
-}
-
 export interface RestPeelLinkPassJob {
   readonly mode: 'linkPass'
   readonly passArrayIndex: number
   readonly layerIndex: number
   readonly isFinalPass: boolean
   readonly spacing: number
-  readonly runLengths?: Int32Array
-  readonly runCoords?: Float64Array
-  readonly runs?: readonly SampledCutPoint[][]
+  readonly runLengths: Int32Array
+  readonly runCoords: Float64Array
 }
 
 export type RestPeelScanlineJob =
   | RestPeelScanlineRunJob
-  | RestPeelLiftEndpointsJob
   | RestPeelLinkPassJob
 
 export interface RestPeelScanlineRunResult {
@@ -415,12 +347,6 @@ export interface RestPeelScanlineRunResult {
   readonly passArrayIndex: number
   readonly runLengths: Int32Array
   readonly runCoords: Float64Array
-  readonly runs?: SampledCutPoint[][]
-}
-
-export interface RestPeelLiftEndpointsResult {
-  readonly mode: 'liftEndpoints'
-  readonly tipZs: Float64Array
 }
 
 export interface RestPeelLinkPassResult {
@@ -433,7 +359,6 @@ export interface RestPeelLinkPassResult {
 
 export type RestPeelScanlineResult =
   | RestPeelScanlineRunResult
-  | RestPeelLiftEndpointsResult
   | RestPeelLinkPassResult
 
 export interface SurfaceRest3dPeelLayerMoves {
@@ -1208,64 +1133,6 @@ function computeLayerActiveWindow(
   return { empty: !any, rotMinX, rotMaxX, rotMinY, rotMaxY, minResidual }
 }
 
-const PEEL_RETAINED_BAND_Z_EPSILON = 1e-9
-const PEEL_UNMACHINABLE_SURFACE_EPSILON = 1e-6
-
-function buildPeelFloorPredicates(floor: RestFloorConstraintContext): {
-  readonly minCutZAtPoint: (point: Point) => number
-  readonly hasMachinableSurface: (point: Point, liftedSurfaceZ: number) => boolean
-} {
-  const tabs = floor.tabFootprints as RestExpandedTabFootprint[]
-  const subtracts = floor.relatedSubtracts as Array<{
-    paths: ClipperPath[]
-    bottomZ: number
-    clearancePaths?: ClipperPath[]
-  }>
-  const subtractFloorAtPoint = (point: Point): number =>
-    Math.max(floor.stockFloor, safeSubtractBottomZAtPoint(subtracts, point) ?? floor.effectiveBottom)
-  const minCutZAtPoint = (point: Point): number => {
-    const baseFloor = subtractFloorAtPoint(point)
-    const tabTop = tabTopZAtPoint(tabs, point)
-    return tabTop !== null ? Math.max(baseFloor, tabTop) : baseFloor
-  }
-  const hasMachinableSurface = (point: Point, liftedSurfaceZ: number): boolean =>
-    tabTopZAtPoint(tabs, point) !== null
-    || liftedSurfaceZ >= subtractFloorAtPoint(point) - PEEL_UNMACHINABLE_SURFACE_EPSILON
-  return { minCutZAtPoint, hasMachinableSurface }
-}
-
-function reconstructPeelRetainedCheck(
-  bands: readonly RestRetainedBand[] | null | undefined,
-  tool: NormalizedTool,
-  axialLeave: number,
-): RetainedMaterialCheck | null {
-  if (!bands || bands.length === 0) return null
-  const mutableBands = bands.map((band) => ({
-    bottomZ: band.bottomZ,
-    topZ: band.topZ,
-    paths: band.paths,
-  }))
-  const byTop = [...mutableBands].sort((a, b) => b.topZ - a.topZ)
-  const above: ClipperPath[][] = []
-  let accumulated: ClipperPath[] = []
-  for (const band of byTop) {
-    const next: ClipperPath[] = []
-    for (let i = 0; i < accumulated.length; i += 1) next.push(accumulated[i])
-    for (let i = 0; i < band.paths.length; i += 1) next.push(band.paths[i])
-    accumulated = unionClipperPaths(next)
-    above.push(accumulated)
-  }
-  const material: RetainedMaterial = {
-    bands: mutableBands,
-    footprintAbove(z: number): ClipperPath[] {
-      let count = 0
-      while (count < byTop.length && byTop[count].topZ > z + PEEL_RETAINED_BAND_Z_EPSILON) count += 1
-      return count === 0 ? [] : above[count - 1]
-    },
-  }
-  return buildRetainedMaterialCheck(material, tool, axialLeave)
-}
-
 function sampleStockMapRaw(
   stockZ: Float32Array,
   width: number,
@@ -1323,8 +1190,8 @@ export function createRestPeelScanlineKernelInstance(
     residualGrid,
   } = setup
 
-  const floorPredicates = buildPeelFloorPredicates(floor)
-  const retainedCheck = reconstructPeelRetainedCheck(retainedBands, tool, axialLeave)
+  const floorPredicates = buildSurfaceFloorPredicates(floor)
+  const retainedCheck = reconstructRetainedMaterialCheck(retainedBands, tool, axialLeave)
   const rotatedRowEdges = getOrBuildRowEdgeIndex(rotatedContours, stockMapCellSize)
 
   const minCutZWithRetained = (point: Point): number => {
@@ -1427,17 +1294,9 @@ export function createRestPeelScanlineKernelInstance(
   return {
     run(jobs: readonly ComputeJob<RestPeelScanlineJob>[]) {
       return jobs.map((job) => {
-        if (job.payload.mode === 'liftEndpoints') {
-          return {
-            jobIndex: job.jobIndex,
-            payload: { mode: 'liftEndpoints' as const, tipZs: new Float64Array(job.payload.atLeasts) },
-          }
-        }
         if (job.payload.mode === 'linkPass') {
-          const { passArrayIndex, layerIndex, isFinalPass, spacing, runLengths, runCoords, runs } = job.payload
-          const resolvedRuns = runLengths && runCoords
-            ? unpackPackedPeelRuns(runLengths, runCoords)
-            : (runs ?? [])
+          const { passArrayIndex, layerIndex, isFinalPass, spacing, runLengths, runCoords } = job.payload
+          const resolvedRuns = unpackPackedPeelRuns(runLengths, runCoords)
           const localStepLevels = new Set<number>()
           const moves = linkCollectedRunsToPassMoves({
             collectedRuns: resolvedRuns,
@@ -1454,19 +1313,7 @@ export function createRestPeelScanlineKernelInstance(
             minCutZAtPoint: minCutZWithRetained,
             outStepLevels: localStepLevels,
           })
-          const packedKinds = new Uint8Array(moves.length)
-          const packedCoords = new Float64Array(moves.length * 6)
-          for (let mi = 0; mi < moves.length; mi += 1) {
-            const m = moves[mi]
-            packedKinds[mi] = m.kind === 'rapid' ? 0 : m.kind === 'plunge' ? 1 : 2
-            const off = mi * 6
-            packedCoords[off] = m.from.x
-            packedCoords[off + 1] = m.from.y
-            packedCoords[off + 2] = m.from.z
-            packedCoords[off + 3] = m.to.x
-            packedCoords[off + 4] = m.to.y
-            packedCoords[off + 5] = m.to.z
-          }
+          const { packedKinds, packedCoords } = packToolpathMoves6(moves)
           return {
             jobIndex: job.jobIndex,
             payload: {
@@ -2157,45 +2004,31 @@ function generateSinglePassMoves(options: {
 /**
  * Vectorized WASM SIMD lift of peel move endpoints against `ExactCutterSupport`.
  */
-export function liftPeelMovesWithSupportBatch(
-  moves: ToolpathMove[],
-  support: ExactCutterSupport,
+interface DeduplicatedPeelLiftEndpoints {
+  readonly endpoints: Array<{ pt: ToolpathPoint; atLeast: number }>
+  readonly xs: Float64Array
+  readonly ys: Float64Array
+  readonly atLeasts: Float64Array
+  readonly queryMap: Int32Array
+}
+
+function collectUniquePeelLiftEndpoints(
+  moves: readonly ToolpathMove[],
   axialLeave: number,
-  minCutZAtPoint: ((point: Point) => number) | undefined,
-  outStepLevels: Set<number>,
-): void {
-  if (moves.length === 0) return
-
+): DeduplicatedPeelLiftEndpoints | null {
   const endpoints: Array<{ pt: ToolpathPoint; atLeast: number }> = []
-  let lastX = Number.NaN
-  let lastY = Number.NaN
-  let lastAtLeast = Number.NaN
-  const pushPoint = (pt: ToolpathPoint): void => {
-    const atLeast = pt.z - axialLeave
-    if (pt.x === lastX && pt.y === lastY && atLeast === lastAtLeast) {
-      endpoints.push({ pt, atLeast })
-      return
-    }
-    lastX = pt.x
-    lastY = pt.y
-    lastAtLeast = atLeast
-    endpoints.push({ pt, atLeast })
-  }
-
   for (let i = 0; i < moves.length; i += 1) {
     const m = moves[i]
     if (m.kind === 'rapid') continue
     if (m.kind === 'plunge') {
-      pushPoint(m.to)
+      endpoints.push({ pt: m.to, atLeast: m.to.z - axialLeave })
       continue
     }
-    pushPoint(m.from)
-    pushPoint(m.to)
+    endpoints.push({ pt: m.from, atLeast: m.from.z - axialLeave })
+    endpoints.push({ pt: m.to, atLeast: m.to.z - axialLeave })
   }
+  if (endpoints.length === 0) return null
 
-  if (endpoints.length === 0) return
-
-  // Deduplicate consecutive identical (x, y, atLeast) queries before tipZBatch.
   const uniqueXs: number[] = []
   const uniqueYs: number[] = []
   const uniqueAtLeasts: number[] = []
@@ -2215,21 +2048,38 @@ export function liftPeelMovesWithSupportBatch(
     }
     queryMap[i] = uniqueXs.length - 1
   }
-
-  let tipZs: Float64Array
-  if (support.tipZBatch) {
-    tipZs = support.tipZBatch(
-      Float64Array.from(uniqueXs),
-      Float64Array.from(uniqueYs),
-      Float64Array.from(uniqueAtLeasts),
-    ).tipZs
-  } else {
-    tipZs = new Float64Array(uniqueXs.length)
-    for (let i = 0; i < uniqueXs.length; i += 1) {
-      tipZs[i] = support.tipZAt(uniqueXs[i], uniqueYs[i], uniqueAtLeasts[i])
-    }
+  return {
+    endpoints,
+    xs: Float64Array.from(uniqueXs),
+    ys: Float64Array.from(uniqueYs),
+    atLeasts: Float64Array.from(uniqueAtLeasts),
+    queryMap,
   }
+}
 
+function evalSupportTipZs(
+  support: ExactCutterSupport | null | undefined,
+  xs: Float64Array,
+  ys: Float64Array,
+  atLeasts: Float64Array,
+): Float64Array {
+  if (!support) return atLeasts
+  if (support.tipZBatch) return support.tipZBatch(xs, ys, atLeasts).tipZs
+  const tipZs = new Float64Array(xs.length)
+  for (let i = 0; i < xs.length; i += 1) {
+    tipZs[i] = support.tipZAt(xs[i], ys[i], atLeasts[i])
+  }
+  return tipZs
+}
+
+function applyPeelEndpointLifts(
+  collected: DeduplicatedPeelLiftEndpoints,
+  tipZs: Float64Array,
+  axialLeave: number,
+  minCutZAtPoint: ((point: Point) => number) | undefined,
+  outStepLevels: Set<number>,
+): void {
+  const { endpoints, queryMap } = collected
   for (let i = 0; i < endpoints.length; i += 1) {
     const pt = endpoints[i].pt
     const surfaceZ = tipZs[queryMap[i]]
@@ -2244,6 +2094,43 @@ export function liftPeelMovesWithSupportBatch(
       outStepLevels.add(minZ)
     }
   }
+}
+
+function runSyncPeelWithOptionalLift(
+  options: SurfaceRest3dPeelOptions,
+  asyncOptions: SurfaceRest3dPeelAsyncOptions | undefined,
+): SurfaceRest3dPeelResult {
+  const res = generateSurfaceRest3dPeelMoves(options)
+  const hasSupportProvider = asyncOptions?.support !== undefined || asyncOptions?.getSupport !== undefined
+  if (hasSupportProvider && res.moves.length > 0) {
+    const support = asyncOptions?.support !== undefined
+      ? asyncOptions.support
+      : asyncOptions?.getSupport?.()
+    if (support) {
+      liftPeelMovesWithSupportBatch(
+        res.moves,
+        support,
+        asyncOptions?.axialLeave ?? 0,
+        options.minCutZAtPoint,
+        res.stepLevels,
+      )
+    }
+    return { ...res, alreadySupportLifted: true }
+  }
+  return hasSupportProvider ? { ...res, alreadySupportLifted: true } : res
+}
+
+export function liftPeelMovesWithSupportBatch(
+  moves: ToolpathMove[],
+  support: ExactCutterSupport,
+  axialLeave: number,
+  minCutZAtPoint: ((point: Point) => number) | undefined,
+  outStepLevels: Set<number>,
+): void {
+  const collected = collectUniquePeelLiftEndpoints(moves, axialLeave)
+  if (!collected) return
+  const tipZs = evalSupportTipZs(support, collected.xs, collected.ys, collected.atLeasts)
+  applyPeelEndpointLifts(collected, tipZs, axialLeave, minCutZAtPoint, outStepLevels)
 }
 
 /**
@@ -2443,24 +2330,7 @@ export async function generateSurfaceRest3dPeelMovesAsync(
   )
 
   if (!hasPoolAndSurface) {
-    const res = generateSurfaceRest3dPeelMoves(options)
-    const hasSupportProvider = asyncOptions?.support !== undefined || asyncOptions?.getSupport !== undefined
-    if (hasSupportProvider && res.moves.length > 0) {
-      const support = asyncOptions?.support !== undefined
-        ? asyncOptions.support
-        : asyncOptions?.getSupport?.()
-      if (support) {
-        liftPeelMovesWithSupportBatch(
-          res.moves,
-          support,
-          asyncOptions?.axialLeave ?? 0,
-          options.minCutZAtPoint,
-          res.stepLevels,
-        )
-      }
-      return { ...res, alreadySupportLifted: true }
-    }
-    return hasSupportProvider ? { ...res, alreadySupportLifted: true } : res
+    return runSyncPeelWithOptionalLift(options, asyncOptions)
   }
 
   const stepLevels = new Set<number>()
@@ -2816,37 +2686,14 @@ export async function generateSurfaceRest3dPeelMovesAsync(
 
     for (let i = 0; i < results.length; i += 1) {
       const res = results[i].payload
-      if (res.mode === 'liftEndpoints' || res.mode === 'linkPass') continue
-      if (res.runLengths && res.runCoords) {
-        if (res.runLengths.length > 0) {
-          packedChunksByPass[res.passArrayIndex].push({
-            runLengths: res.runLengths,
-            runCoords: res.runCoords,
-          })
-        }
-      } else if (res.runs && res.runs.length > 0) {
-        packedChunksByPass[res.passArrayIndex].push(packPeelRunsToBuffers(res.runs))
-      }
+      if (res.mode === 'linkPass' || res.runLengths.length === 0) continue
+      packedChunksByPass[res.passArrayIndex].push({
+        runLengths: res.runLengths,
+        runCoords: res.runCoords,
+      })
     }
   } else {
-    const res = generateSurfaceRest3dPeelMoves(options)
-    const hasSupportProvider = asyncOptions?.support !== undefined || asyncOptions?.getSupport !== undefined
-    if (hasSupportProvider && res.moves.length > 0) {
-      const support = asyncOptions?.support !== undefined
-        ? asyncOptions.support
-        : asyncOptions?.getSupport?.()
-      if (support) {
-        liftPeelMovesWithSupportBatch(
-          res.moves,
-          support,
-          asyncOptions?.axialLeave ?? 0,
-          options.minCutZAtPoint,
-          res.stepLevels,
-        )
-      }
-      return { ...res, alreadySupportLifted: true }
-    }
-    return hasSupportProvider ? { ...res, alreadySupportLifted: true } : res
+    return runSyncPeelWithOptionalLift(options, asyncOptions)
   }
 
   const layerResults: SurfaceRest3dPeelLayerMoves[] = []
@@ -2909,27 +2756,7 @@ export async function generateSurfaceRest3dPeelMovesAsync(
         const res = orderedLink[j].payload
         if (res.mode !== 'linkPass') continue
         const pass = passes[res.passArrayIndex]
-        const sourceTag = pass.sourceTag
-        const moveCount = res.packedKinds.length
-        const unpacked = new Array<ToolpathMove>(moveCount)
-        const coords = res.packedCoords
-        for (let mi = 0; mi < moveCount; mi += 1) {
-          const kCode = res.packedKinds[mi]
-          const kind: ToolpathMove['kind'] = kCode === 0 ? 'rapid' : kCode === 1 ? 'plunge' : 'cut'
-          const off = mi * 6
-          unpacked[mi] = sourceTag
-            ? {
-                kind,
-                from: { x: coords[off], y: coords[off + 1], z: coords[off + 2] },
-                to: { x: coords[off + 3], y: coords[off + 4], z: coords[off + 5] },
-                source: sourceTag,
-              }
-            : {
-                kind,
-                from: { x: coords[off], y: coords[off + 1], z: coords[off + 2] },
-                to: { x: coords[off + 3], y: coords[off + 4], z: coords[off + 5] },
-              }
-        }
+        const unpacked = unpackToolpathMoves6(res.packedKinds, res.packedCoords, pass.sourceTag)
         for (let si = 0; si < res.stepLevelsArr.length; si += 1) {
           stepLevels.add(res.stepLevelsArr[si])
         }
@@ -2973,60 +2800,15 @@ export async function generateSurfaceRest3dPeelMovesAsync(
 
   if (allMoves.length > 0 && peelSetup) {
     const axialLeave = asyncOptions?.axialLeave ?? 0
-    const endpoints: Array<{ pt: ToolpathPoint; atLeast: number }> = []
-    for (let i = 0; i < allMoves.length; i += 1) {
-      const m = allMoves[i]
-      if (m.kind === 'rapid') continue
-      if (m.kind === 'plunge') {
-        const pt = m.to
-        endpoints.push({ pt, atLeast: pt.z - axialLeave })
-        continue
-      }
-      endpoints.push({ pt: m.from, atLeast: m.from.z - axialLeave })
-      endpoints.push({ pt: m.to, atLeast: m.to.z - axialLeave })
-    }
-
-    if (endpoints.length > 0) {
-      const uniqueXs: number[] = []
-      const uniqueYs: number[] = []
-      const uniqueAtLeasts: number[] = []
-      const queryMap = new Int32Array(endpoints.length)
-      let prevX = Number.NaN
-      let prevY = Number.NaN
-      let prevAL = Number.NaN
-      for (let i = 0; i < endpoints.length; i += 1) {
-        const { pt, atLeast } = endpoints[i]
-        if (pt.x !== prevX || pt.y !== prevY || atLeast !== prevAL) {
-          prevX = pt.x
-          prevY = pt.y
-          prevAL = atLeast
-          uniqueXs.push(pt.x)
-          uniqueYs.push(pt.y)
-          uniqueAtLeasts.push(atLeast)
-        }
-        queryMap[i] = uniqueXs.length - 1
-      }
-
-      const uniqueCount = uniqueXs.length
-      const xsArr = Float64Array.from(uniqueXs)
-      const ysArr = Float64Array.from(uniqueYs)
-      const alArr = Float64Array.from(uniqueAtLeasts)
-
+    const collected = collectUniquePeelLiftEndpoints(allMoves, axialLeave)
+    if (collected) {
+      const { xs: xsArr, ys: ysArr, atLeasts: alArr } = collected
+      const uniqueCount = xsArr.length
       let combinedTipZs: Float64Array | null = null
 
       // Inline fast-path when caller already holds a warm coordinator support (< 8192 unique points).
       if (uniqueCount < 8192 && asyncOptions?.support !== undefined) {
-        const warmSupport = asyncOptions.support
-        if (warmSupport?.tipZBatch) {
-          combinedTipZs = warmSupport.tipZBatch(xsArr, ysArr, alArr).tipZs
-        } else if (warmSupport) {
-          combinedTipZs = new Float64Array(uniqueCount)
-          for (let i = 0; i < uniqueCount; i += 1) {
-            combinedTipZs[i] = warmSupport.tipZAt(xsArr[i], ysArr[i], alArr[i])
-          }
-        } else {
-          combinedTipZs = alArr
-        }
+        combinedTipZs = evalSupportTipZs(asyncOptions.support, xsArr, ysArr, alArr)
       }
 
       // Dispatch liftEndpoints onto the already-warm surface:rest-plan-drops kernel (0 setup bytes cloned).
@@ -3087,32 +2869,10 @@ export async function generateSurfaceRest3dPeelMovesAsync(
         const fallbackSupport = asyncOptions?.support !== undefined
           ? asyncOptions.support
           : asyncOptions?.getSupport?.()
-        if (fallbackSupport?.tipZBatch) {
-          combinedTipZs = fallbackSupport.tipZBatch(xsArr, ysArr, alArr).tipZs
-        } else if (fallbackSupport) {
-          combinedTipZs = new Float64Array(uniqueCount)
-          for (let i = 0; i < uniqueCount; i += 1) {
-            combinedTipZs[i] = fallbackSupport.tipZAt(xsArr[i], ysArr[i], alArr[i])
-          }
-        } else {
-          combinedTipZs = alArr
-        }
+        combinedTipZs = evalSupportTipZs(fallbackSupport, xsArr, ysArr, alArr)
       }
 
-      for (let i = 0; i < endpoints.length; i += 1) {
-        const pt = endpoints[i].pt
-        const surfaceZ = combinedTipZs[queryMap[i]]
-        if (!Number.isFinite(surfaceZ)) continue
-        let minZ = surfaceZ + axialLeave
-        if (options.minCutZAtPoint) {
-          const floorZ = options.minCutZAtPoint(pt)
-          if (floorZ > minZ) minZ = floorZ
-        }
-        if (minZ > pt.z) {
-          pt.z = minZ
-          stepLevels.add(minZ)
-        }
-      }
+      applyPeelEndpointLifts(collected, combinedTipZs, axialLeave, options.minCutZAtPoint, stepLevels)
     }
   }
 

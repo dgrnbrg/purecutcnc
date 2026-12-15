@@ -17,7 +17,8 @@
 import ClipperLib from 'clipper-lib'
 import type { Point, Project } from '../../types/project'
 import type { Operation } from '../../types/project'
-import type { ClipperPath, PocketToolpathResult, ResolvedPocketRegion, ToolpathBounds, ToolpathMove, ToolpathMoveKind, ToolpathPoint } from './types'
+import type { ClipperPath, PocketToolpathResult, ResolvedPocketRegion, ToolpathBounds, ToolpathMove, ToolpathPoint } from './types'
+import { packToolpathMoves8, unpackToolpathMoves8 } from './packedMoveBuffers'
 import type { ToolpathWarning } from './warningCodes'
 import { createEntryPolicy, withEntryStartZ, withEntryHandoffFeedScale } from './entry'
 import {
@@ -280,80 +281,6 @@ function computeRoughLevelPlan(
   }
 }
 
-const ROUGH_MOVE_KINDS: readonly ToolpathMoveKind[] = ['rapid', 'plunge', 'cut', 'lead_in', 'lead_out']
-
-function roughMoveKindToCode(kind: ToolpathMoveKind): number {
-  switch (kind) {
-    case 'rapid': return 0
-    case 'plunge': return 1
-    case 'cut': return 2
-    case 'lead_in': return 3
-    case 'lead_out': return 4
-  }
-}
-
-function packRoughLevelMoves(moves: readonly ToolpathMove[]): {
-  packedKinds: Uint8Array
-  packedCoords: Float64Array
-  moveSources?: Array<readonly [number, string]>
-} {
-  const n = moves.length
-  const packedKinds = new Uint8Array(n)
-  const packedCoords = new Float64Array(n * 8)
-  let moveSources: Array<readonly [number, string]> | undefined
-  for (let i = 0; i < n; i += 1) {
-    const m = moves[i]
-    packedKinds[i] = roughMoveKindToCode(m.kind)
-    const base = i * 8
-    packedCoords[base] = m.from.x
-    packedCoords[base + 1] = m.from.y
-    packedCoords[base + 2] = m.from.z
-    packedCoords[base + 3] = m.to.x
-    packedCoords[base + 4] = m.to.y
-    packedCoords[base + 5] = m.to.z
-    packedCoords[base + 6] = m.feedScale !== undefined ? m.feedScale : -1
-    packedCoords[base + 7] = m.arcChordError !== undefined ? m.arcChordError : -1
-    if (m.source !== undefined) {
-      if (!moveSources) moveSources = []
-      moveSources.push([i, m.source])
-    }
-  }
-  return {
-    packedKinds,
-    packedCoords,
-    ...(moveSources ? { moveSources } : {}),
-  }
-}
-
-function unpackRoughLevelMoves(
-  packedKinds: Uint8Array,
-  packedCoords: Float64Array,
-  moveSources?: ReadonlyArray<readonly [number, string]>,
-): ToolpathMove[] {
-  const n = packedKinds.length
-  const moves = new Array<ToolpathMove>(n)
-  for (let i = 0; i < n; i += 1) {
-    const base = i * 8
-    const feedScale = packedCoords[base + 6]
-    const arcChordError = packedCoords[base + 7]
-    const move: ToolpathMove = {
-      kind: ROUGH_MOVE_KINDS[packedKinds[i]] ?? 'cut',
-      from: { x: packedCoords[base], y: packedCoords[base + 1], z: packedCoords[base + 2] },
-      to: { x: packedCoords[base + 3], y: packedCoords[base + 4], z: packedCoords[base + 5] },
-    }
-    if (feedScale >= 0) move.feedScale = feedScale
-    if (arcChordError >= 0) move.arcChordError = arcChordError
-    moves[i] = move
-  }
-  if (moveSources) {
-    for (let s = 0; s < moveSources.length; s += 1) {
-      const [idx, src] = moveSources[s]
-      if (idx >= 0 && idx < n) moves[idx].source = src
-    }
-  }
-  return moves
-}
-
 function emitNonTrochoidalRoughLevel(
   item: RoughLevelWorkerItem,
   setup: RoughLevelWorkerSetup,
@@ -610,7 +537,7 @@ function emitNonTrochoidalRoughLevel(
     }
   }
 
-  const packed = packRoughLevelMoves(levelMoves)
+  const packed = packToolpathMoves8(levelMoves)
   const engagementSamples = levelTelemetry ? levelTelemetry.exportPackedSamples() : undefined
   return {
     levelIndex: item.levelIndex,
@@ -1032,7 +959,7 @@ function stitchEmittedRoughLevels(
     }
     if (!out.packedKinds || !out.packedCoords || out.packedKinds.length === 0) continue
 
-    const levelMoves = unpackRoughLevelMoves(out.packedKinds, out.packedCoords, out.moveSources)
+    const levelMoves = unpackToolpathMoves8(out.packedKinds, out.packedCoords, out.moveSources)
     if (levelMoves.length === 0) continue
 
     const first = levelMoves[0]
@@ -1074,30 +1001,9 @@ function stitchEmittedRoughLevels(
   }
 
   let bounds: ToolpathBounds | null = null
-  if (allMoves.length > 0) {
-    let minX = Number.POSITIVE_INFINITY
-    let minY = Number.POSITIVE_INFINITY
-    let minZ = Number.POSITIVE_INFINITY
-    let maxX = Number.NEGATIVE_INFINITY
-    let maxY = Number.NEGATIVE_INFINITY
-    let maxZ = Number.NEGATIVE_INFINITY
-    for (let i = 0; i < allMoves.length; i += 1) {
-      const f = allMoves[i].from
-      const t = allMoves[i].to
-      if (f.x < minX) minX = f.x
-      if (f.y < minY) minY = f.y
-      if (f.z < minZ) minZ = f.z
-      if (f.x > maxX) maxX = f.x
-      if (f.y > maxY) maxY = f.y
-      if (f.z > maxZ) maxZ = f.z
-      if (t.x < minX) minX = t.x
-      if (t.y < minY) minY = t.y
-      if (t.z < minZ) minZ = t.z
-      if (t.x > maxX) maxX = t.x
-      if (t.y > maxY) maxY = t.y
-      if (t.z > maxZ) maxZ = t.z
-    }
-    bounds = { minX, minY, minZ, maxX, maxY, maxZ }
+  for (let i = 0; i < allMoves.length; i += 1) {
+    bounds = updateBounds(bounds, allMoves[i].from)
+    bounds = updateBounds(bounds, allMoves[i].to)
   }
 
   return {
