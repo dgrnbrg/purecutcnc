@@ -243,7 +243,7 @@ export function assertFiniteResultPayload(
 
   if (value instanceof Float32Array || value instanceof Float64Array) {
     const allowNegInfSentinel = kernelId === 'surface:rest-plan-drops'
-      && (propertyKey === 'cutZs' || propertyKey === 'surfaceZs')
+      && (propertyKey === 'cutZs' || propertyKey === 'surfaceZs' || propertyKey === 'tipZs')
     for (let i = 0; i < value.length; i += 1) {
       const n = value[i]
       if (Number.isNaN(n)) {

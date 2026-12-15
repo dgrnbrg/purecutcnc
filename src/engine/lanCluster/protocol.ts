@@ -646,7 +646,7 @@ function serializeLanPayload(
     case LAN_OPCODES.COMPUTE_BATCH:
       writer.writeI32(message.epoch)
       writer.writeI32(message.batchId)
-      writer.writeValue(message.jobs)
+      writer.writeValue(packWireValue(message.jobs, 0))
       break
     case LAN_OPCODES.COMPUTE_RESULT:
       writer.writeI32(message.epoch)
@@ -951,7 +951,8 @@ function parseDecodedPayload(
     case LAN_OPCODES.COMPUTE_BATCH: {
       const epoch = reader.readI32()
       const batchId = reader.readI32()
-      const jobs = reader.readValue()
+      const rawJobs = reader.readValue()
+      const jobs = unpackWireValue(rawJobs, rawPayload.byteLength, 0)
       if (!Array.isArray(jobs)) {
         throw new Error('lanCluster: COMPUTE_BATCH jobs must be an array')
       }
