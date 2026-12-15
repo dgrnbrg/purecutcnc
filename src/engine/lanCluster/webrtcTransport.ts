@@ -682,12 +682,26 @@ export function createLanWebRtcClientPort<TSetup = unknown, TJob = unknown, TRes
       if (message.kind === 'batch') {
         enqueueOutbound(async () => {
           await connect()
-          await sendMessage({
-            opcode: LAN_OPCODES.COMPUTE_BATCH,
-            epoch: message.epoch,
-            batchId: message.batchId,
-            jobs: message.jobs as readonly ComputeJob<unknown>[],
-          })
+          try {
+            await sendMessage({
+              opcode: LAN_OPCODES.COMPUTE_BATCH,
+              epoch: message.epoch,
+              batchId: message.batchId,
+              jobs: message.jobs as readonly ComputeJob<unknown>[],
+            })
+          } catch (err) {
+            if (err instanceof RangeError) {
+              emitReply({
+                kind: 'error',
+                epoch: message.epoch,
+                batchId: message.batchId,
+                phase: 'compute',
+                message: err.message,
+              })
+              return
+            }
+            throw err
+          }
         })
         return
       }

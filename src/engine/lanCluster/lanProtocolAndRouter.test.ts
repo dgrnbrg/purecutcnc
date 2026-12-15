@@ -43,6 +43,7 @@ import {
   LAN_CHUNK_MAGIC,
   LAN_FRAME_FLAG_AUTHENTICATED,
   LAN_FRAME_MAGIC,
+  LAN_MAX_FRAME_BYTES,
   LAN_OPCODES,
   LAN_PROTOCOL_BUILD_HASH,
   LAN_PROTOCOL_VERSION,
@@ -2389,6 +2390,155 @@ async function run(): Promise<void> {
       assert.ok(outAt.routing.remoteCompleted >= 1, 'peer at 1.50x must amortize 4 MiB blob and offload')
       assert.equal(getAtInstalls(), 1)
     }
+  })
+
+  await test('packSampledCutRuns >1M points within frame bound and router sub-batching above LAN_SAFE_BATCH_JOB_BYTES', async () => {
+    // 1. unpackSampledCutRuns accepts > 1,000,000 flat-packed points when maxWireFrameBytes accommodates byteLength
+    const bigRun = Array.from({ length: 1_000_010 }, (_, i) => ({
+      x: i * 0.01,
+      y: 0,
+      z: -1,
+      rotX: i * 0.01,
+    }))
+    const packedBig = packSampledCutRuns([bigRun])
+    const unpackedBig = unpackSampledCutRuns(packedBig, 64 * 1024 * 1024)
+    assert.equal(unpackedBig.length, 1)
+    assert.equal(unpackedBig[0].length, 1_000_010)
+    assert.throws(
+      () => unpackSampledCutRuns(packedBig, 16 * 1024 * 1024),
+      RangeError,
+      'unpackSampledCutRuns must still enforce maxWireFrameBytes bound',
+    )
+
+    // 2. Router sub-batches multi-job heavy linkPass payloads (> 32 MiB combined) without throwing RangeError or tripping peer failure
+    let postedBatchFrames = 0
+    const frameCheckedPeer = makeFakeLanPeer({
+      peerId: 'heavy-subbatch-peer',
+      rttMs: 1,
+      bandwidthBytesPerSec: 500 * 1024 * 1024,
+      cores: 12,
+      customBatchResults: (jobs) =>
+        jobs.map((j) => ({
+          jobIndex: j.jobIndex,
+          payload: (j.payload as unknown as { readonly buf: Float64Array }).buf.length,
+        })),
+    })
+    const origPost = frameCheckedPeer.post.bind(frameCheckedPeer)
+    frameCheckedPeer.post = (msg, transfer) => {
+      if (msg.kind === 'batch') {
+        postedBatchFrames += 1
+        // Verify every individual COMPUTE_BATCH wire frame encodes cleanly within LAN_MAX_FRAME_BYTES (32 MiB)
+        const wire = encodeLanMessage({
+          opcode: LAN_OPCODES.COMPUTE_BATCH,
+          epoch: msg.epoch,
+          batchId: msg.batchId,
+          jobs: msg.jobs,
+        })
+        assert.ok(wire.byteLength <= LAN_MAX_FRAME_BYTES)
+      }
+      origPost(msg, transfer)
+    }
+
+    const subRouter = new LanCostModelRouter()
+    subRouter.registerPeer(frameCheckedPeer as unknown as LanPeerPort)
+    const heavyKernel: ComputeKernel<
+      { readonly mesh: Float32Array; readonly scale: number },
+      { readonly buf: Float64Array },
+      number
+    > = {
+      kernelId: 'test:heavy-subbatch',
+      create() {
+        return {
+          run: (jobs) => jobs.map((j) => ({ jobIndex: j.jobIndex, payload: j.payload.buf.length })),
+        }
+      },
+    }
+    // 3 jobs x 14 MiB = 42 MiB (> 32 MiB single-frame limit, each < 24 MiB single-job limit)
+    const heavyJobs = Array.from({ length: 3 }, (_, idx) => ({
+      jobIndex: idx,
+      payload: { buf: new Float64Array((14 * 1024 * 1024) / 8) },
+    }))
+    const heavyOut = await subRouter.executeBatch({
+      kernel: heavyKernel,
+      setup: { mesh: new Float32Array(4), scale: 1 },
+      contextKey: 'heavy-ctx',
+      jobs: heavyJobs,
+      estimatedLocalComputeMs: 5_000,
+      inputBytes: 42 * 1024 * 1024,
+      jobBytes: 42 * 1024 * 1024,
+      outputBytes: 256,
+      localCores: 2,
+    })
+    assert.equal(heavyOut.results.length, 3)
+    assert.equal(heavyOut.routing.remoteCompleted, 3)
+    assert.ok(postedBatchFrames >= 3, `expected 42 MiB batch to split across >= 3 frames, got ${postedBatchFrames}`)
+    assert.equal(subRouter.getPeerTelemetry('heavy-subbatch-peer')?.healthy, true)
+
+    // 3. Single job > 24 MiB stays local cleanly without marking peer unhealthy
+    const singleHugeJobs = [
+      { jobIndex: 0, payload: { buf: new Float64Array((26 * 1024 * 1024) / 8) } },
+      { jobIndex: 1, payload: { buf: new Float64Array(16) } },
+    ]
+    const hugeOut = await subRouter.executeBatch({
+      kernel: heavyKernel,
+      setup: { mesh: new Float32Array(4), scale: 1 },
+      contextKey: 'huge-single-ctx',
+      jobs: singleHugeJobs,
+      estimatedLocalComputeMs: 5_000,
+      inputBytes: 26 * 1024 * 1024,
+      jobBytes: 26 * 1024 * 1024,
+      outputBytes: 256,
+      localCores: 2,
+    })
+    assert.equal(hugeOut.routing.remoteDispatched, 0, 'single >24 MiB job batch must stay local')
+    assert.equal(hugeOut.routing.localDispatched, 2)
+    assert.equal(subRouter.getPeerTelemetry('heavy-subbatch-peer')?.healthy, true, 'peer must remain healthy')
+
+    // 4. Circuit breaker half-opens automatically after circuitCooldownMs on a still-connected peer
+    let clockMs = 10_000
+    let failNext = true
+    const halfOpenPeer = makeFakeLanPeer({
+      peerId: 'half-open-peer',
+      rttMs: 1,
+      bandwidthBytesPerSec: 100 * 1024 * 1024,
+      shouldHang: () => failNext,
+    })
+    const halfOpenRouter = new LanCostModelRouter({ circuitCooldownMs: 2_000, now: () => clockMs })
+    halfOpenRouter.registerPeer(halfOpenPeer as unknown as LanPeerPort)
+    const hoKernel: ComputeKernel<{ readonly mesh: Float32Array; readonly scale: number }, { readonly x: number }, number> = {
+      kernelId: 'test:half-open',
+      create(s) {
+        return { run: (jobs) => jobs.map((j) => ({ jobIndex: j.jobIndex, payload: j.payload.x * s.scale })) }
+      },
+    }
+    const hoJobs = [{ jobIndex: 0, payload: { x: 5 } }, { jobIndex: 1, payload: { x: 6 } }]
+    const ho1 = await halfOpenRouter.executeBatch({
+      kernel: hoKernel,
+      setup: { mesh: new Float32Array(4), scale: 2 },
+      contextKey: 'ho-1',
+      jobs: hoJobs,
+      estimatedLocalComputeMs: 1_000,
+      inputBytes: 256,
+      outputBytes: 128,
+      minHedgeDelayMs: 20,
+    })
+    assert.equal(ho1.routing.fallbackToLocal, true)
+    assert.equal(halfOpenRouter.getPeerTelemetry('half-open-peer')?.healthy, false)
+    clockMs = 12_500
+    failNext = false
+    assert.equal(halfOpenRouter.getPeerTelemetry('half-open-peer')?.healthy, true, 'cooldown expiry must half-open peer')
+    const ho2 = await halfOpenRouter.executeBatch({
+      kernel: hoKernel,
+      setup: { mesh: new Float32Array(4), scale: 2 },
+      contextKey: 'ho-2',
+      jobs: hoJobs,
+      estimatedLocalComputeMs: 1_000,
+      inputBytes: 256,
+      outputBytes: 128,
+      minHedgeDelayMs: 200,
+    })
+    assert.equal(ho2.routing.remoteCompleted, 2)
+    assert.equal(halfOpenRouter.getPeerTelemetry('half-open-peer')?.consecutiveFailures, 0)
   })
 
   console.log(`\n${passed} passed, ${failed} failed`)

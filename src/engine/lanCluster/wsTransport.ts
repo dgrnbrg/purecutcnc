@@ -1003,12 +1003,26 @@ export function createLanWsClientPort<TSetup = unknown, TJob = unknown, TResult 
       if (message.kind === 'batch') {
         enqueueOutbound(async () => {
           await connect()
-          await sendWireFrame({
-            opcode: LAN_OPCODES.COMPUTE_BATCH,
-            epoch: message.epoch,
-            batchId: message.batchId,
-            jobs: message.jobs as readonly ComputeJob<unknown>[],
-          }, true)
+          try {
+            await sendWireFrame({
+              opcode: LAN_OPCODES.COMPUTE_BATCH,
+              epoch: message.epoch,
+              batchId: message.batchId,
+              jobs: message.jobs as readonly ComputeJob<unknown>[],
+            }, true)
+          } catch (err) {
+            if (err instanceof RangeError) {
+              emitReply({
+                kind: 'error',
+                epoch: message.epoch,
+                batchId: message.batchId,
+                phase: 'compute',
+                message: err.message,
+              })
+              return
+            }
+            throw err
+          }
         })
         return
       }
