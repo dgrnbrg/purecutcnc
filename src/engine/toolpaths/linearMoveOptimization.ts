@@ -275,12 +275,12 @@ export function createLinearMoveOptimizeKernelInstance(
             mergedAny,
             droppedAny,
             hasBounds,
-            minX,
-            minY,
-            minZ,
-            maxX,
-            maxY,
-            maxZ,
+            minX: hasBounds ? minX : 0,
+            minY: hasBounds ? minY : 0,
+            minZ: hasBounds ? minZ : 0,
+            maxX: hasBounds ? maxX : 0,
+            maxY: hasBounds ? maxY : 0,
+            maxZ: hasBounds ? maxZ : 0,
           },
         }
       })

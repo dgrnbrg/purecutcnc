@@ -45,6 +45,7 @@ import './surfaceParallelKernels'
 import { SURFACE_KERNEL_IDS, type SurfaceComputePoolProvider } from './surfaceParallelKernels'
 import {
   LINEAR_MOVE_OPTIMIZE_PARALLEL_THRESHOLD,
+  createLinearMoveOptimizeKernelInstance,
   optimizeLinearMoves,
   optimizeLinearMovesAsync,
 } from './linearMoveOptimization'
@@ -52,6 +53,7 @@ import {
   CHIP_LOAD_FEED_PARALLEL_THRESHOLD,
   applyFinishSurfaceChipLoadFeed,
   applyFinishSurfaceChipLoadFeedAsync,
+  createChipLoadFeedKernelInstance,
 } from './chipLoadFeed'
 import {
   HEIGHTMAP_PARALLEL_MIN_CELLS,
@@ -668,6 +670,68 @@ async function testSharedExactCutterSupportAndDeferredBallContact(pool: TestPool
   console.log('  PASS: shared ExactCutterSupport SoA reuse, hasCachedExactCutterSupport & deferred ballContact parity')
 }
 
+function testFiniteKernelPayloadInvariants(): void {
+  // 1. ChipLoadFeed kernel must never emit NaN/Infinity for non-fed moves (both modes)
+  const clf = createChipLoadFeedKernelInstance({
+    mode: 'engagement',
+    tool: { type: 'ball_endmill', radius: 2, vBitAngle: null, taperedBall: null },
+    apNominal: 1,
+    nominalStepover: 0.5,
+    slotScale: 0.25,
+    maxAllowedScale: 1,
+    effectiveBoostEnabled: false,
+    upwardHoldDistance: 1,
+  })
+  const qRes = clf.run([{
+    jobIndex: 0,
+    payload: {
+      startIndex: 0,
+      count: 2,
+      coords: new Float64Array([0, 0, 5, 1, 0, 5, 1, 0, 5, 2, 0, 5]),
+      fedFlags: new Uint8Array([0, 1]),
+      quantizeInWorker: true,
+    },
+  }])[0].payload
+  assert.ok(qRes.finalScales && qRes.finalScales.every((v) => Number.isFinite(v)), 'quantized finalScales must be finite')
+  assert.ok(qRes.finalScales[0] < 0 && qRes.finalScales[1] > 0)
+
+  const uRes = clf.run([{
+    jobIndex: 0,
+    payload: {
+      startIndex: 0,
+      count: 2,
+      coords: new Float64Array([0, 0, 5, 1, 0, 5, 1, 0, 5, 2, 0, 5]),
+      fedFlags: new Uint8Array([0, 1]),
+      quantizeInWorker: false,
+    },
+  }])[0].payload
+  assert.ok(uRes.rawContinuousScales && uRes.rawContinuousScales.every((v) => Number.isFinite(v)), 'unquantized rawContinuousScales must be finite')
+  assert.ok(uRes.rawContinuousScales[0] < 0 && uRes.rawContinuousScales[1] > 0)
+
+  // 2. LinearMoveOptimize kernel must emit finite bounds (0) when all moves in chunk are dropped
+  const lmo = createLinearMoveOptimizeKernelInstance({ version: 1 })
+  const emptyRes = lmo.run([{
+    jobIndex: 0,
+    payload: {
+      startIndex: 0,
+      count: 2,
+      coords: new Float64Array([1, 2, 3, 1, 2, 3, 4, 5, 6, 4, 5, 6]),
+      kinds: new Uint8Array([1, 1]),
+      feedScales: null,
+      feedScalePresent: null,
+      sourceIds: null,
+      rotaryA: null,
+      rotaryAPresent: null,
+    },
+  }])[0].payload
+  assert.equal(emptyRes.hasBounds, false)
+  assert.equal(emptyRes.keptFromIdx.length, 0)
+  for (const val of [emptyRes.minX, emptyRes.minY, emptyRes.minZ, emptyRes.maxX, emptyRes.maxY, emptyRes.maxZ]) {
+    assert.ok(Number.isFinite(val), `empty-chunk bound must be finite (got ${val})`)
+  }
+  console.log('  PASS: finite kernel payload invariants (chipLoadFeed & linearMoveOptimize)')
+}
+
 async function main(): Promise<void> {
   await initMeshSimdWasm()
   const pool = createTestPool(false)
@@ -678,6 +742,7 @@ async function main(): Promise<void> {
     await testChipLoadFeedAsyncParity(pool)
     await testBuildHeightMapAsyncParity(pool)
     await testSharedExactCutterSupportAndDeferredBallContact(pool)
+    testFiniteKernelPayloadInvariants()
     console.log('All computeAccelV5Parity tests PASSED!')
   } finally {
     await pool.dispose()

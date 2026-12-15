@@ -551,6 +551,7 @@ export function applyFinishSurfaceChipLoadFeed(
 }
 
 export const CHIP_LOAD_FEED_PARALLEL_THRESHOLD = 8_192
+const CHIP_LOAD_NON_FED_SENTINEL = -1
 
 export interface ApplyFinishSurfaceChipLoadFeedAsyncOptions {
   readonly surfaceBatchPool?: SurfaceComputePoolProvider
@@ -597,11 +598,11 @@ export interface ChipLoadFeedJob {
 export interface ChipLoadFeedResult {
   readonly startIndex: number
   readonly quantized: boolean
-  /** Populated when `quantized === true`: final quantized scale per move (`NaN` for non-fed). */
+  /** Populated when `quantized === true`: final quantized scale per move (`-1` for non-fed). */
   readonly finalScales?: Float64Array
   /** Populated when `quantized === true`: `0..254` or `RAPID_CONTACT_SENTINEL`. */
   readonly moveChipLoadRatio?: Uint8Array
-  /** Populated when `quantized === false`: pre-quantizer continuous scale per move. */
+  /** Populated when `quantized === false`: pre-quantizer continuous scale per move (`-1` for non-fed). */
   readonly rawContinuousScales?: Float64Array
   /** Populated when `quantized === false`: 3D move length per move. */
   readonly moveLengths?: Float64Array
@@ -673,11 +674,11 @@ export function createChipLoadFeedKernelInstance(
         for (let i = 0; i < count; i += 1) {
           if (fedFlags[i] === 0) {
             if (quantizeInWorker) {
-              finalScales![i] = Number.NaN
+              finalScales![i] = CHIP_LOAD_NON_FED_SENTINEL
               moveChipLoadRatio![i] = RAPID_CONTACT_SENTINEL
               quantizer!.reset()
             } else {
-              rawContinuousScales![i] = Number.NaN
+              rawContinuousScales![i] = CHIP_LOAD_NON_FED_SENTINEL
               moveLengths![i] = 0
             }
             continue
@@ -994,7 +995,7 @@ export async function applyFinishSurfaceChipLoadFeedAsync(
       moveChipLoadRatio.set(ratios, start)
       for (let i = 0; i < finalScales.length; i += 1) {
         const finalScale = finalScales[i]
-        if (Number.isNaN(finalScale)) continue
+        if (finalScale < 0) continue
         const idx = start + i
         const move = moves[idx]
         if (Math.abs(finalScale - 1) <= 1e-12) {
@@ -1022,7 +1023,7 @@ export async function applyFinishSurfaceChipLoadFeedAsync(
       for (let i = 0; i < rawScales.length; i += 1) {
         const idx = start + i
         const rawScale = rawScales[i]
-        if (Number.isNaN(rawScale)) {
+        if (rawScale < 0) {
           moveChipLoadRatio[idx] = RAPID_CONTACT_SENTINEL
           quantizer.reset()
           continue
