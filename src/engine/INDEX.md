@@ -3,6 +3,7 @@
 Pure-logic CAM core. No React, no DOM. Everything here is testable in isolation. New features here **must** have unit tests.
 
 ## Top-level files
+- `bufferHash.ts` — shared exact 64-bit dual-FNV-1a full-buffer & float64 hashing (`createHash64`, `mixU32Hash`, `mixFloat64Hash`, `mixTypedViewHash`, `exactTypedViewSignature`, `formatHash64`) used for deterministic cache keys across toolpaths and simulation.
 - operations/operationChains.ts — linked CAM pass membership (2.5D pocket/edge and 3D `finish_surface`), order validation, `linkedSurfaceRestSettings`, and selected-run prerequisites.
 - `operations/toolChangeGrouping.ts` — DAG-safe Kahn priority-queue topological sort over operation dependencies that minimizes tool changes (active toolRef first, coarse-to-fine diameter second, input order tie-break) while keeping `#1316` `operationChain` blocks atomic.
 - `operations/toolChangeGrouping.test.ts` — unit tests for `groupByToolChange` and `groupCamPlanOperationsByTool` (setup dependencies, atomic chain blocks, exit-tool continuation, disabled chain members, mixed units, cycles, deterministic 400-node scale).
