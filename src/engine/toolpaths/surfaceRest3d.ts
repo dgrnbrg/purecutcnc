@@ -1176,7 +1176,7 @@ export async function planSurfaceRest3dAsync(
 
     const fringeCount = fringeRows.length
     if (fringeCount > 0) {
-      const fringeBatchSize = Math.max(512, Math.ceil(fringeCount / 6))
+      const fringeBatchSize = Math.max(64, Math.ceil(fringeCount / 6))
       const fringeJobs: ComputeJob<RestPlanDropJob>[] = []
       for (let start = 0; start < fringeCount; start += fringeBatchSize) {
         const end = Math.min(fringeCount, start + fringeBatchSize)

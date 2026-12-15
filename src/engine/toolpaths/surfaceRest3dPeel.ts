@@ -146,6 +146,168 @@ export function getPrecomputedSurfaceZForCellCutZ(
   return cellCutZ ? cellSurfaceZByCellCutZ.get(cellCutZ) : undefined
 }
 
+function unpackPackedPeelRuns(
+  runLengths: Int32Array,
+  runCoords: Float64Array,
+): SampledCutPoint[][] {
+  const runCount = runLengths.length
+  const out = new Array<SampledCutPoint[]>(runCount)
+  let cursor = 0
+  for (let r = 0; r < runCount; r += 1) {
+    const len = runLengths[r]
+    const run = new Array<SampledCutPoint>(len)
+    for (let i = 0; i < len; i += 1) {
+      const off = cursor * 4
+      run[i] = {
+        x: runCoords[off],
+        y: runCoords[off + 1],
+        z: runCoords[off + 2],
+        rotX: runCoords[off + 3],
+      }
+      cursor += 1
+    }
+    out[r] = run
+  }
+  return out
+}
+
+function packPeelRunsToBuffers(
+  runs: readonly (readonly SampledCutPoint[])[],
+): { runLengths: Int32Array; runCoords: Float64Array } {
+  const runLengths = new Int32Array(runs.length)
+  let totalPts = 0
+  for (let r = 0; r < runs.length; r += 1) {
+    runLengths[r] = runs[r].length
+    totalPts += runs[r].length
+  }
+  const runCoords = new Float64Array(totalPts * 4)
+  let cursor = 0
+  for (let r = 0; r < runs.length; r += 1) {
+    const run = runs[r]
+    for (let i = 0; i < run.length; i += 1) {
+      const pt = run[i]
+      const off = cursor * 4
+      runCoords[off] = pt.x
+      runCoords[off + 1] = pt.y
+      runCoords[off + 2] = pt.z
+      runCoords[off + 3] = pt.rotX
+      cursor += 1
+    }
+  }
+  return { runLengths, runCoords }
+}
+
+function exactTypedViewSignature(bytesView: ArrayBufferView): string {
+  const byteLen = bytesView.byteLength
+  if (byteLen === 0) return '0'
+  let h1 = (0x811c9dc5 ^ byteLen) | 0
+  let h2 = (0x9e3779b9 ^ byteLen) | 0
+  const wordLen = byteLen >>> 2
+  if ((bytesView.byteOffset & 3) === 0 && wordLen * 4 === byteLen) {
+    const words = new Uint32Array(bytesView.buffer, bytesView.byteOffset, wordLen)
+    for (let i = 0; i < wordLen; i += 1) {
+      const w = words[i]
+      h1 = Math.imul(h1 ^ w, 0x01000193)
+      h2 = Math.imul(h2 ^ (w + i), 0x85ebca6b)
+    }
+  } else {
+    const u8 = new Uint8Array(bytesView.buffer, bytesView.byteOffset, byteLen)
+    for (let i = 0; i < byteLen; i += 1) {
+      const b = u8[i]
+      h1 = Math.imul(h1 ^ b, 0x01000193)
+      h2 = Math.imul(h2 ^ (b + i), 0x85ebca6b)
+    }
+  }
+  return `${byteLen}:${(h1 >>> 0).toString(16)}-${(h2 >>> 0).toString(16)}`
+}
+
+const PEEL_HASH_F64 = new Float64Array(1)
+const PEEL_HASH_U32 = new Uint32Array(PEEL_HASH_F64.buffer)
+
+function exactContoursSignature(contours: readonly (readonly PeelPoint2D[])[]): string {
+  let h1 = (0x811c9dc5 ^ contours.length) | 0
+  let h2 = (0x9e3779b9 ^ contours.length) | 0
+  let totalPts = 0
+  for (let c = 0; c < contours.length; c += 1) {
+    const loop = contours[c]
+    totalPts += loop.length
+    h1 = Math.imul(h1 ^ loop.length, 0x01000193)
+    h2 = Math.imul(h2 ^ (loop.length + c), 0x85ebca6b)
+    for (let p = 0; p < loop.length; p += 1) {
+      PEEL_HASH_F64[0] = loop[p].x
+      h1 = Math.imul(h1 ^ PEEL_HASH_U32[0], 0x01000193)
+      h2 = Math.imul(h2 ^ PEEL_HASH_U32[1], 0x85ebca6b)
+      PEEL_HASH_F64[0] = loop[p].y
+      h1 = Math.imul(h1 ^ PEEL_HASH_U32[1], 0x01000193)
+      h2 = Math.imul(h2 ^ PEEL_HASH_U32[0], 0x85ebca6b)
+    }
+  }
+  return `${contours.length}:${totalPts}:${(h1 >>> 0).toString(16)}-${(h2 >>> 0).toString(16)}`
+}
+
+function doesMinCutZMatchWorkerFloor(
+  options: SurfaceRest3dPeelOptions,
+  asyncOptions: SurfaceRest3dPeelAsyncOptions | undefined,
+): boolean {
+  if (options.minCutZAtPoint === undefined) return true
+  if (asyncOptions?.floor === undefined) return false
+  const bbox = computeRegionsBBox(options.regions)
+  if (!bbox) return true
+  const floorPreds = buildPeelFloorPredicates(asyncOptions.floor)
+  const retainedCheck = reconstructPeelRetainedCheck(
+    asyncOptions.retainedBands ?? null,
+    options.tool as NormalizedTool,
+    asyncOptions.axialLeave ?? 0,
+  )
+  const workerFn = (pt: Point): number => {
+    const base = floorPreds.minCutZAtPoint(pt)
+    return retainedCheck ? Math.max(base, retainedCheck.requiredTipZ(pt.x, pt.y)) : base
+  }
+  for (let ix = 0; ix <= 2; ix += 1) {
+    const x = bbox.minX + ((bbox.maxX - bbox.minX) * ix) / 2
+    for (let iy = 0; iy <= 2; iy += 1) {
+      const y = bbox.minY + ((bbox.maxY - bbox.minY) * iy) / 2
+      const pt = { x, y }
+      const expected = options.minCutZAtPoint(pt)
+      const actual = workerFn(pt)
+      if (expected !== actual && !(Number.isFinite(expected) && Number.isFinite(actual) && Math.abs(expected - actual) <= 1e-6)) {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+function mergePackedPassChunks(
+  chunks: readonly { readonly runLengths: Int32Array; readonly runCoords: Float64Array }[],
+): { runLengths: Int32Array; runCoords: Float64Array } {
+  if (chunks.length === 0) {
+    return { runLengths: new Int32Array(0), runCoords: new Float64Array(0) }
+  }
+  if (chunks.length === 1) {
+    return { runLengths: chunks[0].runLengths, runCoords: chunks[0].runCoords }
+  }
+  let totalRuns = 0
+  let totalCoords = 0
+  for (let i = 0; i < chunks.length; i += 1) {
+    totalRuns += chunks[i].runLengths.length
+    totalCoords += chunks[i].runCoords.length
+  }
+  const runLengths = new Int32Array(totalRuns)
+  const runCoords = new Float64Array(totalCoords)
+  let rOff = 0
+  let cOff = 0
+  for (let i = 0; i < chunks.length; i += 1) {
+    const rl = chunks[i].runLengths
+    const rc = chunks[i].runCoords
+    runLengths.set(rl, rOff)
+    runCoords.set(rc, cOff)
+    rOff += rl.length
+    cOff += rc.length
+  }
+  return { runLengths, runCoords }
+}
+
 export function buildRestDropContextKey(
   baseContextKey: string | undefined,
   dropSetup: RestPlanDropSetup,
@@ -238,7 +400,9 @@ export interface RestPeelLinkPassJob {
   readonly layerIndex: number
   readonly isFinalPass: boolean
   readonly spacing: number
-  readonly runs: readonly SampledCutPoint[][]
+  readonly runLengths?: Int32Array
+  readonly runCoords?: Float64Array
+  readonly runs?: readonly SampledCutPoint[][]
 }
 
 export type RestPeelScanlineJob =
@@ -249,7 +413,9 @@ export type RestPeelScanlineJob =
 export interface RestPeelScanlineRunResult {
   readonly mode?: 'scanlines'
   readonly passArrayIndex: number
-  readonly runs: SampledCutPoint[][]
+  readonly runLengths: Int32Array
+  readonly runCoords: Float64Array
+  readonly runs?: SampledCutPoint[][]
 }
 
 export interface RestPeelLiftEndpointsResult {
@@ -1256,6 +1422,8 @@ export function createRestPeelScanlineKernelInstance(
     return cachedWorkerIsInsideRegions
   }
 
+  let scanCoordScratch = new Float64Array(4096)
+
   return {
     run(jobs: readonly ComputeJob<RestPeelScanlineJob>[]) {
       return jobs.map((job) => {
@@ -1266,10 +1434,13 @@ export function createRestPeelScanlineKernelInstance(
           }
         }
         if (job.payload.mode === 'linkPass') {
-          const { passArrayIndex, layerIndex, isFinalPass, spacing, runs } = job.payload
+          const { passArrayIndex, layerIndex, isFinalPass, spacing, runLengths, runCoords, runs } = job.payload
+          const resolvedRuns = runLengths && runCoords
+            ? unpackPackedPeelRuns(runLengths, runCoords)
+            : (runs ?? [])
           const localStepLevels = new Set<number>()
           const moves = linkCollectedRunsToPassMoves({
-            collectedRuns: runs,
+            collectedRuns: resolvedRuns,
             stockMap: workerStockMap,
             finalCutZ: workerFinalCutZ,
             effectiveMaxStepdown,
@@ -1319,7 +1490,21 @@ export function createRestPeelScanlineKernelInstance(
           return residualGrid.cellUpperResidual[idx] > minResidual
         }
 
-        const runs: SampledCutPoint[][] = []
+        const runLengthsList: number[] = []
+        let coordCursor = 0
+        const pushSampleCoord = (x: number, y: number, z: number, rotX: number): void => {
+          if (coordCursor + 4 > scanCoordScratch.length) {
+            const next = new Float64Array(Math.max(scanCoordScratch.length * 2, coordCursor + 4096))
+            next.set(scanCoordScratch.subarray(0, coordCursor), 0)
+            scanCoordScratch = next
+          }
+          scanCoordScratch[coordCursor] = x
+          scanCoordScratch[coordCursor + 1] = y
+          scanCoordScratch[coordCursor + 2] = z
+          scanCoordScratch[coordCursor + 3] = rotX
+          coordCursor += 4
+        }
+
         for (let ri = 0; ri < rows.length; ri += 1) {
           const rowSpec = rows[ri]
           const rotY = rowSpec.rotY
@@ -1331,15 +1516,18 @@ export function createRestPeelScanlineKernelInstance(
             const x2 = rawX2 < rowSpec.xMaxClip ? rawX2 : rowSpec.xMaxClip
             if (!(x2 - x1 > 1e-9)) continue
             const count = Math.min(MAX_SAMPLES_PER_INTERVAL, Math.max(2, Math.ceil((x2 - x1) / sampleStep)))
-            let currentRun: SampledCutPoint[] = []
+            let runStartCursor = coordCursor
+            let currentRunPts = 0
 
             for (let i = 0; i <= count; i += 1) {
               const rotX = x1 + ((x2 - x1) * i) / count
               const x = rotX * cosPos - rotY * sinPos
               const y = rotX * sinPos + rotY * cosPos
               if (!isPointPossiblyActive(x, y)) {
-                if (currentRun.length >= 2) runs.push(currentRun)
-                currentRun = []
+                if (currentRunPts >= 2) runLengthsList.push(currentRunPts)
+                else coordCursor = runStartCursor
+                runStartCursor = coordCursor
+                currentRunPts = 0
                 continue
               }
               const stock = sampleStockMapRaw(
@@ -1353,26 +1541,33 @@ export function createRestPeelScanlineKernelInstance(
                 y,
               )
               if (!Number.isFinite(stock)) {
-                if (currentRun.length >= 2) runs.push(currentRun)
-                currentRun = []
+                if (currentRunPts >= 2) runLengthsList.push(currentRunPts)
+                else coordCursor = runStartCursor
+                runStartCursor = coordCursor
+                currentRunPts = 0
                 continue
               }
               const surfaceZ = readCachedSurfaceZAt(x, y)
               if (!Number.isFinite(surfaceZ)) {
-                if (currentRun.length >= 2) runs.push(currentRun)
-                currentRun = []
+                if (currentRunPts >= 2) runLengthsList.push(currentRunPts)
+                else coordCursor = runStartCursor
+                runStartCursor = coordCursor
+                currentRunPts = 0
                 continue
               }
               const lifted = surfaceZ + axialLeave
               const pt = { x, y }
               if (!floorPredicates.hasMachinableSurface(pt, lifted)) {
-                if (currentRun.length >= 2) runs.push(currentRun)
-                currentRun = []
+                if (currentRunPts >= 2) runLengthsList.push(currentRunPts)
+                else coordCursor = runStartCursor
+                runStartCursor = coordCursor
+                currentRunPts = 0
                 continue
               }
               const targetFinal = Math.max(lifted, minCutZWithRetained(pt))
               if (isFinalPass) {
-                currentRun.push({ x, y, z: targetFinal, rotX })
+                pushSampleCoord(x, y, targetFinal, rotX)
+                currentRunPts += 1
                 continue
               }
               const zPeel = peelLayerTargetZ(stock, targetFinal, layerIndex, effectiveMaxStepdown)
@@ -1380,19 +1575,27 @@ export function createRestPeelScanlineKernelInstance(
                 ? stock
                 : peelLayerTargetZ(stock, targetFinal, layerIndex - 1, effectiveMaxStepdown)
               if (isPeelAirPoint(zPeel, stock) || isPeelAirPoint(zPeel, refStock)) {
-                if (currentRun.length >= 2) runs.push(currentRun)
-                currentRun = []
+                if (currentRunPts >= 2) runLengthsList.push(currentRunPts)
+                else coordCursor = runStartCursor
+                runStartCursor = coordCursor
+                currentRunPts = 0
                 continue
               }
-              currentRun.push({ x, y, z: zPeel, rotX })
+              pushSampleCoord(x, y, zPeel, rotX)
+              currentRunPts += 1
             }
-            if (currentRun.length >= 2) runs.push(currentRun)
+            if (currentRunPts >= 2) runLengthsList.push(currentRunPts)
+            else coordCursor = runStartCursor
           }
         }
 
         return {
           jobIndex: job.jobIndex,
-          payload: { passArrayIndex, runs },
+          payload: {
+            passArrayIndex,
+            runLengths: Int32Array.from(runLengthsList),
+            runCoords: scanCoordScratch.slice(0, coordCursor),
+          },
         }
       })
     },
@@ -2231,10 +2434,12 @@ export async function generateSurfaceRest3dPeelMovesAsync(
     throw abortError
   }
 
+  const floorCompatibleWithWorker = doesMinCutZMatchWorkerFloor(options, asyncOptions)
   const hasPoolAndSurface = Boolean(
     asyncOptions?.surfaceBatchPool
     && asyncOptions?.surfaceMesh
-    && asyncOptions?.heightMap,
+    && asyncOptions?.heightMap
+    && floorCompatibleWithWorker,
   )
 
   if (!hasPoolAndSurface) {
@@ -2418,7 +2623,7 @@ export async function generateSurfaceRest3dPeelMovesAsync(
     }
   }
 
-  const runsByPass: SampledCutPoint[][][] = passes.map(() => [])
+  const packedChunksByPass: Array<Array<{ readonly runLengths: Int32Array; readonly runCoords: Float64Array }>> = passes.map(() => [])
   let peelSetup: RestPeelScanlineSetup | null = null
   let peelContextKey: string | undefined
   let dropSetupForLift: RestPlanDropSetup | null = null
@@ -2574,38 +2779,24 @@ export async function generateSurfaceRest3dPeelMovesAsync(
     const hmFp = fingerprintHeightMap(heightMap)
     const tb = peelSetup.tool.taperedBall
     const toolSig = `${peelSetup.tool.type}:${peelSetup.tool.diameter}:${peelSetup.tool.radius}:${peelSetup.tool.vBitAngle ?? 'none'}:${tb ? `${tb.outerRadius},${tb.tipRadius},${tb.taperAngle},${tb.cuttingLength ?? 0}` : 'none'}`
-    let stockHash = (0x811c9dc5 ^ peelSetup.stockZ.length) >>> 0
-    const stockStep = Math.max(1, Math.floor(peelSetup.stockZ.length / 64))
-    for (let i = 0; i < peelSetup.stockZ.length; i += stockStep) {
-      const v = Math.round((Number.isFinite(peelSetup.stockZ[i]) ? peelSetup.stockZ[i] : 0) * 1e4) | 0
-      stockHash = Math.imul(stockHash ^ v, 0x01000193) >>> 0
-    }
-    let contourHash = (0x811c9dc5 ^ peelSetup.rotatedContours.length) >>> 0
-    for (let c = 0; c < peelSetup.rotatedContours.length; c += 1) {
-      const loop = peelSetup.rotatedContours[c]
-      contourHash = Math.imul(contourHash ^ loop.length, 0x01000193) >>> 0
-      const step = Math.max(1, Math.floor(loop.length / 16))
-      for (let p = 0; p < loop.length; p += step) {
-        contourHash = Math.imul(contourHash ^ (Math.round(loop[p].x * 1e4) | 0), 0x01000193) >>> 0
-        contourHash = Math.imul(contourHash ^ (Math.round(loop[p].y * 1e4) | 0), 0x01000193) >>> 0
-      }
-    }
+    const stockSig = exactTypedViewSignature(peelSetup.stockZ)
+    const winSig = exactTypedViewSignature(peelSetup.surfaceZWindow)
+    const contourSig = exactContoursSignature(peelSetup.rotatedContours)
     const extraSig = JSON.stringify({
       w: peelSetup.stockMapWidth,
       h: peelSetup.stockMapHeight,
       minX: peelSetup.stockMapMinX,
       minY: peelSetup.stockMapMinY,
       cs: peelSetup.stockMapCellSize,
-      stockLen: peelSetup.stockZ.length,
-      stockHash: stockHash.toString(16),
+      stockSig,
       win: [surfaceZColStart, surfaceZRowStart, surfaceZWidth, surfaceZHeight],
+      winSig,
       axialLeave: peelSetup.axialLeave,
       stepdown: peelSetup.effectiveMaxStepdown,
       sampleStep: peelSetup.sampleStep,
       cosPos: peelSetup.cosPos,
       sinPos: peelSetup.sinPos,
-      contours: peelSetup.rotatedContours.length,
-      contourHash: contourHash.toString(16),
+      contourSig,
       hasResidual: Boolean(peelSetup.residualGrid),
       floor: peelSetup.floor,
       retainedBands: peelSetup.retainedBands,
@@ -2626,7 +2817,16 @@ export async function generateSurfaceRest3dPeelMovesAsync(
     for (let i = 0; i < results.length; i += 1) {
       const res = results[i].payload
       if (res.mode === 'liftEndpoints' || res.mode === 'linkPass') continue
-      appendAll(runsByPass[res.passArrayIndex], res.runs)
+      if (res.runLengths && res.runCoords) {
+        if (res.runLengths.length > 0) {
+          packedChunksByPass[res.passArrayIndex].push({
+            runLengths: res.runLengths,
+            runCoords: res.runCoords,
+          })
+        }
+      } else if (res.runs && res.runs.length > 0) {
+        packedChunksByPass[res.passArrayIndex].push(packPeelRunsToBuffers(res.runs))
+      }
     }
   } else {
     const res = generateSurfaceRest3dPeelMoves(options)
@@ -2652,12 +2852,15 @@ export async function generateSurfaceRest3dPeelMovesAsync(
   const layerResults: SurfaceRest3dPeelLayerMoves[] = []
   const allMoves: ToolpathMove[] = []
 
+  const mergedPackedByPass: Array<{ readonly runLengths: Int32Array; readonly runCoords: Float64Array }> =
+    packedChunksByPass.map((chunks) => mergePackedPassChunks(chunks))
   const nonEmptyPassIndices: number[] = []
   let totalCollectedRuns = 0
   for (let p = 0; p < passes.length; p += 1) {
-    if (runsByPass[p].length > 0) {
+    const runCnt = mergedPackedByPass[p].runLengths.length
+    if (runCnt > 0) {
       nonEmptyPassIndices.push(p)
-      totalCollectedRuns += runsByPass[p].length
+      totalCollectedRuns += runCnt
     }
   }
 
@@ -2666,13 +2869,14 @@ export async function generateSurfaceRest3dPeelMovesAsync(
     && asyncOptions?.surfaceBatchPool
     && nonEmptyPassIndices.length >= 2
     && totalCollectedRuns >= 32
-    && (asyncOptions?.floor !== undefined || options.minCutZAtPoint === undefined),
+    && floorCompatibleWithWorker,
   )
 
   let linkedMovesByPass: Array<ToolpathMove[] | null> | null = null
   if (canParallelLinkPasses && peelSetup && asyncOptions?.surfaceBatchPool) {
     const linkJobs: ComputeJob<RestPeelScanlineJob>[] = nonEmptyPassIndices.map((passArrayIndex, jIdx) => {
       const pass = passes[passArrayIndex]
+      const packedPass = mergedPackedByPass[passArrayIndex]
       return {
         jobIndex: jIdx,
         payload: {
@@ -2681,7 +2885,8 @@ export async function generateSurfaceRest3dPeelMovesAsync(
           layerIndex: pass.layerIndex,
           isFinalPass: pass.isFinalPass,
           spacing: pass.spacing,
-          runs: runsByPass[passArrayIndex],
+          runLengths: packedPass.runLengths,
+          runCoords: packedPass.runCoords,
         },
       }
     })
@@ -2736,11 +2941,12 @@ export async function generateSurfaceRest3dPeelMovesAsync(
   for (let p = 0; p < passes.length; p += 1) {
     const pass = passes[p]
     const preLinked = linkedMovesByPass ? linkedMovesByPass[p] : null
+    const packedPass = mergedPackedByPass[p]
     const layerMoves = preLinked
-      ?? (runsByPass[p].length === 0
+      ?? (packedPass.runLengths.length === 0
         ? []
         : linkCollectedRunsToPassMoves({
-            collectedRuns: runsByPass[p],
+            collectedRuns: unpackPackedPeelRuns(packedPass.runLengths, packedPass.runCoords),
             stockMap: options.stockMap,
             finalCutZ: options.finalCutZ,
             effectiveMaxStepdown: plan.effectiveMaxStepdown,

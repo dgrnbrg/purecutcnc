@@ -380,18 +380,22 @@ function releaseStaging(
   }
 }
 
-function isSafeCoord(value: number): boolean {
-  return Number.isFinite(value) && Math.abs(value) <= MAX_SAFE_CLIPPER_COORD
+function isSafeCoord(value: number, maxCoord: number = MAX_SAFE_CLIPPER_COORD): boolean {
+  return Number.isFinite(value) && Math.abs(value) <= maxCoord
 }
 
-function pathsStats(paths: readonly ClipperPath[]): { totalPoints: number; safe: boolean } {
+function pathsStats(
+  paths: readonly ClipperPath[],
+  maxCoord: number = MAX_SAFE_CLIPPER_COORD,
+): { totalPoints: number; safe: boolean } {
+  if (!(maxCoord > 0)) return { totalPoints: 0, safe: false }
   let totalPoints = 0
   for (let i = 0; i < paths.length; i += 1) {
     const path = paths[i]
     totalPoints += path.length
     for (let k = 0; k < path.length; k += 1) {
       const pt = path[k]
-      if (!isSafeCoord(pt.X) || !isSafeCoord(pt.Y)) {
+      if (!isSafeCoord(pt.X, maxCoord) || !isSafeCoord(pt.Y, maxCoord)) {
         return { totalPoints: 0, safe: false }
       }
     }
@@ -721,11 +725,12 @@ export function executeClipperOffsetWasm(
   const effectiveMiter = Number.isFinite(miterLimit) && miterLimit > 0 ? miterLimit : DEFAULT_MITER_LIMIT
 
   const wasm = resolveActiveWasm()
-  if (!wasm || !Number.isFinite(delta) || Math.abs(delta) > MAX_SAFE_CLIPPER_COORD) {
+  const maxDisplacement = Math.ceil(Math.abs(delta) * Math.max(1, effectiveMiter))
+  if (!wasm || !Number.isFinite(delta) || maxDisplacement >= MAX_SAFE_CLIPPER_COORD) {
     return runOffsetFallback(paths, delta, joinType, endType, effectiveMiter, effectiveArcTol)
   }
 
-  const stats = pathsStats(paths)
+  const stats = pathsStats(paths, MAX_SAFE_CLIPPER_COORD - maxDisplacement)
   if (!stats.safe || stats.totalPoints === 0) {
     return runOffsetFallback(paths, delta, joinType, endType, effectiveMiter, effectiveArcTol)
   }
@@ -768,6 +773,23 @@ export function executeClipperOffsetWasm(
   }
 }
 
+function exactCrossProductSign(ax: number, by: number, bx: number, ay: number): number {
+  const p1 = ax * by
+  const p2 = bx * ay
+  const d = p1 - p2
+  const abs1 = Math.abs(p1)
+  const abs2 = Math.abs(p2)
+  if (abs1 <= Number.MAX_SAFE_INTEGER && abs2 <= Number.MAX_SAFE_INTEGER) {
+    return d === 0 ? 0 : d > 0 ? 1 : -1
+  }
+  const errBound = (abs1 + abs2) * 4.440892098500626e-16
+  if (Math.abs(d) > errBound) {
+    return d > 0 ? 1 : -1
+  }
+  const bigD = BigInt(ax) * BigInt(by) - BigInt(bx) * BigInt(ay)
+  return bigD === 0n ? 0 : bigD > 0n ? 1 : -1
+}
+
 export function pointInPolygonWasmScalar(
   px: number,
   py: number,
@@ -776,30 +798,43 @@ export function pointInPolygonWasmScalar(
   const cnt = path.length
   if (cnt < 3) return 0
   let result = 0
-  let ip = path[0]
+  const x0 = Math.round(path[0].X)
+  const y0 = Math.round(path[0].Y)
+  let ix = x0
+  let iy = y0
   for (let i = 1; i <= cnt; i += 1) {
-    const ipNext = i === cnt ? path[0] : path[i]
-    if (ipNext.Y === py) {
-      if (ipNext.X === px || (ip.Y === py && ((ipNext.X > px) === (ip.X < px)))) {
+    let nx: number
+    let ny: number
+    if (i === cnt) {
+      nx = x0
+      ny = y0
+    } else {
+      const pNext = path[i]
+      nx = Math.round(pNext.X)
+      ny = Math.round(pNext.Y)
+    }
+    if (ny === py) {
+      if (nx === px || (iy === py && ((nx > px) === (ix < px)))) {
         return -1
       }
     }
-    if ((ip.Y < py) !== (ipNext.Y < py)) {
-      if (ip.X >= px) {
-        if (ipNext.X > px) {
+    if ((iy < py) !== (ny < py)) {
+      if (ix >= px) {
+        if (nx > px) {
           result = 1 - result
         } else {
-          const d = (ip.X - px) * (ipNext.Y - py) - (ipNext.X - px) * (ip.Y - py)
-          if (d === 0) return -1
-          if ((d > 0) === (ipNext.Y > ip.Y)) result = 1 - result
+          const s = exactCrossProductSign(ix - px, ny - py, nx - px, iy - py)
+          if (s === 0) return -1
+          if ((s > 0) === (ny > iy)) result = 1 - result
         }
-      } else if (ipNext.X > px) {
-        const d = (ip.X - px) * (ipNext.Y - py) - (ipNext.X - px) * (ip.Y - py)
-        if (d === 0) return -1
-        if ((d > 0) === (ipNext.Y > ip.Y)) result = 1 - result
+      } else if (nx > px) {
+        const s = exactCrossProductSign(ix - px, ny - py, nx - px, iy - py)
+        if (s === 0) return -1
+        if ((s > 0) === (ny > iy)) result = 1 - result
       }
     }
-    ip = ipNext
+    ix = nx
+    iy = ny
   }
   return result
 }

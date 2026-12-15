@@ -173,11 +173,52 @@ async function main(): Promise<void> {
   )
   assert.equal(closedLine.length, 2, 'etClosedLine should offset both sides into outer + inner ring')
 
-  // 5. Coordinate safety: <= 2^52 runs in WASM losslessly; > 2^52 falls back to JS clipper-lib
+  // 5. Coordinate safety: <= 2^30 runs in WASM losslessly; > 2^30 (or offset pushing > 2^30) falls back to JS clipper-lib
+  const nearSafeMax = rect(2 ** 30 - 20_000, -(2 ** 30) + 20_000, 10_000, 10_000)
+  const nearSafeUnion = executeClipperBooleanWasm([nearSafeMax], [], ClipperLib.ClipType.ctUnion)
+  assert.equal(nearSafeUnion.length, 1)
+  assert.equal(clipperAreaWasm(nearSafeUnion[0]), 100_000_000)
+
+  const nearSafeOffsetFallback = executeClipperOffsetWasm(
+    [rect(2 ** 30 - 1_000, -(2 ** 30) + 1_000, 1_000, 1_000)],
+    2 ** 29,
+    ClipperLib.JoinType.jtMiter,
+    ClipperLib.EndType.etClosedPolygon,
+    4.0,
+  )
+  setClipper2WasmDisabledForTest(true)
+  const nearSafeOffsetJs = executeClipperOffsetWasm(
+    [rect(2 ** 30 - 1_000, -(2 ** 30) + 1_000, 1_000, 1_000)],
+    2 ** 29,
+    ClipperLib.JoinType.jtMiter,
+    ClipperLib.EndType.etClosedPolygon,
+    4.0,
+  )
+  setClipper2WasmDisabledForTest(false)
+  assert.deepEqual(nearSafeOffsetFallback, nearSafeOffsetJs, 'offset exceeding 2^30 must match JS clipper-lib fallback')
+
   const largeSafe = rect(2 ** 52 - 200, 0, 100, 100)
   const largeSafeUnion = executeClipperBooleanWasm([largeSafe], [], ClipperLib.ClipType.ctUnion)
   assert.equal(largeSafeUnion.length, 1)
   assert.equal(clipperAreaWasm(largeSafeUnion[0]), 10_000)
+
+  // 5b. Exact 128-bit PointInPolygon cross-product parity above 53-bit Float64 product threshold
+  const largeDiagTri: ClipperPath = [
+    { X: 0, Y: 0 },
+    { X: 200_000_003, Y: 200_000_001 },
+    { X: 0, Y: 200_000_001 },
+  ]
+  // Exact cross-product at (100_000_001, 100_000_000) is -1 (strictly outside), whereas naive Float64 rounds to 0 (-1).
+  assert.equal(
+    pointInPolygonWasm({ X: 100_000_001, Y: 100_000_000 }, largeDiagTri),
+    0,
+    'pointInPolygonWasm must classify strictly-outside near-collinear large-coord point as 0 (outside), not -1',
+  )
+  assert.equal(
+    pointInPolygonWasm({ X: 100_000_001, Y: 100_000_001 }, largeDiagTri),
+    1,
+    'pointInPolygonWasm must classify strictly-inside near-collinear large-coord point as 1 (inside)',
+  )
 
   // > 2^52 falls back to JS clipper-lib (whose RangeTest invokes ClipperLib.Error for > hiRange)
   const huge = rect(2 ** 53, 0, 100, 100)
@@ -189,7 +230,36 @@ async function main(): Promise<void> {
   }
   assert.equal(fellBackToJs, true, '> 2^52 coordinates must fall back to JS clipper-lib')
 
-  // 6. Test disable/reset & memory leak check (all result allocations freed)
+  // 6. Segregated free-list trailing-block reuse (>16 same-bin probes + larger trailing free block must not underflow)
+  {
+    const { readFileSync } = await import('node:fs')
+    const rawBytes = readFileSync(new URL('./clipper2_simd128.wasm', import.meta.url))
+    const rawInst = new WebAssembly.Instance(new WebAssembly.Module(rawBytes), {}).exports as unknown as {
+      wasm_alloc(bytes: number): number
+      wasm_free(ptr: number): void
+      wasm_allocated_bytes(): number
+    }
+    const smallPtrs: number[] = []
+    const guardPtrs: number[] = []
+    for (let i = 0; i < 20; i += 1) {
+      const pSmall = rawInst.wasm_alloc(256) // 272B block (bin 9)
+      const pGuard = rawInst.wasm_alloc(32)  // prevent coalescing
+      assert.ok(pSmall !== 0 && pGuard !== 0)
+      smallPtrs.push(pSmall)
+      guardPtrs.push(pGuard)
+    }
+    const trailingPtr = rawInst.wasm_alloc(384) // 400B block (also bin 9) at g_heap_end
+    assert.ok(trailingPtr !== 0)
+    rawInst.wasm_free(trailingPtr)
+    for (const p of smallPtrs) rawInst.wasm_free(p)
+    const reusedPtr = rawInst.wasm_alloc(304) // 320B needed (bin 9); skips 16x272B probes, must reuse 400B trailing block
+    assert.ok(reusedPtr !== 0, 'k_malloc must reuse larger trailing free block without unsigned underflow')
+    rawInst.wasm_free(reusedPtr)
+    for (const g of guardPtrs) rawInst.wasm_free(g)
+    assert.equal(rawInst.wasm_allocated_bytes(), 0, 'all raw allocator blocks must coalesce back to 0 allocated bytes')
+  }
+
+  // 7. Test disable/reset & memory leak check (all result allocations freed)
   const beforeMem = getClipper2WasmMemoryStats()
   for (let iter = 0; iter < 50; iter += 1) {
     executeClipperBooleanWasm(subj, clip, ClipperLib.ClipType.ctDifference)

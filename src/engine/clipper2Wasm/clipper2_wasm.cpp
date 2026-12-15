@@ -263,6 +263,14 @@ void* k_malloc(uint32_t bytes) {
     }
   }
 
+  if (found_addr == 0u && g_last_blk_size >= needed) {
+    uint32_t last_addr = g_heap_end - g_last_blk_size;
+    BlockHeader* last = reinterpret_cast<BlockHeader*>(static_cast<uintptr_t>(last_addr));
+    if ((last->size_and_flags & kBlockAllocFlag) == 0u) {
+      found_addr = last_addr;
+    }
+  }
+
   if (found_addr != 0u) {
     BlockHeader* blk = reinterpret_cast<BlockHeader*>(static_cast<uintptr_t>(found_addr));
     uint32_t blk_size = blk->size_and_flags & kBlockSizeMask;
@@ -294,7 +302,7 @@ void* k_malloc(uint32_t bytes) {
     return reinterpret_cast<void*>(static_cast<uintptr_t>(found_addr + kBlockHdrBytes));
   }
 
-  if (g_last_blk_size > 0u) {
+  if (g_last_blk_size > 0u && g_last_blk_size < needed) {
     uint32_t last_addr = g_heap_end - g_last_blk_size;
     BlockHeader* last = reinterpret_cast<BlockHeader*>(static_cast<uintptr_t>(last_addr));
     if ((last->size_and_flags & kBlockAllocFlag) == 0u) {
@@ -428,10 +436,14 @@ void free(void* ptr) {
 } // extern "C"
 
 void* operator new(std::size_t size) {
-  return k_malloc(static_cast<uint32_t>(size));
+  void* ptr = k_malloc(static_cast<uint32_t>(size));
+  if (!ptr) __builtin_trap();
+  return ptr;
 }
 void* operator new[](std::size_t size) {
-  return k_malloc(static_cast<uint32_t>(size));
+  void* ptr = k_malloc(static_cast<uint32_t>(size));
+  if (!ptr) __builtin_trap();
+  return ptr;
 }
 void operator delete(void* ptr) noexcept {
   k_free(ptr);

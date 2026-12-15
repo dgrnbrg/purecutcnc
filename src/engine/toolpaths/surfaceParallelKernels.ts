@@ -698,7 +698,16 @@ export function registerAllSurfaceParallelKernels(): void {
           && isNumericSequence(p.stepLevelsArr)
         )
       }
-      return p.mode !== 'liftEndpoints' && p.mode !== 'linkPass' && p.passArrayIndex === expectedJob.payload.passArrayIndex && Array.isArray(p.runs)
+      if (p.mode === 'liftEndpoints' || p.mode === 'linkPass') return false
+      if (p.passArrayIndex !== expectedJob.payload.passArrayIndex) return false
+      if (p.runLengths !== undefined || p.runCoords !== undefined) {
+        return (
+          isNumericSequence(p.runLengths)
+          && isNumericSequence(p.runCoords)
+          && p.runCoords.length % 4 === 0
+        )
+      }
+      return Array.isArray(p.runs)
     },
   })
 

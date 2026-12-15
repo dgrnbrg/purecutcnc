@@ -1631,6 +1631,95 @@ async function testAsyncRestPlanAndPeelZeroCoordinatorSupport(): Promise<void> {
       assert(smallAsync.moves[i].from.z === smallSync.moves[i].from.z, `small fallback move[${i}].from.z mismatch`)
       assert(smallAsync.moves[i].to.z === smallSync.moves[i].to.z, `small fallback move[${i}].to.z mismatch`)
     }
+
+    // Regression 1: custom minCutZAtPoint closure without asyncOptions.floor (or diverging from floor) must match sync peel
+    const customFloorFn = (pt: { x: number; y: number }): number => (pt.x >= 9 && pt.x <= 15 ? 8.8 : 4.0)
+    const customClosureOpts = {
+      stockMap,
+      finalCutZ: cachedFinalCutZ,
+      tool,
+      operation: op,
+      units: 'mm' as const,
+      effectiveMaxStepdown: asyncPlan.peelPlan?.effectiveMaxStepdown,
+      spacing: 0.6,
+      regions: asyncPlan.restRegions,
+      rasterMask: asyncPlan.rasterMask,
+      precomputedCellFinal: asyncPlan.cellCutZ,
+      safeZ: 15,
+      angleDeg: 0,
+      minCutZAtPoint: customFloorFn,
+      maxResidualDepth: asyncPlan.maxResidualDepth,
+      includeFinalPass: false,
+    }
+    const customSync = generateSurfaceRest3dPeelMoves(customClosureOpts)
+    liftPeelMovesWithSupportBatch(customSync.moves, syncSupport, axialLeave, customFloorFn, customSync.stepLevels)
+    const customAsyncNoFloor = await generateSurfaceRest3dPeelMovesAsync(customClosureOpts, {
+      surfaceBatchPool: provider,
+      surfaceMesh: { positions, index },
+      heightMap,
+      support: syncSupport,
+      axialLeave,
+      contextKey: 'm1-custom-no-floor',
+    })
+    assert(
+      customAsyncNoFloor.moves.length === customSync.moves.length,
+      `custom minCutZAtPoint (no floor) move count mismatch: ${customAsyncNoFloor.moves.length} vs ${customSync.moves.length}`,
+    )
+    const customAsyncDivergingFloor = await generateSurfaceRest3dPeelMovesAsync(customClosureOpts, {
+      surfaceBatchPool: provider,
+      surfaceMesh: { positions, index },
+      heightMap,
+      support: syncSupport,
+      axialLeave,
+      floor, // diverges from customFloorFn in x=[9..15]
+      contextKey: 'm1-custom-diverging-floor',
+    })
+    assert(
+      customAsyncDivergingFloor.moves.length === customSync.moves.length,
+      `custom minCutZAtPoint (diverging floor) move count mismatch: ${customAsyncDivergingFloor.moves.length} vs ${customSync.moves.length}`,
+    )
+
+    // Regression 2: localized stockZ interior mutation between 64-stride samples must not poison peelContextKey
+    const mutatedStockMap = buildSurfaceInProcessStockMap({
+      heightMap,
+      initialStockZ: 10.0,
+      passes: [],
+    })
+    mutatedStockMap.stockZ.set(stockMap.stockZ)
+    const oldStockStride = Math.max(1, Math.floor(mutatedStockMap.stockZ.length / 64))
+    for (let i = 0; i < mutatedStockMap.stockZ.length; i += 1) {
+      if (i % oldStockStride === 0) continue
+      mutatedStockMap.stockZ[i] = 5.73
+    }
+    const installsBeforeStockMutate = peelPool.stats().installs
+    const mutatedAsync = await generateSurfaceRest3dPeelMovesAsync(
+      {
+        ...customClosureOpts,
+        stockMap: mutatedStockMap,
+        minCutZAtPoint: floorPredicates.minCutZAtPoint,
+      },
+      {
+        surfaceBatchPool: provider,
+        surfaceMesh: { positions, index },
+        heightMap,
+        support: syncSupport,
+        axialLeave,
+        floor,
+        contextKey: 'm1-test-ctx',
+      },
+    )
+    const mutatedSync = generateSurfaceRest3dPeelMoves({
+      ...customClosureOpts,
+      stockMap: mutatedStockMap,
+      minCutZAtPoint: floorPredicates.minCutZAtPoint,
+    })
+    liftPeelMovesWithSupportBatch(mutatedSync.moves, syncSupport, axialLeave, floorPredicates.minCutZAtPoint, mutatedSync.stepLevels)
+    if (mutatedAsync.moves.length > 0 && installsBeforeStockMutate > 0) {
+      assert(
+        mutatedAsync.moves.length === mutatedSync.moves.length,
+        `localized stockZ mutation poisoned peelContextKey: async=${mutatedAsync.moves.length} vs sync=${mutatedSync.moves.length}`,
+      )
+    }
   } finally {
     await dropPool.dispose()
     await peelPool.dispose()
