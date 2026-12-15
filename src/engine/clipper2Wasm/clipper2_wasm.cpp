@@ -34,13 +34,15 @@
 /* Trap-only abort hooks (keeps zero WASI stdio imports) & 16-byte allocator  */
 /* -------------------------------------------------------------------------- */
 
+#ifdef _LIBCPP_ABI_NAMESPACE
 namespace std {
-inline namespace __2 {
+inline namespace _LIBCPP_ABI_NAMESPACE {
 void __libcpp_verbose_abort(char const*, ...) noexcept {
   __builtin_trap();
 }
-} // namespace __2
+} // namespace _LIBCPP_ABI_NAMESPACE
 } // namespace std
+#endif
 
 extern "C" {
 
