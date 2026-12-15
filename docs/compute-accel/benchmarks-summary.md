@@ -16,8 +16,8 @@ Equal-weighted averages (geometric mean in parentheses) across `ONLAY_10`, `JOIN
 | **`v2 04`** (+ Tiled CPU Sim & GPU Replay) | `7.30x` (`6.05x`) | `9.88x` (`7.43x`) | `3.90x` / `4.17x` |
 | **`v3 04`** (Pre-`v4` Clipper2 + peel lift) | `6.28x` (`5.67x`) | `8.58x` (`7.08x`) | `4.30x` / `4.70x` |
 | **`v4 04`** (Surgical regression & serial-wall pass) | `11.09x` (`10.82x`) | `15.77x` (`14.85x`) | `10.13x` / `12.40x` |
-| **`v5 04`** (Post-processing offload, parallel SAB heightmap & shared SoA) | **`12.12x`** (`11.77x`) | **`17.65x`** (`16.75x`) | **`11.21x` / `14.56x`** |
-| **`v5 04` vs. `v4 04`** *(Incremental delta)* | **`1.09x`** (`1.09x`) | **`1.13x`** (`1.13x`) | **`1.11x` / `1.17x`** |
+| **`v5 04`** (Post-processing offload, parallel SAB heightmap & shared SoA; `d2d9a6cc`) | **`12.07x`** (`11.69x`) | **`17.34x`** (`16.42x`) | **`11.10x` / `14.24x`** |
+| **`v5 04` vs. `v4 04`** *(Incremental delta)* | **`1.08x`** (`1.08x`) | **`1.11x`** (`1.11x`) | **`1.10x` / `1.15x`** |
 
 ---
 
@@ -35,11 +35,11 @@ Equal-weighted averages (geometric mean in parentheses) across `ONLAY_10`, `JOIN
 
 | Production STL (`Triangles`) | `v5 04` vs. `base` (Cold / Warm) | `v5 04` vs. `v4 04` (Cold / Warm) | Move Parity vs. `v4 04` |
 | :--- | :---: | :---: | :---: |
-| **`ONLAY_10`** (`347k`) | **`12.40x` / `21.65x`** | `1.02x` / `1.02x` | Exact (`100%`) |
-| **`JOIN_04+05`** (`396k`) | **`7.78x` / `9.64x`** | `1.05x` / `1.10x` | Exact (`100%`) |
-| **`JOIN_29+30`** (`750k`) | **`13.15x` / `16.68x`** | **`1.17x` / `1.28x`** | Exact (`100%`) |
-| **`ONLAY_01`** (`750k`) | **`15.15x` / `22.63x`** | `1.11x` / `1.13x` | Exact (`100%`) |
-| **Equal-Weighted Avg (Geom)** | **`12.12x` (`11.77x`) / `17.65x` (`16.75x`)** | **`1.09x` (`1.09x`) / `1.13x` (`1.13x`)** | **Exact (`100%`)** |
+| **`ONLAY_10`** (`347k`) | **`12.34x` / `20.94x`** | `1.02x` / `0.98x` | Exact (`100%`) |
+| **`JOIN_04+05`** (`396k`) | **`7.54x` / `9.34x`** | `1.02x` / `1.07x` | Exact (`100%`) |
+| **`JOIN_29+30`** (`750k`) | **`13.26x` / `16.36x`** | **`1.18x` / `1.25x`** | Exact (`100%`) |
+| **`ONLAY_01`** (`750k`) | **`15.15x` / `22.71x`** | `1.11x` / `1.14x` | Exact (`100%`) |
+| **Equal-Weighted Avg (Geom)** | **`12.07x` (`11.69x`) / `17.34x` (`16.42x`)** | **`1.08x` (`1.08x`) / `1.11x` (`1.11x`)** | **Exact (`100%`)** |
 
 ---
 
@@ -58,20 +58,20 @@ Equal-weighted averages (geometric mean in parentheses) across `ONLAY_10`, `JOIN
 
 | GPU Architecture (Backend) | 4-STL Avg Render | 4-STL Avg Readback (`gl.RED`) | `minTopZ` Parity |
 | :--- | :---: | :---: | :---: |
-| **Apple M4 Max** (ANGLE Metal, **`v5 04`**) | **`35.19x`** (`29.93x` geom) | **`34.95x`** (`30.13x` geom) | `100%` exact |
+| **Apple M4 Max** (ANGLE Metal, **`v5 04`**) | **`33.40x`** (`28.41x` geom) | **`34.03x`** (`29.35x` geom) | `100%` exact |
 | **NVIDIA RTX 2070 SUPER** (ANGLE D3D11) | **`84.85x`** (`154.19x` peak) | **`88.00x`** (`147.70x` peak) | `100%` exact |
 
 ---
 
-## 6. Synthetic `B1`–`B8` Matrix (`v4 04` vs. `base`)
+## 6. Synthetic `B1`–`B8` Matrix (`v5 04` M4 Max / `v4 04` i5-9600K vs. `base`)
 
-| Workload | Apple M4 Max (`6w`) | Intel Core i5-9600K (`4w`) | Move Parity |
+| Workload | Apple M4 Max (`6w`, `v5 04`) | Intel Core i5-9600K (`4w`, `v4 04`) | Move Parity |
 | :--- | :---: | :---: | :---: |
-| `B1` Parallel (`53k`) / `B2` Scallop (`53k`) | `3.07x` / `3.02x` | `2.58x` / `2.77x` | Exact |
-| `B3` Waterline (`53k`) / `B4` V-bit 60° WL (`53k`) | `1.92x` / `1.36x` | `1.80x` / `1.31x` | Exact |
-| `B5` Undercut Rough (`94k`) / `B8` Cone 401 | `1.74x` / `2.65x` | `1.34x` / `2.13x` | Exact (`B8`) |
-| `B6` Sim Replay D1200 / `B7` Sim Verify D1200 | `4.46x` / `3.27x` | `2.03x` / `2.06x` | Exact |
-| **Equal-Weighted Avg (`B1`–`B8`)** | **`2.69x`** (`2.52x` geom) | **`2.00x`** (`1.94x` geom) | — |
+| `B1` Parallel (`53k`) / `B2` Scallop (`53k`) | `3.30x` / `3.21x` | `2.58x` / `2.77x` | Exact |
+| `B3` Waterline (`53k`) / `B4` V-bit 60° WL (`53k`) | `2.04x` / `1.32x` | `1.80x` / `1.31x` | Exact |
+| `B5` Undercut Rough (`94k`) / `B8` Cone 401 | `1.67x` / `2.78x` | `1.34x` / `2.13x` | Exact (`B8`) |
+| `B6` Sim Replay D1200 / `B7` Sim Verify D1200 | `4.35x` / `3.36x` | `2.03x` / `2.06x` | Exact |
+| **Equal-Weighted Avg (`B1`–`B8`)** | **`2.75x`** (`2.58x` geom) | **`2.00x`** (`1.94x` geom) | — |
 
 ---
 
