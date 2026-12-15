@@ -1,0 +1,104 @@
+# Shipping Recommendation: Streams 01–04 (Road-to-1.0 Core Stack)
+
+**Recommendation:** Ship **Streams 01–04** (`PR #47`, `PR #48`, `PR #52`, `PR #53`) as a clean, linear, Road-to-1.0 stack, and keep **Stream 05** (`PR #54`, opt-in LAN Compute Cluster) deferred / post-1.0.
+
+Across two completely different hardware architectures (`Apple M4 Max` macOS ARM64 and `Intel Core i5-9600K` + `NVIDIA RTX 2070 SUPER` Windows 11 x64), Streams `01`–`04` deliver **`11x–16x` 3D CAM speedups**, **`35x–88x` WebGL2 GPU heightfield simulation replay**, **100% cross-OS deterministic move parity**, and **zero `PROJECT.md` Road-to-1.0 scope violations**. Physical Gigabit LAN testing (`Stream 05`) confirmed exact parity and clean reverse-offload gating, but showed thin net headroom over `4` local `v4` desktop cores (`1.10x` Warm at `2w`, `0.93x` at `4w`)—confirming Streams `01`–`04` capture nearly all practical value for 1.0 users.
+
+All performance figures below are **relative multiples** against `agentco/compute-accel/base` (`9128cbc2`) or the preceding stream (`n = 5` on Apple M4 Max; `n = 5` `v4 04` vs. `n = 3` matched `base` on Intel i5-9600K).
+
+---
+
+## 1. PR-by-PR Plan & Value Summary
+
+### PR 1 — Stream 01: WASM SIMD Mesh Kernel & Unified Pyramid (`PR #47`, `4d0264b1`)
+- **What it does:** Adds the hardened WebAssembly SIMD mesh drop/slice kernel (`meshSimdWasm`, with automatic Relaxed SIMD → `simd128` → JS fallback), unifies four duplicate heightmap pyramids into one `reach >= 8` Max-Z pyramid, adds WeakMap mesh fingerprinting, and upgrades `ConstantScallop` to Dial bucketing.
+- **Why it is valuable:** Delivers an immediate **`1.64x` Cold / `1.71x` Warm** 4-STL CAM speedup on a single thread with zero worker-pool complexity, establishing the fast inner loop that every downstream worker multiplies.
+
+### PR 2 — Stream 02: Multiplexed `<=6`-Worker `ComputePool` & SAB (`PR #48`, `27a98049`)
+- **What it does:** Introduces one shared, memory-governed (`512 MiB` LRU) multiplexed `ComputePool` capped at `<= 6` workers (`min(6, max(1, cores - 2))`), `SharedArrayBuffer` backing for `HeightMap.data`, chunked `AtomicsWorkQueue` claims, and `COOP`/`COEP` headers.
+- **Why it is valuable:** Pure infrastructure (`1.00x–1.01x` incremental on its own), designed to prevent the `v1` 80-worker explosion and per-batch clone overhead so Streams `03` and `04` scale cleanly within browser/tablet memory budgets.
+
+### PR 3 — Stream 03 (`v4`): Parallel 3D CAM, Clipper2 WASM SIMD & Serial-Wall Removal (`PR #52`, `248d4309`)
+- **What it does:** Parallelizes 3D roughing (including non-trochoidal per-level emission + `safeLinkCheck` + feed), 3D finishing, 3D rest planning/peeling/pass-linking (flat TypedArray buffers, zero-mesh peel setup, warm `rest-plan-drops` endpoint lifting), stock maps, and async ball-contact refresh. Replaces `O(N·V)` brute-force peel containment with an `O(1)` 2-bit raster mask, caches completed prior operations per snapshot (`linkedRest`), vendors unaltered Boost-1.0 Clipper2 C++ (`CLIPPER2_HI_PRECISION=0`, `±2^30` guard, hardened `O(1)` free-list), uses zero-alloc JS + `WeakMap` AABB + 128-bit `BigInt` fallback for `pointInPolygon`, and uses exact 64-bit buffer signatures for warm cache keys.
+- **Why it is valuable:** The primary CAM payoff—**`6.69x` Cold / `9.15x` Warm incremental** over Stream 02 (**`10.73x` Cold / `16.04x` Warm cumulative** vs. `base` on Apple M4 Max), with zero light-STL regressions and `4.77x` lower coordinator serial floor vs. `v3`.
+
+### PR 4 — Stream 04 (`v4`): Tiled CPU Sim/Verify & WebGL2 GPU Heightfield Replay (`PR #53`, `41d9afc9`)
+- **What it does:** Adds modular tiled multi-worker CPU Simulation/Verify (`B6`: `4.46x`, `B7`: `3.27x` on M4 Max), full WebGL2 GPU heightfield material removal (`gpuReplay.ts`) with order-independent depth-packed winner IDs, persistent `gl.RED` PBO async readback, idle ANGLE D3D11 shader prewarm, `MessageChannel` fast PBO polling, and `P0` tapered-ball shank/9th-tool fixes.
+- **Why it is valuable:** Turns Detail-1200 simulation playback from seconds into interactive frames—**`34.66x` render / `34.23x` readback** on Apple M4 Max (ANGLE Metal) and **`84.85x` render / `88.00x` readback** on NVIDIA RTX 2070 SUPER (ANGLE D3D11)—with `100%` exact `minTopZ` parity and clean CPU fallback.
+
+---
+
+## 2. Line-of-Code (LoC) Impact Across Streams 01–04
+
+Measured directly via `git diff --numstat` across `9128cbc2` → `4d0264b1` → `27a98049` → `248d4309` → `41d9afc9`. Vendored unaltered upstream Boost-1.0 Clipper2 C++ (`12` files) is separated from authored production and test code.
+
+| Stream (PR) | Total Diff (`+Add / -Del`) | Authored Prod (Net) | Tests (Net) | Vendored Upstream |
+| :--- | :---: | :---: | :---: | :---: |
+| **01** (`#47`) vs. `base` | `35f` (`+11,937 / -616`) | `27f` (`+8,486`) | `8f` (`+2,835`) | `0` |
+| **02** (`#48`) vs. `01` | `28f` (`+6,572 / -1,428`) | `21f` (`+3,431`) | `7f` (`+1,713`) | `0` |
+| **03** (`#52`) vs. `02` | `81f` (`+29,049 / -2,849`) | `62f` (`+14,745`) | `7f` (`+2,819`) | `12f` (`+8,636`) |
+| **04** (`#53`) vs. `03` | `44f` (`+13,987 / -2,179`) | `36f` (`+7,767`) | `8f` (`+4,041`) | `0` |
+| **Total `01`–`04`** vs. `base` | **`162f`** (`+61,437 / -6,964`) | **`123f` (`+34,429`)** | **`27f` (`+11,408`)** | **`12f` (`+8,636`)** |
+
+---
+
+## 3. Benchmark Summaries by Stream
+
+### 3.1 4-STL CAM Rollup by Stream (Apple M4 Max, `6` Sub-Workers)
+
+| Stream (PR) | Mode | Overall Cold (Avg / Geom) | Overall Warm (Avg / Geom) |
+| :--- | :---: | :---: | :---: |
+| **01** (`#47`) vs. `base` | Cumul = Incr | `1.64x` (`1.60x`) | `1.71x` (`1.67x`) |
+| **02** (`#48`) vs. `01` | Incremental | `1.00x` (`1.00x`) | `1.01x` (`1.01x`) |
+| **03** (`#52`) vs. `02` | Incremental | **`6.69x`** (`6.52x`) | **`9.15x`** (`8.93x`) |
+| **04** (`#53`) vs. `03` (CAM) | Incremental | `1.03x` (`1.03x`) | `0.99x` (`0.99x`) |
+| **04** (`#53`) vs. `base` (CAM) | **Cumulative** | **`11.09x`** (`10.82x`) | **`15.77x`** (`14.85x`) |
+
+### 3.2 Final `01`–`04` Stack Across Hardware Architectures
+
+| Hardware Architecture | 4-STL CAM Cold (Avg / Wall) | 4-STL CAM Warm (Avg / Wall) | `B1`–`B8` Matrix | GPU Replay (Render / Readback) |
+| :--- | :---: | :---: | :---: | :---: |
+| **Apple M4 Max** (`16` cores, `6w`, Metal) | **`11.09x` / `10.13x`** | **`15.77x` / `12.40x`** | **`2.69x`** (`2.52x` geom) | **`34.66x` / `34.23x`** |
+| **Intel i5-9600K + RTX 2070 SUPER** (`6` cores, `4w`, D3D11) | **`10.71x` / `9.82x`** | **`13.56x` / `11.06x`** | **`2.00x`** (`1.94x` geom) | **`84.85x` / `88.00x`** |
+
+---
+
+## 4. Per-Operation Breakdowns (`opRough`, `opRoot`, `opRest`)
+
+### 4.1 Per-Stream Cumulative Per-Op Progression (Apple M4 Max, 4-STL Equal-Weighted Avg vs. `base`)
+
+| Stream (PR) | `opRough` (Cold / Warm) | `opRoot` (Cold / Warm) | `opRest` (Cold / Warm) |
+| :--- | :---: | :---: | :---: |
+| **01** (`#47`) | `1.01x` / `1.19x` | `1.36x` / `1.93x` | `1.70x` / `1.73x` |
+| **02** (`#48`) | `1.02x` / `1.20x` | `1.40x` / `1.91x` | `1.72x` / `1.76x` |
+| **03** (`#52`) | **`2.76x` / `5.15x`** | **`1.80x` / `4.16x`** | **`14.71x` / `17.98x`** |
+| **04** (`#53`) | **`2.83x` / `5.19x`** | **`1.90x` / `4.11x`** | **`14.76x` / `17.71x`** |
+
+### 4.2 Final `04` Per-Op Breakdown by Hardware Architecture (4-STL Avg vs. `base`)
+
+| CPU Architecture | `opRough` (Cold / Warm) | `opRoot` (Cold / Warm) | `opRest` (Cold / Warm) |
+| :--- | :---: | :---: | :---: |
+| **Apple M4 Max** (`6w`) | `2.83x` / **`5.19x`** | `1.90x` / **`4.11x`** | `14.76x` / **`17.71x`** |
+| **Intel Core i5-9600K** (`4w`) | `2.61x` / **`4.89x`** | `2.22x` / **`4.51x`** | `14.42x` / **`14.96x`** |
+
+### 4.3 Final `04` Per-STL Warm Per-Op Multiples (`M4 Max` | `i5-9600K`)
+
+| Production STL (`Tris`) | Overall Warm (`M4` \| `i5`) | `opRough` Warm (`M4` \| `i5`) | `opRoot` Warm (`M4` \| `i5`) | `opRest` Warm (`M4` \| `i5`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`ONLAY_10`** (`347k`) | `21.29x` \| `19.18x` | `5.14x` \| `3.53x` | `4.83x` \| `4.44x` | `23.39x` \| `20.83x` |
+| **`JOIN_04+05`** (`396k`) | `8.77x` \| `7.90x` | `3.49x` \| `3.27x` | `3.33x` \| `3.78x` | `11.08x` \| `9.70x` |
+| **`JOIN_29+30`** (`750k`) | `13.05x` \| `11.56x` | `8.94x` \| `9.01x` | `2.98x` \| `3.28x` | `14.54x` \| `12.75x` |
+| **`ONLAY_01`** (`750k`) | `19.97x` \| `15.57x` | `3.19x` \| `3.76x` | `5.31x` \| `6.54x` | `21.85x` \| `16.56x` |
+
+---
+
+## 5. Post-Shipping Next Steps (Post-LAN-Validation)
+
+With bidirectional physical Gigabit LAN validation complete, the remaining high-signal follow-ups on top of Streams `01`–`04` are strictly **incremental** multipliers:
+
+| Follow-Up Opportunity | Realistic Incremental `6w` Gain (M4 Max) | Scope & Effort |
+| :--- | :---: | :--- |
+| **1. Coordinator post-processing offload** (`optimizeLinearMoves`, chip-load feed, tiny `fringeJobs`) | **`1.23x–1.44x` Warm** (`~15.3x–17.9x` cum.) | Heavy `500k+`-move rest passes; medium effort, highest Warm ROI |
+| **2. Cold-start parallelization** (HeightMap rasterization + `ExactCutterSupport` BVH build) | **`1.26x–1.36x` Cold** light / **`1.09x–1.10x`** heavy (`1.00x` Warm) | First-load UX only; medium effort |
+| **3. Opt-in `Stream 05` LAN (`#54`, post-1.0)** | `1.10x` Warm (`2w` i5→M4) today; tighten wire-cost weight | Best reserved for `1–2w` tablets or after #1 shrinks serial floor |
+| **4. Future WebGPU dense grid sweeps** | Revisit once WebGPU is baseline on Safari/iPadOS & Tauri | `restPlanDrops` only; blocked by current WebGL2 browser target |

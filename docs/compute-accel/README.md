@@ -2,6 +2,7 @@
 
 A concise engineering retrospective on accelerating PureCutCNC's 3D CAM, simulation, and verification pipeline from baseline to **12x+ wall-time reduction** (and **35x–49x** GPU heightfield replay) without sacrificing determinism or browser portability.
 
+- **PR-by-PR shipping recommendation (`01`–`04` + LoC & per-op breakdowns):** [shipping-recommendation.md](shipping-recommendation.md)
 - **Relative-multiple benchmark breakdown:** [benchmarks-summary.md](benchmarks-summary.md)
 - **Abandoned paths, technique trade-offs, determinism & constraints:** [architecture-and-tradeoffs.md](architecture-and-tradeoffs.md)
 - **Archived engineering plans, audits & raw reports:** [plans/INDEX.md](plans/INDEX.md)
@@ -68,7 +69,7 @@ Remaining opportunities carry modest local Amdahl ceilings compared to the `12.4
 | **Cold-start parallelization** (HeightMap + BVH) — heavy STLs Cold | `13.5%–14%` of Cold (`0%` Warm) | `1.09x–1.10x` Cold | `1.16x` Cold |
 | **Coordinator post-processing** (`optimizeLinearMoves`, chip-load, tiny fringes) | `40%–65%` of remaining `56%` serial floor | `1.23x–1.44x` Warm (`1.7x–2.2x` at `12w`) | `2.28x` (at `∞` cores, `0` serial) |
 
-1. **Ship `Streams 01–04` first (Road-to-1.0 clean):** Local WASM SIMD + `<=6w` pool + WebGL2 GPU replay already deliver `11x–16x` CAM and `35x–88x` GPU replay across both ARM64 and x64 with zero network overhead; keep `Stream 05` LAN opt-in/post-1.0 for `1–2w` tablets or tighter break-even thresholds.
+1. **Ship `Streams 01–04` first (Road-to-1.0 clean; physical LAN validation complete):** Local WASM SIMD + `<=6w` pool + WebGL2 GPU replay already deliver `11x–16x` CAM and `35x–88x` GPU replay across both ARM64 and x64 with zero network overhead; keep `Stream 05` LAN opt-in/post-1.0 for `1–2w` tablets or tighter break-even thresholds (see [shipping-recommendation.md](shipping-recommendation.md)).
 2. **Cold-start parallelization:** Parallelize initial heightmap rasterization and `ExactCutterSupport` BVH construction to improve first-load responsiveness on light STLs (`~1.26x–1.36x` Cold; `1.00x` Warm).
 3. **Coordinator post-processing:** Vectorize or chunk `optimizeLinearMoves` and `applyFinishSurfaceChipLoadFeed` on `500k+`-move rest passes, and threshold tiny `fringeJobs` in `planSurfaceRest3dAsync` (`~1.23x–1.44x` local `6w` Warm; also needed before LAN offload can beat `4w` desktop local cores).
 4. **Future WebGPU grid sweeps:** Revisit GPU offload only for dense unpruned grid sweeps (`restPlanDrops`) if WebGPU becomes a baseline browser/Tauri requirement.
