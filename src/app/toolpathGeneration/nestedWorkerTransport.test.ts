@@ -31,6 +31,7 @@ import assert from 'node:assert/strict'
 
 import { registerComputeKernel } from '../../engine/computePool/protocol'
 import type { ComputeKernel } from '../../engine/computePool/protocol'
+import { attachComputeSubWorkerScope } from '../../engine/computePool/subWorkerRunner'
 import {
   getOrBuildCachedArtifact,
   getWorkerGeometryCacheStats,
@@ -467,6 +468,61 @@ async function runTests(): Promise<void> {
     const probeResult = await transport.probe()
     assert.equal(probeResult.ok, true, `probe failed: ${probeResult.detail}`)
     await transport.dispose()
+  }
+
+  // 9. Default parentLockName stays stable on first lock cycle (lockCycle === 0).
+  {
+    const locks = new FakeLockManager()
+    const transport = createNestedWorkerTransport({
+      availableParallelism: 4,
+      locks,
+      workerFactory: () => createFakeSubWorker({ locks }).parentSide,
+    })
+    const initialLockName = transport.parentLockName
+    const pool = transport.getOrCreatePool(DOUBLE_KERNEL, { maxWorkers: 2 })
+    const out = await pool.runBatch([{ jobIndex: 0, payload: 5 }, { jobIndex: 1, payload: 6 }], { setup: 2 })
+    assert.deepEqual(out, [{ jobIndex: 0, payload: 10 }, { jobIndex: 1, payload: 12 }])
+    assert.equal(
+      transport.parentLockName,
+      initialLockName,
+      'initial parentLockName must not mutate on the first lock acquisition',
+    )
+    assert.equal(locks.isHeld(initialLockName), true, 'initial parentLockName must be held')
+    await transport.dispose()
+  }
+
+  // 10. Rejected startupPromise in subWorkerRunner does not deadlock incoming messages.
+  {
+    const replies: unknown[] = []
+    const scope: ComputeSubWorkerScope = {
+      postMessage(message: unknown) {
+        replies.push(message)
+      },
+      onmessage: null,
+      onmessageerror: null,
+      close() {},
+    }
+    const runner = attachComputeSubWorkerScope(scope, {
+      label: 'startup-reject-test',
+      locks: null,
+      disableLeaseTimer: true,
+      startupPromise: Promise.reject(new Error('simulated wasm startup failure')),
+    })
+    scope.onmessage?.({
+      data: {
+        kind: 'install',
+        kernelId: COMPUTE_SUB_WORKER_ECHO_KERNEL_ID,
+        protocolVersion: 1,
+        epoch: 1,
+        setup: null,
+      },
+    } as MessageEvent<unknown>)
+    await new Promise((r) => setTimeout(r, 20))
+    const installed = replies.find(
+      (r) => typeof r === 'object' && r !== null && (r as { kind?: string }).kind === 'installed',
+    )
+    assert.ok(installed, 'sub-worker must still handle install after startupPromise rejects')
+    runner.dispose()
   }
 
   console.log('src/app/toolpathGeneration/nestedWorkerTransport.test.ts: all assertions passed')

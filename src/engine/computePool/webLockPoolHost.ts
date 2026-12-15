@@ -127,8 +127,8 @@ export function createWebLockPoolHost(options: WebLockPoolHostOptions = {}): Web
       startPingLoop()
       return Promise.resolve()
     }
-    const nextLockName = lockCycle === 0 && options.parentLockName !== undefined
-      ? options.parentLockName
+    const nextLockName = lockCycle === 0
+      ? currentParentLockName
       : generateLockName(lockNamePrefix)
     lockCycle += 1
     currentParentLockName = nextLockName

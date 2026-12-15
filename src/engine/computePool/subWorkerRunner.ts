@@ -191,9 +191,14 @@ export function attachComputeSubWorkerScope(
   let startupReady = readyPromise === null
   let messageChain: Promise<void> = readyPromise === null
     ? Promise.resolve()
-    : readyPromise.then(() => {
-        startupReady = true
-      })
+    : readyPromise.then(
+        () => {
+          startupReady = true
+        },
+        () => {
+          startupReady = true
+        },
+      )
 
   const handleMessage = (raw: unknown): void => {
     if (closed) return
