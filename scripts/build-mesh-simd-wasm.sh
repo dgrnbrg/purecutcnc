@@ -17,9 +17,14 @@
 #   - src/engine/meshSimdWasm/mesh_kernel_simd128.wasm (-msimd128)
 #   - src/engine/meshSimdWasm/mesh_kernel_relaxed.wasm (-msimd128 -mrelaxed-simd)
 # Compiles src/engine/meshSimdWasm/mesh_kernel.c via Clang wasm32 (-O3
-# -nostdlib -fno-builtin) and always links deterministically via
-# scripts/link-wasm-obj.ts, then checks binary size (< 150 KB),
-# WebAssembly.validate(), and SHA-256 parity (--check).
+# -ffreestanding -nostdlib -fno-builtin) and links deterministically via
+# wasm-ld (from pinned wasi-sdk-35.0 or LLVM lld), then checks binary size
+# (< 150 KB), WebAssembly.validate(), and SHA-256 parity (--check).
+#
+# Toolchain prerequisite (for rebuilding or running --check):
+#   Install wasi-sdk-35.0 (https://github.com/WebAssembly/wasi-sdk/releases/tag/wasi-sdk-35)
+#   to /opt/wasi-sdk or ~/.local/wasi-sdk (or set WASI_SDK_PATH, or set
+#   CLANG_WASM + WASM_LD).
 
 set -euo pipefail
 
@@ -35,9 +40,30 @@ if [[ "${1:-}" == "--check" ]]; then
   CHECK_ONLY=1
 fi
 
+find_wasi_sdk() {
+  if [[ -n "${WASI_SDK_PATH:-}" && -d "$WASI_SDK_PATH" ]]; then
+    echo "$WASI_SDK_PATH"
+    return 0
+  fi
+  local candidate
+  for candidate in /opt/wasi-sdk "$HOME/.local/wasi-sdk" /usr/local/wasi-sdk; do
+    if [[ -d "$candidate" && -x "$candidate/bin/clang" && -x "$candidate/bin/wasm-ld" ]]; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+WASI_SDK="$(find_wasi_sdk || true)"
+
 find_clang() {
   if [[ -n "${CLANG_WASM:-}" && -x "$CLANG_WASM" ]]; then
     echo "$CLANG_WASM"
+    return 0
+  fi
+  if [[ -n "$WASI_SDK" && -x "$WASI_SDK/bin/clang" ]]; then
+    echo "$WASI_SDK/bin/clang"
     return 0
   fi
   if [[ -x "/opt/homebrew/opt/llvm/bin/clang" ]]; then
@@ -48,7 +74,32 @@ find_clang() {
     echo "clang"
     return 0
   fi
-  echo "build-mesh-simd-wasm: error: no clang compiler found (set CLANG_WASM)" >&2
+  echo "build-mesh-simd-wasm: error: no clang compiler found (install wasi-sdk-35.0 or set CLANG_WASM)" >&2
+  return 1
+}
+
+find_wasm_ld() {
+  if [[ -n "${WASM_LD:-}" && -x "$WASM_LD" ]]; then
+    echo "$WASM_LD"
+    return 0
+  fi
+  if [[ -n "$WASI_SDK" && -x "$WASI_SDK/bin/wasm-ld" ]]; then
+    echo "$WASI_SDK/bin/wasm-ld"
+    return 0
+  fi
+  if [[ -x "/opt/homebrew/opt/lld/bin/wasm-ld" ]]; then
+    echo "/opt/homebrew/opt/lld/bin/wasm-ld"
+    return 0
+  fi
+  if [[ -x "/opt/homebrew/opt/llvm/bin/wasm-ld" ]]; then
+    echo "/opt/homebrew/opt/llvm/bin/wasm-ld"
+    return 0
+  fi
+  if command -v wasm-ld >/dev/null 2>&1; then
+    command -v wasm-ld
+    return 0
+  fi
+  echo "build-mesh-simd-wasm: error: no wasm-ld linker found (install wasi-sdk-35.0 or lld, or set WASM_LD)" >&2
   return 1
 }
 
@@ -61,6 +112,7 @@ sha256_of() {
 }
 
 CLANG="$(find_clang)"
+WASM_LD_BIN="$(find_wasm_ld)"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
@@ -70,10 +122,11 @@ build_target() {
   shift 2
   local obj="$TMP_DIR/${label}.o"
   local built="$TMP_DIR/${label}.wasm"
-  local linker_used="scripts/link-wasm-obj.ts"
+  local linker_used="$WASM_LD_BIN"
 
   "$CLANG" \
     --target=wasm32 \
+    -ffreestanding \
     -O3 \
     -nostdlib \
     -fno-builtin \
@@ -86,7 +139,16 @@ build_target() {
     -c "$SRC" \
     -o "$obj"
 
-  (cd "$REPO_ROOT" && ./node_modules/.bin/tsx "$REPO_ROOT/scripts/link-wasm-obj.ts" "$obj" "$built" --stack-size=65536)
+  "$WASM_LD_BIN" \
+    --no-entry \
+    --export-dynamic \
+    --export=__heap_base \
+    --stack-first \
+    -z stack-size=65536 \
+    --strip-all \
+    --gc-sections \
+    "$obj" \
+    -o "$built"
 
   local size_bytes
   size_bytes="$(wc -c < "$built" | tr -d ' ')"
