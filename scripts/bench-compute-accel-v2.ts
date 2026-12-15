@@ -51,6 +51,8 @@ interface CliArgs {
   lanUrl: string | null
   lanToken: string | null
   lanStlName: string
+  rootStepover: number | null
+  restStepover: number | null
   outPath: string | null
   comparePath: string | null
   printLanIps: boolean
@@ -131,6 +133,8 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
   let lanUrl: string | null = null
   let lanToken: string | null = null
   let lanStlName = 'JOIN_29+30'
+  let rootStepover: number | null = null
+  let restStepover: number | null = null
   let outPath: string | null = null
   let comparePath: string | null = null
   let printLanIps = false
@@ -169,6 +173,22 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
       case '--lan-stl':
         lanStlName = argv[++i] ?? lanStlName
         break
+      case '--root-stepover': {
+        const parsed = Number.parseFloat(argv[++i] ?? '')
+        if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 1) {
+          throw new Error('--root-stepover must be a fraction in (0, 1], e.g. 0.07')
+        }
+        rootStepover = parsed
+        break
+      }
+      case '--rest-stepover': {
+        const parsed = Number.parseFloat(argv[++i] ?? '')
+        if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 1) {
+          throw new Error('--rest-stepover must be a fraction in (0, 1], e.g. 0.08')
+        }
+        restStepover = parsed
+        break
+      }
       case '--out':
         outPath = resolve(argv[++i] ?? 'bench-results.json')
         break
@@ -212,6 +232,8 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
     lanUrl,
     lanToken,
     lanStlName,
+    rootStepover,
+    restStepover,
     outPath,
     comparePath,
     printLanIps,
@@ -648,7 +670,12 @@ async function loadRepoEngine(repoRoot: string): Promise<RepoEngineContext> {
   }
 }
 
-function build3OpRestProject(engine: RepoEngineContext, mesh: BinaryMesh, runTag: string) {
+function build3OpRestProject(
+  engine: RepoEngineContext,
+  mesh: BinaryMesh,
+  runTag: string,
+  stepovers?: { readonly root?: number; readonly rest?: number },
+) {
   const { surfaceTestProject } = engine.modules.surfaceSlopeFixtures
   const freshPositions = new Float32Array(mesh.positions)
   const freshIndex = new Uint32Array(mesh.index)
@@ -727,7 +754,7 @@ function build3OpRestProject(engine: RepoEngineContext, mesh: BinaryMesh, runTag
     target,
     pocketPattern: 'parallel' as const,
     pocketAngle: 0,
-    stepover: 0.12,
+    stepover: stepovers?.root ?? 0.12,
     stepdown: 0.08,
     stockToLeaveAxial: 0,
     stockToLeaveRadial: 0,
@@ -739,7 +766,7 @@ function build3OpRestProject(engine: RepoEngineContext, mesh: BinaryMesh, runTag
     id: `op-rest-${runTag}`,
     name: 'TBN Rest',
     toolRef: taperedSixteenth.id,
-    stepover: 0.15,
+    stepover: stepovers?.rest ?? 0.15,
     chainLink: { rootId: opRoot.id, role: 'rest' as const },
   }
   const project = { ...p, operations: [opRough, opRoot, opRest] }
@@ -1478,9 +1505,13 @@ async function runLanSuite(args: CliArgs, engine: RepoEngineContext) {
   if (!stlPath) {
     throw new Error(`--suite lan requires ${targetSpec.candidates.join(' or ')} inside --stl-dir ${args.stlDir}`)
   }
+  const lanStepovers = {
+    root: args.rootStepover ?? 0.07,
+    rest: args.restStepover ?? 0.08,
+  }
   const mesh = loadBinaryOrAsciiStl(stlPath)
   console.log(`\n=== [Suite: Bidirectional LAN Offload on ${targetSpec.key} (${mesh.tris.toLocaleString()} tris)] ===`)
-  console.log(`  Remote peer URL: ${args.lanUrl}`)
+  console.log(`  Remote peer URL: ${args.lanUrl} | Stepovers: opRoot=${round2(lanStepovers.root * 100)}%, opRest=${round2(lanStepovers.rest * 100)}%`)
 
   const { createLanWorkerRouterBridge } = engine.modules.lanBridgeMod
   const { computeProtocol } = engine.modules
@@ -1575,7 +1606,7 @@ async function runLanSuite(args: CliArgs, engine: RepoEngineContext) {
     try {
       console.log(`  -> local_${w}w_alone (n=${args.iterations})...`)
       engine.clearAllCaches()
-      await runWorkloadOnce(build3OpRestProject(engine, mesh, `l${w}-warmup`), `l${w}-warmup`, localPool.provider, simPool?.source)
+      await runWorkloadOnce(build3OpRestProject(engine, mesh, `l${w}-warmup`, lanStepovers), `l${w}-warmup`, localPool.provider, simPool?.source)
 
       const cCam: number[] = []
       const cRough: number[] = []
@@ -1589,7 +1620,7 @@ async function runLanSuite(args: CliArgs, engine: RepoEngineContext) {
       for (let i = 0; i < args.iterations; i += 1) {
         engine.clearAllCaches()
         const tag = `l${w}-cold-${i}-${Date.now()}`
-        const r = await runWorkloadOnce(build3OpRestProject(engine, mesh, tag), tag, localPool.provider, simPool?.source)
+        const r = await runWorkloadOnce(build3OpRestProject(engine, mesh, tag, lanStepovers), tag, localPool.provider, simPool?.source)
         cCam.push(r.camTotalMs)
         cRough.push(r.roughMs)
         cRoot.push(r.rootFinishMs)
@@ -1602,7 +1633,7 @@ async function runLanSuite(args: CliArgs, engine: RepoEngineContext) {
 
       engine.clearAllCaches()
       const warmTag = `l${w}-warm`
-      const warmBundle = build3OpRestProject(engine, mesh, warmTag)
+      const warmBundle = build3OpRestProject(engine, mesh, warmTag, lanStepovers)
       await runWorkloadOnce(warmBundle, warmTag, localPool.provider, simPool?.source)
 
       const wCam: number[] = []
@@ -1667,7 +1698,7 @@ async function runLanSuite(args: CliArgs, engine: RepoEngineContext) {
         engine.clearAllCaches()
         const firstTag = `lan${w}-first-${Date.now()}`
         const firstRun = await runWorkloadOnce(
-          build3OpRestProject(engine, mesh, firstTag),
+          build3OpRestProject(engine, mesh, firstTag, lanStepovers),
           firstTag,
           lanSurfaceProvider,
           simPool?.source,
@@ -1712,7 +1743,7 @@ async function runLanSuite(args: CliArgs, engine: RepoEngineContext) {
           bridge.resetInstalledContexts()
           const tag = `lan${w}-cold-${i}-${Date.now()}`
           const r = await runWorkloadOnce(
-            build3OpRestProject(engine, mesh, tag),
+            build3OpRestProject(engine, mesh, tag, lanStepovers),
             tag,
             lanSurfaceProvider,
             simPool?.source,
@@ -1731,7 +1762,7 @@ async function runLanSuite(args: CliArgs, engine: RepoEngineContext) {
         engine.clearAllCaches()
         bridge.resetInstalledContexts()
         const lanWarmTag = `lan${w}-warm`
-        const lanWarmBundle = build3OpRestProject(engine, mesh, lanWarmTag)
+        const lanWarmBundle = build3OpRestProject(engine, mesh, lanWarmTag, lanStepovers)
         const lanWarmSeed = await runWorkloadOnce(lanWarmBundle, lanWarmTag, lanSurfaceProvider, simPool?.source, bridge)
         assertLanParity(`local_${w}w_plus_lan-warm-seed`, lanWarmSeed)
 
@@ -1805,8 +1836,9 @@ async function runLanSuite(args: CliArgs, engine: RepoEngineContext) {
   }
 
   return {
-    workload: `${targetSpec.key} (${mesh.tris} tris, 3-op rest + CPU Verify D1200)`,
+    workload: `${targetSpec.key} (${mesh.tris} tris, 3-op rest [root=${round2(lanStepovers.root * 100)}%, rest=${round2(lanStepovers.rest * 100)}%] + CPU Verify D1200)`,
     remoteUrl: args.lanUrl,
+    stepovers: lanStepovers,
     configs,
   }
 }
