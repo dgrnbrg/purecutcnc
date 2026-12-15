@@ -173,12 +173,6 @@ export interface ComputeWorkerSource<TSetup = unknown, TJob = unknown, TResult =
   create(index: number): ComputeWorkerPort<TSetup, TJob, TResult>
 }
 
-export type WorkerPort<TSetup = unknown, TJob = unknown, TResult = unknown> =
-  ComputeWorkerPort<TSetup, TJob, TResult>
-
-export type WorkerPortSource<TSetup = unknown, TJob = unknown, TResult = unknown> =
-  ComputeWorkerSource<TSetup, TJob, TResult>
-
 export interface ComputePoolOptions {
   readonly maxWorkers?: number
   readonly maxBufferBytes?: number
