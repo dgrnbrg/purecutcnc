@@ -75,7 +75,7 @@ export interface GetOrBuildCachedArtifactOptions<T> {
 }
 
 interface CacheEntry {
-  readonly bytes: number
+  bytes: number
   readonly value: unknown
   readonly onEvict?: (value: unknown) => void
 }
@@ -198,6 +198,25 @@ function freezeCachedArtifact<T>(value: T, visited = new WeakSet<object>()): Rea
     freezeCachedArtifact(record[key], visited)
   }
   return Object.freeze(value)
+}
+
+/** Return `true` when `key` is resident in the cache without mutating stats or LRU order. */
+export function hasCachedArtifact(key: string): boolean {
+  return entries.has(key)
+}
+
+/**
+ * Adjust the accounted byte size of a resident cache entry (e.g., when
+ * transferring shared WASM handle ownership to another live cache entry on eviction).
+ */
+export function adjustCachedArtifactBytesDelta(key: string, deltaBytes: number): void {
+  if (!Number.isFinite(deltaBytes) || deltaBytes === 0) return
+  const entry = entries.get(key)
+  if (!entry) return
+  const nextBytes = Math.max(64, Math.ceil(entry.bytes + deltaBytes))
+  const appliedDelta = nextBytes - entry.bytes
+  entry.bytes = nextBytes
+  residentBytes = Math.max(0, residentBytes + appliedDelta)
 }
 
 /** Look up an already-cached artifact without building on miss. */

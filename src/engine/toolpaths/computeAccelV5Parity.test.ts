@@ -67,7 +67,12 @@ import {
 } from './exactCutterSupport'
 import { buildSurfaceInProcessStockMap } from './surfaceStockMap'
 import { normalizeToolForProject } from './geometry'
-import { clearWorkerGeometryCache, getWorkerGeometryCacheStats } from './workerGeometryCache'
+import {
+  clearWorkerGeometryCache,
+  getOrBuildCachedArtifact,
+  getWorkerGeometryCacheStats,
+  WORKER_GEOMETRY_CACHE_MAX_BYTES,
+} from './workerGeometryCache'
 import { computeOperationToolpath, computeOperationToolpathAsync } from './generateOperation'
 import { surfaceTestProject } from '../../test/surfaceSlopeFixtures'
 import type { ToolpathMove, ToolpathResult } from './types'
@@ -246,6 +251,44 @@ async function testOptimizeLinearMovesAsyncParity(pool: TestPoolHandle, hostileP
   assert.deepEqual(asyncOut.bounds, syncOut.bounds, 'async optimizeLinearMoves must match sync bounds bit-for-bit')
   assert.deepEqual(hostileOut.moves, syncOut.moves, 'hostile out-of-order optimizeLinearMoves must match sync')
   assert.deepEqual(hostileOut.bounds, syncOut.bounds, 'hostile out-of-order bounds must match sync')
+
+  // Edge-case regression: NaN vs undefined in feedScale & rotaryA must match JS !== semantics,
+  // and gentle curves crossing chunk boundaries must match serial left-to-right collinearity exactly.
+  const nanMoves: ToolpathMove[] = []
+  for (let i = 0; i < LINEAR_MOVE_OPTIMIZE_PARALLEL_THRESHOLD + 64; i += 1) {
+    nanMoves.push({
+      kind: 'cut',
+      from: { x: i, y: 0, z: 0, a: i % 2 === 0 ? Number.NaN : undefined },
+      to: { x: i + 1, y: 0, z: 0, a: i % 2 === 0 ? Number.NaN : undefined },
+      feedScale: i % 2 === 0 ? Number.NaN : undefined,
+    })
+  }
+  const nanInput: ToolpathResult = { operationId: 'opt-nan', moves: nanMoves, warnings: [], bounds: null }
+  const nanSync = optimizeLinearMoves(nanInput)
+  const nanAsync = await optimizeLinearMovesAsync(nanInput, { surfaceBatchPool: pool.provider })
+  assert.equal(nanAsync.moves.length, nanSync.moves.length, 'NaN vs undefined feedScale/rotaryA move count must match sync')
+
+  const curveMoves: ToolpathMove[] = []
+  let cx = 0
+  let cy = 0
+  let angle = 0
+  for (let i = 0; i < LINEAR_MOVE_OPTIMIZE_PARALLEL_THRESHOLD + 64; i += 1) {
+    const nx = cx + Math.cos(angle)
+    const ny = cy + Math.sin(angle)
+    curveMoves.push({ kind: 'cut', from: { x: cx, y: cy, z: 0 }, to: { x: nx, y: ny, z: 0 } })
+    cx = nx
+    cy = ny
+    angle += 0.6e-9
+  }
+  const curveInput: ToolpathResult = { operationId: 'opt-curve', moves: curveMoves, warnings: [], bounds: null }
+  const curveSync = optimizeLinearMoves(curveInput)
+  const curveAsync = await optimizeLinearMovesAsync(curveInput, { surfaceBatchPool: hostilePool.provider })
+  assert.equal(curveAsync.moves.length, curveSync.moves.length, 'gentle curve move count must match sync across chunk boundaries')
+  assert.deepEqual(curveAsync.bounds, curveSync.bounds, 'gentle curve bounds must match sync')
+  for (let i = 0; i < curveSync.moves.length; i += 1) {
+    assert.equal(curveAsync.moves[i].from.x, curveSync.moves[i].from.x, `curve from.x mismatch at ${i}`)
+    assert.equal(curveAsync.moves[i].to.x, curveSync.moves[i].to.x, `curve to.x mismatch at ${i}`)
+  }
 
   console.log('  PASS: optimizeLinearMovesAsync chunk-boundary & hostile-order parity')
 }
@@ -501,6 +544,33 @@ async function testBuildHeightMapAsyncParity(pool: TestPoolHandle): Promise<void
   })
   assert.notEqual(hm3, hm1, 'getCachedHeightMapAsync must invalidate on interior Z perturbation')
 
+  // Regression: repeated buildHeightMapAsync calls with identical contextKey must write to
+  // their own fresh SABs (never reusing a stale SAB cached on setup).
+  const hmRepeat1 = await buildHeightMapAsync(mesh.positions, mesh.index, bbox, cellSize, undefined, {
+    surfaceBatchPool: pool.provider,
+    contextKey: 'hm-repeat-sab',
+  })
+  const hmRepeat2 = await buildHeightMapAsync(mesh.positions, mesh.index, bbox, cellSize, undefined, {
+    surfaceBatchPool: pool.provider,
+    contextKey: 'hm-repeat-sab',
+  })
+  assert.notEqual(hmRepeat2.data, hmRepeat1.data)
+  for (let i = 0; i < hmRepeat1.data.length; i += 1) {
+    assert.equal(hmRepeat2.data[i], hmRepeat1.data[i], `repeated SAB heightmap mismatch at ${i}`)
+  }
+
+  // Regression: partial options.window crossing horizontal row-band boundaries must match sync.
+  const winOpts = { window: { minRow: 45, maxRow: 315, minCol: 30, maxCol: 330 }, trackCellRise: true }
+  const syncWin = buildHeightMap(mesh.positions, mesh.index, bbox, cellSize, winOpts)
+  const asyncWin = await buildHeightMapAsync(mesh.positions, mesh.index, bbox, cellSize, winOpts, {
+    surfaceBatchPool: pool.provider,
+    contextKey: 'hm-window-parity',
+  })
+  assert.equal(asyncWin.cellRise, syncWin.cellRise, 'windowed cellRise must match sync')
+  for (let i = 0; i < syncWin.data.length; i += 1) {
+    assert.equal(asyncWin.data[i], syncWin.data[i], `windowed heightmap mismatch at ${i}`)
+  }
+
   console.log('  PASS: buildHeightMapAsync SAB vs. non-SAB, wallCoverage & cache invalidation parity')
 }
 
@@ -533,7 +603,13 @@ async function testSharedExactCutterSupportAndDeferredBallContact(pool: TestPool
   assert.equal(hasCachedExactCutterSupport(mesh, hm, ballTool), false)
   const ballSupport = buildExactCutterSupport(mesh, hm, ballTool)
   assert.ok(ballSupport !== null)
+  const hitsBeforeCheck = getWorkerGeometryCacheStats().hits
   assert.equal(hasCachedExactCutterSupport(mesh, hm, ballTool), true)
+  assert.equal(
+    getWorkerGeometryCacheStats().hits,
+    hitsBeforeCheck,
+    'hasCachedExactCutterSupport must not mutate cache hit stats',
+  )
 
   const bytesAfterBall = getWorkerGeometryCacheStats().residentBytes
   const tbnSupport = buildExactCutterSupport(mesh, hm, tbnTool)
@@ -546,6 +622,25 @@ async function testSharedExactCutterSupportAndDeferredBallContact(pool: TestPool
   assert.ok(
     bytesAfterTbn - bytesAfterBall < bytesAfterBall * 0.5,
     `expected shared SoA handle reuse (afterBall=${bytesAfterBall}, afterTbn=${bytesAfterTbn})`,
+  )
+
+  // Interleaved LRU eviction regression: evict ballSupport (initial owner) while tbnSupport
+  // remains cached; residentBytes must transfer ownership to tbnSupport and the shared
+  // WASM handle must remain valid for tbnSupport queries.
+  const tbnBeforeEvictZ = tbnSupport.tipZAt(2.0, 2.0, 0.1)
+  const fillerBytes = Math.floor(WORKER_GEOMETRY_CACHE_MAX_BYTES * 0.6)
+  getOrBuildCachedArtifact('filler-a', () => ({ id: 'a' }), { estimateBytes: () => fillerBytes })
+  // Touch tbnSupport to keep it MRU while ballSupport is oldest
+  assert.ok(buildExactCutterSupport(mesh, hm, tbnTool) !== null)
+  getOrBuildCachedArtifact('filler-b', () => ({ id: 'b' }), { estimateBytes: () => fillerBytes - bytesAfterTbn })
+  // Now ballSupport (oldest) should be evicted while tbnSupport + filler-b remain resident
+  assert.equal(hasCachedExactCutterSupport(mesh, hm, ballTool), false, 'ballSupport should have been evicted')
+  assert.equal(hasCachedExactCutterSupport(mesh, hm, tbnTool), true, 'tbnSupport should still be resident')
+  assert.equal(tbnSupport.tipZAt(2.0, 2.0, 0.1), tbnBeforeEvictZ, 'tbnSupport query must remain exact after owner eviction')
+  const bytesAfterOwnerEvict = getWorkerGeometryCacheStats().residentBytes
+  assert.ok(
+    bytesAfterOwnerEvict >= (fillerBytes - bytesAfterTbn) + bytesAfterBall * 0.9,
+    `residentBytes must retain shared handle weight after owner eviction (got ${bytesAfterOwnerEvict})`,
   )
 
   // Deferred single-pass ballContactTelemetry parity against synchronous computeOperationToolpath

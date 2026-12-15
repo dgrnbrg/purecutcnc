@@ -42,8 +42,10 @@ export interface LinearMoveOptimizeJob {
   readonly coords: Float64Array
   readonly kinds: Uint8Array
   readonly feedScales: Float64Array | null
+  readonly feedScalePresent: Uint8Array | null
   readonly sourceIds: Int32Array | null
   readonly rotaryA: Float64Array | null
+  readonly rotaryAPresent: Uint8Array | null
 }
 
 export interface LinearMoveOptimizeResult {
@@ -81,14 +83,15 @@ function encodeMoveKind(kind: ToolpathMoveKind): number {
 function isPackedZeroLength(
   coords: Float64Array,
   rotaryA: Float64Array | null,
+  rotaryAPresent: Uint8Array | null,
   idx: number,
 ): boolean {
-  if (rotaryA !== null) {
-    const fa = rotaryA[idx * 2]
-    const ta = rotaryA[idx * 2 + 1]
-    const fNaN = Number.isNaN(fa)
-    const tNaN = Number.isNaN(ta)
-    if (fNaN !== tNaN || (!fNaN && fa !== ta)) return false
+  if (rotaryA !== null && rotaryAPresent !== null) {
+    const mask = rotaryAPresent[idx]
+    const hasFrom = (mask & 1) !== 0
+    const hasTo = (mask & 2) !== 0
+    if (hasFrom !== hasTo) return false
+    if (hasFrom && rotaryA[idx * 2] !== rotaryA[idx * 2 + 1]) return false
   }
   const off = idx * 6
   return (
@@ -102,8 +105,10 @@ function canMergePacked(
   coords: Float64Array,
   kinds: Uint8Array,
   feedScales: Float64Array | null,
+  feedScalePresent: Uint8Array | null,
   sourceIds: Int32Array | null,
   rotaryA: Float64Array | null,
+  rotaryAPresent: Uint8Array | null,
   prevFromLocal: number,
   prevToLocal: number,
   nextLocal: number,
@@ -119,25 +124,25 @@ function canMergePacked(
   }
   if (kinds[prevFromLocal] !== kinds[nextLocal]) return false
   if (sourceIds !== null && sourceIds[prevFromLocal] !== sourceIds[nextLocal]) return false
-  if (feedScales !== null) {
-    const fsA = feedScales[prevFromLocal]
-    const fsB = feedScales[nextLocal]
-    const aNaN = Number.isNaN(fsA)
-    const bNaN = Number.isNaN(fsB)
-    if (aNaN !== bNaN || (!aNaN && fsA !== fsB)) return false
+  if (feedScales !== null && feedScalePresent !== null) {
+    const pA = feedScalePresent[prevFromLocal]
+    const pB = feedScalePresent[nextLocal]
+    if (pA !== pB) return false
+    if (pA !== 0 && feedScales[prevFromLocal] !== feedScales[nextLocal]) return false
   }
-  if (rotaryA !== null) {
-    const aFromA = rotaryA[prevFromLocal * 2]
-    const aToA = rotaryA[prevToLocal * 2 + 1]
-    const bFromA = rotaryA[nextLocal * 2]
-    const bToA = rotaryA[nextLocal * 2 + 1]
-    const afNaN = Number.isNaN(aFromA)
-    const atNaN = Number.isNaN(aToA)
-    const bfNaN = Number.isNaN(bFromA)
-    const btNaN = Number.isNaN(bToA)
-    if (afNaN !== atNaN || (!afNaN && aFromA !== aToA)) return false
-    if (bfNaN !== btNaN || (!bfNaN && bFromA !== bToA)) return false
-    if (atNaN !== bfNaN || (!atNaN && aToA !== bFromA)) return false
+  if (rotaryA !== null && rotaryAPresent !== null) {
+    const afHas = (rotaryAPresent[prevFromLocal] & 1) !== 0
+    const atHas = (rotaryAPresent[prevToLocal] & 2) !== 0
+    const bfHas = (rotaryAPresent[nextLocal] & 1) !== 0
+    const btHas = (rotaryAPresent[nextLocal] & 2) !== 0
+    if (afHas !== atHas || bfHas !== btHas || atHas !== bfHas) return false
+    if (afHas) {
+      const aFromA = rotaryA[prevFromLocal * 2]
+      const aToA = rotaryA[prevToLocal * 2 + 1]
+      const bFromA = rotaryA[nextLocal * 2]
+      const bToA = rotaryA[nextLocal * 2 + 1]
+      if (aFromA !== aToA || bFromA !== bToA || aToA !== bFromA) return false
+    }
   }
 
   const pFromOff = prevFromLocal * 6
@@ -169,7 +174,17 @@ export function createLinearMoveOptimizeKernelInstance(
   return {
     run(jobs: readonly ComputeJob<LinearMoveOptimizeJob>[]): ComputeJobResult<LinearMoveOptimizeResult>[] {
       return jobs.map((job) => {
-        const { startIndex, count, coords, kinds, feedScales, sourceIds, rotaryA } = job.payload
+        const {
+          startIndex,
+          count,
+          coords,
+          kinds,
+          feedScales,
+          feedScalePresent,
+          sourceIds,
+          rotaryA,
+          rotaryAPresent,
+        } = job.payload
         const outFrom = new Int32Array(count)
         const outTo = new Int32Array(count)
         let outLen = 0
@@ -177,7 +192,7 @@ export function createLinearMoveOptimizeKernelInstance(
         let droppedAny = false
 
         for (let i = 0; i < count; i += 1) {
-          if (kinds[i] !== 0 && isPackedZeroLength(coords, rotaryA, i)) {
+          if (kinds[i] !== 0 && isPackedZeroLength(coords, rotaryA, rotaryAPresent, i)) {
             droppedAny = true
             continue
           }
@@ -189,7 +204,20 @@ export function createLinearMoveOptimizeKernelInstance(
           }
           const prevFrom = outFrom[outLen - 1]
           const prevTo = outTo[outLen - 1]
-          if (canMergePacked(coords, kinds, feedScales, sourceIds, rotaryA, prevFrom, prevTo, i)) {
+          if (
+            canMergePacked(
+              coords,
+              kinds,
+              feedScales,
+              feedScalePresent,
+              sourceIds,
+              rotaryA,
+              rotaryAPresent,
+              prevFrom,
+              prevTo,
+              i,
+            )
+          ) {
             outTo[outLen - 1] = i
             mergedAny = true
           } else {
@@ -290,17 +318,69 @@ export async function optimizeLinearMovesAsync(
   const sourceMap = hasSource ? new Map<string, number>() : null
   let nextSourceId = 1
   const targetChunks = Math.min(24, Math.max(2, Math.ceil(total / 16_384)))
-  const chunkSize = Math.ceil(total / targetChunks)
-  const jobs: ComputeJob<LinearMoveOptimizeJob>[] = []
+  const baseChunk = Math.ceil(total / targetChunks)
+  const snapRadius = Math.min(2048, Math.floor(baseChunk * 0.25))
 
-  for (let start = 0; start < total; start += chunkSize) {
-    const end = Math.min(total, start + chunkSize)
+  // A boundary at `idx` is guaranteed non-mergeable across chunks when
+  // `moves[idx]` will not be dropped and cannot merge with ANY preceding move
+  // (e.g. non-constant Z, rotary turn, or a non-dropped predecessor whose kind,
+  // point, source, or feedScale differs).
+  const isGuaranteedMergeBreak = (idx: number): boolean => {
+    const curr = moves[idx]
+    if (isZeroLength(curr) && !isPositioningDirective(curr)) return false
+    if (!sameZ(curr) || curr.from.a !== curr.to.a) return true
+    const prev = moves[idx - 1]
+    if (isZeroLength(prev) && !isPositioningDirective(prev)) return false
+    return (
+      prev.kind !== curr.kind
+      || !samePoint(prev.to, curr.from)
+      || prev.source !== curr.source
+      || prev.feedScale !== curr.feedScale
+    )
+  }
+
+  const boundaries: number[] = [0]
+  const boundaryGuaranteedBreak: boolean[] = [true]
+  let cursor = 0
+  while (cursor < total) {
+    let next = Math.min(total, cursor + baseChunk)
+    let guaranteed = true
+    if (next < total) {
+      let snapped = -1
+      for (let d = 0; d <= snapRadius; d += 1) {
+        if (next + d < total && isGuaranteedMergeBreak(next + d)) {
+          snapped = next + d
+          break
+        }
+        if (d > 0 && next - d > cursor && isGuaranteedMergeBreak(next - d)) {
+          snapped = next - d
+          break
+        }
+      }
+      if (snapped > cursor) {
+        next = snapped
+        guaranteed = true
+      } else {
+        guaranteed = false
+      }
+    }
+    boundaries.push(next)
+    boundaryGuaranteedBreak.push(guaranteed)
+    cursor = next
+  }
+
+  const jobs: ComputeJob<LinearMoveOptimizeJob>[] = []
+  for (let b = 0; b < boundaries.length - 1; b += 1) {
+    const start = boundaries[b]
+    const end = boundaries[b + 1]
     const count = end - start
     const coords = new Float64Array(count * 6)
     const kinds = new Uint8Array(count)
     const feedScales = hasFeedScale ? new Float64Array(count) : null
+    const feedScalePresent = hasFeedScale ? new Uint8Array(count) : null
     const sourceIds = hasSource ? new Int32Array(count) : null
     const rotaryA = hasRotaryA ? new Float64Array(count * 2) : null
+    const rotaryAPresent = hasRotaryA ? new Uint8Array(count) : null
 
     for (let i = 0; i < count; i += 1) {
       const m = moves[start + i]
@@ -312,8 +392,14 @@ export async function optimizeLinearMovesAsync(
       coords[off + 4] = m.to.y
       coords[off + 5] = m.to.z
       kinds[i] = encodeMoveKind(m.kind)
-      if (feedScales !== null) {
-        feedScales[i] = m.feedScale === undefined ? Number.NaN : m.feedScale
+      if (feedScales !== null && feedScalePresent !== null) {
+        if (m.feedScale === undefined) {
+          feedScalePresent[i] = 0
+          feedScales[i] = 0
+        } else {
+          feedScalePresent[i] = 1
+          feedScales[i] = m.feedScale
+        }
       }
       if (sourceIds !== null && sourceMap !== null) {
         if (m.source === undefined) {
@@ -327,15 +413,37 @@ export async function optimizeLinearMovesAsync(
           sourceIds[i] = sid
         }
       }
-      if (rotaryA !== null) {
-        rotaryA[i * 2] = m.from.a === undefined ? Number.NaN : m.from.a
-        rotaryA[i * 2 + 1] = m.to.a === undefined ? Number.NaN : m.to.a
+      if (rotaryA !== null && rotaryAPresent !== null) {
+        let mask = 0
+        if (m.from.a !== undefined) {
+          mask |= 1
+          rotaryA[i * 2] = m.from.a
+        } else {
+          rotaryA[i * 2] = 0
+        }
+        if (m.to.a !== undefined) {
+          mask |= 2
+          rotaryA[i * 2 + 1] = m.to.a
+        } else {
+          rotaryA[i * 2 + 1] = 0
+        }
+        rotaryAPresent[i] = mask
       }
     }
 
     jobs.push({
       jobIndex: jobs.length,
-      payload: { startIndex: start, count, coords, kinds, feedScales, sourceIds, rotaryA },
+      payload: {
+        startIndex: start,
+        count,
+        coords,
+        kinds,
+        feedScales,
+        feedScalePresent,
+        sourceIds,
+        rotaryA,
+        rotaryAPresent,
+      },
     })
   }
 
@@ -356,66 +464,98 @@ export async function optimizeLinearMovesAsync(
   let maxX = -Infinity
   let maxY = -Infinity
   let maxZ = -Infinity
+  let needsBoundsRecompute = false
 
   for (let c = 0; c < chunkResults.length; c += 1) {
     const res = chunkResults[c].payload
     const keptFrom = res.keptFromIdx
     const keptTo = res.keptToIdx
     const len = keptFrom.length
-    if (len === 0) continue
+    const chunkStart = boundaries[c]
+    const chunkEnd = boundaries[c + 1]
 
-    if (res.hasBounds) {
-      if (!hasBounds) {
-        hasBounds = true
-        minX = res.minX
-        minY = res.minY
-        minZ = res.minZ
-        maxX = res.maxX
-        maxY = res.maxY
-        maxZ = res.maxZ
-      } else {
-        if (res.minX < minX) minX = res.minX
-        if (res.minY < minY) minY = res.minY
-        if (res.minZ < minZ) minZ = res.minZ
-        if (res.maxX > maxX) maxX = res.maxX
-        if (res.maxY > maxY) maxY = res.maxY
-        if (res.maxZ > maxZ) maxZ = res.maxZ
+    if (boundaryGuaranteedBreak[c]) {
+      if (len === 0) continue
+      if (res.hasBounds && !needsBoundsRecompute) {
+        if (!hasBounds) {
+          hasBounds = true
+          minX = res.minX
+          minY = res.minY
+          minZ = res.minZ
+          maxX = res.maxX
+          maxY = res.maxY
+          maxZ = res.maxZ
+        } else {
+          if (res.minX < minX) minX = res.minX
+          if (res.minY < minY) minY = res.minY
+          if (res.minZ < minZ) minZ = res.minZ
+          if (res.maxX > maxX) maxX = res.maxX
+          if (res.maxY > maxY) maxY = res.maxY
+          if (res.maxZ > maxZ) maxZ = res.maxZ
+        }
       }
+      for (let k = 0; k < len; k += 1) {
+        const fIdx = keptFrom[k]
+        const tIdx = keptTo[k]
+        if (fIdx === tIdx) {
+          optimized.push(moves[fIdx])
+        } else {
+          const merged = { ...moves[fIdx], to: moves[tIdx].to }
+          delete merged.arcChordError
+          optimized.push(merged)
+        }
+      }
+      continue
     }
 
-    let k = 0
-    while (k < len && optimized.length > 0) {
-      const fIdx = keptFrom[k]
-      const tIdx = keptTo[k]
-      const candidate: ToolpathMove = fIdx === tIdx
-        ? moves[fIdx]
-        : (() => {
-            const merged = { ...moves[fIdx], to: moves[tIdx].to }
-            delete merged.arcChordError
-            return merged
-          })()
-      const prev = optimized[optimized.length - 1]
-      if (canMerge(prev, candidate)) {
-        const merged = { ...prev, to: candidate.to }
-        delete merged.arcChordError
-        optimized[optimized.length - 1] = merged
-        k += 1
-      } else {
-        optimized.push(candidate)
-        k += 1
+    // Unsnapped chunk boundary: replay sequentially from `chunkStart` until we
+    // reach a chunk segment `keptFrom[chunkCursor]` that starts fresh in both
+    // serial and chunk `c`, guaranteeing exact left-to-right parity even across
+    // non-associative gentle curves or sub-epsilon Z ramps.
+    needsBoundsRecompute = true
+    let chunkCursor = 0
+    let synced = false
+    for (let mIdx = chunkStart; mIdx < chunkEnd; mIdx += 1) {
+      while (chunkCursor < len && keptTo[chunkCursor] < mIdx) {
+        chunkCursor += 1
+      }
+      const move = moves[mIdx]
+      if (
+        chunkCursor < len
+        && mIdx === keptFrom[chunkCursor]
+        && (optimized.length === 0 || !canMerge(optimized[optimized.length - 1], move))
+      ) {
+        synced = true
         break
       }
+      if (isZeroLength(move) && !isPositioningDirective(move)) {
+        continue
+      }
+      if (optimized.length === 0) {
+        optimized.push(move)
+        continue
+      }
+      const prev = optimized[optimized.length - 1]
+      if (canMerge(prev, move)) {
+        const merged = { ...prev, to: move.to }
+        delete merged.arcChordError
+        optimized[optimized.length - 1] = merged
+      } else {
+        optimized.push(move)
+      }
     }
 
-    for (; k < len; k += 1) {
-      const fIdx = keptFrom[k]
-      const tIdx = keptTo[k]
-      if (fIdx === tIdx) {
-        optimized.push(moves[fIdx])
-      } else {
-        const merged = { ...moves[fIdx], to: moves[tIdx].to }
-        delete merged.arcChordError
-        optimized.push(merged)
+    if (synced) {
+      for (let k = chunkCursor; k < len; k += 1) {
+        const fIdx = keptFrom[k]
+        const tIdx = keptTo[k]
+        if (fIdx === tIdx) {
+          optimized.push(moves[fIdx])
+        } else {
+          const merged = { ...moves[fIdx], to: moves[tIdx].to }
+          delete merged.arcChordError
+          optimized.push(merged)
+        }
       }
     }
   }
@@ -427,7 +567,9 @@ export async function optimizeLinearMovesAsync(
   return {
     ...result,
     moves: optimized,
-    bounds: hasBounds ? { minX, minY, minZ, maxX, maxY, maxZ } : null,
+    bounds: needsBoundsRecompute
+      ? computeBounds(optimized)
+      : (hasBounds ? { minX, minY, minZ, maxX, maxY, maxZ } : null),
   }
 }
 

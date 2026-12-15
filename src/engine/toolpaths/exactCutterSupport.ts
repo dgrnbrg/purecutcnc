@@ -52,9 +52,10 @@ import {
 } from '../meshSimdWasm'
 import {
   WORKER_GEOMETRY_CACHE_MAX_BYTES,
+  adjustCachedArtifactBytesDelta,
   buildWorkerGeometryCacheKey,
-  getCachedArtifact,
   getOrBuildCachedArtifact,
+  hasCachedArtifact,
 } from './workerGeometryCache'
 import { exactMeshBufferFingerprint } from './modelSection'
 
@@ -146,11 +147,14 @@ interface SharedWasmSupportEntry {
   readonly bucketTopZ: Float64Array
   readonly byteSize: number
   refCount: number
+  ownerCacheKey: string | null
+  readonly sharerCacheKeys: Set<string>
 }
 
 const sharedWasmSupportEntries = new Map<string, SharedWasmSupportEntry>()
 
 function acquireSharedWasmSupportIndex(
+  workerKey: string,
   meshHash: string,
   positions: Float32Array,
   index: Uint32Array,
@@ -168,6 +172,13 @@ function acquireSharedWasmSupportIndex(
   const existing = sharedWasmSupportEntries.get(sharedKey)
   if (existing && isSoaMeshHandleValid(existing.wasmHandle)) {
     existing.refCount += 1
+    if (existing.ownerCacheKey === null) {
+      existing.ownerCacheKey = workerKey
+      return { key: sharedKey, entry: existing, created: true }
+    }
+    if (existing.ownerCacheKey !== workerKey) {
+      existing.sharerCacheKeys.add(workerKey)
+    }
     return { key: sharedKey, entry: existing, created: false }
   }
   if (existing) {
@@ -219,20 +230,40 @@ function acquireSharedWasmSupportIndex(
     bucketTopZ,
     byteSize,
     refCount: 1,
+    ownerCacheKey: workerKey,
+    sharerCacheKeys: new Set<string>(),
   }
   sharedWasmSupportEntries.set(sharedKey, entry)
   supportHandleFinalizer?.register(entry, wasmHandle, wasmHandle)
   return { key: sharedKey, entry, created: true }
 }
 
-function releaseSharedWasmSupportIndex(sharedKey: string): void {
+function releaseSharedWasmSupportIndex(sharedKey: string, workerKey: string): void {
   const entry = sharedWasmSupportEntries.get(sharedKey)
   if (!entry) return
+  entry.sharerCacheKeys.delete(workerKey)
   entry.refCount -= 1
   if (entry.refCount <= 0) {
+    entry.ownerCacheKey = null
+    entry.sharerCacheKeys.clear()
     sharedWasmSupportEntries.delete(sharedKey)
     supportHandleFinalizer?.unregister(entry.wasmHandle)
     freeSoaMeshHandle(entry.wasmHandle)
+    return
+  }
+  if (entry.ownerCacheKey === workerKey) {
+    let nextOwner: string | null = null
+    for (const candidateKey of entry.sharerCacheKeys) {
+      entry.sharerCacheKeys.delete(candidateKey)
+      if (hasCachedArtifact(candidateKey)) {
+        nextOwner = candidateKey
+        break
+      }
+    }
+    entry.ownerCacheKey = nextOwner
+    if (nextOwner !== null) {
+      adjustCachedArtifactBytesDelta(nextOwner, entry.byteSize - 256)
+    }
   }
 }
 
@@ -294,7 +325,7 @@ export function hasCachedExactCutterSupport(
   const radius = taperedBall ? taperedBall.outerRadius : tool.radius
   if (!(radius > 0)) return false
   const workerKey = buildExactCutterSupportWorkerKey(mesh, heightMap, tool, radius, isVBit, taperedBall)
-  return getCachedArtifact<CachedExactCutterSupportBox>(workerKey) !== undefined
+  return hasCachedArtifact(workerKey)
 }
 
 /**
@@ -326,12 +357,12 @@ export function buildExactCutterSupport(
 
   return getOrBuildCachedArtifact<CachedExactCutterSupportBox>(
     workerKey,
-    () => buildExactCutterSupportUncached(mesh, meshHash, heightMap, tool, radius, isBall, isVBit, vBitInvSlope, taperedBall),
+    () => buildExactCutterSupportUncached(workerKey, mesh, meshHash, heightMap, tool, radius, isBall, isVBit, vBitInvSlope, taperedBall),
     {
       estimateBytes: (box) => box.byteSize,
       onEvict: (box) => {
         if (box.sharedKey !== null) {
-          releaseSharedWasmSupportIndex(box.sharedKey)
+          releaseSharedWasmSupportIndex(box.sharedKey, workerKey)
         }
         if (box.wasmHandle !== null) {
           supportHandleFinalizer?.unregister(box.wasmHandle)
@@ -343,6 +374,7 @@ export function buildExactCutterSupport(
 }
 
 function buildExactCutterSupportUncached(
+  workerKey: string,
   mesh: SupportMesh,
   meshHash: string,
   heightMap: HeightMap,
@@ -582,6 +614,7 @@ function buildExactCutterSupportUncached(
 
   const activeTier = getMeshSimdTier()
   let acquired = acquireSharedWasmSupportIndex(
+    workerKey,
     meshHash,
     positions,
     index,
@@ -595,9 +628,12 @@ function buildExactCutterSupportUncached(
     activeTier,
   )
   const nearBlockBytes = nearBlockCols * ((hmHeight + 3) >> 2)
-  if (acquired !== null && acquired.created && acquired.entry.byteSize + nearBlockBytes > WORKER_GEOMETRY_CACHE_MAX_BYTES) {
-    releaseSharedWasmSupportIndex(acquired.key)
-    acquired = null
+  if (acquired !== null) {
+    const candidateBytes = (acquired.created ? acquired.entry.byteSize : 256) + nearBlockBytes
+    if (candidateBytes > WORKER_GEOMETRY_CACHE_MAX_BYTES) {
+      releaseSharedWasmSupportIndex(acquired.key, workerKey)
+      acquired = null
+    }
   }
 
   if (acquired !== null) {

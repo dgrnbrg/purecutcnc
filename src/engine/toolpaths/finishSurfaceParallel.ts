@@ -1039,14 +1039,19 @@ export interface HeightMapBandSetup {
   readonly maxCol: number
   readonly wallStart?: number
   readonly trackCellRise: boolean
-  readonly sabData: Float32Array | null
-  readonly sabWallCoverage: Uint8Array | null
-  readonly sabModelOnly: Float32Array | null
 }
 
 export interface HeightMapBandJob {
   readonly bandMinRow: number
   readonly bandMaxRow: number
+  /**
+   * Optional per-call SharedArrayBuffer targets passed on each job (never on
+   * cached `setup`) so repeated `buildHeightMapAsync` calls with the same
+   * `contextKey` always write into their own freshly allocated buffers.
+   */
+  readonly sabData: Float32Array | null
+  readonly sabWallCoverage: Uint8Array | null
+  readonly sabModelOnly: Float32Array | null
 }
 
 export interface HeightMapBandResult {
@@ -1118,9 +1123,6 @@ export function createHeightMapBandKernelInstance(
     maxCol,
     wallStart,
     trackCellRise,
-    sabData,
-    sabWallCoverage,
-    sabModelOnly,
   } = setup
   const triangleCount = Math.floor(index.length / 3)
   const wallStartIndex = wallStart !== undefined ? wallStart * 3 : Infinity
@@ -1130,7 +1132,7 @@ export function createHeightMapBandKernelInstance(
   return {
     run(jobs: readonly ComputeJob<HeightMapBandJob>[]): ComputeJobResult<HeightMapBandResult>[] {
       return jobs.map((job) => {
-        const { bandMinRow, bandMaxRow } = job.payload
+        const { bandMinRow, bandMaxRow, sabData, sabWallCoverage, sabModelOnly } = job.payload
         const bandRows = Math.max(0, bandMaxRow - bandMinRow + 1)
         const bandCells = bandRows * width
         const useSab = sabData !== null
@@ -1367,13 +1369,13 @@ export async function buildHeightMapAsync(
     maxCol,
     ...(wallStart !== undefined ? { wallStart } : {}),
     trackCellRise: Boolean(options?.trackCellRise),
-    sabData: useShared ? data : null,
-    sabWallCoverage: useShared && wallCoverage !== undefined ? wallCoverage : null,
-    sabModelOnly: useShared && modelOnly !== undefined ? modelOnly : null,
   }
 
   const bandCount = Math.min(6, Math.max(2, Math.ceil(activeRows / 64)))
   const rowsPerBand = Math.ceil(activeRows / bandCount)
+  const sabDataTarget = useShared ? data : null
+  const sabWallTarget = useShared && wallCoverage !== undefined ? wallCoverage : null
+  const sabModelOnlyTarget = useShared && modelOnly !== undefined ? modelOnly : null
   const jobs: ComputeJob<HeightMapBandJob>[] = []
   for (let r = minRow; r <= maxRow; r += rowsPerBand) {
     jobs.push({
@@ -1381,6 +1383,9 @@ export async function buildHeightMapAsync(
       payload: {
         bandMinRow: r,
         bandMaxRow: Math.min(maxRow, r + rowsPerBand - 1),
+        sabData: sabDataTarget,
+        sabWallCoverage: sabWallTarget,
+        sabModelOnly: sabModelOnlyTarget,
       },
     })
   }
@@ -1431,58 +1436,63 @@ export async function buildHeightMapAsync(
       }
       if (z > data[idx]) data[idx] = z
     }
-    for (let b = 0; b < bandResults.length; b += 1) {
-      const res = bandResults[b].payload
-      const tris = res.candidateTris
-      const maxes = res.candidateMaxZ
-      const cells = res.candidateCells
-      const boxes = res.candidateBoxes
-      if (!tris || !maxes || !cells || !boxes) continue
-      for (let k = 0; k < tris.length; k += 1) {
-        const i = tris[k]
-        const coverageBit: CoverageBit = i >= wallStartIndex ? 2 : 1
-        const limit = coverageBit === 1 && modelPeakLimit !== undefined ? modelPeakLimit : peakLimit
-        const z = maxes[k]
-        const cell = cells[k]
-        if (cell >= 0) {
-          if (z > limit[cell] + peakThreshold) raiseCell(cell, z, coverageBit)
-          continue
-        }
-        const bo = k * 4
-        const colStart = boxes[bo]
-        const colEnd = boxes[bo + 1]
-        const rowStart = boxes[bo + 2]
-        const rowEnd = boxes[bo + 3]
-        let possible = false
-        for (let row = rowStart; row <= rowEnd && !possible; row += 1) {
-          for (let col = colStart; col <= colEnd; col += 1) {
-            if (z > limit[row * width + col] + peakThreshold) {
-              possible = true
-              break
+    const passCount = wallCoverage !== undefined ? 2 : 1
+    for (let pass = 0; pass < passCount; pass += 1) {
+      const targetCoverageBit: CoverageBit | 0 = passCount === 2 ? (pass === 0 ? 1 : 2) : 0
+      for (let b = 0; b < bandResults.length; b += 1) {
+        const res = bandResults[b].payload
+        const tris = res.candidateTris
+        const maxes = res.candidateMaxZ
+        const cells = res.candidateCells
+        const boxes = res.candidateBoxes
+        if (!tris || !maxes || !cells || !boxes) continue
+        for (let k = 0; k < tris.length; k += 1) {
+          const i = tris[k]
+          const coverageBit: CoverageBit = i >= wallStartIndex ? 2 : 1
+          if (targetCoverageBit !== 0 && coverageBit !== targetCoverageBit) continue
+          const limit = coverageBit === 1 && modelPeakLimit !== undefined ? modelPeakLimit : peakLimit
+          const z = maxes[k]
+          const cell = cells[k]
+          if (cell >= 0) {
+            if (z > limit[cell] + peakThreshold) raiseCell(cell, z, coverageBit)
+            continue
+          }
+          const bo = k * 4
+          const colStart = boxes[bo]
+          const colEnd = boxes[bo + 1]
+          const rowStart = boxes[bo + 2]
+          const rowEnd = boxes[bo + 3]
+          let possible = false
+          for (let row = rowStart; row <= rowEnd && !possible; row += 1) {
+            for (let col = colStart; col <= colEnd; col += 1) {
+              if (z > limit[row * width + col] + peakThreshold) {
+                possible = true
+                break
+              }
             }
           }
-        }
-        if (!possible) continue
-        const i0 = index[i] * 3
-        const i1 = index[i + 1] * 3
-        const i2 = index[i + 2] * 3
-        const v0x = positions[i0], v0y = positions[i0 + 1], v0z = positions[i0 + 2]
-        const v1x = positions[i1], v1y = positions[i1 + 1], v1z = positions[i1 + 2]
-        const v2x = positions[i2], v2y = positions[i2 + 1], v2z = positions[i2 + 2]
-        const e0x = v1x - v0x, e0y = v1y - v0y
-        const e1x = v2x - v0x, e1y = v2y - v0y
-        if (Math.abs(e0x * e1y - e0y * e1x) < 1e-15) continue
-        for (let row = rowStart; row <= rowEnd; row += 1) {
-          for (let col = colStart; col <= colEnd; col += 1) {
-            const idx = row * width + col
-            if (!(z > limit[idx] + peakThreshold)) continue
-            const cellMinX = bbox.minX + col * cellSize
-            const cellMinY = bbox.minY + row * cellSize
-            const exact = triangleMaxZInCell(v0x, v0y, v0z, v1x, v1y, v1z, v2x, v2y, v2z,
-              cellMinX, cellMinY, cellMinX + cellSize, cellMinY + cellSize)
-            if (exact === Number.NEGATIVE_INFINITY) continue
-            if (!(exact > limit[idx] + peakThreshold)) continue
-            raiseCell(idx, exact, coverageBit)
+          if (!possible) continue
+          const i0 = index[i] * 3
+          const i1 = index[i + 1] * 3
+          const i2 = index[i + 2] * 3
+          const v0x = positions[i0], v0y = positions[i0 + 1], v0z = positions[i0 + 2]
+          const v1x = positions[i1], v1y = positions[i1 + 1], v1z = positions[i1 + 2]
+          const v2x = positions[i2], v2y = positions[i2 + 1], v2z = positions[i2 + 2]
+          const e0x = v1x - v0x, e0y = v1y - v0y
+          const e1x = v2x - v0x, e1y = v2y - v0y
+          if (Math.abs(e0x * e1y - e0y * e1x) < 1e-15) continue
+          for (let row = rowStart; row <= rowEnd; row += 1) {
+            for (let col = colStart; col <= colEnd; col += 1) {
+              const idx = row * width + col
+              if (!(z > limit[idx] + peakThreshold)) continue
+              const cellMinX = bbox.minX + col * cellSize
+              const cellMinY = bbox.minY + row * cellSize
+              const exact = triangleMaxZInCell(v0x, v0y, v0z, v1x, v1y, v1z, v2x, v2y, v2z,
+                cellMinX, cellMinY, cellMinX + cellSize, cellMinY + cellSize)
+              if (exact === Number.NEGATIVE_INFINITY) continue
+              if (!(exact > limit[idx] + peakThreshold)) continue
+              raiseCell(idx, exact, coverageBit)
+            }
           }
         }
       }

@@ -851,17 +851,13 @@ export function registerAllSurfaceParallelKernels(): void {
   registerComputeKernel<HeightMapBandSetup, HeightMapBandJob, HeightMapBandResult>({
     kernelId: SURFACE_KERNEL_IDS.heightMapBands,
     estimateSetupBytes(setup) {
-      return (
-        512
-        + setup.positions.byteLength
-        + setup.index.byteLength
-        + (setup.sabData ? setup.sabData.byteLength : 0)
-        + (setup.sabWallCoverage ? setup.sabWallCoverage.byteLength : 0)
-        + (setup.sabModelOnly ? setup.sabModelOnly.byteLength : 0)
-      )
+      return 512 + setup.positions.byteLength + setup.index.byteLength
     },
     estimatePerWorkerBytes(setup) {
-      const meshBytes = setup.sabData ? 0 : (setup.positions.byteLength + setup.index.byteLength)
+      const isSharedMesh = typeof SharedArrayBuffer === 'function'
+        && setup.positions.buffer instanceof SharedArrayBuffer
+        && setup.index.buffer instanceof SharedArrayBuffer
+      const meshBytes = isSharedMesh ? 0 : (setup.positions.byteLength + setup.index.byteLength)
       return 2 * 1024 * 1024 + meshBytes
     },
     create(setup) {

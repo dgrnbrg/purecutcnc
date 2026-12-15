@@ -963,7 +963,9 @@ export async function applyFinishSurfaceChipLoadFeedAsync(
   }
 
   const hmSig = input.heightMap ? fingerprintHeightMap(input.heightMap) : 'none'
-  const smSig = stockMapSnapshot ? exactFloat32ArraySig(stockMapSnapshot.stockZ) : 'none'
+  const smSig = stockMapSnapshot
+    ? `${stockMapSnapshot.width}x${stockMapSnapshot.height}:${stockMapSnapshot.minX},${stockMapSnapshot.minY}:${stockMapSnapshot.cellSize}:${exactFloat32ArraySig(stockMapSnapshot.stockZ)}`
+    : 'none'
   const tb = tool.taperedBall
   const tbSig = tb ? `${tb.tipRadius}:${tb.outerRadius}:${tb.tanHeight}:${tb.tanRadius}:${tb.cotBeta}:${tb.fluteTopRadius}` : 'none'
   const setupSig = `${mode}:${tool.type}:${tool.radius}:${tool.vBitAngle ?? 'n'}:${tbSig}:${apNominal}:${nominalStepover}:${slotScale}:${maxAllowedScale}:${effectiveBoostEnabled ? 1 : 0}:${upwardHoldDistance}:${input.stockTopZ ?? 'n'}:${hmSig}:${smSig}`
