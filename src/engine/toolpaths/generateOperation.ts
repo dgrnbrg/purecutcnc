@@ -69,7 +69,11 @@ import {
   type FinishSurfaceOptions,
 } from './finishSurface'
 import type { SurfaceComputePoolProvider } from './surfaceParallelKernels'
-import { refreshBallContactTelemetry } from './ballContactAnalyzer'
+import {
+  refreshBallContactTelemetry,
+  refreshBallContactTelemetryAsync,
+  type AnalyzeBallContactAsyncOptions,
+} from './ballContactAnalyzer'
 import { buildSurfaceCurvatureField, type SurfaceCurvatureField } from './surfaceCurvatureField'
 import type { MachineDefinition } from '../gcode/types'
 import { findOperationTool } from '../../toolPolicy'
@@ -787,6 +791,30 @@ function finalizeTopDownFinishSurface(
   return { result, raw }
 }
 
+async function finalizeTopDownFinishSurfaceAsync(
+  project: Project,
+  operation: Operation,
+  generated: ToolpathResult,
+  trace: boolean | undefined,
+  refreshOptions?: AnalyzeBallContactAsyncOptions,
+): Promise<OperationToolpathEnvelope> {
+  const warned = applyTabWarnings(project, operation, generated)
+  const tabbed = applyTabsToEdgeRoute(project, operation, warned)
+  const raw = trace ? tabbed : null
+  let result = applyClampWarnings(project, optimizeLinearMoves(tabbed), operation)
+  if (result.ballContactTelemetry && result.moves !== generated.moves) {
+    result = {
+      ...result,
+      ballContactTelemetry: await refreshBallContactTelemetryAsync(
+        result.ballContactTelemetry,
+        result.moves,
+        refreshOptions,
+      ),
+    }
+  }
+  return { result, raw }
+}
+
 function finalizeTopDownFinishCleanup(
   project: Project,
   operation: Operation,
@@ -898,7 +926,11 @@ async function computeTopDownToolpathAsync(
       restDomain?.surfaceRest,
       finishOptions as FinishSurfaceOptions,
     )
-    return finalizeTopDownFinishSurface(project, operation, generated, options.trace)
+    return finalizeTopDownFinishSurfaceAsync(project, operation, generated, options.trace, {
+      surfaceBatchPool: pool,
+      contextKey: options.contextKey,
+      signal: options.signal,
+    })
   }
   return computeTopDownToolpath(project, operation, options, materials, restDomain, clearance)
 }

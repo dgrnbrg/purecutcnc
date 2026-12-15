@@ -33,7 +33,7 @@ import { getProfileBounds, polygonProfile, type Operation, type Point, type Proj
 import type { ToolpathWarning } from './warningCodes'
 import type { ClipperPath, NormalizedTool, PocketToolpathResult, ToolpathBounds, ToolpathMove } from './types'
 import { fromClipperPath, getOperationSafeZ, normalizeToolForProject } from './geometry'
-import { generateStepLevels, retractToSafe, updateBounds } from './pocket'
+import { generateStepLevels, retractToSafe } from './pocket'
 import { resolveFinishModelSurface } from './finishModelSurface'
 import { buildProtectedFootprintPaths, differenceClipperPaths, unionClipperPaths } from './modelProtection'
 import { buildRegionMask, splitFeatureTargets } from './regions'
@@ -1013,6 +1013,7 @@ function runFinishSurfaceToolpathPipeline(
               regions: restPlan.restRegions,
               rasterMask: restPlan.rasterMask,
               precomputedCellFinal: restPlan.cellCutZ,
+              precomputedCellSurfaceZ: restPlan.cellSurfaceZ,
               safeZ,
               angleDeg: operation.pocketAngle ?? 0,
               minCutZAtPoint: minCutZWithRetained,
@@ -1249,9 +1250,29 @@ function runFinishSurfaceToolpathPipeline(
     ballContactTelemetry: BallContactTelemetry | undefined,
   ): PocketToolpathResult {
     let bounds: ToolpathBounds | null = null
-    for (const move of finalMoves) {
-      bounds = updateBounds(bounds, move.from)
-      bounds = updateBounds(bounds, move.to)
+    if (finalMoves.length > 0) {
+      let minX = finalMoves[0].from.x
+      let minY = finalMoves[0].from.y
+      let minZ = finalMoves[0].from.z
+      let maxX = minX
+      let maxY = minY
+      let maxZ = minZ
+      for (let i = 0; i < finalMoves.length; i += 1) {
+        const { from, to } = finalMoves[i]
+        if (from.x < minX) minX = from.x
+        if (from.y < minY) minY = from.y
+        if (from.z < minZ) minZ = from.z
+        if (from.x > maxX) maxX = from.x
+        if (from.y > maxY) maxY = from.y
+        if (from.z > maxZ) maxZ = from.z
+        if (to.x < minX) minX = to.x
+        if (to.y < minY) minY = to.y
+        if (to.z < minZ) minZ = to.z
+        if (to.x > maxX) maxX = to.x
+        if (to.y > maxY) maxY = to.y
+        if (to.z > maxZ) maxZ = to.z
+      }
+      bounds = { minX, minY, minZ, maxX, maxY, maxZ }
     }
     const combinedStepLevels = new Set<number>(strategyStepLevels)
     for (const z of peelStepLevels) {

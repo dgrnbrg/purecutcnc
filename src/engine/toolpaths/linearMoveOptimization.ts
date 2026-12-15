@@ -167,33 +167,28 @@ function sameDirectionXY(a: ToolpathMove, b: ToolpathMove): boolean {
 function computeBounds(moves: ToolpathMove[]): ToolpathBounds | null {
   if (moves.length === 0) return null
 
-  let bounds: ToolpathBounds = {
-    minX: moves[0].from.x,
-    minY: moves[0].from.y,
-    minZ: moves[0].from.z,
-    maxX: moves[0].from.x,
-    maxY: moves[0].from.y,
-    maxZ: moves[0].from.z,
+  let minX = moves[0].from.x
+  let minY = moves[0].from.y
+  let minZ = moves[0].from.z
+  let maxX = minX
+  let maxY = minY
+  let maxZ = minZ
+
+  for (let i = 0; i < moves.length; i += 1) {
+    const { from, to } = moves[i]
+    if (from.x < minX) minX = from.x
+    if (from.y < minY) minY = from.y
+    if (from.z < minZ) minZ = from.z
+    if (from.x > maxX) maxX = from.x
+    if (from.y > maxY) maxY = from.y
+    if (from.z > maxZ) maxZ = from.z
+    if (to.x < minX) minX = to.x
+    if (to.y < minY) minY = to.y
+    if (to.z < minZ) minZ = to.z
+    if (to.x > maxX) maxX = to.x
+    if (to.y > maxY) maxY = to.y
+    if (to.z > maxZ) maxZ = to.z
   }
 
-  for (const move of moves) {
-    bounds = expandBounds(bounds, move.from)
-    bounds = expandBounds(bounds, move.to)
-  }
-
-  return bounds
-}
-
-function expandBounds(
-  bounds: ToolpathBounds,
-  p: { x: number; y: number; z: number },
-): ToolpathBounds {
-  return {
-    minX: Math.min(bounds.minX, p.x),
-    minY: Math.min(bounds.minY, p.y),
-    minZ: Math.min(bounds.minZ, p.z),
-    maxX: Math.max(bounds.maxX, p.x),
-    maxY: Math.max(bounds.maxY, p.y),
-    maxZ: Math.max(bounds.maxZ, p.z),
-  }
+  return { minX, minY, minZ, maxX, maxY, maxZ }
 }

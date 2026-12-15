@@ -37,8 +37,17 @@ extern "C" {
 void* memcpy(void* dst, const void* src, size_t n) {
   uint8_t* d = static_cast<uint8_t*>(dst);
   const uint8_t* s = static_cast<const uint8_t*>(src);
-  for (size_t i = 0; i < n; ++i) {
-    d[i] = s[i];
+  while (n >= 8) {
+    uint64_t w;
+    __builtin_memcpy(&w, s, 8);
+    __builtin_memcpy(d, &w, 8);
+    d += 8;
+    s += 8;
+    n -= 8;
+  }
+  while (n > 0) {
+    *d++ = *s++;
+    --n;
   }
   return dst;
 }
@@ -48,9 +57,21 @@ void* memmove(void* dst, const void* src, size_t n) {
   const uint8_t* s = static_cast<const uint8_t*>(src);
   if (d == s || n == 0) return dst;
   if (d < s) {
-    for (size_t i = 0; i < n; ++i) d[i] = s[i];
-  } else {
-    for (size_t i = n; i > 0; --i) d[i - 1] = s[i - 1];
+    return memcpy(dst, src, n);
+  }
+  d += n;
+  s += n;
+  while (n >= 8) {
+    d -= 8;
+    s -= 8;
+    uint64_t w;
+    __builtin_memcpy(&w, s, 8);
+    __builtin_memcpy(d, &w, 8);
+    n -= 8;
+  }
+  while (n > 0) {
+    *--d = *--s;
+    --n;
   }
   return dst;
 }
@@ -58,8 +79,17 @@ void* memmove(void* dst, const void* src, size_t n) {
 void* memset(void* dst, int c, size_t n) {
   uint8_t* d = static_cast<uint8_t*>(dst);
   uint8_t v = static_cast<uint8_t>(c);
-  for (size_t i = 0; i < n; ++i) {
-    d[i] = v;
+  if (n >= 8) {
+    uint64_t w = static_cast<uint64_t>(v) * 0x0101010101010101ULL;
+    while (n >= 8) {
+      __builtin_memcpy(d, &w, 8);
+      d += 8;
+      n -= 8;
+    }
+  }
+  while (n > 0) {
+    *d++ = v;
+    --n;
   }
   return dst;
 }
@@ -106,12 +136,70 @@ struct BlockHeader {
   uint32_t magic;
 };
 
+struct FreeLinks {
+  uint32_t prev_free;
+  uint32_t next_free;
+};
+
+constexpr uint32_t kNumFreeBins = 32u;
+
 static uint32_t g_heap_start = 0;
 static uint32_t g_heap_end = 0;
+static uint32_t g_last_blk_size = 0;
 static uint32_t g_allocated_bytes = 0;
+static uint32_t g_free_heads[kNumFreeBins] = {0};
+static uint32_t g_free_mask = 0;
 
 inline uint32_t align16(uint32_t v) {
   return (v + 15u) & ~15u;
+}
+
+inline FreeLinks* free_links_at(uint32_t blk_addr) {
+  return reinterpret_cast<FreeLinks*>(static_cast<uintptr_t>(blk_addr + kBlockHdrBytes));
+}
+
+inline uint32_t bin_for_size(uint32_t blk_size) {
+  // Exact 16-byte bins for small Clipper2 nodes: 32..144 bytes -> bins 0..7.
+  if (blk_size <= 144u) {
+    return (blk_size >> 4) - 2u;
+  }
+  // Logarithmic bins for > 144 bytes -> bins 8..31.
+  uint32_t log2_floor = 31u - static_cast<uint32_t>(__builtin_clz(blk_size));
+  uint32_t bin = log2_floor + 1u;
+  if (bin < 8u) bin = 8u;
+  if (bin >= kNumFreeBins) bin = kNumFreeBins - 1u;
+  return bin;
+}
+
+inline void free_list_insert(uint32_t blk_addr, uint32_t blk_size) {
+  uint32_t bin = bin_for_size(blk_size);
+  FreeLinks* links = free_links_at(blk_addr);
+  uint32_t head = g_free_heads[bin];
+  links->prev_free = 0u;
+  links->next_free = head;
+  if (head != 0u) {
+    free_links_at(head)->prev_free = blk_addr;
+  }
+  g_free_heads[bin] = blk_addr;
+  g_free_mask |= (1u << bin);
+}
+
+inline void free_list_remove(uint32_t blk_addr, uint32_t blk_size) {
+  uint32_t bin = bin_for_size(blk_size);
+  FreeLinks* links = free_links_at(blk_addr);
+  uint32_t prev = links->prev_free;
+  uint32_t next = links->next_free;
+  if (prev != 0u) {
+    free_links_at(prev)->next_free = next;
+  } else {
+    g_free_heads[bin] = next;
+  }
+  if (next != 0u) {
+    free_links_at(next)->prev_free = prev;
+  }
+  if (g_free_heads[bin] == 0u) {
+    g_free_mask &= ~(1u << bin);
+  }
 }
 
 void heap_ensure_init() {
@@ -119,6 +207,7 @@ void heap_ensure_init() {
     uint32_t base = align16(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&__heap_base)));
     g_heap_start = base;
     g_heap_end = base;
+    g_last_blk_size = 0;
   }
 }
 
@@ -139,49 +228,83 @@ void* k_malloc(uint32_t bytes) {
   if (needed64 > 0x7FFFFFF0ULL) return nullptr;
   uint32_t needed = static_cast<uint32_t>(needed64);
 
-  uint32_t cursor = g_heap_start;
-  uint32_t prev_sz = 0;
-  while (cursor < g_heap_end) {
-    BlockHeader* blk = reinterpret_cast<BlockHeader*>(static_cast<uintptr_t>(cursor));
-    uint32_t blk_size = blk->size_and_flags & kBlockSizeMask;
-    uint32_t is_alloc = blk->size_and_flags & kBlockAllocFlag;
-    if (blk_size == 0) break;
-    if (!is_alloc && blk_size >= needed) {
-      uint32_t rem = blk_size - needed;
-      if (rem >= 32u) {
-        blk->size_and_flags = needed | kBlockAllocFlag;
-        blk->req_bytes = bytes;
-        BlockHeader* split = reinterpret_cast<BlockHeader*>(static_cast<uintptr_t>(cursor + needed));
-        split->size_and_flags = rem;
-        split->prev_size = needed;
-        split->req_bytes = 0;
-        split->magic = kBlockMagic;
-        uint32_t after = cursor + needed + rem;
-        if (after < g_heap_end) {
-          BlockHeader* next_blk = reinterpret_cast<BlockHeader*>(static_cast<uintptr_t>(after));
-          next_blk->prev_size = rem;
+  uint32_t found_addr = 0u;
+  uint32_t start_bin = bin_for_size(needed);
+  if ((g_free_mask & (1u << start_bin)) != 0u) {
+    uint32_t cand = g_free_heads[start_bin];
+    if (start_bin < 8u) {
+      found_addr = cand;
+    } else {
+      uint32_t probes = 0u;
+      while (cand != 0u && (probes < 16u || start_bin == kNumFreeBins - 1u)) {
+        BlockHeader* cblk = reinterpret_cast<BlockHeader*>(static_cast<uintptr_t>(cand));
+        if ((cblk->size_and_flags & kBlockSizeMask) >= needed) {
+          found_addr = cand;
+          break;
         }
-        g_allocated_bytes += needed;
-      } else {
-        blk->size_and_flags = blk_size | kBlockAllocFlag;
-        blk->req_bytes = bytes;
-        g_allocated_bytes += blk_size;
+        cand = free_links_at(cand)->next_free;
+        ++probes;
       }
-      return reinterpret_cast<void*>(static_cast<uintptr_t>(cursor + kBlockHdrBytes));
     }
-    prev_sz = blk_size;
-    cursor += blk_size;
+  }
+  if (found_addr == 0u && start_bin + 1u < kNumFreeBins) {
+    uint32_t higher_mask = g_free_mask & (~0u << (start_bin + 1u));
+    if (higher_mask != 0u) {
+      uint32_t bin = static_cast<uint32_t>(__builtin_ctz(higher_mask));
+      uint32_t cand = g_free_heads[bin];
+      while (cand != 0u) {
+        BlockHeader* cblk = reinterpret_cast<BlockHeader*>(static_cast<uintptr_t>(cand));
+        if ((cblk->size_and_flags & kBlockSizeMask) >= needed) {
+          found_addr = cand;
+          break;
+        }
+        cand = free_links_at(cand)->next_free;
+      }
+    }
   }
 
-  if (prev_sz > 0) {
-    uint32_t last_addr = g_heap_end - prev_sz;
+  if (found_addr != 0u) {
+    BlockHeader* blk = reinterpret_cast<BlockHeader*>(static_cast<uintptr_t>(found_addr));
+    uint32_t blk_size = blk->size_and_flags & kBlockSizeMask;
+    free_list_remove(found_addr, blk_size);
+    uint32_t rem = blk_size - needed;
+    if (rem >= 32u) {
+      blk->size_and_flags = needed | kBlockAllocFlag;
+      blk->req_bytes = bytes;
+      uint32_t split_addr = found_addr + needed;
+      BlockHeader* split = reinterpret_cast<BlockHeader*>(static_cast<uintptr_t>(split_addr));
+      split->size_and_flags = rem;
+      split->prev_size = needed;
+      split->req_bytes = 0;
+      split->magic = kBlockMagic;
+      uint32_t after = split_addr + rem;
+      if (after < g_heap_end) {
+        BlockHeader* next_blk = reinterpret_cast<BlockHeader*>(static_cast<uintptr_t>(after));
+        next_blk->prev_size = rem;
+      } else {
+        g_last_blk_size = rem;
+      }
+      free_list_insert(split_addr, rem);
+      g_allocated_bytes += needed;
+    } else {
+      blk->size_and_flags = blk_size | kBlockAllocFlag;
+      blk->req_bytes = bytes;
+      g_allocated_bytes += blk_size;
+    }
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(found_addr + kBlockHdrBytes));
+  }
+
+  if (g_last_blk_size > 0u) {
+    uint32_t last_addr = g_heap_end - g_last_blk_size;
     BlockHeader* last = reinterpret_cast<BlockHeader*>(static_cast<uintptr_t>(last_addr));
-    if ((last->size_and_flags & kBlockAllocFlag) == 0) {
-      uint32_t extra = needed - prev_sz;
+    if ((last->size_and_flags & kBlockAllocFlag) == 0u) {
+      uint32_t extra = needed - g_last_blk_size;
       if (static_cast<uint64_t>(extra) > 0x7FFFFFF0ULL - static_cast<uint64_t>(g_heap_end)) return nullptr;
       uint32_t new_end = g_heap_end + extra;
       if (new_end < g_heap_end || !grow_memory_to(new_end)) return nullptr;
+      free_list_remove(last_addr, g_last_blk_size);
       g_heap_end = new_end;
+      g_last_blk_size = needed;
       last->size_and_flags = needed | kBlockAllocFlag;
       last->req_bytes = bytes;
       g_allocated_bytes += needed;
@@ -194,10 +317,11 @@ void* k_malloc(uint32_t bytes) {
   if (new_end < g_heap_end || !grow_memory_to(new_end)) return nullptr;
   BlockHeader* blk = reinterpret_cast<BlockHeader*>(static_cast<uintptr_t>(g_heap_end));
   blk->size_and_flags = needed | kBlockAllocFlag;
-  blk->prev_size = prev_sz;
+  blk->prev_size = g_last_blk_size;
   blk->req_bytes = bytes;
   blk->magic = kBlockMagic;
   g_heap_end = new_end;
+  g_last_blk_size = needed;
   g_allocated_bytes += needed;
   return reinterpret_cast<void*>(static_cast<uintptr_t>(reinterpret_cast<uintptr_t>(blk) + kBlockHdrBytes));
 }
@@ -221,12 +345,15 @@ void k_free(void* ptr) {
     BlockHeader* next_blk = reinterpret_cast<BlockHeader*>(static_cast<uintptr_t>(next_addr));
     if ((next_blk->size_and_flags & kBlockAllocFlag) == 0) {
       uint32_t next_size = next_blk->size_and_flags & kBlockSizeMask;
+      free_list_remove(next_addr, next_size);
       blk_size += next_size;
       blk->size_and_flags = blk_size;
       uint32_t after_addr = blk_addr + blk_size;
       if (after_addr < g_heap_end) {
         BlockHeader* after_blk = reinterpret_cast<BlockHeader*>(static_cast<uintptr_t>(after_addr));
         after_blk->prev_size = blk_size;
+      } else {
+        g_last_blk_size = blk_size;
       }
     }
   }
@@ -237,15 +364,22 @@ void k_free(void* ptr) {
     BlockHeader* prev_blk = reinterpret_cast<BlockHeader*>(static_cast<uintptr_t>(prev_addr));
     if ((prev_blk->size_and_flags & kBlockAllocFlag) == 0) {
       uint32_t prev_size = prev_blk->size_and_flags & kBlockSizeMask;
+      free_list_remove(prev_addr, prev_size);
       uint32_t merged_size = prev_size + blk_size;
       prev_blk->size_and_flags = merged_size;
-      uint32_t after_addr = prev_addr + merged_size;
+      blk_addr = prev_addr;
+      blk_size = merged_size;
+      uint32_t after_addr = blk_addr + blk_size;
       if (after_addr < g_heap_end) {
         BlockHeader* after_blk = reinterpret_cast<BlockHeader*>(static_cast<uintptr_t>(after_addr));
-        after_blk->prev_size = merged_size;
+        after_blk->prev_size = blk_size;
+      } else {
+        g_last_blk_size = blk_size;
       }
     }
   }
+
+  free_list_insert(blk_addr, blk_size);
 }
 
 } // namespace
@@ -316,7 +450,7 @@ void operator delete[](void* ptr, std::size_t) noexcept {
 /* Unaltered Upstream Clipper2 Sources (Boost-1.0)                            */
 /* -------------------------------------------------------------------------- */
 
-#define CLIPPER2_HI_PRECISION 1
+#define CLIPPER2_HI_PRECISION 0
 #include "vendor/clipper2/src/clipper.engine.cpp"
 #include "vendor/clipper2/src/clipper.offset.cpp"
 #include "vendor/clipper2/src/clipper.rectclip.cpp"

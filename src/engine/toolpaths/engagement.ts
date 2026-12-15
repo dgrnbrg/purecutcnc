@@ -1338,6 +1338,24 @@ export class EngagementTelemetryAccumulator {
     })
   }
 
+  exportPackedSamples(): Float64Array {
+    const out = new Float64Array(this.samples.length * 2)
+    for (let i = 0; i < this.samples.length; i += 1) {
+      out[i * 2] = this.samples[i].engagement
+      out[i * 2 + 1] = this.samples[i].distance
+    }
+    return out
+  }
+
+  appendPackedSamples(packed: Float64Array): void {
+    for (let i = 0; i + 1 < packed.length; i += 2) {
+      this.samples.push({
+        engagement: packed[i],
+        distance: packed[i + 1],
+      })
+    }
+  }
+
   toTelemetry(): EngagementTelemetry {
     if (this.samples.length === 0) {
       return { maxEngagement: Math.PI, p95Engagement: Math.PI, distanceAboveNominal: 0, totalCutDistance: 0 }

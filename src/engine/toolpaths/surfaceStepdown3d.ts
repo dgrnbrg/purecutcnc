@@ -1521,10 +1521,19 @@ function runResolve3DSurfaceStepdownPipeline(
           ...solidFloorPaths,
         ], STEPDOWN_CLIPPER_OPTIONS)
       } else if (slicePaths.length > 0) {
-        protectedAbovePaths = unionClipperPaths([
-          ...protectedAbovePaths,
-          ...slicePaths,
-        ], STEPDOWN_CLIPPER_OPTIONS)
+        if (
+          modelKeepOutPaths.length === 0
+          && surroundingProtectedPaths.length === 0
+          && retainedPaths.length === 0
+          && neighbourKeepOutPaths.length === 0
+        ) {
+          protectedAbovePaths = protectedAtLevel
+        } else {
+          protectedAbovePaths = unionClipperPaths([
+            ...protectedAbovePaths,
+            ...slicePaths,
+          ], STEPDOWN_CLIPPER_OPTIONS)
+        }
       }
     }
 
@@ -1676,7 +1685,15 @@ function runResolve3DSurfaceStepdownPipeline(
       const folded = foldSliceResultsAndBuildWork(sliceOutputs, targetSectionKeepOuts, neighbourSectionKeepOuts)
       if (folded.aborted) return folded.aborted
 
-      if (folded.workItems.length < 2) {
+      let totalWorkContourPoints = 0
+      for (let wi = 0; wi < folded.workItems.length; wi += 1) {
+        const item = folded.workItems[wi]
+        totalWorkContourPoints += countPathVertices(item.levelOutlinePaths) + countPathVertices(item.protectedAtLevel)
+      }
+      const dispatchStepdownLevelsToWorkers =
+        folded.workItems.length >= 6 || totalWorkContourPoints >= 4000
+
+      if (!dispatchStepdownLevelsToWorkers) {
         const localLevelInstance = createStepdownLevelKernelInstance(levelSetup)
         const levelOutputs = folded.workItems.length > 0
           ? localLevelInstance.run([{ jobIndex: 0, payload: { items: folded.workItems } }])[0].payload.items
