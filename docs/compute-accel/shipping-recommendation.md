@@ -10,19 +10,19 @@ All performance figures below are **relative multiples** against `agentco/comput
 
 ## 1. PR-by-PR Plan & Value Summary
 
-### PR 1 — Stream 01: WASM SIMD Mesh Kernel & Unified Pyramid (`PR #47`, `febeb2b4`)
-- **What it does:** Adds the hardened WebAssembly SIMD mesh drop/slice kernel (`meshSimdWasm`, with automatic Relaxed SIMD → `simd128` → JS fallback), unifies four duplicate heightmap pyramids into one `reach >= 8` Max-Z pyramid, adds WeakMap mesh fingerprinting, and upgrades `ConstantScallop` to Dial bucketing.
+### PR 1 — Stream 01: WASM SIMD Mesh Kernel & Unified Pyramid (`PR #47`, `a5f192fb`)
+- **What it does:** Adds the hardened WebAssembly SIMD mesh drop/slice kernel (`meshSimdWasm`, built via Clang `wasm32` + `wasm-ld`, with automatic Relaxed SIMD → `simd128` → JS fallback), unifies four duplicate heightmap pyramids into one `reach >= 8` Max-Z pyramid, adds WeakMap mesh fingerprinting, and upgrades `ConstantScallop` to Dial bucketing.
 - **Why it is valuable:** Delivers an immediate **`1.64x` Cold / `1.71x` Warm** 4-STL CAM speedup on a single thread with zero worker-pool complexity, establishing the fast inner loop that every downstream worker multiplies.
 
-### PR 2 — Stream 02: Multiplexed `<=6`-Worker `ComputePool` & SAB (`PR #48`, `2efa5bb7`)
-- **What it does:** Introduces one shared, memory-governed (`512 MiB` LRU) multiplexed `ComputePool` capped at `<= 6` workers (`min(6, max(1, cores - 2))`), `SharedArrayBuffer` backing for `HeightMap.data`, chunked `AtomicsWorkQueue` claims, and `COOP`/`COEP` headers.
+### PR 2 — Stream 02: Multiplexed `<=6`-Worker `ComputePool` & SAB (`PR #48`, `a374ca39`)
+- **What it does:** Introduces one shared, memory-governed (`512 MiB` LRU) multiplexed `ComputePool` capped at `<= 6` workers (`min(6, max(1, cores - 2))`), shared `subWorkerRunner.ts` + `webLockPoolHost.ts` transport helpers, `SharedArrayBuffer` backing for `HeightMap.data`, chunked `AtomicsWorkQueue` claims, and `COOP`/`COEP` headers.
 - **Why it is valuable:** Pure infrastructure (`1.00x–1.01x` incremental on its own), designed to prevent the `v1` 80-worker explosion and per-batch clone overhead so Streams `03` and `04` scale cleanly within browser/tablet memory budgets.
 
-### PR 3 — Stream 03 (`v5`): Parallel 3D CAM, Clipper2 WASM SIMD, Post-Processing Offload & Cold-Start Accel (`PR #52`, `bc8a90df`)
-- **What it does:** Builds on `v4` (parallel roughing/finishing/rest planning/peeling/pass-linking, `O(1)` 2-bit raster peel mask, snapshot `linkedRest` cache, Boost-1.0 Clipper2 WASM SIMD with `O(1)` free-list, zero-alloc JS PIP + 128-bit fallback, exact 64-bit cache signatures) with `v5` local Amdahl reductions: deferred single-pass `analyzeBallContactAsync` after `optimizeLinearMovesAsync` + `applyClampWarnings`, chunked multi-worker `optimizeLinearMovesAsync` and `applyFinishSurfaceChipLoadFeedAsync`, inline warm `< 2,048`-cell `fringeJobs`, parallel SAB `buildHeightMapAsync` (`surface:heightmap-bands` with non-SAB fallback), and shared mesh-level `SoaMeshHandle` + `bucketTopZ` reuse across tools with matching `supportBucketRadius`.
+### PR 3 — Stream 03 (`v5`): Parallel 3D CAM, Clipper2 WASM SIMD, Post-Processing Offload & Cold-Start Accel (`PR #52`, `7af6905c`)
+- **What it does:** Builds on `v4` (parallel roughing/finishing/rest planning/peeling/pass-linking, `O(1)` 2-bit raster peel mask, snapshot `linkedRest` cache, Boost-1.0 Clipper2 WASM SIMD built against pinned `wasi-sdk-35.0` + `wasm-ld` with zero WASI imports and `O(1)` free-list, zero-alloc JS PIP + 128-bit fallback, exact 64-bit cache signatures) with `v5` local Amdahl reductions: deferred single-pass `analyzeBallContactAsync` after `optimizeLinearMovesAsync` + `applyClampWarnings`, chunked multi-worker `optimizeLinearMovesAsync` and `applyFinishSurfaceChipLoadFeedAsync`, inline warm `< 2,048`-cell `fringeJobs`, parallel SAB `buildHeightMapAsync` (`surface:heightmap-bands` with non-SAB fallback), and shared mesh-level `SoaMeshHandle` + `bucketTopZ` reuse across tools with matching `supportBucketRadius`.
 - **Why it is valuable:** Delivers **`1.08x` Cold / `1.11x` Warm** 4-STL avg (**`1.10x` Cold / `1.15x` Warm** wall-time; **`1.25x` Warm** on `JOIN_29+30`) incremental over `v4`, reaching **`12.07x` Cold / `17.34x` Warm** 4-STL avg (**`11.10x` Cold / `14.24x` Warm** wall-time) cumulative vs. `base` on Apple M4 Max with 100% exact move parity.
 
-### PR 4 — Stream 04 (`v5`): Tiled CPU Sim/Verify & WebGL2 GPU Heightfield Replay (`PR #53`, `e4f339cf`)
+### PR 4 — Stream 04 (`v5`): Tiled CPU Sim/Verify & WebGL2 GPU Heightfield Replay (`PR #53`, `c89cda23`)
 - **What it does:** Adds modular tiled multi-worker CPU Simulation/Verify (`B6`: `4.35x`, `B7`: `3.36x` on M4 Max), full WebGL2 GPU heightfield material removal (`gpuReplay.ts`) with order-independent depth-packed winner IDs, persistent `gl.RED` PBO async readback, idle ANGLE D3D11 shader prewarm, `MessageChannel` fast PBO polling, and `P0` tapered-ball shank/9th-tool fixes.
 - **Why it is valuable:** Turns Detail-1200 simulation playback from seconds into interactive frames—**`33.40x` render / `34.03x` readback** on Apple M4 Max (ANGLE Metal) and **`84.85x` render / `88.00x` readback** on NVIDIA RTX 2070 SUPER (ANGLE D3D11)—with `100%` exact `minTopZ` parity and clean CPU fallback.
 
@@ -30,15 +30,15 @@ All performance figures below are **relative multiples** against `agentco/comput
 
 ## 2. Line-of-Code (LoC) Impact Across Streams 01–04
 
-Measured directly via `git diff --numstat` across `9128cbc2` → `febeb2b4` → `2efa5bb7` → `bc8a90df` → `e4f339cf` (after the surgical deduplication & simplification pass; pre-refactor `v5` authored prod LoC in parentheses). Vendored unaltered upstream Boost-1.0 Clipper2 C++ (`12` files, `+8,636`) is separated from authored production and test code.
+Measured directly via `git diff --numstat` across `9128cbc2` → `a5f192fb` → `a374ca39` → `7af6905c` → `c89cda23` (after the `wasi-sdk-35.0` + `wasm-ld` + shared sub-worker/Web-Lock/Node transport LoC-reduction pass; pre-refactor `v5` authored prod LoC shown on the left). Vendored unaltered upstream Boost-1.0 Clipper2 C++ (`12` files, `+8,636`) is separated from authored production and test code.
 
-| Stream (PR) | Total Diff (`+Add / -Del`) | Authored Prod Net (Before → After, Delta) | Tests (Net) | Vendored Upstream |
+| Stream (PR) | Total Diff (`+Add / -Del`) | Authored Prod Net (Pre-Refactor `v5` → Current, Delta) | Tests (Net) | Vendored Upstream |
 | :--- | :---: | :---: | :---: | :---: |
-| **01** (`#47`) vs. `base` | `37f` (`+12,094 / -616`) | `28f` (`+8,486 → +8,549`, `+63` shared `bufferHash.ts`) | `9f` (`+2,929`) | `0` |
-| **02** (`#48`) vs. `01` | `28f` (`+6,566 / -1,428`) | `21f` (`+3,431 → +3,425`, `-6`) | `7f` (`+1,713`) | `0` |
-| **03** (`#52`, `v5`) vs. `02` | `87f` (`+31,833 / -2,939`) | `66f` (`+16,868 → +16,616`, **`-252`**) | `9f` (`+3,642`) | `12f` (`+8,636`) |
-| **04** (`#53`, `v5`) vs. `03` | `44f` (`+13,897 / -2,179`) | `36f` (`+7,767 → +7,677`, **`-90`**) | `8f` (`+4,041`) | `0` |
-| **Total `01`–`04` (`v5`)** vs. `base` | **`169f`** (`+64,207 / -6,979`) | **`127f` (`+36,552 → +36,267`, `-285` net)** | **`30f` (`+12,325`)** | **`12f` (`+8,636`)** |
+| **01** (`#47`) vs. `base` | `36f` (`+11,331 / -616`) | `27f` (`+8,486 → +7,786`, **`-700`**; `wasm-ld` replaces `link-wasm-obj.ts`) | `9f` (`+2,929`) | `0` |
+| **02** (`#48`) vs. `01` | `30f` (`+6,671 / -1,428`) | `23f` (`+3,431 → +3,474`, `+43`; hosts shared `subWorkerRunner.ts` + `webLockPoolHost.ts`, trims `nodeTransport.ts` & nested CAM transport) | `7f` (`+1,769`) | `0` |
+| **03** (`#52`, `v5`) vs. `02` | `63f` (`+29,398 / -2,933`) | `42f` (`+16,868 → +14,187`, **`-2,681`**; `wasi-sdk-35.0` removes `24` `shim/*` files & manual libc stubs) | `9f` (`+3,642`) | `12f` (`+8,636`) |
+| **04** (`#53`, `v5`) vs. `03` | `44f` (`+13,427 / -2,179`) | `36f` (`+7,767 → +7,207`, **`-560`**; delegates `simulationSub.worker.ts` & `simulationPoolHost.ts`) | `8f` (`+4,041`) | `0` |
+| **Total `01`–`04` (`v5`)** vs. `base` | **`146f`** (`+60,650 / -6,979`) | **`104f` (`+36,552 → +32,654`, `-3,898` net)** | **`30f` (`+12,381`)** | **`12f` (`+8,636`)** |
 
 ---
 
