@@ -24,6 +24,7 @@ import { registerComputeKernel } from '../computePool/protocol'
 import {
   MODEL_DEVIATION_CLASSIFY_KERNEL_ID, MODEL_DEVIATION_REGIONS_KERNEL_ID, MODEL_TARGET_STRIP_KERNEL_ID,
   getDefaultSimulationWorkerSource, hashMixNumber, hashMixTypedArray, planStripPartitions, runSimulationTiledBatch,
+  type SimulationTiledResult, type SimulationTiledSetup,
 } from './simulationPoolHost'
 import type { SimulationGrid } from './types'
 
@@ -55,15 +56,43 @@ export interface ModelTargetStripSetup {
 export interface ModelTargetStripJob { readonly stripIndex: number; readonly rowStart: number; readonly rowEnd: number }
 export interface ModelTargetStripResult { readonly stripIndex: number; readonly rowStart: number; readonly rowEnd: number; readonly heights: Float32Array }
 
-function resolveVerifySourceAndPartitions(
+interface VerifyTiledDispatchOptions {
+  readonly stripCount?: number
+  readonly workerSource?: ComputeWorkerSource<unknown, unknown, unknown> | null
+  readonly poolOptions?: ComputePoolOptions
+  readonly contextKey?: string
+  readonly signal?: AbortSignal
+}
+
+async function runVerifyStripKernel<TSetup, TResult extends SimulationTiledResult>(
   cols: number,
   rows: number,
-  options: { readonly stripCount?: number; readonly workerSource?: ComputeWorkerSource<unknown, unknown, unknown> | null },
-) {
+  kernel: ComputeKernel<TSetup, ModelTargetStripJob, TResult>,
+  tiledSetup: SimulationTiledSetup,
+  rawSetup: TSetup,
+  buildContextKey: (stripCount: number, explicitKey?: string) => string,
+  options: VerifyTiledDispatchOptions,
+): Promise<readonly ComputeJobResult<TResult>[]> {
   const source = options.workerSource !== undefined ? options.workerSource : getDefaultSimulationWorkerSource()
   const parallelCeiling = source?.availableParallelism ? Math.max(1, Math.min(8, source.availableParallelism - 2)) : 1
   const stripCount = options.stripCount ?? Math.max(1, Math.min(rows, parallelCeiling))
-  return { source, partitions: planStripPartitions(cols, rows, 'rows', stripCount, 0) }
+  const partitions = planStripPartitions(cols, rows, 'rows', stripCount, 0)
+  const jobs: ComputeJob<ModelTargetStripJob>[] = partitions.map((p, idx) => ({
+    jobIndex: idx,
+    payload: { stripIndex: p.stripIndex, rowStart: p.intRowStart, rowEnd: p.intRowEnd },
+  }))
+  if (partitions.length <= 1 && !source) {
+    const instance = kernel.create(rawSetup)
+    try {
+      return instance.run(jobs)
+    } finally {
+      instance.dispose?.()
+    }
+  }
+  const contextKey = buildContextKey(partitions.length, options.contextKey)
+  return runSimulationTiledBatch<ModelTargetStripJob, TResult>(
+    source, options.poolOptions, tiledSetup, jobs, { contextKey, signal: options.signal },
+  )
 }
 
 export function rasterTrianglesWindow(
@@ -193,37 +222,18 @@ function modelTargetContextKey(
 export async function rasterModelTargetMeshesTiledAsync(
   grid: Pick<SimulationGrid, 'originX' | 'originY' | 'cellSize' | 'cols' | 'rows' | 'stockBottomZ'>,
   meshes: readonly ModelTargetMeshBuffer[],
-  options: {
-    readonly stripCount?: number; readonly workerSource?: ComputeWorkerSource<unknown, unknown, unknown> | null
-    readonly poolOptions?: ComputePoolOptions; readonly contextKey?: string; readonly signal?: AbortSignal
-  } = {},
+  options: VerifyTiledDispatchOptions = {},
 ): Promise<Float32Array> {
-  const { source, partitions } = resolveVerifySourceAndPartitions(grid.cols, grid.rows, options)
   const setup: ModelTargetStripSetup = {
     originX: grid.originX, originY: grid.originY, cellSize: grid.cellSize,
     cols: grid.cols, rows: grid.rows, stockBottomZ: grid.stockBottomZ, meshes,
   }
-  const jobs: ComputeJob<ModelTargetStripJob>[] = partitions.map((p, idx) => ({
-    jobIndex: idx,
-    payload: { stripIndex: p.stripIndex, rowStart: p.intRowStart, rowEnd: p.intRowEnd },
-  }))
-
-  const heights = new Float32Array(grid.cols * grid.rows)
-  if (partitions.length <= 1 && !source) {
-    const instance = MODEL_TARGET_STRIP_KERNEL.create(setup)
-    try {
-      heights.set(instance.run(jobs)[0].payload.heights, 0)
-      return heights
-    } finally {
-      instance.dispose?.()
-    }
-  }
-
-  const contextKey = modelTargetContextKey(setup, partitions.length, options.contextKey)
-  const results = await runSimulationTiledBatch<ModelTargetStripJob, ModelTargetStripResult>(
-    source, options.poolOptions, { subKernelId: MODEL_TARGET_STRIP_KERNEL_ID, subSetup: setup },
-    jobs, { contextKey, signal: options.signal },
+  const results = await runVerifyStripKernel(
+    grid.cols, grid.rows, MODEL_TARGET_STRIP_KERNEL,
+    { subKernelId: MODEL_TARGET_STRIP_KERNEL_ID, subSetup: setup }, setup,
+    (stripCount, explicitKey) => modelTargetContextKey(setup, stripCount, explicitKey), options,
   )
+  const heights = new Float32Array(grid.cols * grid.rows)
   for (let i = 0; i < results.length; i += 1) {
     const r = results[i].payload
     heights.set(r.heights, r.rowStart * grid.cols)
@@ -584,40 +594,19 @@ export async function classifyModelDeviationTiledAsync(
   cols: number, rows: number, cellSize: number, lat: number, vert: number,
   topZ: Float32Array, target: Float32Array, radialAllowance: Float32Array, axialAllowance: Float32Array,
   intendedCeilings: Float32Array | undefined,
-  options: {
-    readonly stripCount?: number; readonly workerSource?: ComputeWorkerSource<unknown, unknown, unknown> | null
-    readonly poolOptions?: ComputePoolOptions; readonly contextKey?: string; readonly signal?: AbortSignal
-  } = {},
+  options: VerifyTiledDispatchOptions = {},
 ): Promise<{ readonly cellClasses: Uint8Array; readonly deviation: Float32Array }> {
-  const { source, partitions } = resolveVerifySourceAndPartitions(cols, rows, options)
   const setup: ModelDeviationClassifySetup = {
     cols, rows, cellSize, lat, vert, topZ, target, radialAllowance, axialAllowance,
     ...(intendedCeilings ? { intendedCeilings } : {}),
   }
-  const jobs: ComputeJob<ModelDeviationClassifyJob>[] = partitions.map((p, idx) => ({
-    jobIndex: idx,
-    payload: { stripIndex: p.stripIndex, rowStart: p.intRowStart, rowEnd: p.intRowEnd },
-  }))
-
+  const results = await runVerifyStripKernel(
+    cols, rows, MODEL_DEVIATION_CLASSIFY_KERNEL,
+    { subKernelId: MODEL_DEVIATION_CLASSIFY_KERNEL_ID, subSetup: setup }, setup,
+    (stripCount, explicitKey) => classifyContextKey(setup, stripCount, explicitKey), options,
+  )
   const cellClasses = new Uint8Array(cols * rows)
   const deviation = new Float32Array(cols * rows)
-  if (partitions.length <= 1 && !source) {
-    const instance = MODEL_DEVIATION_CLASSIFY_KERNEL.create(setup)
-    try {
-      const res = instance.run(jobs)[0].payload
-      cellClasses.set(res.cellClasses, 0)
-      deviation.set(res.deviation, 0)
-      return { cellClasses, deviation }
-    } finally {
-      instance.dispose?.()
-    }
-  }
-
-  const contextKey = classifyContextKey(setup, partitions.length, options.contextKey)
-  const results = await runSimulationTiledBatch<ModelDeviationClassifyJob, ModelDeviationClassifyResult>(
-    source, options.poolOptions, { subKernelId: MODEL_DEVIATION_CLASSIFY_KERNEL_ID, subSetup: setup },
-    jobs, { contextKey, signal: options.signal },
-  )
   for (let i = 0; i < results.length; i += 1) {
     const r = results[i].payload
     const off = r.rowStart * cols
@@ -870,30 +859,12 @@ function regionsContextKey(
 
 export async function extractDeviationStripComponentsAsync(
   setup: ModelDeviationRegionsSetup,
-  options: {
-    readonly stripCount?: number; readonly workerSource?: ComputeWorkerSource<unknown, unknown, unknown> | null
-    readonly poolOptions?: ComputePoolOptions; readonly contextKey?: string; readonly signal?: AbortSignal
-  } = {},
+  options: VerifyTiledDispatchOptions = {},
 ): Promise<readonly ModelDeviationRegionsResult[]> {
-  const { source, partitions } = resolveVerifySourceAndPartitions(setup.cols, setup.rows, options)
-  const jobs: ComputeJob<ModelDeviationRegionsJob>[] = partitions.map((p, idx) => ({
-    jobIndex: idx,
-    payload: { stripIndex: p.stripIndex, rowStart: p.intRowStart, rowEnd: p.intRowEnd },
-  }))
-
-  if (partitions.length <= 1 && !source) {
-    const instance = MODEL_DEVIATION_REGIONS_KERNEL.create(setup)
-    try {
-      return instance.run(jobs).map((r) => r.payload)
-    } finally {
-      instance.dispose?.()
-    }
-  }
-
-  const contextKey = regionsContextKey(setup, partitions.length, options.contextKey)
-  const results = await runSimulationTiledBatch<ModelDeviationRegionsJob, ModelDeviationRegionsResult>(
-    source, options.poolOptions, { subKernelId: MODEL_DEVIATION_REGIONS_KERNEL_ID, subSetup: setup },
-    jobs, { contextKey, signal: options.signal },
+  const results = await runVerifyStripKernel(
+    setup.cols, setup.rows, MODEL_DEVIATION_REGIONS_KERNEL,
+    { subKernelId: MODEL_DEVIATION_REGIONS_KERNEL_ID, subSetup: setup }, setup,
+    (stripCount, explicitKey) => regionsContextKey(setup, stripCount, explicitKey), options,
   )
   return results.map((r) => r.payload)
 }

@@ -41,6 +41,7 @@ import {
   type ComputeWorkerRequest,
 } from '../computePool/protocol'
 import { isSharedMemoryAvailable } from '../computePool/sharedMemory'
+import { createHash64, mixTypedViewHash } from '../bufferHash'
 import { moveIsMaterialRemoving } from './replayKernel'
 import type { ReplayStripJob, ReplayStripResult, ReplayStripSetup } from './tiledReplayDispatch'
 import type {
@@ -569,23 +570,9 @@ export function hashMixNumber(hash: number, value: number): number {
 }
 
 export function hashMixTypedArray(hash: number, view: ArrayBufferView): number {
-  const byteLen = view.byteLength
-  hash = hashMixNumber(hash, byteLen)
-  const wordCount = byteLen >>> 2
-  const words = new Uint32Array(view.buffer, view.byteOffset, wordCount)
-  for (let i = 0; i < words.length; i += 1) {
-    hash ^= words[i]
-    hash = Math.imul(hash, 0x01000193)
-  }
-  const tailStart = wordCount << 2
-  if (tailStart < byteLen) {
-    const bytes = new Uint8Array(view.buffer, view.byteOffset + tailStart, byteLen - tailStart)
-    for (let i = 0; i < bytes.length; i += 1) {
-      hash ^= bytes[i]
-      hash = Math.imul(hash, 0x01000193)
-    }
-  }
-  return hash >>> 0
+  const state = createHash64(hashMixNumber(hash, view.byteLength), hash ^ 0x9e3779b9)
+  mixTypedViewHash(state, view)
+  return (state.h1 ^ state.h2) >>> 0
 }
 
 // ── Multiplexed Tiled Simulation Kernel & Batch Runner ──────────────────────
