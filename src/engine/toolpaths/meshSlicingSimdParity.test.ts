@@ -27,7 +27,7 @@ import { defaultTool, newProject, rectProfile, type Operation, type Project, typ
 import { normalizeProject } from '../../store/projectStore'
 import { projectWithFeatures } from '../../test/projectFixtures'
 import { serializeImportedMesh } from '../importedMesh'
-import { setMeshSimdTierForTest, validateRelaxedSimd, type MeshSimdTier } from '../meshSimdWasm'
+import { setMeshSimdTierForTest, type MeshSimdTier } from '../meshSimdWasm'
 import type { ToolpathMove } from './types'
 import type { ToolpathWarning } from './warningCodes'
 import { computeOperationToolpath } from './generateOperation'
@@ -35,7 +35,7 @@ import { generateFinishSurfaceCleanupToolpath } from './finishSurfaceCleanup'
 import { clearWorkerGeometryCache } from './workerGeometryCache'
 
 function getActiveTiers(): readonly MeshSimdTier[] {
-  return validateRelaxedSimd() ? ['ts', 'simd128', 'relaxed'] : ['ts', 'simd128']
+  return ['ts', 'simd128']
 }
 
 function makeFrustumMesh(

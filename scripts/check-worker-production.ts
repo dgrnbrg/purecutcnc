@@ -103,17 +103,10 @@ async function main(): Promise<void> {
     meshSimdChunks.length === 1,
     `expected 1, found ${meshSimdChunks.length}`,
   )
-  const meshRelaxedChunks = assets.filter((name) => /^mesh_kernel_relaxed-.*\.wasm$/.test(name))
-  check(
-    `the build emits exactly one mesh_kernel_relaxed WASM chunk (${meshRelaxedChunks.join(', ') || 'none'})`,
-    meshRelaxedChunks.length === 1,
-    `expected 1, found ${meshRelaxedChunks.length}`,
-  )
   if (
     workerChunks.length !== 1
     || angleChunks.length !== 1
     || meshSimdChunks.length !== 1
-    || meshRelaxedChunks.length !== 1
   ) {
     console.log(`\n${passed} passed, ${failed} failed`)
     process.exit(1)
@@ -280,7 +273,6 @@ async function main(): Promise<void> {
 
     for (const [label, wasmFile] of [
       ['mesh_kernel_simd128.wasm', meshSimdChunks[0]],
-      ['mesh_kernel_relaxed.wasm', meshRelaxedChunks[0]],
     ] as const) {
       const meshWasmProbe = await page.evaluate(async (fileName: string) => {
         const url = new URL(`./assets/${fileName}`, location.href)

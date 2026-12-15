@@ -62,8 +62,10 @@ Pure-logic CAM core. No React, no DOM. Everything here is testable in isolation.
 - `setupReach.test.ts` — multi-target attribution regression from generated Top/Bottom paths, legitimate reach, geometry and unit/instance checks
 - `setupTargets.test.ts` — the three modules above: through-feature tolerance, same-face / cross-face / rejected verdicts, the generation block, the Move plan (dropped, kept, blocked), cut ranges with their cutter footprint, and coverage both from hand-built paths and from real generated ones; plus the square blank's Around-only, model-only reach and generation block, and its refusal of every target source (a stock target and a missing `kind` included) for a non-rotary square Around kind (#1016 C2-S4)
 
+- `wasmLoader.ts` — shared WebAssembly SIMD128 capability probe (`validateSimd128`), byte loader, streaming/sync instantiation, Node `file:` auto-init, and memory-stats controller (`createSimdWasmController`) shared by `meshSimdWasm/` and `clipper2Wasm/`.
+
 ## Subfolders
-- [meshSimdWasm/](meshSimdWasm/INDEX.md) — dual-target (`simd128` + `relaxed-simd`) WebAssembly mesh kernel (`mesh_kernel_*.wasm`) for resident SoA cutter-drop support (`ball`, `flat`, `v_bit`, `tapered_ball_endmill`), single-sweep multi-Z slicing, `#689` bidirectional `O(E)` stitching, and automatic TS fallback.
+- [meshSimdWasm/](meshSimdWasm/INDEX.md) — WebAssembly `simd128` mesh kernel (`mesh_kernel_simd128.wasm`) for resident SoA cutter-drop support (`ball`, `flat`, `v_bit`, `tapered_ball_endmill`), single-sweep multi-Z slicing, `#689` bidirectional `O(E)` stitching, and automatic TS fallback.
 - [toolpaths/](toolpaths/INDEX.md) — toolpath generation (pocket, profile, v-carve, surface rough/finish, drill, edge…). **The heart of CAM.**
 - [operations/camPlan/](operations/camPlan/INDEX.md) — deterministic CAM Plan: semantic feature/depth recognition, explainable tool planning, residual-backed rest proposals, dependency ordering, coverage, and shared edge-tab drafts. `operations/autoTabs.ts` is the pure tab-placement builder shared with the manual store action.
 - `test-fixtures/` — committed engine-test assets such as `.camj` regression files shared by engine tests, including the issue #401 real cone finish project

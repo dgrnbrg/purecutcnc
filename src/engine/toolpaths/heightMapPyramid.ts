@@ -318,18 +318,6 @@ function evaluateSmoothCutterCell(
   }
 }
 
-function evaluateTaperedBallOffset(
-  d: number,
-  cutter: Extract<PyramidCutterProfile, { kind: 'tapered_ball' }>,
-): number {
-  if (d <= cutter.fluteTopRadius) {
-    return d <= cutter.tanRadius
-      ? cutter.tipRadius - Math.sqrt(Math.max(0, cutter.tipRadius * cutter.tipRadius - d * d))
-      : cutter.coneOffset + cutter.cotTaperAngle * d
-  }
-  return cutter.cuttingLength
-}
-
 function evaluateCutterCellNoTaper(
   cellZ: number,
   reachSq: number,
@@ -385,7 +373,7 @@ function sortStackSliceAsc(sp: number, count: number): void {
   }
 }
 
-function pushFilteredToolTipNodes(
+function pushFilteredNodes(
   sp: number,
   levelIdx: number,
   level: HeightMapPyramidLevel,
@@ -413,6 +401,7 @@ function pushFilteredToolTipNodes(
   slackFactor: number,
   trackShank: boolean,
   isFlatNoShank: boolean,
+  strictLess: boolean,
   stats: PyramidQueryStats | undefined,
 ): number {
   const lCols = level.cols
@@ -420,13 +409,14 @@ function pushFilteredToolTipNodes(
   const shift = level.shift
   const blockSpan = level.blockSize
   const eps = 1e-11
-  const epsScale = Number.isFinite(pruneFloor)
+  const hasPruneFloor = Number.isFinite(pruneFloor)
+  const epsScale = hasPruneFloor
     ? slackFactor * (1 + (pruneFloor > 0 ? pruneFloor : -pruneFloor))
     : 0
   const maxDSqNoPad = outerRadiusSq + eps * outerRadiusSq
   const maxDPad = outerRadius + pad + eps
   const maxDSqPad = maxDPad * maxDPad
-  const hasPruneFloor = Number.isFinite(pruneFloor)
+  const floorMinusEps = pruneFloor - epsScale
   let count = 0
 
   for (let nr = nr0; nr <= nr1; nr += 1) {
@@ -458,7 +448,12 @@ function pushFilteredToolTipNodes(
 
     for (let nc = cLo; nc <= cHi; nc += 1) {
       const nodeMax = lMaxZ[rowOff + nc]
-      if (!Number.isFinite(nodeMax) || (trackShank ? nodeMax <= pruneFloor - epsScale : nodeMax <= pruneFloor)) {
+      const nodePruned = !Number.isFinite(nodeMax) || (
+        strictLess
+          ? nodeMax < floorMinusEps
+          : (trackShank ? nodeMax <= floorMinusEps : nodeMax <= pruneFloor)
+      )
+      if (nodePruned) {
         if (stats !== undefined) stats.prunedNodes += 1
         continue
       }
@@ -481,8 +476,8 @@ function pushFilteredToolTipNodes(
           upperBound = nodeMax
         } else if (cutter.kind === 'ball') {
           if (hasPruneFloor) {
-            const u = cutter.radius + pruneFloor - nodeMax - epsScale
-            if (u > 0 && outerRadiusSq - dMinSq <= u * u) {
+            const u = cutter.radius + floorMinusEps - nodeMax
+            if (u > 0 && (strictLess ? outerRadiusSq - dMinSq < u * u : outerRadiusSq - dMinSq <= u * u)) {
               if (stats !== undefined) stats.prunedNodes += 1
               continue
             }
@@ -508,140 +503,10 @@ function pushFilteredToolTipNodes(
         upperBound = nodeMax - cutterMinOffset(reachMin, cutter)
       }
 
-      if (isFlatNoShank ? upperBound <= pruneFloor : upperBound <= pruneFloor - epsScale) {
-        if (stats !== undefined) stats.prunedNodes += 1
-        continue
-      }
-
-      stackLevel[sp + count] = levelIdx
-      stackNr[sp + count] = nr
-      stackNc[sp + count] = nc
-      stackUpper[sp + count] = upperBound
-      count += 1
-    }
-  }
-
-  if (count === 2) {
-    if (stackUpper[sp] > stackUpper[sp + 1]) {
-      const tr = stackNr[sp]
-      const tc = stackNc[sp]
-      const tu = stackUpper[sp]
-      stackNr[sp] = stackNr[sp + 1]
-      stackNc[sp] = stackNc[sp + 1]
-      stackUpper[sp] = stackUpper[sp + 1]
-      stackNr[sp + 1] = tr
-      stackNc[sp + 1] = tc
-      stackUpper[sp + 1] = tu
-    }
-  } else if (count > 2) {
-    sortStackSliceAsc(sp, count)
-  }
-
-  return sp + count
-}
-
-function pushFilteredSmoothNodes(
-  sp: number,
-  levelIdx: number,
-  level: HeightMapPyramidLevel,
-  nr0: number,
-  nr1: number,
-  nc0: number,
-  nc1: number,
-  x: number,
-  y: number,
-  row: number,
-  col: number,
-  minR: number,
-  maxR: number,
-  minC: number,
-  maxC: number,
-  originX: number,
-  originY: number,
-  cellSize: number,
-  rowChords: Int32Array,
-  cutter: PyramidCutterProfile,
-  outerRadiusSq: number,
-  direct: number,
-  slackFactor: number,
-  stats: PyramidQueryStats | undefined,
-): number {
-  const lCols = level.cols
-  const lMaxZ = level.maxZ
-  const shift = level.shift
-  const blockSpan = level.blockSize
-  const eps = 1e-11
-  const hasDirect = Number.isFinite(direct)
-  const epsScale = hasDirect ? slackFactor * (1 + (direct > 0 ? direct : -direct)) : 0
-  const maxDSq = outerRadiusSq + eps * outerRadiusSq
-  let count = 0
-
-  for (let nr = nr0; nr <= nr1; nr += 1) {
-    const rStart = (nr << shift) > minR ? (nr << shift) : minR
-    const rEndRaw = (nr << shift) + blockSpan - 1
-    const rEnd = rEndRaw < maxR ? rEndRaw : maxR
-    const minDr = row < rStart ? rStart - row : row > rEnd ? row - rEnd : 0
-    const maxDc = minDr < rowChords.length ? rowChords[minDr] : -1
-    if (maxDc < 0) {
-      if (stats !== undefined) stats.prunedNodes += nc1 - nc0 + 1
-      continue
-    }
-
-    const ncChordLo = (col - maxDc) >> shift
-    const ncChordHi = (col + maxDc) >> shift
-    const cLo = ncChordLo > nc0 ? ncChordLo : nc0
-    const cHi = ncChordHi < nc1 ? ncChordHi : nc1
-    if (stats !== undefined) {
-      if (cLo > nc0) stats.prunedNodes += (cLo - 1 < nc1 ? cLo - 1 : nc1) - nc0 + 1
-      if (cHi < nc1) stats.prunedNodes += nc1 - (cHi + 1 > nc0 ? cHi + 1 : nc0) + 1
-    }
-    if (cLo > cHi) continue
-
-    const yLo = originY + (rStart + 0.5) * cellSize
-    const yHi = originY + (rEnd + 0.5) * cellSize
-    const dy = y < yLo ? yLo - y : y > yHi ? y - yHi : 0
-    const dySq = dy * dy
-    const rowOff = nr * lCols
-
-    for (let nc = cLo; nc <= cHi; nc += 1) {
-      const nodeMax = lMaxZ[rowOff + nc]
-      if (!Number.isFinite(nodeMax) || nodeMax < direct - epsScale) {
-        if (stats !== undefined) stats.prunedNodes += 1
-        continue
-      }
-
-      const cStart = (nc << shift) > minC ? (nc << shift) : minC
-      const cEndRaw = (nc << shift) + blockSpan - 1
-      const cEnd = cEndRaw < maxC ? cEndRaw : maxC
-      const xLo = originX + (cStart + 0.5) * cellSize
-      const xHi = originX + (cEnd + 0.5) * cellSize
-      const dx = x < xLo ? xLo - x : x > xHi ? x - xHi : 0
-      const dMinSq = dx * dx + dySq
-      if (dMinSq > maxDSq) {
-        if (stats !== undefined) stats.prunedNodes += 1
-        continue
-      }
-
-      let upperBound: number
-      if (dMinSq === 0 || cutter.kind === 'flat') {
-        upperBound = nodeMax
-      } else if (cutter.kind === 'ball') {
-        if (hasDirect) {
-          const u = cutter.radius + direct - nodeMax - epsScale
-          if (u > 0 && outerRadiusSq - dMinSq < u * u) {
-            if (stats !== undefined) stats.prunedNodes += 1
-            continue
-          }
-        }
-        const rem = outerRadiusSq - dMinSq
-        upperBound = nodeMax - (cutter.radius - (rem > 0 ? Math.sqrt(rem) : 0))
-      } else if (cutter.kind === 'v_bit') {
-        upperBound = nodeMax - Math.sqrt(dMinSq) * cutter.cotHalfAngle
-      } else {
-        upperBound = nodeMax - taperedBallMinOffset(Math.sqrt(dMinSq), cutter)
-      }
-
-      if (upperBound < direct - epsScale) {
+      const boundPruned = strictLess
+        ? upperBound < floorMinusEps
+        : (isFlatNoShank ? upperBound <= pruneFloor : upperBound <= floorMinusEps)
+      if (boundPruned) {
         if (stats !== undefined) stats.prunedNodes += 1
         continue
       }
@@ -696,29 +561,48 @@ export function latticeDipBound(cellSize: number, tool: NormalizedTool): number 
   return 0
 }
 
-/**
- * Query the minimum safe tool-tip Z at `(x, y)` using the multi-level Max-Z
- * pyramid with center-out evaluation and coarse-to-fine branch-and-bound.
- *
- * Returns `Object.is`-bit-exact `Float64` matching `safeToolTipZAtBruteForce`
- * (`-Infinity` when no finite cell lies within `outerRadius + pad`).
- */
-export function queryPyramidToolTipZ(
+const emptySmoothContact = (): SmoothContactResult => ({
+  direct: Number.NEGATIVE_INFINITY,
+  contactCol: -1,
+  contactRow: -1,
+  bestFluteDirect: Number.NEGATIVE_INFINITY,
+  bestShankDirect: Number.NEGATIVE_INFINITY,
+})
+
+// Reusable output slot for `runPyramidQuery` to avoid allocating result objects
+// on `queryPyramidToolTipZ` hot calls.
+const queryResultScratch: SmoothContactResult = {
+  direct: Number.NEGATIVE_INFINITY,
+  contactCol: -1,
+  contactRow: -1,
+  bestFluteDirect: Number.NEGATIVE_INFINITY,
+  bestShankDirect: Number.NEGATIVE_INFINITY,
+}
+
+function runPyramidQuery(
+  smoothMode: boolean,
   x: number,
   y: number,
   grid: PyramidHeightGrid,
   pyramid: HeightMapPyramid,
   cutter: PyramidCutterProfile,
-  cellPad = 0,
-  stats?: PyramidQueryStats,
-  shankTracker?: { hit: boolean },
-  seedFloor?: number,
+  cellPad: number,
+  stats: PyramidQueryStats | undefined,
+  shankTracker: { hit: boolean } | undefined,
+  seedFloor: number | undefined,
 ): number {
   const { width, height, originX, originY, cellSize, data, wallCoverage, modelOnly } = grid
-  if (width <= 0 || height <= 0 || !(cellSize > 0)) return Number.NEGATIVE_INFINITY
+  if (width <= 0 || height <= 0 || !(cellSize > 0)) {
+    queryResultScratch.direct = Number.NEGATIVE_INFINITY
+    queryResultScratch.contactCol = -1
+    queryResultScratch.contactRow = -1
+    queryResultScratch.bestFluteDirect = Number.NEGATIVE_INFINITY
+    queryResultScratch.bestShankDirect = Number.NEGATIVE_INFINITY
+    return Number.NEGATIVE_INFINITY
+  }
 
   const outerRadius = cutterOuterRadius(cutter)
-  const pad = cellPad > 0 ? cellPad : 0
+  const pad = !smoothMode && cellPad > 0 ? cellPad : 0
   const neighbourRadius = outerRadius + pad
   const neighborCells = Math.ceil(neighbourRadius / cellSize)
   const outerRadiusSq = outerRadius * outerRadius
@@ -728,12 +612,20 @@ export function queryPyramidToolTipZ(
   const maxC = col + neighborCells < width - 1 ? col + neighborCells : width - 1
   const minR = row - neighborCells > 0 ? row - neighborCells : 0
   const maxR = row + neighborCells < height - 1 ? row + neighborCells : height - 1
-  if (minC > maxC || minR > maxR) return Number.NEGATIVE_INFINITY
+  if (minC > maxC || minR > maxR) {
+    queryResultScratch.direct = Number.NEGATIVE_INFINITY
+    queryResultScratch.contactCol = -1
+    queryResultScratch.contactRow = -1
+    queryResultScratch.bestFluteDirect = Number.NEGATIVE_INFINITY
+    queryResultScratch.bestShankDirect = Number.NEGATIVE_INFINITY
+    return Number.NEGATIVE_INFINITY
+  }
 
   const rowChords = fastCircularRowChords(neighbourRadius, cellSize)
 
   if (
-    stats === undefined
+    !smoothMode
+    && stats === undefined
     && neighborCells < 5
     && seedFloor === undefined
     && shankTracker === undefined
@@ -743,14 +635,17 @@ export function queryPyramidToolTipZ(
 
   const checkShank = cutter.kind === 'tapered_ball' && cutter.fluteTopRadius < cutter.shankRadius - 1e-12
   const trackShank = shankTracker !== undefined && checkShank
+  const fluteTopSq = cutter.kind === 'tapered_ball' ? cutter.fluteTopRadius * cutter.fluteTopRadius : 0
   const slackFactor = trackShank ? 1e-9 : 1e-11
-  const isFlatNoShank = cutter.kind === 'flat' && !trackShank
+  const isFlatNoShank = !smoothMode && cutter.kind === 'flat' && !trackShank
 
   let safeZ = Number.NEGATIVE_INFINITY
   let bestFluteZ = Number.NEGATIVE_INFINITY
   let bestShankZ = Number.NEGATIVE_INFINITY
+  let contactCol = -1
+  let contactRow = -1
   let seededCenter = false
-  const hasSeedFloor = seedFloor !== undefined && Number.isFinite(seedFloor)
+  const hasSeedFloor = !smoothMode && seedFloor !== undefined && Number.isFinite(seedFloor)
   let pruneFloor = hasSeedFloor ? seedFloor : Number.NEGATIVE_INFINITY
 
   // For flat endmills without shank tracking, any finite seedFloor produced by
@@ -762,17 +657,31 @@ export function queryPyramidToolTipZ(
   if (!(hasSeedFloor && isFlatNoShank) && row >= minR && row <= maxR && col >= minC && col <= maxC) {
     const idx = row * width + col
     let centerZ = data[idx]
-    if (!hasSeedFloor || trackShank || (pad > 0 && wallCoverage !== undefined) || (Number.isFinite(centerZ) && centerZ >= pruneFloor)) {
-      const cx = originX + (col + 0.5) * cellSize
-      const cy = originY + (row + 0.5) * cellSize
-      const dx = cx - x
-      const dy = cy - y
-      const dSq = dx * dx + dy * dy
-      if (pad > 0 && wallCoverage !== undefined) {
-        const coverage = wallCoverage[idx]
-        if ((coverage & 2) !== 0 && dSq > outerRadiusSq) {
-          centerZ = modelOnly?.[idx] ?? Number.NEGATIVE_INFINITY
+    if (smoothMode) {
+      seededCenter = true
+      if (stats !== undefined) stats.visitedCells += 1
+      if (Number.isFinite(centerZ)) {
+        const dx = originX + (col + 0.5) * cellSize - x
+        const dy = originY + (row + 0.5) * cellSize - y
+        const dSq = dx * dx + dy * dy
+        if (dSq <= outerRadiusSq) {
+          const z = evaluateSmoothCutterCell(centerZ, dSq, outerRadiusSq, cutter)
+          if (checkShank) {
+            if (dSq > fluteTopSq) bestShankZ = z
+            else bestFluteZ = z
+          }
+          safeZ = z
+          pruneFloor = z
+          contactCol = col
+          contactRow = row
         }
+      }
+    } else if (!hasSeedFloor || trackShank || (pad > 0 && wallCoverage !== undefined) || (Number.isFinite(centerZ) && centerZ >= pruneFloor)) {
+      const dx = originX + (col + 0.5) * cellSize - x
+      const dy = originY + (row + 0.5) * cellSize - y
+      const dSq = dx * dx + dy * dy
+      if (pad > 0 && wallCoverage !== undefined && (wallCoverage[idx] & 2) !== 0 && dSq > outerRadiusSq) {
+        centerZ = modelOnly?.[idx] ?? Number.NEGATIVE_INFINITY
       }
       if (!hasSeedFloor || trackShank || (Number.isFinite(centerZ) && centerZ >= pruneFloor)) {
         seededCenter = true
@@ -782,7 +691,7 @@ export function queryPyramidToolTipZ(
           if (cutter.kind === 'tapered_ball') {
             const d = pad > 0 ? Math.max(0, Math.sqrt(dSq) - pad) : Math.sqrt(dSq)
             if (d <= outerRadius) {
-              z = centerZ - evaluateTaperedBallOffset(d, cutter)
+              z = centerZ - taperedBallMinOffset(d, cutter)
               if (checkShank) {
                 if (d <= cutter.fluteTopRadius) {
                   if (z > bestFluteZ) bestFluteZ = z
@@ -809,35 +718,13 @@ export function queryPyramidToolTipZ(
   const levels = pyramid.levels
   const startLevel = selectStartLevel(levels, minR, maxR, minC, maxC)
   const rootShift = levels[startLevel].shift
-  let sp = pushFilteredToolTipNodes(
-    0,
-    startLevel,
-    levels[startLevel],
-    minR >> rootShift,
-    maxR >> rootShift,
-    minC >> rootShift,
-    maxC >> rootShift,
-    x,
-    y,
-    row,
-    col,
-    minR,
-    maxR,
-    minC,
-    maxC,
-    originX,
-    originY,
-    cellSize,
-    rowChords,
-    cutter,
-    pad,
-    outerRadius,
-    outerRadiusSq,
-    pruneFloor,
-    slackFactor,
-    trackShank,
-    isFlatNoShank,
-    stats,
+  let sp = pushFilteredNodes(
+    0, startLevel, levels[startLevel],
+    minR >> rootShift, maxR >> rootShift, minC >> rootShift, maxC >> rootShift,
+    x, y, row, col, minR, maxR, minC, maxC,
+    originX, originY, cellSize, rowChords, cutter,
+    pad, outerRadius, outerRadiusSq, pruneFloor, slackFactor,
+    trackShank, isFlatNoShank, smoothMode, stats,
   )
 
   while (sp > 0) {
@@ -850,7 +737,10 @@ export function queryPyramidToolTipZ(
     const epsScale = Number.isFinite(pruneFloor)
       ? slackFactor * (1 + (pruneFloor > 0 ? pruneFloor : -pruneFloor))
       : 0
-    if (isFlatNoShank ? upper <= pruneFloor : upper <= pruneFloor - epsScale) {
+    const pruned = smoothMode
+      ? upper < pruneFloor - epsScale
+      : (isFlatNoShank ? upper <= pruneFloor : upper <= pruneFloor - epsScale)
+    if (pruned) {
       if (stats !== undefined) stats.prunedNodes += 1
       continue
     }
@@ -870,35 +760,13 @@ export function queryPyramidToolTipZ(
       const cc0 = (nc << stepShift) > ccMin ? (nc << stepShift) : ccMin
       const cc1 = (nc << stepShift) + spanMask < ccMax ? (nc << stepShift) + spanMask : ccMax
       if (cr0 <= cr1 && cc0 <= cc1) {
-        sp = pushFilteredToolTipNodes(
-          sp,
-          lvl - 1,
-          prevLevel,
-          cr0,
-          cr1,
-          cc0,
-          cc1,
-          x,
-          y,
-          row,
-          col,
-          minR,
-          maxR,
-          minC,
-          maxC,
-          originX,
-          originY,
-          cellSize,
-          rowChords,
-          cutter,
-          pad,
-          outerRadius,
-          outerRadiusSq,
-          pruneFloor,
-          slackFactor,
-          trackShank,
-          isFlatNoShank,
-          stats,
+        sp = pushFilteredNodes(
+          sp, lvl - 1, prevLevel,
+          cr0, cr1, cc0, cc1,
+          x, y, row, col, minR, maxR, minC, maxC,
+          originX, originY, cellSize, rowChords, cutter,
+          pad, outerRadius, outerRadiusSq, pruneFloor, slackFactor,
+          trackShank, isFlatNoShank, smoothMode, stats,
         )
       }
       continue
@@ -912,7 +780,7 @@ export function queryPyramidToolTipZ(
     let leafEps = Number.isFinite(pruneFloor)
       ? slackFactor * (1 + (pruneFloor > 0 ? pruneFloor : -pruneFloor))
       : 0
-    let cellThreshold = trackShank ? pruneFloor - leafEps : pruneFloor
+    let cellThreshold = (smoothMode || trackShank) ? pruneFloor - leafEps : pruneFloor
 
     for (let r = rStart; r <= rEnd; r += 1) {
       const dr = r >= row ? r - row : row - r
@@ -921,42 +789,34 @@ export function queryPyramidToolTipZ(
       const ncLo = col - dcMax > cStart ? col - dcMax : cStart
       const ncHi = col + dcMax < cEnd ? col + dcMax : cEnd
       if (ncLo > ncHi) continue
-      const cy = originY + (r + 0.5) * cellSize
-      const dy = cy - y
+      const dy = originY + (r + 0.5) * cellSize - y
       const dySq = dy * dy
       const rowOff = r * width
 
-      if (pad === 0) {
+      if (smoothMode) {
         for (let c = ncLo; c <= ncHi; c += 1) {
           if (seededCenter && r === row && c === col) continue
           if (stats !== undefined) stats.visitedCells += 1
           const cellZ = data[rowOff + c]
-          if (!Number.isFinite(cellZ) || cellZ <= cellThreshold) continue
-          const cx = originX + (c + 0.5) * cellSize
-          const dx = cx - x
+          if (!Number.isFinite(cellZ) || cellZ < cellThreshold) continue
+          const dx = originX + (c + 0.5) * cellSize - x
           const dSq = dx * dx + dySq
           if (dSq > outerRadiusSq) continue
-          let z: number
-          if (cutter.kind === 'tapered_ball') {
-            const d = Math.sqrt(dSq)
-            z = cellZ - evaluateTaperedBallOffset(d, cutter)
-            if (checkShank) {
-              if (d <= cutter.fluteTopRadius) {
-                if (z > bestFluteZ) bestFluteZ = z
-              } else if (z > bestShankZ) {
-                bestShankZ = z
-              }
+          const z = evaluateSmoothCutterCell(cellZ, dSq, outerRadiusSq, cutter)
+          if (checkShank) {
+            if (dSq > fluteTopSq) {
+              if (z > bestShankZ) bestShankZ = z
+            } else if (z > bestFluteZ) {
+              bestFluteZ = z
             }
-          } else {
-            z = evaluateCutterCellNoTaper(cellZ, dSq, outerRadiusSq, cutter)
           }
-          if (z > safeZ) {
+          if (z > safeZ || (z === safeZ && (r < contactRow || (r === contactRow && c < contactCol)))) {
             safeZ = z
-            if (safeZ > pruneFloor) {
-              pruneFloor = safeZ
-              leafEps = slackFactor * (1 + (pruneFloor > 0 ? pruneFloor : -pruneFloor))
-              cellThreshold = trackShank ? pruneFloor - leafEps : pruneFloor
-            }
+            pruneFloor = z
+            contactCol = c
+            contactRow = r
+            leafEps = slackFactor * (1 + (pruneFloor > 0 ? pruneFloor : -pruneFloor))
+            cellThreshold = pruneFloor - leafEps
           }
         }
       } else {
@@ -965,21 +825,22 @@ export function queryPyramidToolTipZ(
           if (stats !== undefined) stats.visitedCells += 1
           const idx = rowOff + c
           let cellZ = data[idx]
-          const cx = originX + (c + 0.5) * cellSize
-          const dx = cx - x
+          if (pad === 0 && (!Number.isFinite(cellZ) || cellZ <= cellThreshold)) continue
+          const dx = originX + (c + 0.5) * cellSize - x
           const dSq = dx * dx + dySq
-          if (wallCoverage !== undefined) {
-            const coverage = wallCoverage[idx]
-            if ((coverage & 2) !== 0 && dSq > outerRadiusSq) {
+          if (pad === 0) {
+            if (dSq > outerRadiusSq) continue
+          } else {
+            if (wallCoverage !== undefined && (wallCoverage[idx] & 2) !== 0 && dSq > outerRadiusSq) {
               cellZ = modelOnly?.[idx] ?? Number.NEGATIVE_INFINITY
             }
+            if (!Number.isFinite(cellZ) || cellZ <= cellThreshold) continue
           }
-          if (!Number.isFinite(cellZ) || cellZ <= cellThreshold) continue
           let z = Number.NEGATIVE_INFINITY
           if (cutter.kind === 'tapered_ball') {
-            const d = Math.max(0, Math.sqrt(dSq) - pad)
+            const d = pad > 0 ? Math.max(0, Math.sqrt(dSq) - pad) : Math.sqrt(dSq)
             if (d <= outerRadius) {
-              z = cellZ - evaluateTaperedBallOffset(d, cutter)
+              z = cellZ - taperedBallMinOffset(d, cutter)
               if (checkShank) {
                 if (d <= cutter.fluteTopRadius) {
                   if (z > bestFluteZ) bestFluteZ = z
@@ -988,6 +849,8 @@ export function queryPyramidToolTipZ(
                 }
               }
             }
+          } else if (pad === 0) {
+            z = evaluateCutterCellNoTaper(cellZ, dSq, outerRadiusSq, cutter)
           } else {
             const reachSq = Math.pow(Math.max(0, Math.sqrt(dSq) - pad), 2)
             if (reachSq <= outerRadiusSq) {
@@ -1007,10 +870,37 @@ export function queryPyramidToolTipZ(
     }
   }
 
-  if (shankTracker && bestShankZ > bestFluteZ + 1e-9) {
+  if (smoothMode) {
+    queryResultScratch.direct = safeZ
+    queryResultScratch.contactCol = contactCol
+    queryResultScratch.contactRow = contactRow
+    queryResultScratch.bestFluteDirect = bestFluteZ
+    queryResultScratch.bestShankDirect = bestShankZ
+  } else if (shankTracker && bestShankZ > bestFluteZ + 1e-9) {
     shankTracker.hit = true
   }
   return safeZ
+}
+
+/**
+ * Query the minimum safe tool-tip Z at `(x, y)` using the multi-level Max-Z
+ * pyramid with center-out evaluation and coarse-to-fine branch-and-bound.
+ *
+ * Returns `Object.is`-bit-exact `Float64` matching `safeToolTipZAtBruteForce`
+ * (`-Infinity` when no finite cell lies within `outerRadius + pad`).
+ */
+export function queryPyramidToolTipZ(
+  x: number,
+  y: number,
+  grid: PyramidHeightGrid,
+  pyramid: HeightMapPyramid,
+  cutter: PyramidCutterProfile,
+  cellPad = 0,
+  stats?: PyramidQueryStats,
+  shankTracker?: { hit: boolean },
+  seedFloor?: number,
+): number {
+  return runPyramidQuery(false, x, y, grid, pyramid, cutter, cellPad, stats, shankTracker, seedFloor)
 }
 
 /**
@@ -1027,218 +917,16 @@ export function queryPyramidSmoothContact(
   shankTracker?: { hit: boolean },
   stats?: PyramidQueryStats,
 ): SmoothContactResult {
-  const { width, height, originX, originY, cellSize, data } = grid
-  if (width <= 0 || height <= 0 || !(cellSize > 0)) {
-    return {
-      direct: Number.NEGATIVE_INFINITY,
-      contactCol: -1,
-      contactRow: -1,
-      bestFluteDirect: Number.NEGATIVE_INFINITY,
-      bestShankDirect: Number.NEGATIVE_INFINITY,
-    }
+  if (grid.width <= 0 || grid.height <= 0 || !(grid.cellSize > 0)) {
+    return emptySmoothContact()
   }
-
-  const outerRadius = cutterOuterRadius(cutter)
-  const outerRadiusSq = outerRadius * outerRadius
-  const reach = Math.ceil(outerRadius / cellSize)
-  const col = Math.floor((x - originX) / cellSize)
-  const row = Math.floor((y - originY) / cellSize)
-  const minR = row - reach > 0 ? row - reach : 0
-  const maxR = row + reach < height - 1 ? row + reach : height - 1
-  const minC = col - reach > 0 ? col - reach : 0
-  const maxC = col + reach < width - 1 ? col + reach : width - 1
-  if (minR > maxR || minC > maxC) {
-    return {
-      direct: Number.NEGATIVE_INFINITY,
-      contactCol: -1,
-      contactRow: -1,
-      bestFluteDirect: Number.NEGATIVE_INFINITY,
-      bestShankDirect: Number.NEGATIVE_INFINITY,
-    }
-  }
-
-  const checkShank = cutter.kind === 'tapered_ball' && cutter.fluteTopRadius < cutter.shankRadius - 1e-12
-  const trackShank = shankTracker !== undefined && checkShank
-  const fluteTopSq = cutter.kind === 'tapered_ball' ? cutter.fluteTopRadius * cutter.fluteTopRadius : 0
-  const slackFactor = trackShank ? 1e-9 : 1e-11
-
-  let direct = Number.NEGATIVE_INFINITY
-  let bestFluteDirect = Number.NEGATIVE_INFINITY
-  let bestShankDirect = Number.NEGATIVE_INFINITY
-  let contactCol = -1
-  let contactRow = -1
-  let seededCenter = false
-
-  const rowChords = fastCircularRowChords(outerRadius, cellSize)
-
-  if (row >= minR && row <= maxR && col >= minC && col <= maxC) {
-    seededCenter = true
-    if (stats !== undefined) stats.visitedCells += 1
-    const centerZ = data[row * width + col]
-    if (Number.isFinite(centerZ)) {
-      const dx = originX + (col + 0.5) * cellSize - x
-      const dy = originY + (row + 0.5) * cellSize - y
-      const dSq = dx * dx + dy * dy
-      if (dSq <= outerRadiusSq) {
-        const z = evaluateSmoothCutterCell(centerZ, dSq, outerRadiusSq, cutter)
-        if (checkShank) {
-          if (dSq > fluteTopSq) {
-            bestShankDirect = z
-          } else {
-            bestFluteDirect = z
-          }
-        }
-        direct = z
-        contactCol = col
-        contactRow = row
-      }
-    }
-  }
-
-  const levels = pyramid.levels
-  const startLevel = selectStartLevel(levels, minR, maxR, minC, maxC)
-  const rootShift = levels[startLevel].shift
-  let sp = pushFilteredSmoothNodes(
-    0,
-    startLevel,
-    levels[startLevel],
-    minR >> rootShift,
-    maxR >> rootShift,
-    minC >> rootShift,
-    maxC >> rootShift,
-    x,
-    y,
-    row,
-    col,
-    minR,
-    maxR,
-    minC,
-    maxC,
-    originX,
-    originY,
-    cellSize,
-    rowChords,
-    cutter,
-    outerRadiusSq,
-    direct,
-    slackFactor,
-    stats,
-  )
-
-  while (sp > 0) {
-    sp -= 1
-    const lvl = stackLevel[sp]
-    const nr = stackNr[sp]
-    const nc = stackNc[sp]
-    const upper = stackUpper[sp]
-
-    const epsScale = Number.isFinite(direct)
-      ? slackFactor * (1 + (direct > 0 ? direct : -direct))
-      : 0
-    if (upper < direct - epsScale) {
-      if (stats !== undefined) stats.prunedNodes += 1
-      continue
-    }
-    if (stats !== undefined) stats.visitedNodes += 1
-
-    if (lvl > 0) {
-      const prevLevel = levels[lvl - 1]
-      const prevShift = prevLevel.shift
-      const stepShift = levels[lvl].shift - prevShift
-      const spanMask = (1 << stepShift) - 1
-      const crMin = minR >> prevShift
-      const crMax = maxR >> prevShift
-      const ccMin = minC >> prevShift
-      const ccMax = maxC >> prevShift
-      const cr0 = (nr << stepShift) > crMin ? (nr << stepShift) : crMin
-      const cr1 = (nr << stepShift) + spanMask < crMax ? (nr << stepShift) + spanMask : crMax
-      const cc0 = (nc << stepShift) > ccMin ? (nc << stepShift) : ccMin
-      const cc1 = (nc << stepShift) + spanMask < ccMax ? (nc << stepShift) + spanMask : ccMax
-      if (cr0 <= cr1 && cc0 <= cc1) {
-        sp = pushFilteredSmoothNodes(
-          sp,
-          lvl - 1,
-          prevLevel,
-          cr0,
-          cr1,
-          cc0,
-          cc1,
-          x,
-          y,
-          row,
-          col,
-          minR,
-          maxR,
-          minC,
-          maxC,
-          originX,
-          originY,
-          cellSize,
-          rowChords,
-          cutter,
-          outerRadiusSq,
-          direct,
-          slackFactor,
-          stats,
-        )
-      }
-      continue
-    }
-
-    // Leaf level (levels[0] = 4x4 block summary)
-    const rStart = (nr << 2) > minR ? (nr << 2) : minR
-    const rEnd = (nr << 2) + 3 < maxR ? (nr << 2) + 3 : maxR
-    const cStart = (nc << 2) > minC ? (nc << 2) : minC
-    const cEnd = (nc << 2) + 3 < maxC ? (nc << 2) + 3 : maxC
-    let leafEps = Number.isFinite(direct)
-      ? slackFactor * (1 + (direct > 0 ? direct : -direct))
-      : 0
-    let cellFloor = direct - leafEps
-
-    for (let r = rStart; r <= rEnd; r += 1) {
-      const dr = r >= row ? r - row : row - r
-      const dcMax = dr < rowChords.length ? rowChords[dr] : -1
-      if (dcMax < 0) continue
-      const ncLo = col - dcMax > cStart ? col - dcMax : cStart
-      const ncHi = col + dcMax < cEnd ? col + dcMax : cEnd
-      if (ncLo > ncHi) continue
-      const dy = originY + (r + 0.5) * cellSize - y
-      const dySq = dy * dy
-      const rowOff = r * width
-
-      for (let c = ncLo; c <= ncHi; c += 1) {
-        if (seededCenter && r === row && c === col) continue
-        if (stats !== undefined) stats.visitedCells += 1
-        const cellZ = data[rowOff + c]
-        if (!Number.isFinite(cellZ) || cellZ < cellFloor) continue
-        const dx = originX + (c + 0.5) * cellSize - x
-        const dSq = dx * dx + dySq
-        if (dSq > outerRadiusSq) continue
-        const z = evaluateSmoothCutterCell(cellZ, dSq, outerRadiusSq, cutter)
-        if (checkShank) {
-          if (dSq > fluteTopSq) {
-            if (z > bestShankDirect) bestShankDirect = z
-          } else if (z > bestFluteDirect) {
-            bestFluteDirect = z
-          }
-        }
-        if (z > direct || (z === direct && (r < contactRow || (r === contactRow && c < contactCol)))) {
-          direct = z
-          contactCol = c
-          contactRow = r
-          leafEps = slackFactor * (1 + (direct > 0 ? direct : -direct))
-          cellFloor = direct - leafEps
-        }
-      }
-    }
-  }
-
+  runPyramidQuery(true, x, y, grid, pyramid, cutter, 0, stats, shankTracker, undefined)
   return {
-    direct,
-    contactCol,
-    contactRow,
-    bestFluteDirect,
-    bestShankDirect,
+    direct: queryResultScratch.direct,
+    contactCol: queryResultScratch.contactCol,
+    contactRow: queryResultScratch.contactRow,
+    bestFluteDirect: queryResultScratch.bestFluteDirect,
+    bestShankDirect: queryResultScratch.bestShankDirect,
   }
 }
 

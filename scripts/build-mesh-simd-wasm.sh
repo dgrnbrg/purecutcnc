@@ -13,9 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Reproducible dual-target build script for:
+# Reproducible build script for:
 #   - src/engine/meshSimdWasm/mesh_kernel_simd128.wasm (-msimd128)
-#   - src/engine/meshSimdWasm/mesh_kernel_relaxed.wasm (-msimd128 -mrelaxed-simd)
 # Compiles src/engine/meshSimdWasm/mesh_kernel.c via Clang wasm32 (-O3
 # -ffreestanding -nostdlib -fno-builtin) and links deterministically via
 # wasm-ld (from pinned wasi-sdk-35.0 or LLVM lld), then checks binary size
@@ -32,7 +31,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 SRC="$REPO_ROOT/src/engine/meshSimdWasm/mesh_kernel.c"
 OUT_SIMD="$REPO_ROOT/src/engine/meshSimdWasm/mesh_kernel_simd128.wasm"
-OUT_RELAXED="$REPO_ROOT/src/engine/meshSimdWasm/mesh_kernel_relaxed.wasm"
 MAX_BYTES=153600
 
 CHECK_ONLY=0
@@ -188,4 +186,3 @@ if (!WebAssembly.validate(bytes)) {
 }
 
 build_target "simd128" "$OUT_SIMD" -msimd128
-build_target "relaxed" "$OUT_RELAXED" -msimd128 -mrelaxed-simd

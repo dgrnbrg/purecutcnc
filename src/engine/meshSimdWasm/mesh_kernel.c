@@ -355,56 +355,27 @@ void wasm_free(int32_t ptr) {
 }
 
 /* -------------------------------------------------------------------------- */
-/* SIMD helpers (abstracting Relaxed-SIMD vs IEEE-754 SIMD128)                */
+/* SIMD128 helpers                                                            */
 /* -------------------------------------------------------------------------- */
 
 static inline v128_t simd_f32x4_madd(v128_t a, v128_t b, v128_t c) {
-#ifdef __wasm_relaxed_simd__
-  return wasm_f32x4_relaxed_madd(a, b, c);
-#else
   return wasm_f32x4_add(wasm_f32x4_mul(a, b), c);
-#endif
 }
 
 static inline v128_t simd_f32x4_nmadd(v128_t a, v128_t b, v128_t c) {
-#ifdef __wasm_relaxed_simd__
-  return wasm_f32x4_relaxed_nmadd(a, b, c);
-#else
   return wasm_f32x4_sub(c, wasm_f32x4_mul(a, b));
-#endif
 }
 
 static inline v128_t simd_f32x4_min(v128_t a, v128_t b) {
-#ifdef __wasm_relaxed_simd__
-  return wasm_f32x4_relaxed_min(a, b);
-#else
   return wasm_f32x4_min(a, b);
-#endif
 }
 
 static inline v128_t simd_f32x4_max(v128_t a, v128_t b) {
-#ifdef __wasm_relaxed_simd__
-  return wasm_f32x4_relaxed_max(a, b);
-#else
   return wasm_f32x4_max(a, b);
-#endif
 }
 
 static inline v128_t simd_laneselect(v128_t a, v128_t b, v128_t mask) {
-#ifdef __wasm_relaxed_simd__
-  return wasm_i32x4_relaxed_laneselect(a, b, mask);
-#else
   return wasm_v128_bitselect(a, b, mask);
-#endif
-}
-
-WASM_EXPORT("wasm_is_relaxed_simd")
-int32_t wasm_is_relaxed_simd(void) {
-#ifdef __wasm_relaxed_simd__
-  return 1;
-#else
-  return 0;
-#endif
 }
 
 /* -------------------------------------------------------------------------- */

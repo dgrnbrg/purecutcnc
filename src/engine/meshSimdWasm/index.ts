@@ -15,25 +15,31 @@
  */
 
 /**
- * Dual-target WebAssembly SIMD128 / Relaxed-SIMD mesh kernel (`src/engine/meshSimdWasm/`).
+ * WebAssembly SIMD128 mesh kernel (`src/engine/meshSimdWasm/`).
  *
- * Capability dispatch (3-tier fallback chain):
- * 1. `mesh_kernel_relaxed.wasm` (`+simd128,+relaxed-simd`: FMA `relaxed_madd` /
- *    `relaxed_min` / `relaxed_max`): Chrome/Edge 114+, Firefox 146+, Node 20+.
- * 2. `mesh_kernel_simd128.wasm` (`+simd128` IEEE-754 baseline): Safari/iPadOS 16.4+.
- * 3. Pure TypeScript (`exactCutterSupport.ts` / `meshSlicing.ts`): fallback when
- *    WASM SIMD is disabled or unavailable.
+ * Capability dispatch (2-tier fallback chain):
+ * 1. `mesh_kernel_simd128.wasm` (`+simd128` IEEE-754 baseline): Chrome, Edge,
+ *    Firefox, Safari/iPadOS 16.4+, Node 20+.
+ * 2. Pure TypeScript (`exactCutterSupport.ts` / `meshSlicing.ts`): fallback when
+ *    WASM SIMD128 is disabled or unavailable.
  */
 
 import type { TaperedBallProfile } from '../../taperedBallGeometry'
 import type { MeshSliceResult } from '../toolpaths/meshSlicing'
+import {
+  createSimdWasmController,
+  getWasmBaseMemoryStats,
+  validateSimd128,
+  type WasmSource,
+} from '../wasmLoader'
 
-export type MeshSimdTier = 'relaxed' | 'simd128' | 'ts'
+export { validateSimd128 }
+
+export type MeshSimdTier = 'simd128' | 'ts'
 
 export interface MeshSimdMemoryStats {
   readonly tier: MeshSimdTier
   readonly ready: boolean
-  readonly relaxedSupported: boolean
   readonly simd128Supported: boolean
   readonly byteLength: number
   readonly heapBase: number
@@ -78,7 +84,6 @@ interface MeshSimdWasmExports {
   wasm_memory_bytes: () => number
   wasm_alloc: (bytes: number) => number
   wasm_free: (ptr: number) => void
-  wasm_is_relaxed_simd: () => number
   wasm_mesh_create: (
     positionsPtr: number,
     vertexFloatCount: number,
@@ -129,42 +134,34 @@ interface MeshSimdWasmExports {
   ) => number
 }
 
-/**
- * Minimal valid WASM module containing `f32x4.relaxed_madd` (0xfd 0x85 0x02)
- * for runtime Relaxed-SIMD capability probing via `WebAssembly.validate()`.
- */
-const RELAXED_SIMD_PROBE_BYTES = new Uint8Array([
-  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-  0x01, 0x06, 0x01, 0x60, 0x01, 0x7b, 0x01, 0x7b,
-  0x03, 0x02, 0x01, 0x00,
-  0x0a, 0x0d, 0x01, 0x0b, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0xfd, 0x85, 0x02, 0x0b,
-])
+const MESH_REQUIRED_EXPORTS = [
+  'wasm_heap_base',
+  'wasm_allocated_bytes',
+  'wasm_active_handles',
+  'wasm_alloc',
+  'wasm_free',
+  'wasm_mesh_create',
+  'wasm_mesh_free',
+  'wasm_mesh_byte_size',
+  'wasm_mesh_build_support',
+  'wasm_support_query_one',
+  'wasm_support_query_batch',
+  'wasm_slice_mesh_batch',
+] as const
 
-/** Minimal valid WASM module containing `f32x4.add` (0xfd 0xe4 0x01) for SIMD128 probing. */
-const SIMD128_PROBE_BYTES = new Uint8Array([
-  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-  0x01, 0x06, 0x01, 0x60, 0x01, 0x7b, 0x01, 0x7b,
-  0x03, 0x02, 0x01, 0x00,
-  0x0a, 0x0b, 0x01, 0x09, 0x00, 0x20, 0x00, 0x20, 0x00, 0xfd, 0xe4, 0x01, 0x0b,
-])
+const wasmController = createSimdWasmController<MeshSimdWasmExports>({
+  defaultUrl: new URL('./mesh_kernel_simd128.wasm', import.meta.url),
+  baseUrl: import.meta.url,
+  label: 'Mesh SIMD WASM',
+  requiredExports: MESH_REQUIRED_EXPORTS,
+})
 
-const DEFAULT_RELAXED_WASM_URL = new URL('./mesh_kernel_relaxed.wasm', import.meta.url)
-const DEFAULT_SIMD128_WASM_URL = new URL('./mesh_kernel_simd128.wasm', import.meta.url)
-
-let relaxedExports: MeshSimdWasmExports | null = null
-let simd128Exports: MeshSimdWasmExports | null = null
-let initPromise: Promise<MeshSimdTier> | null = null
 let tierOverrideForTest: MeshSimdTier | null = null
-let relaxedValidatorOverrideForTest: (() => boolean) | null = null
-let cachedRelaxedSupported: boolean | null = null
-let cachedSimd128Supported: boolean | null = null
-let autoInitDisabledForTest = false
 let nextHandleId = 1
 
 interface HandleState {
   readonly wasm: MeshSimdWasmExports
   readonly wasmPtr: number
-  readonly tier: 'relaxed' | 'simd128'
   byteSize: number
   supportRadius: number | null
   freed: boolean
@@ -173,245 +170,24 @@ interface HandleState {
 const liveWasmHandles = new Map<number, { handle: MeshSimdHandle; state: HandleState }>()
 const handleStateMap = new WeakMap<MeshSimdHandle, HandleState>()
 
-export function validateRelaxedSimd(): boolean {
-  if (relaxedValidatorOverrideForTest !== null) {
-    return relaxedValidatorOverrideForTest()
-  }
-  if (cachedRelaxedSupported !== null) {
-    return cachedRelaxedSupported
-  }
-  if (typeof WebAssembly !== 'object' || typeof WebAssembly.validate !== 'function') {
-    cachedRelaxedSupported = false
-    return false
-  }
-  try {
-    cachedRelaxedSupported = WebAssembly.validate(RELAXED_SIMD_PROBE_BYTES)
-  } catch {
-    cachedRelaxedSupported = false
-  }
-  return cachedRelaxedSupported
-}
-
-export function validateSimd128(): boolean {
-  if (cachedSimd128Supported !== null) {
-    return cachedSimd128Supported
-  }
-  if (typeof WebAssembly !== 'object' || typeof WebAssembly.validate !== 'function') {
-    cachedSimd128Supported = false
-    return false
-  }
-  try {
-    cachedSimd128Supported = WebAssembly.validate(SIMD128_PROBE_BYTES)
-  } catch {
-    cachedSimd128Supported = false
-  }
-  return cachedSimd128Supported
-}
-
 export function selectPreferredMeshSimdTier(): MeshSimdTier {
-  if (validateRelaxedSimd()) return 'relaxed'
-  if (validateSimd128()) return 'simd128'
-  return 'ts'
+  return validateSimd128() ? 'simd128' : 'ts'
 }
 
-function asValidExports(raw: WebAssembly.Exports): MeshSimdWasmExports | null {
-  if (
-    raw.memory instanceof WebAssembly.Memory
-    && typeof raw.wasm_heap_base === 'function'
-    && typeof raw.wasm_allocated_bytes === 'function'
-    && typeof raw.wasm_active_handles === 'function'
-    && typeof raw.wasm_alloc === 'function'
-    && typeof raw.wasm_free === 'function'
-    && typeof raw.wasm_is_relaxed_simd === 'function'
-    && typeof raw.wasm_mesh_create === 'function'
-    && typeof raw.wasm_mesh_free === 'function'
-    && typeof raw.wasm_mesh_byte_size === 'function'
-    && typeof raw.wasm_mesh_build_support === 'function'
-    && typeof raw.wasm_support_query_one === 'function'
-    && typeof raw.wasm_support_query_batch === 'function'
-    && typeof raw.wasm_slice_mesh_batch === 'function'
-  ) {
-    return raw as unknown as MeshSimdWasmExports
-  }
-  return null
+export async function initMeshSimdWasm(source?: WasmSource): Promise<MeshSimdTier> {
+  const ok = await wasmController.initAsync(source, tierOverrideForTest === 'ts')
+  return ok ? getMeshSimdTier() : 'ts'
 }
 
-async function loadWasmBytes(source: Uint8Array | ArrayBuffer | URL | string): Promise<ArrayBuffer> {
-  if (source instanceof Uint8Array) {
-    const copy = new Uint8Array(source.byteLength)
-    copy.set(source)
-    return copy.buffer
-  }
-  if (source instanceof ArrayBuffer) {
-    return source
-  }
-  const url = source instanceof URL ? source : new URL(source, import.meta.url)
-  if (url.protocol === 'file:') {
-    const fs = await import(/* @vite-ignore */ 'node:fs/promises')
-    const buf = await fs.readFile(url)
-    return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
-  }
-  const response = await fetch(url)
-  if (!response.ok) {
-    throw new Error(`Failed to fetch WASM (${response.status}): ${url.href}`)
-  }
-  return await response.arrayBuffer()
-}
-
-function urlForTier(tier: 'relaxed' | 'simd128'): URL {
-  return tier === 'relaxed' ? DEFAULT_RELAXED_WASM_URL : DEFAULT_SIMD128_WASM_URL
-}
-
-function tryAutoInitNodeTierSync(tier: 'relaxed' | 'simd128'): boolean {
-  if (tier === 'relaxed' && relaxedExports !== null) return true
-  if (tier === 'simd128' && simd128Exports !== null) return true
-  const url = urlForTier(tier)
-  if (url.protocol !== 'file:') return false
-  try {
-    const proc = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process
-    const fs = proc?.getBuiltinModule?.('node:fs') as { readFileSync?: (path: URL) => Uint8Array } | undefined
-    if (!fs || typeof fs.readFileSync !== 'function') return false
-    const bytes = fs.readFileSync(url)
-    return instantiateTierSync(bytes, tier)
-  } catch {
-    return false
-  }
-}
-
-function instantiateTierSync(bytes: Uint8Array | ArrayBuffer, tier: 'relaxed' | 'simd128'): boolean {
-  try {
-    const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
-    const mod = new WebAssembly.Module(new Uint8Array(view))
-    const instance = new WebAssembly.Instance(mod, {})
-    const valid = asValidExports(instance.exports)
-    if (!valid) return false
-    if (tier === 'relaxed') {
-      relaxedExports = valid
-    } else {
-      simd128Exports = valid
-    }
-    return true
-  } catch {
-    return false
-  }
-}
-
-async function instantiateTierAsync(
-  target: Uint8Array | ArrayBuffer | URL | string,
-  tier: 'relaxed' | 'simd128',
-): Promise<boolean> {
-  try {
-    let instance: WebAssembly.Instance
-    if (
-      typeof WebAssembly.instantiateStreaming === 'function'
-      && (target instanceof URL || typeof target === 'string')
-    ) {
-      const url = target instanceof URL ? target : new URL(target, import.meta.url)
-      if (url.protocol !== 'file:') {
-        try {
-          const response = await fetch(url)
-          if (!response.ok) throw new Error(`HTTP ${response.status}`)
-          const streamed = await WebAssembly.instantiateStreaming(response, {})
-          instance = streamed.instance
-        } catch {
-          const bytes = await loadWasmBytes(url)
-          const compiled = await WebAssembly.instantiate(bytes, {})
-          instance = compiled.instance
-        }
-      } else {
-        const bytes = await loadWasmBytes(url)
-        const compiled = await WebAssembly.instantiate(bytes, {})
-        instance = compiled.instance
-      }
-    } else {
-      const bytes = await loadWasmBytes(target)
-      const compiled = await WebAssembly.instantiate(bytes, {})
-      instance = compiled.instance
-    }
-    const valid = asValidExports(instance.exports)
-    if (!valid) return false
-    if (tier === 'relaxed') {
-      relaxedExports = valid
-    } else {
-      simd128Exports = valid
-    }
-    return true
-  } catch {
-    return false
-  }
-}
-
-export async function initMeshSimdWasm(
-  source?: Uint8Array | ArrayBuffer | URL | string,
-  forcedTier?: 'relaxed' | 'simd128',
-): Promise<MeshSimdTier> {
-  if (source !== undefined) {
-    const targetTier = forcedTier ?? (validateRelaxedSimd() ? 'relaxed' : 'simd128')
-    const ok = await instantiateTierAsync(source, targetTier)
-    if (ok) {
-      autoInitDisabledForTest = false
-      return getMeshSimdTier()
-    }
-    return 'ts'
-  }
-
-  if (tierOverrideForTest === 'ts') return 'ts'
-  const preferred = tierOverrideForTest ?? selectPreferredMeshSimdTier()
-  if (preferred === 'ts') return 'ts'
-  if (preferred === 'relaxed' && validateRelaxedSimd() && relaxedExports !== null) return 'relaxed'
-  if (preferred === 'simd128' && simd128Exports !== null) return 'simd128'
-
-  if (initPromise !== null) return await initPromise
-
-  autoInitDisabledForTest = false
-  initPromise = (async (): Promise<MeshSimdTier> => {
-    if (preferred === 'relaxed') {
-      if (validateRelaxedSimd() && await instantiateTierAsync(DEFAULT_RELAXED_WASM_URL, 'relaxed')) {
-        return 'relaxed'
-      }
-      if (validateSimd128() && await instantiateTierAsync(DEFAULT_SIMD128_WASM_URL, 'simd128')) {
-        return 'simd128'
-      }
-      return 'ts'
-    }
-    if (validateSimd128() && await instantiateTierAsync(DEFAULT_SIMD128_WASM_URL, 'simd128')) {
-      return 'simd128'
-    }
-    return 'ts'
-  })()
-
-  try {
-    return await initPromise
-  } finally {
-    initPromise = null
-  }
-}
-
-export function initMeshSimdWasmSync(
-  bytes: Uint8Array | ArrayBuffer,
-  tier: 'relaxed' | 'simd128' = selectPreferredMeshSimdTier() === 'relaxed' ? 'relaxed' : 'simd128',
-): MeshSimdTier {
-  if (instantiateTierSync(bytes, tier)) {
-    autoInitDisabledForTest = false
-    return getMeshSimdTier()
-  }
-  return 'ts'
+export function initMeshSimdWasmSync(bytes: Uint8Array | ArrayBuffer): MeshSimdTier {
+  return wasmController.initSync(bytes) ? getMeshSimdTier() : 'ts'
 }
 
 export function setMeshSimdTierForTest(tier: MeshSimdTier | null): void {
-  const resolvedTier = tier === 'relaxed' && !validateRelaxedSimd()
-    ? (validateSimd128() ? 'simd128' : 'ts')
-    : tier
-  tierOverrideForTest = resolvedTier
-  if (resolvedTier === 'relaxed' && relaxedExports === null && validateRelaxedSimd()) {
-    tryAutoInitNodeTierSync('relaxed')
-  } else if (resolvedTier === 'simd128' && simd128Exports === null && validateSimd128()) {
-    tryAutoInitNodeTierSync('simd128')
+  tierOverrideForTest = tier
+  if (tier === 'simd128' && wasmController.peekExports() === null && validateSimd128()) {
+    wasmController.tryAutoInitNodeSync()
   }
-}
-
-export function setRelaxedSimdValidatorForTest(override: (() => boolean) | null): void {
-  relaxedValidatorOverrideForTest = override
 }
 
 export function resetMeshSimdWasmForTest(): void {
@@ -419,50 +195,16 @@ export function resetMeshSimdWasmForTest(): void {
     freeSoaMeshHandle(entry.handle)
   }
   liveWasmHandles.clear()
-  relaxedExports = null
-  simd128Exports = null
-  initPromise = null
+  wasmController.reset()
   tierOverrideForTest = null
-  relaxedValidatorOverrideForTest = null
-  autoInitDisabledForTest = true
 }
 
 function resolveActiveExports(): { tier: MeshSimdTier; wasm: MeshSimdWasmExports | null } {
-  if (tierOverrideForTest === 'ts') {
+  if (tierOverrideForTest === 'ts' || !validateSimd128()) {
     return { tier: 'ts', wasm: null }
   }
-  const desired = tierOverrideForTest ?? selectPreferredMeshSimdTier()
-  if (desired === 'ts') {
-    return { tier: 'ts', wasm: null }
-  }
-  if (desired === 'relaxed') {
-    if (validateRelaxedSimd()) {
-      if (relaxedExports === null && !autoInitDisabledForTest) {
-        tryAutoInitNodeTierSync('relaxed')
-      }
-      if (relaxedExports !== null) {
-        return { tier: 'relaxed', wasm: relaxedExports }
-      }
-    }
-    if (validateSimd128()) {
-      if (simd128Exports === null && !autoInitDisabledForTest) {
-        tryAutoInitNodeTierSync('simd128')
-      }
-      if (simd128Exports !== null) {
-        return { tier: 'simd128', wasm: simd128Exports }
-      }
-    }
-    return { tier: 'ts', wasm: null }
-  }
-  if (validateSimd128()) {
-    if (simd128Exports === null && !autoInitDisabledForTest) {
-      tryAutoInitNodeTierSync('simd128')
-    }
-    if (simd128Exports !== null) {
-      return { tier: 'simd128', wasm: simd128Exports }
-    }
-  }
-  return { tier: 'ts', wasm: null }
+  const wasm = wasmController.getExports(false)
+  return wasm !== null ? { tier: 'simd128', wasm } : { tier: 'ts', wasm: null }
 }
 
 export function getMeshSimdTier(): MeshSimdTier {
@@ -476,36 +218,17 @@ export function isMeshSimdWasmReady(): boolean {
 function exportsForHandle(handle: MeshSimdHandle): { wasm: MeshSimdWasmExports; state: HandleState } | null {
   const state = handleStateMap.get(handle)
   if (!state || state.freed || state.wasmPtr === 0) return null
-  const currentTierExports = state.tier === 'relaxed' ? relaxedExports : simd128Exports
-  if (currentTierExports !== state.wasm) return null
+  if (wasmController.peekExports() !== state.wasm) return null
   return { wasm: state.wasm, state }
 }
 
 export function getMeshSimdMemoryStats(): MeshSimdMemoryStats {
   const { tier, wasm } = resolveActiveExports()
-  const relaxedSupported = validateRelaxedSimd()
-  const simd128Supported = validateSimd128()
-  if (!wasm) {
-    return {
-      tier,
-      ready: false,
-      relaxedSupported,
-      simd128Supported,
-      byteLength: 0,
-      heapBase: 0,
-      allocatedBytes: 0,
-      activeHandleCount: 0,
-    }
-  }
+  const base = getWasmBaseMemoryStats(wasm)
   return {
     tier,
-    ready: true,
-    relaxedSupported,
-    simd128Supported,
-    byteLength: wasm.memory.buffer.byteLength,
-    heapBase: wasm.wasm_heap_base(),
-    allocatedBytes: wasm.wasm_allocated_bytes(),
-    activeHandleCount: wasm.wasm_active_handles(),
+    ...base,
+    activeHandleCount: wasm ? wasm.wasm_active_handles() : 0,
   }
 }
 
@@ -586,7 +309,6 @@ export function uploadSoaMeshHandle(
   const state: HandleState = {
     wasm,
     wasmPtr: handlePtr,
-    tier: tier as 'relaxed' | 'simd128',
     byteSize,
     supportRadius,
     freed: false,
@@ -622,13 +344,10 @@ export function freeSoaMeshHandle(handle: MeshSimdHandle | null | undefined): vo
     state.freed = true
     state.byteSize = 0
     liveWasmHandles.delete(handle.id)
-    if (state.wasmPtr !== 0) {
-      const active = state.tier === 'relaxed' ? relaxedExports : simd128Exports
-      if (active === state.wasm) {
-        state.wasm.wasm_mesh_free(state.wasmPtr)
-        if (state.wasm.wasm_active_handles() === 0) {
-          freeWasmQueryScratch(state.wasm)
-        }
+    if (state.wasmPtr !== 0 && wasmController.peekExports() === state.wasm) {
+      state.wasm.wasm_mesh_free(state.wasmPtr)
+      if (state.wasm.wasm_active_handles() === 0) {
+        freeWasmQueryScratch(state.wasm)
       }
     }
   }
@@ -665,7 +384,7 @@ export function sliceMeshBatchAtZsWasm(
   const count = zLevels.length
   if (count === 0) return []
   const resolved = exportsForHandle(handle)
-  if (!resolved || resolved.state.tier !== getMeshSimdTier()) {
+  if (!resolved || getMeshSimdTier() !== 'simd128') {
     return null
   }
   const { wasm, state } = resolved
@@ -936,7 +655,7 @@ export function queryExactCutterSupportOneIntoWasm(
   out: { tipZ: number; shankHit: boolean },
 ): boolean {
   const resolved = exportsForHandle(handle)
-  if (!resolved || resolved.state.tier !== getMeshSimdTier()) return false
+  if (!resolved || getMeshSimdTier() !== 'simd128') return false
   const { wasm, state } = resolved
   const packed = getPackedToolArgs(tool)
   if (!packed) return false
@@ -1013,7 +732,7 @@ export function queryExactCutterSupportBatchIntoWasm(
 ): boolean {
   if (count === 0) return true
   const resolved = exportsForHandle(handle)
-  if (!resolved || resolved.state.tier !== getMeshSimdTier()) return false
+  if (!resolved || getMeshSimdTier() !== 'simd128') return false
   const { wasm, state } = resolved
   const packed = getPackedToolArgs(tool)
   if (!packed) return false
