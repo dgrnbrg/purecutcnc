@@ -90,9 +90,10 @@ const SIMD128_PROBE_BYTES = new Uint8Array([
 
 const DEFAULT_CLIPPER2_WASM_URL = new URL('./clipper2_simd128.wasm', import.meta.url)
 
-// IEEE-754 double represents every integer in [-2^52, +2^52] losslessly,
-// leaving headroom below Clipper2's int64_t MAX_COORD and JS MAX_SAFE_INTEGER.
-const MAX_SAFE_CLIPPER_COORD = 2 ** 52
+// With CLIPPER2_HI_PRECISION=0, coordinates in [-2^30, +2^30] (+/-10,737 mm at
+// DEFAULT_CLIPPER_SCALE=1e5) retain 23 bits of spare IEEE-754 mantissa precision
+// and exact int64_t cross-products; larger coordinates cleanly fall back to JS.
+const MAX_SAFE_CLIPPER_COORD = 2 ** 30
 const DEFAULT_ARCTOLERANCE = 0.25
 const DEFAULT_MITER_LIMIT = 2.0
 const MAX_SCRATCH_RETAIN_BYTES = 256 * 1024
@@ -767,71 +768,65 @@ export function executeClipperOffsetWasm(
   }
 }
 
+export function pointInPolygonWasmScalar(
+  px: number,
+  py: number,
+  path: readonly { readonly X: number; readonly Y: number }[],
+): number {
+  const cnt = path.length
+  if (cnt < 3) return 0
+  let result = 0
+  let ip = path[0]
+  for (let i = 1; i <= cnt; i += 1) {
+    const ipNext = i === cnt ? path[0] : path[i]
+    if (ipNext.Y === py) {
+      if (ipNext.X === px || (ip.Y === py && ((ipNext.X > px) === (ip.X < px)))) {
+        return -1
+      }
+    }
+    if ((ip.Y < py) !== (ipNext.Y < py)) {
+      if (ip.X >= px) {
+        if (ipNext.X > px) {
+          result = 1 - result
+        } else {
+          const d = (ip.X - px) * (ipNext.Y - py) - (ipNext.X - px) * (ip.Y - py)
+          if (d === 0) return -1
+          if ((d > 0) === (ipNext.Y > ip.Y)) result = 1 - result
+        }
+      } else if (ipNext.X > px) {
+        const d = (ip.X - px) * (ipNext.Y - py) - (ipNext.X - px) * (ip.Y - py)
+        if (d === 0) return -1
+        if ((d > 0) === (ipNext.Y > ip.Y)) result = 1 - result
+      }
+    }
+    ip = ipNext
+  }
+  return result
+}
+
 export function pointInPolygonWasm(
   point: { readonly X: number; readonly Y: number },
   path: readonly { readonly X: number; readonly Y: number }[],
 ): number {
-  if (path.length < 3) return 0
-  const wasm = resolveActiveWasm()
-  if (!wasm || !isSafeCoord(point.X) || !isSafeCoord(point.Y)) {
-    return (ClipperLib.Clipper as unknown as {
-      PointInPolygon(pt: { X: number; Y: number }, poly: readonly { X: number; Y: number }[]): number
-    }).PointInPolygon({ X: point.X, Y: point.Y }, path)
-  }
-
-  for (let i = 0; i < path.length; i += 1) {
-    if (!isSafeCoord(path[i].X) || !isSafeCoord(path[i].Y)) {
-      return (ClipperLib.Clipper as unknown as {
-        PointInPolygon(pt: { X: number; Y: number }, poly: readonly { X: number; Y: number }[]): number
-      }).PointInPolygon({ X: point.X, Y: point.Y }, path)
-    }
-  }
-
-  const staging = acquireStaging(wasm, path.length * 16)
-  if (!staging) {
-    return (ClipperLib.Clipper as unknown as {
-      PointInPolygon(pt: { X: number; Y: number }, poly: readonly { X: number; Y: number }[]): number
-    }).PointInPolygon({ X: point.X, Y: point.Y }, path)
-  }
-  try {
-    const coords = new Float64Array(wasm.memory.buffer, staging.ptr, path.length * 2)
-    let cIdx = 0
-    for (let i = 0; i < path.length; i += 1) {
-      coords[cIdx++] = path[i].X
-      coords[cIdx++] = path[i].Y
-    }
-    return wasm.wasm_clipper_point_in_polygon(point.X, point.Y, staging.ptr, path.length)
-  } finally {
-    releaseStaging(wasm, staging)
-  }
+  return pointInPolygonWasmScalar(Math.round(point.X), Math.round(point.Y), path)
 }
 
 export function clipperAreaWasm(
   path: readonly { readonly X: number; readonly Y: number }[],
 ): number {
-  if (path.length < 3) return 0
-  const wasm = resolveActiveWasm()
-  if (!wasm) {
-    return ClipperLib.Clipper.Area(path as ClipperPath)
+  const cnt = path.length
+  if (cnt < 3) return 0
+  // Origin-shift relative to path[0] so coordinates up to 2^52 retain exact
+  // IEEE-754 double precision without per-ring WASM FFI marshaling.
+  const x0 = path[0].X
+  const y0 = path[0].Y
+  let a = 0
+  for (let i = 0, j = cnt - 1; i < cnt; j = i, i += 1) {
+    const xi = path[i].X - x0
+    const yi = path[i].Y - y0
+    const xj = path[j].X - x0
+    const yj = path[j].Y - y0
+    a += (xj + xi) * (yj - yi)
   }
-  for (let i = 0; i < path.length; i += 1) {
-    if (!isSafeCoord(path[i].X) || !isSafeCoord(path[i].Y)) {
-      return ClipperLib.Clipper.Area(path as ClipperPath)
-    }
-  }
-  const staging = acquireStaging(wasm, path.length * 16)
-  if (!staging) {
-    return ClipperLib.Clipper.Area(path as ClipperPath)
-  }
-  try {
-    const coords = new Float64Array(wasm.memory.buffer, staging.ptr, path.length * 2)
-    let cIdx = 0
-    for (let i = 0; i < path.length; i += 1) {
-      coords[cIdx++] = path[i].X
-      coords[cIdx++] = path[i].Y
-    }
-    return wasm.wasm_clipper_area(staging.ptr, path.length)
-  } finally {
-    releaseStaging(wasm, staging)
-  }
+  return -a * 0.5
 }

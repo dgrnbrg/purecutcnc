@@ -15,7 +15,7 @@
  */
 
 import ClipperLib from 'clipper-lib'
-import { clipperAreaWasm, pointInPolygonWasm } from '../clipper2Wasm'
+import { clipperAreaWasm, pointInPolygonWasmScalar } from '../clipper2Wasm'
 import { createCurveClipper, offsetPathsWithCurves, type CurveClipperOptions } from './curveChordEvidence'
 import { rectProfile, type Point, type Project, type SketchFeature } from '../../types/project'
 import type { ClipperPath } from './types'
@@ -72,17 +72,49 @@ export interface ProtectedFootprintOptions {
   useClipper2Wasm?: boolean
 }
 
+interface ClipperPathBBox {
+  readonly minX: number
+  readonly maxX: number
+  readonly minY: number
+  readonly maxY: number
+  readonly len: number
+}
+
+const clipperPathBBoxCache = new WeakMap<ClipperPath, ClipperPathBBox>()
+
+function getClipperPathBBox(path: ClipperPath): ClipperPathBBox {
+  const cached = clipperPathBBoxCache.get(path)
+  if (cached !== undefined && cached.len === path.length) return cached
+  let minX = Number.POSITIVE_INFINITY
+  let maxX = Number.NEGATIVE_INFINITY
+  let minY = Number.POSITIVE_INFINITY
+  let maxY = Number.NEGATIVE_INFINITY
+  for (let i = 0; i < path.length; i += 1) {
+    const pt = path[i]
+    if (pt.X < minX) minX = pt.X
+    if (pt.X > maxX) maxX = pt.X
+    if (pt.Y < minY) minY = pt.Y
+    if (pt.Y > maxY) maxY = pt.Y
+  }
+  const bbox: ClipperPathBBox = { minX, maxX, minY, maxY, len: path.length }
+  clipperPathBBoxCache.set(path, bbox)
+  return bbox
+}
+
 function pointInPolygonPath(
   point: { readonly X: number; readonly Y: number },
   path: ClipperPath,
   options?: CurveClipperOptions,
 ): number {
-  if (options?.useClipper2Wasm === true) {
-    return pointInPolygonWasm(point, path)
+  void options
+  if (path.length < 3) return 0
+  const px = Math.round(point.X)
+  const py = Math.round(point.Y)
+  const bbox = getClipperPathBBox(path)
+  if (px < bbox.minX || px > bbox.maxX || py < bbox.minY || py > bbox.maxY) {
+    return 0
   }
-  return (ClipperLib.Clipper as unknown as {
-    PointInPolygon(pt: { X: number; Y: number }, poly: ClipperPath): number
-  }).PointInPolygon({ X: point.X, Y: point.Y }, path)
+  return pointInPolygonWasmScalar(px, py, path)
 }
 
 export function offsetClipperPaths(
@@ -369,22 +401,34 @@ export function subtractBottomZAtPoint(
  * hit toggles "inside" — a point inside an outer alone is inside; a point
  * inside both an outer and a hole nested in it cancels out to outside.
  */
+function pointInClipperPathsScalar(
+  paths: readonly ClipperPath[],
+  px: number,
+  py: number,
+): boolean {
+  let inside = false
+  for (let i = 0; i < paths.length; i += 1) {
+    const path = paths[i]
+    if (path.length < 3) continue
+    const bbox = getClipperPathBBox(path)
+    if (px < bbox.minX || px > bbox.maxX || py < bbox.minY || py > bbox.maxY) continue
+    if (pointInPolygonWasmScalar(px, py, path) !== 0) inside = !inside
+  }
+  return inside
+}
+
 export function pointInClipperPaths(
   paths: ClipperPath[],
   point: Point,
   options?: CurveClipperOptions,
 ): boolean {
+  void options
   if (paths.length === 0) return false
-  const cp = {
-    X: Math.round(point.x * DEFAULT_CLIPPER_SCALE),
-    Y: Math.round(point.y * DEFAULT_CLIPPER_SCALE),
-  }
-  let inside = false
-  for (const path of paths) {
-    const res = pointInPolygonPath(cp, path, options)
-    if (res !== 0) inside = !inside
-  }
-  return inside
+  return pointInClipperPathsScalar(
+    paths,
+    Math.round(point.x * DEFAULT_CLIPPER_SCALE),
+    Math.round(point.y * DEFAULT_CLIPPER_SCALE),
+  )
 }
 
 /**
@@ -401,9 +445,37 @@ export function segmentInsideClipperPaths(
   sampleSpacing: number,
   options?: CurveClipperOptions,
 ): boolean {
+  void options
   if (paths.length === 0) return false
-  if (!pointInClipperPaths(paths, from, options)) return false
-  if (!pointInClipperPaths(paths, to, options)) return false
+  const fx = Math.round(from.x * DEFAULT_CLIPPER_SCALE)
+  const fy = Math.round(from.y * DEFAULT_CLIPPER_SCALE)
+  const tx = Math.round(to.x * DEFAULT_CLIPPER_SCALE)
+  const ty = Math.round(to.y * DEFAULT_CLIPPER_SCALE)
+
+  // Narrow candidate rings once against the segment's AABB so multi-island
+  // levels do not re-test disjoint rings at every interior sample point.
+  const segMinX = fx < tx ? fx : tx
+  const segMaxX = fx > tx ? fx : tx
+  const segMinY = fy < ty ? fy : ty
+  const segMaxY = fy > ty ? fy : ty
+  let activePaths: ClipperPath[] = paths
+  if (paths.length > 4) {
+    const filtered: ClipperPath[] = []
+    for (let i = 0; i < paths.length; i += 1) {
+      const path = paths[i]
+      if (path.length < 3) continue
+      const bbox = getClipperPathBBox(path)
+      if (bbox.maxX < segMinX || bbox.minX > segMaxX || bbox.maxY < segMinY || bbox.minY > segMaxY) {
+        continue
+      }
+      filtered.push(path)
+    }
+    if (filtered.length === 0) return false
+    activePaths = filtered
+  }
+
+  if (!pointInClipperPathsScalar(activePaths, fx, fy)) return false
+  if (!pointInClipperPathsScalar(activePaths, tx, ty)) return false
   const dx = to.x - from.x
   const dy = to.y - from.y
   const length = Math.hypot(dx, dy)
@@ -412,7 +484,9 @@ export function segmentInsideClipperPaths(
   const steps = Math.max(1, Math.ceil(length / spacing))
   for (let i = 1; i < steps; i += 1) {
     const t = i / steps
-    if (!pointInClipperPaths(paths, { x: from.x + dx * t, y: from.y + dy * t }, options)) {
+    const sx = Math.round((from.x + dx * t) * DEFAULT_CLIPPER_SCALE)
+    const sy = Math.round((from.y + dy * t) * DEFAULT_CLIPPER_SCALE)
+    if (!pointInClipperPathsScalar(activePaths, sx, sy)) {
       return false
     }
   }

@@ -678,6 +678,16 @@ function attachGeometricRoundJoinChords(
   }
 }
 
+function hasAnyCurveChords(paths: readonly ClipperPath[]): boolean {
+  for (let p = 0; p < paths.length; p += 1) {
+    const path = paths[p]
+    for (let i = 0; i < path.length; i += 1) {
+      if (outgoing.has(path[i])) return true
+    }
+  }
+  return false
+}
+
 export function offsetPathsWithCurves(
   paths: ClipperPath[],
   delta: number,
@@ -697,17 +707,23 @@ export function offsetPathsWithCurves(
       effectiveArcTol,
     )
     if (solution.length === 0) return solution
+    const anySourceChords = hasAnyCurveChords(paths)
     if (delta === 0) {
-      matchClipperChords(solution, clipperChords(paths))
+      if (anySourceChords) matchClipperChords(solution, clipperChords(paths))
+      return solution
+    }
+    if (!anySourceChords && joinType !== ClipperLib.JoinType.jtRound) {
       return solution
     }
     const { sources, isReversed } = analyzeOffsetSources(paths)
     const effectiveDelta = isReversed ? -delta : delta
-    const shiftedChords: IntChord[] = []
-    for (let i = 0; i < sources.length; i += 1) {
-      collectCleanedOffsetChords(sources[i].rawPath, sources[i].points, sources[i].normals, effectiveDelta, shiftedChords)
+    if (anySourceChords) {
+      const shiftedChords: IntChord[] = []
+      for (let i = 0; i < sources.length; i += 1) {
+        collectCleanedOffsetChords(sources[i].rawPath, sources[i].points, sources[i].normals, effectiveDelta, shiftedChords)
+      }
+      matchClipperChords(solution, shiftedChords, 32)
     }
-    matchClipperChords(solution, shiftedChords, 32)
     if (joinType === ClipperLib.JoinType.jtRound) {
       attachGeometricRoundJoinChords(solution, sources, effectiveDelta, effectiveArcTol)
     }

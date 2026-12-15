@@ -382,6 +382,159 @@ function findContactAt(
   }
 }
 
+interface CurvatureDiagnosticsSummary {
+  readonly unreachedAreaMm2: number
+  readonly hasUnreachedRadii: boolean
+  readonly recommendedMaxTipRadius: number
+  readonly validCurvatureCells: number
+  readonly lowCurvatureCells: number
+}
+
+interface CachedKappa2Entry {
+  readonly width: number
+  readonly height: number
+  readonly cellSize: number
+  readonly dataSig: number
+  readonly kappa2: Float32Array
+  readonly summaries: Map<string, CurvatureDiagnosticsSummary>
+}
+
+const cachedKappa2ByData = new WeakMap<Float32Array, CachedKappa2Entry>()
+const cachedSummariesByExternalKappa2 = new WeakMap<Float32Array, Map<string, CurvatureDiagnosticsSummary>>()
+
+function fastFloat32Signature(arr: Float32Array): number {
+  const len = arr.length
+  let h = (0x811c9dc5 ^ len) >>> 0
+  if (len === 0) return h
+  const view = new DataView(arr.buffer, arr.byteOffset, arr.byteLength)
+  const step = Math.max(1, Math.floor(len / 32))
+  for (let i = 0; i < len; i += step) {
+    h = Math.imul(h ^ view.getUint32(i * 4, true), 0x01000193) >>> 0
+  }
+  h = Math.imul(h ^ view.getUint32((len - 1) * 4, true), 0x01000193) >>> 0
+  return h
+}
+
+function computeCurvatureDiagnosticsSummary(
+  heightMap: HeightMap,
+  kappa2: Float32Array,
+  mmPerUnit: number,
+  rTip: number,
+): CurvatureDiagnosticsSummary {
+  const { width, height, cellSize, data } = heightMap
+  const cellAreaMm2 = cellSize * cellSize * mmPerUnit * mmPerUnit
+  const rTipTol = rTip * 1.05
+  const concaveLimit = -1 / rTipTol
+  const inv2Cell = cellSize > 0 ? 1 / (2 * cellSize) : 0
+  const invMmPerUnit = 1 / mmPerUnit
+
+  let unreachedAreaMm2 = 0
+  const unreachedRadii: number[] = []
+  let validCurvatureCells = 0
+  let lowCurvatureCells = 0
+
+  const totalCells = width * height
+  for (let idx = 0; idx < totalCells; idx += 1) {
+    const k = kappa2[idx]
+    if (!Number.isFinite(k)) continue
+    validCurvatureCells += 1
+
+    const kPerMm = k * invMmPerUnit
+    if (Math.abs(kPerMm) <= LOW_CURVATURE_LIMIT_PER_MM) {
+      lowCurvatureCells += 1
+    }
+
+    if (k < concaveLimit) {
+      const ix = idx % width
+      const iy = (idx - ix) / width
+      let areaFactor = 1
+      if (ix > 0 && ix < width - 1 && iy > 0 && iy < height - 1) {
+        const zm = data[idx - 1]
+        const zp = data[idx + 1]
+        const zn = data[idx - width]
+        const zs = data[idx + width]
+        if (Number.isFinite(zm) && Number.isFinite(zp) && Number.isFinite(zn) && Number.isFinite(zs)) {
+          const zx = (zp - zm) * inv2Cell
+          const zy = (zs - zn) * inv2Cell
+          areaFactor = Math.sqrt(1 + zx * zx + zy * zy)
+        }
+      }
+      unreachedAreaMm2 += cellAreaMm2 * areaFactor
+      unreachedRadii.push(-1 / k)
+    }
+  }
+
+  let recommendedMaxTipRadius = 0
+  const hasUnreachedRadii = unreachedRadii.length > 0
+  if (hasUnreachedRadii) {
+    unreachedRadii.sort((a, b) => a - b)
+    const recommendedRaw = percentileSorted(unreachedRadii, 0.25)
+    recommendedMaxTipRadius = Math.max(
+      cellSize * 0.5,
+      Math.min(rTip * 0.5, recommendedRaw),
+    )
+  }
+
+  return {
+    unreachedAreaMm2,
+    hasUnreachedRadii,
+    recommendedMaxTipRadius,
+    validCurvatureCells,
+    lowCurvatureCells,
+  }
+}
+
+function getCachedCurvatureDiagnostics(
+  heightMap: HeightMap,
+  externalKappa2: Float32Array | undefined,
+  mmPerUnit: number,
+  rTip: number,
+): CurvatureDiagnosticsSummary {
+  const dataSig = fastFloat32Signature(heightMap.data)
+  if (externalKappa2) {
+    let map = cachedSummariesByExternalKappa2.get(externalKappa2)
+    if (!map) {
+      map = new Map()
+      cachedSummariesByExternalKappa2.set(externalKappa2, map)
+    }
+    const extSig = fastFloat32Signature(externalKappa2)
+    const key = `${heightMap.width}:${heightMap.height}:${heightMap.cellSize}:${dataSig}:${extSig}:${mmPerUnit}:${rTip}`
+    let summary = map.get(key)
+    if (!summary) {
+      summary = computeCurvatureDiagnosticsSummary(heightMap, externalKappa2, mmPerUnit, rTip)
+      map.set(key, summary)
+    }
+    return summary
+  }
+
+  let entry = cachedKappa2ByData.get(heightMap.data)
+  if (
+    !entry
+    || entry.width !== heightMap.width
+    || entry.height !== heightMap.height
+    || entry.cellSize !== heightMap.cellSize
+    || entry.dataSig !== dataSig
+  ) {
+    entry = {
+      width: heightMap.width,
+      height: heightMap.height,
+      cellSize: heightMap.cellSize,
+      dataSig,
+      kappa2: computeSmoothedConcavityKappa2(heightMap),
+      summaries: new Map(),
+    }
+    cachedKappa2ByData.set(heightMap.data, entry)
+  }
+
+  const summaryKey = `${mmPerUnit}:${rTip}`
+  let summary = entry.summaries.get(summaryKey)
+  if (!summary) {
+    summary = computeCurvatureDiagnosticsSummary(heightMap, entry.kappa2, mmPerUnit, rTip)
+    entry.summaries.set(summaryKey, summary)
+  }
+  return summary
+}
+
 function computeSmoothedConcavityKappa2(heightMap: HeightMap): Float32Array {
   const { width, height, cellSize, data } = heightMap
   const count = width * height
@@ -470,21 +623,6 @@ function computeSmoothedConcavityKappa2(heightMap: HeightMap): Float32Array {
   }
 
   return kappa2
-}
-
-function cellSurfaceAreaFactor(heightMap: HeightMap, ix: number, iy: number): number {
-  const { width, height, cellSize, data } = heightMap
-  if (ix <= 0 || ix >= width - 1 || iy <= 0 || iy >= height - 1) return 1
-  const zm = data[iy * width + ix - 1]
-  const zp = data[iy * width + ix + 1]
-  const zn = data[(iy - 1) * width + ix]
-  const zs = data[(iy + 1) * width + ix]
-  if (!Number.isFinite(zm) || !Number.isFinite(zp) || !Number.isFinite(zn) || !Number.isFinite(zs)) {
-    return 1
-  }
-  const zx = (zp - zm) / (2 * cellSize)
-  const zy = (zs - zn) / (2 * cellSize)
-  return Math.sqrt(1 + zx * zx + zy * zy)
 }
 
 function percentileSorted(sorted: number[], fraction: number): number {
@@ -786,36 +924,14 @@ function finalizeBallContactTelemetry(
     wearUniformityIndex = Math.max(0, Math.min(100, (entropy / Math.log(zoneCount)) * 100))
   }
 
-  const kappa2 = input.precomputedCurvature?.kappa2 ?? computeSmoothedConcavityKappa2(heightMap)
-  const cellAreaMm2 = heightMap.cellSize * heightMap.cellSize * mmPerUnit * mmPerUnit
-  const rTipTol = rTip * 1.05
-  const concaveLimit = -1 / rTipTol
   const minUnreachedAreaMm2 = 4 * Math.PI * rTip * rTip * mmPerUnit * mmPerUnit
-
-  let unreachedAreaMm2 = 0
-  const unreachedRadii: number[] = []
-  let validCurvatureCells = 0
-  let lowCurvatureCells = 0
-
-  const totalCells = heightMap.width * heightMap.height
-  for (let idx = 0; idx < totalCells; idx += 1) {
-    const k = kappa2[idx]
-    if (!Number.isFinite(k)) continue
-    validCurvatureCells += 1
-
-    const kPerMm = k / mmPerUnit
-    if (Math.abs(kPerMm) <= LOW_CURVATURE_LIMIT_PER_MM) {
-      lowCurvatureCells += 1
-    }
-
-    if (k < concaveLimit) {
-      const ix = idx % heightMap.width
-      const iy = (idx - ix) / heightMap.width
-      const areaFactor = cellSurfaceAreaFactor(heightMap, ix, iy)
-      unreachedAreaMm2 += cellAreaMm2 * areaFactor
-      unreachedRadii.push(-1 / k)
-    }
-  }
+  const {
+    unreachedAreaMm2,
+    hasUnreachedRadii,
+    recommendedMaxTipRadius,
+    validCurvatureCells,
+    lowCurvatureCells,
+  } = getCachedCurvatureDiagnostics(heightMap, input.precomputedCurvature?.kappa2, mmPerUnit, rTip)
 
   const advisories: ToolFitAdvisory[] = []
 
@@ -839,13 +955,7 @@ function finalizeBallContactTelemetry(
     })
   }
 
-  if (unreachedAreaMm2 >= minUnreachedAreaMm2 && unreachedRadii.length > 0) {
-    unreachedRadii.sort((a, b) => a - b)
-    const recommendedRaw = percentileSorted(unreachedRadii, 0.25)
-    const recommendedMaxTipRadius = Math.max(
-      heightMap.cellSize * 0.5,
-      Math.min(rTip * 0.5, recommendedRaw),
-    )
+  if (unreachedAreaMm2 >= minUnreachedAreaMm2 && hasUnreachedRadii) {
     advisories.push({
       kind: 'unreached_concave_detail',
       severity: 'info',
@@ -1399,37 +1509,15 @@ export function analyzeBallContact(input: BallContactAnalysisInput): BallContact
     wearUniformityIndex = Math.max(0, Math.min(100, (entropy / Math.log(zoneCount)) * 100))
   }
 
-  // Curvature diagnostics (zero S4 coupling: use caller's kappa2 when supplied, otherwise 3x3 smoothed FD).
-  const kappa2 = input.precomputedCurvature?.kappa2 ?? computeSmoothedConcavityKappa2(heightMap)
-  const cellAreaMm2 = heightMap.cellSize * heightMap.cellSize * mmPerUnit * mmPerUnit
-  const rTipTol = rTip * 1.05
-  const concaveLimit = -1 / rTipTol
+  // Curvature diagnostics (zero S4 coupling: use caller's kappa2 when supplied, otherwise cached 3x3 smoothed FD).
   const minUnreachedAreaMm2 = 4 * Math.PI * rTip * rTip * mmPerUnit * mmPerUnit
-
-  let unreachedAreaMm2 = 0
-  const unreachedRadii: number[] = []
-  let validCurvatureCells = 0
-  let lowCurvatureCells = 0
-
-  const totalCells = heightMap.width * heightMap.height
-  for (let idx = 0; idx < totalCells; idx += 1) {
-    const k = kappa2[idx]
-    if (!Number.isFinite(k)) continue
-    validCurvatureCells += 1
-
-    const kPerMm = k / mmPerUnit
-    if (Math.abs(kPerMm) <= LOW_CURVATURE_LIMIT_PER_MM) {
-      lowCurvatureCells += 1
-    }
-
-    if (k < concaveLimit) {
-      const ix = idx % heightMap.width
-      const iy = (idx - ix) / heightMap.width
-      const areaFactor = cellSurfaceAreaFactor(heightMap, ix, iy)
-      unreachedAreaMm2 += cellAreaMm2 * areaFactor
-      unreachedRadii.push(-1 / k)
-    }
-  }
+  const {
+    unreachedAreaMm2,
+    hasUnreachedRadii,
+    recommendedMaxTipRadius,
+    validCurvatureCells,
+    lowCurvatureCells,
+  } = getCachedCurvatureDiagnostics(heightMap, input.precomputedCurvature?.kappa2, mmPerUnit, rTip)
 
   const advisories: ToolFitAdvisory[] = []
 
@@ -1456,13 +1544,7 @@ export function analyzeBallContact(input: BallContactAnalysisInput): BallContact
   }
 
   // 3. unreached_concave_detail
-  if (unreachedAreaMm2 >= minUnreachedAreaMm2 && unreachedRadii.length > 0) {
-    unreachedRadii.sort((a, b) => a - b)
-    const recommendedRaw = percentileSorted(unreachedRadii, 0.25)
-    const recommendedMaxTipRadius = Math.max(
-      heightMap.cellSize * 0.5,
-      Math.min(rTip * 0.5, recommendedRaw),
-    )
+  if (unreachedAreaMm2 >= minUnreachedAreaMm2 && hasUnreachedRadii) {
     advisories.push({
       kind: 'unreached_concave_detail',
       severity: 'info',
@@ -1544,6 +1626,22 @@ export function refreshBallContactTelemetry(
     ...ctx,
     moves,
   })
+}
+
+export async function refreshBallContactTelemetryAsync(
+  telemetry: BallContactTelemetry,
+  moves: readonly ToolpathMove[],
+  options?: AnalyzeBallContactAsyncOptions,
+): Promise<BallContactTelemetry> {
+  const ctx = ballContactRefreshContextMap.get(telemetry)
+  if (!ctx) return telemetry
+  return analyzeBallContactAsync(
+    {
+      ...ctx,
+      moves,
+    },
+    options,
+  )
 }
 
 export function ballContactAdvisoriesToWarnings(

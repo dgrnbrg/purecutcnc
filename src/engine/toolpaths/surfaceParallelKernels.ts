@@ -573,7 +573,16 @@ export function registerAllSurfaceParallelKernels(): void {
     validateResult(result, expectedJob) {
       if (!hasValidEnvelope(result, expectedJob)) return false
       const p = result.payload
-      return Array.isArray(p.items) && p.items.length === expectedJob.payload.items.length
+      if (!Array.isArray(p.items) || p.items.length !== expectedJob.payload.items.length) return false
+      for (let i = 0; i < p.items.length; i += 1) {
+        const item = p.items[i]
+        if (!isObjectRecord(item)) return false
+        if (item.packedKinds !== undefined || item.packedCoords !== undefined) {
+          if (!isNumericSequence(item.packedKinds) || !isNumericSequence(item.packedCoords)) return false
+          if (item.packedCoords.length !== item.packedKinds.length * 8) return false
+        }
+      }
+      return true
     },
   })
 
@@ -630,7 +639,11 @@ export function registerAllSurfaceParallelKernels(): void {
     },
     validateResult(result, expectedJob) {
       if (!hasValidEnvelope(result, expectedJob)) return false
-      const cutZs = result.payload.cutZs
+      if (expectedJob.payload.mode === 'liftEndpoints') {
+        const tipZs = result.payload.mode === 'liftEndpoints' ? result.payload.tipZs : undefined
+        return isNumericSequence(tipZs) && tipZs.length === expectedJob.payload.xs.length
+      }
+      const cutZs = result.payload.mode !== 'liftEndpoints' ? result.payload.cutZs : undefined
       return isNumericSequence(cutZs) && cutZs.length === (expectedJob.payload.cellCoords.length >>> 1)
     },
   })
@@ -642,13 +655,19 @@ export function registerAllSurfaceParallelKernels(): void {
       for (let i = 0; i < setup.rotatedContours.length; i += 1) {
         contourBytes += 32 + setup.rotatedContours[i].length * 16
       }
+      if (setup.regions) {
+        for (let i = 0; i < setup.regions.length; i += 1) {
+          contourBytes += 32 + setup.regions[i].length * 16
+        }
+      }
+      const maskBytes = setup.rasterMask ? setup.rasterMask.cellClass.byteLength * 2 : 0
       return (
         512
         + setup.stockZ.byteLength
+        + setup.surfaceZWindow.byteLength
         + (setup.residualGrid?.cellUpperResidual.byteLength ?? 0)
         + contourBytes
-        + estimateHeightMapBytes(setup.heightMap)
-        + estimateMeshBytes(setup.positions, setup.index)
+        + maskBytes
         + estimateFloorBytes(setup.floor)
         + estimateRetainedBandsBytes(setup.retainedBands)
       )
@@ -657,8 +676,7 @@ export function registerAllSurfaceParallelKernels(): void {
       return (
         2 * 1024 * 1024
         + setup.stockZ.byteLength
-        + estimateHeightMapBytes(setup.heightMap)
-        + estimateMeshBytes(setup.positions, setup.index)
+        + setup.surfaceZWindow.byteLength
       )
     },
     create(setup) {
@@ -668,9 +686,19 @@ export function registerAllSurfaceParallelKernels(): void {
       if (!hasValidEnvelope(result, expectedJob)) return false
       const p = result.payload
       if (expectedJob.payload.mode === 'liftEndpoints') {
-        return isNumericSequence(p.tipZs) && p.tipZs.length === expectedJob.payload.xs.length
+        return p.mode === 'liftEndpoints' && isNumericSequence(p.tipZs) && p.tipZs.length === expectedJob.payload.xs.length
       }
-      return p.passArrayIndex === expectedJob.payload.passArrayIndex && Array.isArray(p.runs)
+      if (expectedJob.payload.mode === 'linkPass') {
+        return (
+          p.mode === 'linkPass'
+          && p.passArrayIndex === expectedJob.payload.passArrayIndex
+          && isNumericSequence(p.packedKinds)
+          && isNumericSequence(p.packedCoords)
+          && p.packedCoords.length === p.packedKinds.length * 6
+          && isNumericSequence(p.stepLevelsArr)
+        )
+      }
+      return p.mode !== 'liftEndpoints' && p.mode !== 'linkPass' && p.passArrayIndex === expectedJob.payload.passArrayIndex && Array.isArray(p.runs)
     },
   })
 
