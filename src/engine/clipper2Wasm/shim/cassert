@@ -1,5 +1,0 @@
-#pragma once
-
-#ifndef assert
-#define assert(expr) ((void)(expr))
-#endif

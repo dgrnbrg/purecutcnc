@@ -15,8 +15,9 @@
  */
 
 /*
- * Single-translation-unit freestanding WASM SIMD128 wrapper around unaltered
- * upstream Clipper2 (Boost-1.0, src/engine/clipper2Wasm/vendor/clipper2/).
+ * Single-translation-unit standalone WASM SIMD128 wrapper around unaltered
+ * upstream Clipper2 (Boost-1.0, src/engine/clipper2Wasm/vendor/clipper2/),
+ * compiled against wasi-sdk's wasi-libc + libc++ (noeh) with zero WASI imports.
  */
 
 #include <cstdint>
@@ -24,91 +25,24 @@
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <iterator>
 #include <new>
 
 #define WASM_EXPORT(name) __attribute__((export_name(name)))
 
 /* -------------------------------------------------------------------------- */
-/* Freestanding C runtime symbols & coalescing 16-byte allocator              */
+/* Trap-only abort hooks (keeps zero WASI stdio imports) & 16-byte allocator  */
 /* -------------------------------------------------------------------------- */
 
+namespace std {
+inline namespace __2 {
+void __libcpp_verbose_abort(char const*, ...) noexcept {
+  __builtin_trap();
+}
+} // namespace __2
+} // namespace std
+
 extern "C" {
-
-void* memcpy(void* dst, const void* src, size_t n) {
-  uint8_t* d = static_cast<uint8_t*>(dst);
-  const uint8_t* s = static_cast<const uint8_t*>(src);
-  while (n >= 8) {
-    uint64_t w;
-    __builtin_memcpy(&w, s, 8);
-    __builtin_memcpy(d, &w, 8);
-    d += 8;
-    s += 8;
-    n -= 8;
-  }
-  while (n > 0) {
-    *d++ = *s++;
-    --n;
-  }
-  return dst;
-}
-
-void* memmove(void* dst, const void* src, size_t n) {
-  uint8_t* d = static_cast<uint8_t*>(dst);
-  const uint8_t* s = static_cast<const uint8_t*>(src);
-  if (d == s || n == 0) return dst;
-  if (d < s) {
-    return memcpy(dst, src, n);
-  }
-  d += n;
-  s += n;
-  while (n >= 8) {
-    d -= 8;
-    s -= 8;
-    uint64_t w;
-    __builtin_memcpy(&w, s, 8);
-    __builtin_memcpy(d, &w, 8);
-    n -= 8;
-  }
-  while (n > 0) {
-    *--d = *--s;
-    --n;
-  }
-  return dst;
-}
-
-void* memset(void* dst, int c, size_t n) {
-  uint8_t* d = static_cast<uint8_t*>(dst);
-  uint8_t v = static_cast<uint8_t>(c);
-  if (n >= 8) {
-    uint64_t w = static_cast<uint64_t>(v) * 0x0101010101010101ULL;
-    while (n >= 8) {
-      __builtin_memcpy(d, &w, 8);
-      d += 8;
-      n -= 8;
-    }
-  }
-  while (n > 0) {
-    *d++ = v;
-    --n;
-  }
-  return dst;
-}
-
-int memcmp(const void* s1, const void* s2, size_t n) {
-  const uint8_t* a = static_cast<const uint8_t*>(s1);
-  const uint8_t* b = static_cast<const uint8_t*>(s2);
-  for (size_t i = 0; i < n; ++i) {
-    if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
-  }
-  return 0;
-}
-
-size_t strlen(const char* s) {
-  size_t len = 0;
-  if (!s) return 0;
-  while (s[len] != '\0') ++len;
-  return len;
-}
 
 void abort(void) {
   __builtin_trap();
@@ -444,6 +378,12 @@ void* operator new[](std::size_t size) {
   void* ptr = k_malloc(static_cast<uint32_t>(size));
   if (!ptr) __builtin_trap();
   return ptr;
+}
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+  return k_malloc(static_cast<uint32_t>(size));
+}
+void* operator new[](std::size_t size, const std::nothrow_t&) noexcept {
+  return k_malloc(static_cast<uint32_t>(size));
 }
 void operator delete(void* ptr) noexcept {
   k_free(ptr);
