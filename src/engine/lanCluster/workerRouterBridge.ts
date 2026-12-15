@@ -235,6 +235,20 @@ export function extractLanTelemetrySnapshot(
   return bridge ? bridge.getTelemetrySnapshot() : []
 }
 
+function deriveCalibrationKernelId(
+  kernelId: string,
+  jobs: readonly ComputeJob<unknown>[],
+): string {
+  const firstPayload = jobs[0]?.payload
+  if (firstPayload !== null && typeof firstPayload === 'object' && !Array.isArray(firstPayload)) {
+    const mode = (firstPayload as { readonly mode?: unknown }).mode
+    if (typeof mode === 'string' && mode.length > 0) {
+      return `${kernelId}:${mode}`
+    }
+  }
+  return kernelId
+}
+
 interface WsClientRecord {
   readonly key: string
   readonly descriptor: LanEndpointDescriptor
@@ -477,17 +491,21 @@ export function createLanWorkerRouterBridge(): LanWorkerRouterBridge {
             })
           }
 
+          const calibrationKernelId = deriveCalibrationKernelId(
+            kernelId,
+            jobs as readonly ComputeJob<unknown>[],
+          )
           const setupBytes = kernel.estimateSetupBytes
             ? kernel.estimateSetupBytes(setup)
             : estimateSetupBytes(setup)
           const jobBytes = estimateSetupBytes(jobs)
           const inputBytes = setupBytes + jobBytes
-          const estimatedLocalComputeMs = router.estimateLocalComputeMs(kernelId, jobs.length)
+          const estimatedLocalComputeMs = router.estimateLocalComputeMs(calibrationKernelId, jobs.length)
 
           try {
             const outcome = await router.executeBatch({
               kernel,
-              kernelId,
+              kernelId: calibrationKernelId,
               setup,
               contextKey: batchOptions?.contextKey,
               jobs,

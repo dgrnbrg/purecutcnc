@@ -2089,9 +2089,8 @@ export function unpackSampledCutRuns(
     || runCount < 0
     || runCount > MAX_CONTAINER_ITEMS
     || typeof totalPoints !== 'number'
-    || !Number.isInteger(totalPoints)
+    || !Number.isSafeInteger(totalPoints)
     || totalPoints < 0
-    || totalPoints > MAX_CONTAINER_ITEMS
   ) {
     throw new RangeError(`lanCluster: invalid packed sampled runs count (${runCount}, ${totalPoints})`)
   }
@@ -2115,7 +2114,7 @@ export function unpackSampledCutRuns(
   let sumLengths = 0
   for (let r = 0; r < runCount; r += 1) {
     const len = runLengths[r]
-    if (len < 0 || len > MAX_CONTAINER_ITEMS) {
+    if (len < 0 || len > totalPoints) {
       throw new RangeError(`lanCluster: invalid packed sampled run length ${len}`)
     }
     sumLengths += len

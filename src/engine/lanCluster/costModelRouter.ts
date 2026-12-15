@@ -36,9 +36,28 @@ import type {
   ComputeKernelInstance,
   ComputeWorkerPort,
 } from '../computePool/protocol'
-import { COMPUTE_POOL_PROTOCOL_VERSION } from '../computePool/protocol'
+import { COMPUTE_POOL_PROTOCOL_VERSION, estimateSetupBytes } from '../computePool/protocol'
 import type { ComputePool } from '../computePool/pool'
 import { measureLanCpuBenchmarkScore } from './protocol'
+
+const LAN_SAFE_BATCH_JOB_BYTES = 12 * 1024 * 1024
+const LAN_MAX_SINGLE_JOB_WIRE_BYTES = 24 * 1024 * 1024
+
+function estimateJobPayloadWireBytes(payload: unknown): number {
+  let bytes = estimateSetupBytes(payload)
+  if (bytes === 0 && payload !== null && typeof payload === 'object' && !Array.isArray(payload)) {
+    const rec = payload as Record<string, unknown>
+    if (Array.isArray(rec.runs)) {
+      let runPts = 0
+      for (let i = 0; i < rec.runs.length; i += 1) {
+        const r = rec.runs[i]
+        if (Array.isArray(r)) runPts += r.length
+      }
+      bytes += rec.runs.length * 4 + runPts * 32
+    }
+  }
+  return bytes + 256
+}
 
 export interface LanPeerTelemetry {
   readonly peerId: string
@@ -721,6 +740,8 @@ export class LanCostModelRouter {
     const rec = this.peers.get(peerId)
     if (!rec) return null
     this.syncFromLiveTelemetry(rec)
+    const halfOpenReady =
+      !rec.healthy && rec.circuitOpenUntilMs > 0 && this.nowMs() >= rec.circuitOpenUntilMs
     return {
       peerId: rec.port.peerId,
       label: rec.port.label,
@@ -730,7 +751,7 @@ export class LanCostModelRouter {
       effectiveBandwidthBytesPerSec: rec.effectiveBandwidthBytesPerSec,
       remoteThroughputFactor: rec.remoteThroughputFactor,
       ...(rec.benchmarkScore !== undefined ? { benchmarkScore: rec.benchmarkScore } : {}),
-      healthy: rec.healthy && rec.port.connected,
+      healthy: (rec.healthy || halfOpenReady) && rec.port.connected,
       consecutiveFailures: rec.consecutiveFailures,
       circuitOpenUntilMs: rec.circuitOpenUntilMs,
       meshBytesTransferred: rec.meshBytesTransferred,
@@ -1137,71 +1158,102 @@ export class LanCostModelRouter {
     const installed = await this.ensureRemoteContextInstalled(rec, kernel, setup, contextKey, signal)
     if (signal.aborted) throw makeAbortError()
 
-    const batchId = (this.batchCounter += 1)
     const dispatchEpoch = installed.epoch
-    const waiterKey = `${dispatchEpoch}:${batchId}`
-    const t0 = this.nowMs()
-    const results = await new Promise<readonly ComputeJobResult<TResult>[]>((resolve, reject) => {
-      if (signal.aborted) {
-        reject(makeAbortError())
-        return
+    const subBatches: Array<readonly ComputeJob<TJob>[]> = []
+    let currentSubBatch: ComputeJob<TJob>[] = []
+    let currentSubBatchBytes = 0
+    for (let i = 0; i < jobs.length; i += 1) {
+      const job = jobs[i]
+      const jobBytes = estimateJobPayloadWireBytes(job.payload)
+      if (currentSubBatch.length > 0 && currentSubBatchBytes + jobBytes > LAN_SAFE_BATCH_JOB_BYTES) {
+        subBatches.push(currentSubBatch)
+        currentSubBatch = [job]
+        currentSubBatchBytes = jobBytes
+      } else {
+        currentSubBatch.push(job)
+        currentSubBatchBytes += jobBytes
       }
-      let settled = false
-      const onAbort = (): void => {
-        if (settled) return
-        settled = true
-        rec.batchWaiters.delete(waiterKey)
-        reject(makeAbortError())
-      }
-      const cleanup = (): void => {
-        signal.removeEventListener('abort', onAbort)
-      }
-      rec.batchWaiters.set(waiterKey, {
-        resolve: (rawResults) => {
-          if (settled) return
-          settled = true
-          cleanup()
-          resolve(rawResults as readonly ComputeJobResult<TResult>[])
-        },
-        reject: (err) => {
-          if (settled) return
-          settled = true
-          cleanup()
-          reject(err)
-        },
-        cleanup,
-      })
-      signal.addEventListener('abort', onAbort, { once: true })
-      try {
-        port.post(
-          {
-            kind: 'batch',
-            epoch: dispatchEpoch,
-            batchId,
-            jobs,
-          },
-          [],
-        )
-      } catch (err) {
-        const waiter = rec.batchWaiters.get(waiterKey)
-        rec.batchWaiters.delete(waiterKey)
-        waiter?.cleanup()
-        if (!settled) {
-          settled = true
-          reject(err instanceof Error ? err : new Error(String(err)))
-        }
-      }
-    })
+    }
+    if (currentSubBatch.length > 0) {
+      subBatches.push(currentSubBatch)
+    }
 
-    // Validate bijectivity, kernel invariants, and finite coordinates BEFORE
-    // trusting the remote results or recording peer recovery.
-    validateRemoteComputeResults(kernel, jobs, results, setup)
+    const t0 = this.nowMs()
+    let firstSubBatchDt = 1
+    const allResults: ComputeJobResult<TResult>[] = []
+    for (let s = 0; s < subBatches.length; s += 1) {
+      if (signal.aborted) throw makeAbortError()
+      const subJobs = subBatches[s]
+      const batchId = (this.batchCounter += 1)
+      const waiterKey = `${dispatchEpoch}:${batchId}`
+      const subT0 = this.nowMs()
+      const subResults = await new Promise<readonly ComputeJobResult<TResult>[]>((resolve, reject) => {
+        if (signal.aborted) {
+          reject(makeAbortError())
+          return
+        }
+        let settled = false
+        const onAbort = (): void => {
+          if (settled) return
+          settled = true
+          rec.batchWaiters.delete(waiterKey)
+          reject(makeAbortError())
+        }
+        const cleanup = (): void => {
+          signal.removeEventListener('abort', onAbort)
+        }
+        rec.batchWaiters.set(waiterKey, {
+          resolve: (rawResults) => {
+            if (settled) return
+            settled = true
+            cleanup()
+            resolve(rawResults as readonly ComputeJobResult<TResult>[])
+          },
+          reject: (err) => {
+            if (settled) return
+            settled = true
+            cleanup()
+            reject(err)
+          },
+          cleanup,
+        })
+        signal.addEventListener('abort', onAbort, { once: true })
+        try {
+          port.post(
+            {
+              kind: 'batch',
+              epoch: dispatchEpoch,
+              batchId,
+              jobs: subJobs,
+            },
+            [],
+          )
+        } catch (err) {
+          const waiter = rec.batchWaiters.get(waiterKey)
+          rec.batchWaiters.delete(waiterKey)
+          waiter?.cleanup()
+          if (!settled) {
+            settled = true
+            reject(err instanceof Error ? err : new Error(String(err)))
+          }
+        }
+      })
+      if (s === 0) {
+        firstSubBatchDt = Math.max(1, this.nowMs() - subT0)
+      }
+      // Validate bijectivity, kernel invariants, and finite coordinates BEFORE
+      // trusting the remote results or recording peer recovery.
+      validateRemoteComputeResults(kernel, subJobs, subResults, setup)
+      for (let r = 0; r < subResults.length; r += 1) {
+        allResults.push(subResults[r])
+      }
+    }
 
     const dt = Math.max(1, this.nowMs() - t0)
-    this.recordRttSample(rec.port.peerId, Math.min(rec.rttMs > 0 ? rec.rttMs : dt, dt))
+    this.recordRttSample(rec.port.peerId, Math.min(rec.rttMs > 0 ? rec.rttMs : firstSubBatchDt, firstSubBatchDt))
     this.recordPeerRecovered(rec.port.peerId)
     return {
-      results,
+      results: allResults,
       computeMs: dt,
       meshBytesTransferred: installed.meshBytesTransferred,
       meshBytesSaved: installed.meshBytesSaved,
@@ -1250,8 +1302,15 @@ export class LanCostModelRouter {
       const minLocalMs = input.minLocalComputeMs ?? this.options.minLocalComputeMs ?? DEFAULT_MIN_LOCAL_COMPUTE_MS
       const qualifyingPeers: LanPeerTelemetry[] = []
       const qualifyingPeerHedgeBudgetMs = new Map<string, number>()
+      let hasOversizedSingleJob = false
+      for (let i = 0; i < jobs.length; i += 1) {
+        if (estimateJobPayloadWireBytes(jobs[i].payload) > LAN_MAX_SINGLE_JOB_WIRE_BYTES) {
+          hasOversizedSingleJob = true
+          break
+        }
+      }
 
-      for (const peerId of this.peers.keys()) {
+      for (const peerId of hasOversizedSingleJob ? [] : this.peers.keys()) {
         const telemetry = this.getPeerTelemetry(peerId)
         if (!telemetry) continue
         const rec = this.peers.get(peerId)
