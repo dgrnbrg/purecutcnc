@@ -19,42 +19,33 @@
  *
  * Owns ONE shared physical pool of `<= 6` (`MAX_NESTED_COMPUTE_WORKERS`)
  * `computeSub.worker.ts` workers under ONE global `512 MiB` LRU memory
- * governor (`createComputeMultiplexer`), and awaits `navigator.locks.request`
- * grant before marking `parentLockActive = true` or sending `parentLockName`
- * on `install`.
+ * governor (`createComputeMultiplexer`), delegating Web-Lock lease and
+ * `WorkerLike -> ComputeWorkerPort` plumbing to `createWebLockPoolHost()`.
  */
 
 import {
-  COMPUTE_LEASE_PING_INTERVAL_MS,
   COMPUTE_POOL_BUDGET_BYTES,
   COMPUTE_POOL_PROTOCOL_VERSION,
-  isComputeWorkerReply,
 } from '../../engine/computePool/protocol'
 import type {
   ComputeKernel,
   ComputePoolOptions,
   ComputeWorkerPort,
-  ComputeWorkerReply,
-  ComputeWorkerRequest,
   ComputeWorkerSource,
 } from '../../engine/computePool/protocol'
 import { createComputeMultiplexer, createComputePool } from '../../engine/computePool/pool'
 import type { ComputeBatchContext, ComputePool } from '../../engine/computePool/pool'
 import { isSharedMemoryAvailable } from '../../engine/computePool/sharedMemory'
+import type { ComputeSubWorkerLockManager } from '../../engine/computePool/subWorkerRunner'
+import {
+  createWebLockPoolHost,
+  type PoolHostWorkerLike,
+} from '../../engine/computePool/webLockPoolHost'
 
 export const MAX_NESTED_COMPUTE_WORKERS = 6
 
-export interface NestedWorkerLike {
-  postMessage(message: unknown, transfer?: Transferable[]): void
-  onmessage: ((event: { data: unknown }) => void) | null
-  onmessageerror?: ((event: unknown) => void) | null
-  onerror?: ((event: unknown) => void) | null
-  terminate(): void
-}
-
-export interface NestedWorkerLockManager {
-  request(name: string, callback: () => void | Promise<void>): Promise<void>
-}
+export type NestedWorkerLike = PoolHostWorkerLike
+export type NestedWorkerLockManager = ComputeSubWorkerLockManager
 
 export interface NestedWorkerTransportOptions {
   readonly availableParallelism?: number
@@ -88,23 +79,6 @@ export interface NestedWorkerTransport {
   stats(): NestedWorkerTransportStats
   probe(timeoutMs?: number): Promise<{ readonly ok: boolean; readonly detail: string }>
   dispose(): Promise<void>
-}
-
-function generateParentLockName(): string {
-  const cryptoObj = typeof crypto !== 'undefined' ? crypto : undefined
-  if (cryptoObj && typeof cryptoObj.randomUUID === 'function') {
-    return `purecut-parent-${cryptoObj.randomUUID()}`
-  }
-  return `purecut-parent-${Math.random().toString(36).slice(2)}-${Date.now().toString(36)}`
-}
-
-function resolveDefaultLocks(): NestedWorkerLockManager | null {
-  if (typeof navigator === 'undefined') return null
-  const locks = (navigator as { locks?: unknown }).locks
-  if (locks !== null && typeof locks === 'object' && typeof (locks as NestedWorkerLockManager).request === 'function') {
-    return locks as NestedWorkerLockManager
-  }
-  return null
 }
 
 function defaultWorkerFactory(): NestedWorkerLike {
@@ -143,226 +117,30 @@ export function createNestedWorkerTransport(
   const hasCustomFactory = options.workerFactory !== undefined
   const supported = hasCustomFactory || typeof Worker === 'function'
   const workerFactory = options.workerFactory ?? (typeof Worker === 'function' ? defaultWorkerFactory : null)
-  const locks = options.locks !== undefined ? options.locks : resolveDefaultLocks()
-  const leasePingIntervalMs = options.leasePingIntervalMs ?? COMPUTE_LEASE_PING_INTERVAL_MS
-  const startupTimeoutMs = options.startupTimeoutMs ?? 30_000
   const maxBudgetBytes = Math.max(0, options.maxBufferBytes ?? COMPUTE_POOL_BUDGET_BYTES)
 
   let parallelism = options.availableParallelism
   let activeSignal: AbortSignal | null = null
   let disposed = false
-  let lockCycle = 0
-  let currentParentLockName = options.parentLockName ?? generateParentLockName()
-  let releaseParentLock: (() => void) | null = null
-  let parentLockActive = false
-  let parentLockPromise: Promise<void> | null = null
-  let pingTimer: ReturnType<typeof setInterval> | null = null
 
-  const livePhysicalWorkers = new Set<{ sendPing(): void }>()
   const poolsByKernel = new Map<string, ComputePool<unknown, unknown, unknown>>()
 
-  const stopPingLoop = (): void => {
-    if (pingTimer !== null) {
-      clearInterval(pingTimer)
-      pingTimer = null
-    }
-  }
-
-  const startPingLoop = (): void => {
-    if (disposed || pingTimer !== null || livePhysicalWorkers.size === 0) return
-    pingTimer = setInterval(() => {
-      for (const port of livePhysicalWorkers) {
-        port.sendPing()
-      }
-    }, leasePingIntervalMs)
-    ;(pingTimer as unknown as { unref?: () => void }).unref?.()
-  }
-
-  const ensureParentLock = (): Promise<void> => {
-    if (disposed || parentLockActive) return Promise.resolve()
-    if (parentLockPromise !== null) return parentLockPromise
-    if (locks === null) {
-      startPingLoop()
-      return Promise.resolve()
-    }
-    const nextLockName = lockCycle === 0 && options.parentLockName !== undefined
-      ? options.parentLockName
-      : generateParentLockName()
-    lockCycle += 1
-    currentParentLockName = nextLockName
-    let settled = false
-    let resolveGranted!: () => void
-    const granted = new Promise<void>((resolve) => {
-      resolveGranted = () => {
-        if (settled) return
-        settled = true
-        resolve()
-      }
-    })
-    parentLockPromise = (async () => {
-      try {
-        const lockRequest = Promise.resolve(locks.request(nextLockName, () => new Promise<void>((resolveRelease) => {
-          if (disposed) {
-            resolveGranted()
-            resolveRelease()
-            return
-          }
-          parentLockActive = true
-          releaseParentLock = resolveRelease
-          stopPingLoop()
-          resolveGranted()
-        })))
-        void lockRequest.catch(() => {
-          parentLockActive = false
-          releaseParentLock = null
-          startPingLoop()
-          resolveGranted()
-        })
-        await granted
-      } catch {
-        parentLockActive = false
-        releaseParentLock = null
-        startPingLoop()
-        resolveGranted()
-      } finally {
-        parentLockPromise = null
-      }
-    })()
-    return parentLockPromise
-  }
+  const host = createWebLockPoolHost({
+    locks: options.locks,
+    parentLockName: options.parentLockName,
+    lockNamePrefix: 'purecut-parent',
+    leasePingIntervalMs: options.leasePingIntervalMs,
+    startupTimeoutMs: options.startupTimeoutMs ?? 30_000,
+    workerLabel: 'nested compute worker',
+    releaseLockWhenIdle: false,
+  })
 
   const createPhysicalPort = (index: number): ComputeWorkerPort<unknown, unknown, unknown> => {
     if (disposed) throw new Error('nested compute worker transport is disposed')
     if (workerFactory === null) {
       throw new Error('nested compute worker transport: Worker is unavailable in this environment')
     }
-    const worker = workerFactory()
-    let replyHandler: ((reply: ComputeWorkerReply<unknown>) => void) | null = null
-    let failureHandler: ((error: Error) => void) | null = null
-    const bufferedReplies: ComputeWorkerReply<unknown>[] = []
-    let bufferedFailure: Error | null = null
-    let closed = false
-    let sawReady = false
-    let outboundPending = false
-    let outboundChain: Promise<void> = Promise.resolve()
-
-    let startupTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
-      shutdown(new Error(`nested compute worker ${index} did not start within ${startupTimeoutMs}ms`))
-    }, startupTimeoutMs)
-    ;(startupTimer as unknown as { unref?: () => void }).unref?.()
-
-    const clearStartupTimer = (): void => {
-      if (startupTimer !== null) {
-        clearTimeout(startupTimer)
-        startupTimer = null
-      }
-    }
-
-    const pingEntry = {
-      sendPing() {
-        if (closed) return
-        try {
-          worker.postMessage({ kind: 'ping', epoch: 0 })
-        } catch {
-          // Best-effort heartbeat.
-        }
-      },
-    }
-
-    const terminateSelf = (): void => {
-      if (closed) return
-      closed = true
-      clearStartupTimer()
-      livePhysicalWorkers.delete(pingEntry)
-      if (livePhysicalWorkers.size === 0) stopPingLoop()
-      try {
-        worker.terminate()
-      } catch {
-        // Best-effort termination.
-      }
-    }
-
-    const shutdown = (error: Error): void => {
-      if (closed) return
-      terminateSelf()
-      if (failureHandler !== null) failureHandler(error)
-      else bufferedFailure = error
-    }
-
-    livePhysicalWorkers.add(pingEntry)
-    if (locks === null) startPingLoop()
-    else void ensureParentLock()
-
-    worker.onmessage = (event: { data: unknown }) => {
-      if (closed) return
-      const data = event.data
-      if (!isComputeWorkerReply(data)) {
-        shutdown(new Error(`nested compute worker ${index} sent malformed reply`))
-        return
-      }
-      if (!sawReady && (data.kind === 'ready' || data.kind === 'installed' || data.kind === 'error')) {
-        sawReady = true
-        clearStartupTimer()
-      }
-      if (replyHandler !== null) replyHandler(data)
-      else bufferedReplies.push(data)
-    }
-
-    worker.onerror = (event: unknown) => {
-      const msg = event && typeof event === 'object' && 'message' in event
-        ? String((event as { message?: unknown }).message)
-        : 'worker error'
-      shutdown(new Error(`nested compute worker ${index}: ${msg}`))
-    }
-
-    worker.onmessageerror = () => {
-      shutdown(new Error(`nested compute worker ${index}: reply deserialisation failed`))
-    }
-
-    return {
-      post(message: ComputeWorkerRequest<unknown, unknown>, transfer: readonly ArrayBuffer[]): void {
-        if (closed) throw new Error(`nested compute worker ${index} is closed`)
-        const waitForLock = message.kind === 'install'
-        const needsAsyncLock = waitForLock && !parentLockActive && locks !== null
-        if (!needsAsyncLock && !outboundPending) {
-          const outbound = waitForLock && parentLockActive
-            ? { ...message, parentLockName: currentParentLockName }
-            : message
-          worker.postMessage(outbound, transfer as Transferable[])
-          return
-        }
-        outboundPending = true
-        const nextChain = outboundChain.then(async () => {
-          if (waitForLock) await ensureParentLock()
-          if (closed || disposed) return
-          const outbound = waitForLock && parentLockActive
-            ? { ...message, parentLockName: currentParentLockName }
-            : message
-          worker.postMessage(outbound, transfer as Transferable[])
-        }).then(() => {
-          if (outboundChain === nextChain) outboundPending = false
-        }, (err: unknown) => {
-          if (outboundChain === nextChain) outboundPending = false
-          shutdown(err instanceof Error ? err : new Error(String(err)))
-        })
-        outboundChain = nextChain
-      },
-      onReply(handler) {
-        replyHandler = handler
-        while (bufferedReplies.length > 0) handler(bufferedReplies.shift()!)
-      },
-      onFailure(handler) {
-        failureHandler = handler
-        if (bufferedFailure !== null) {
-          const err = bufferedFailure
-          bufferedFailure = null
-          handler(err)
-        }
-      },
-      terminate() {
-        terminateSelf()
-      },
-    }
+    return host.wrapWorker(workerFactory(), index)
   }
 
   const mux = createComputeMultiplexer({
@@ -380,7 +158,7 @@ export function createNestedWorkerTransport(
   return {
     supported,
     get parentLockName() {
-      return currentParentLockName
+      return host.parentLockName
     },
     source: sharedSource,
 
@@ -439,7 +217,7 @@ export function createNestedWorkerTransport(
     stats(): NestedWorkerTransportStats {
       return {
         ...mux.stats(),
-        parentLockActive,
+        parentLockActive: host.parentLockActive,
       }
     },
 
@@ -519,7 +297,6 @@ export function createNestedWorkerTransport(
     async dispose() {
       if (disposed) return
       disposed = true
-      stopPingLoop()
       const pools = [...poolsByKernel.values()]
       poolsByKernel.clear()
       for (const pool of pools) {
@@ -530,13 +307,7 @@ export function createNestedWorkerTransport(
         }
       }
       await mux.dispose()
-      livePhysicalWorkers.clear()
-      if (releaseParentLock !== null) {
-        const release = releaseParentLock
-        releaseParentLock = null
-        release()
-      }
-      parentLockActive = false
+      host.cleanup()
     },
   }
 }

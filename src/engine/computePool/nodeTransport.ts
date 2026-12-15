@@ -44,8 +44,7 @@ import type {
 import { isComputeWorkerReply } from './protocol'
 import { isSharedMemoryAvailable } from './sharedMemory'
 
-const PROTOCOL_URL = new URL('./protocol.ts', import.meta.url).href
-const SHARED_MEMORY_URL = new URL('./sharedMemory.ts', import.meta.url).href
+const RUNNER_URL = new URL('./subWorkerRunner.ts', import.meta.url).href
 const WORKER_GEOMETRY_CACHE_URL = new URL('../toolpaths/workerGeometryCache.ts', import.meta.url).href
 const registeredKernelModules = new Set<string>()
 
@@ -72,157 +71,36 @@ const NODE_WORKER_BOOTSTRAP = `
 const { parentPort, workerData } = require('node:worker_threads');
 import('tsx/esm/api')
   .then(async (tsx) => {
-    const protocol = await tsx.tsImport(workerData.protocolUrl, workerData.baseUrl);
-    const sharedMemory = await tsx.tsImport(workerData.sharedMemoryUrl, workerData.baseUrl);
-    let geomCache = null;
+    const runner = await tsx.tsImport(workerData.runnerUrl, workerData.baseUrl);
+    let onClearCache;
     if (workerData.workerGeometryCacheUrl) {
       try {
-        geomCache = await tsx.tsImport(workerData.workerGeometryCacheUrl, workerData.baseUrl);
+        const geomCache = await tsx.tsImport(workerData.workerGeometryCacheUrl, workerData.baseUrl);
+        if (typeof geomCache.clearWorkerGeometryCache === 'function') {
+          onClearCache = geomCache.clearWorkerGeometryCache;
+        }
       } catch {
-        geomCache = null;
+        // Optional geometry cache module.
       }
     }
     for (const moduleUrl of workerData.kernelModuleUrls) {
       await tsx.tsImport(moduleUrl, workerData.baseUrl);
     }
-
-    const contexts = new Map();
-
-    const disposeEntry = (entry) => {
-      if (!entry || !entry.kernel || typeof entry.kernel.dispose !== 'function') return;
-      try {
-        entry.kernel.dispose();
-      } catch {
-        // Best-effort kernel cleanup.
-      }
+    const scope = {
+      postMessage: (reply, transfer) => parentPort.postMessage(reply, transfer),
+      onmessage: null,
+      onmessageerror: null,
+      close: () => {},
     };
-
-    const clearCacheIfEmpty = () => {
-      if (contexts.size === 0 && geomCache && typeof geomCache.clearWorkerGeometryCache === 'function') {
-        geomCache.clearWorkerGeometryCache();
-      }
-    };
-
-    const post = (reply, transfer = []) => {
-      parentPort.postMessage(reply, transfer);
-    };
-
-    const reportError = (epoch, batchId, phase, error) => {
-      post({
-        kind: 'error',
-        epoch,
-        batchId,
-        phase,
-        message: error instanceof Error ? (error.stack || error.message) : String(error),
-      });
-    };
-
-    post({ kind: 'ready', protocolVersion: protocol.COMPUTE_POOL_PROTOCOL_VERSION });
-
-    parentPort.on('message', (message) => {
-      if (!protocol.isComputeWorkerRequest(message)) {
-        reportError(-1, -1, 'setup', new Error('compute worker: unreadable request'));
-        return;
-      }
-      try {
-        switch (message.kind) {
-          case 'install': {
-            if (message.protocolVersion !== protocol.COMPUTE_POOL_PROTOCOL_VERSION) {
-              throw new Error(
-                'compute worker: protocol version ' + message.protocolVersion
-                + ' is not ' + protocol.COMPUTE_POOL_PROTOCOL_VERSION,
-              );
-            }
-            const nextFactory = protocol.getRegisteredComputeKernel(message.kernelId);
-            if (!nextFactory) {
-              throw new Error('compute worker: unknown kernel ' + message.kernelId);
-            }
-            const existing = contexts.get(message.epoch);
-            if (existing) {
-              contexts.delete(message.epoch);
-              disposeEntry(existing);
-            }
-            contexts.set(message.epoch, {
-              kernelId: message.kernelId,
-              factory: nextFactory,
-              kernel: nextFactory.create(message.setup),
-            });
-            post({
-              kind: 'installed',
-              protocolVersion: protocol.COMPUTE_POOL_PROTOCOL_VERSION,
-              epoch: message.epoch,
-            });
-            return;
-          }
-          case 'batch': {
-            const entry = contexts.get(message.epoch);
-            if (!entry) {
-              reportError(
-                message.epoch,
-                message.batchId,
-                'setup',
-                new Error('compute worker: batch arrived without matching installed context'),
-              );
-              return;
-            }
-            let results;
-            if (message.workQueue) {
-              const queue = sharedMemory.AtomicsWorkQueue.fromBuffer(
-                message.workQueue.buffer,
-                message.workQueue.totalJobs,
-              );
-              const chunkSize = Math.max(1, Math.floor(message.workQueue.chunkSize || 1));
-              results = [];
-              while (true) {
-                const claimed = queue.claimChunk(chunkSize);
-                if (!claimed) break;
-                const chunk = message.jobs.slice(claimed.start, claimed.end);
-                if (chunk.length === 0) continue;
-                const chunkResults = entry.kernel.run(chunk);
-                for (let i = 0; i < chunkResults.length; i += 1) {
-                  results.push(chunkResults[i]);
-                }
-              }
-            } else {
-              results = entry.kernel.run(message.jobs);
-            }
-            const transfer = entry.factory && typeof entry.factory.resultTransfer === 'function'
-              ? entry.factory.resultTransfer(results)
-              : protocol.collectTransferables(results);
-            post({
-              kind: 'result',
-              epoch: message.epoch,
-              batchId: message.batchId,
-              results,
-            }, transfer);
-            return;
-          }
-          case 'releaseContext': {
-            const entry = contexts.get(message.epoch);
-            if (entry) {
-              contexts.delete(message.epoch);
-              disposeEntry(entry);
-            }
-            clearCacheIfEmpty();
-            return;
-          }
-          case 'ping':
-            return;
-          case 'dispose': {
-            for (const entry of contexts.values()) {
-              disposeEntry(entry);
-            }
-            contexts.clear();
-            clearCacheIfEmpty();
-            return;
-          }
-        }
-      } catch (error) {
-        const phase = message.kind === 'install' ? 'setup' : 'compute';
-        const epoch = typeof message.epoch === 'number' ? message.epoch : -1;
-        const batchId = typeof message.batchId === 'number' ? message.batchId : -1;
-        reportError(epoch, batchId, phase, error);
-      }
+    runner.attachComputeSubWorkerScope(scope, {
+      label: 'compute worker',
+      locks: null,
+      disableLeaseTimer: true,
+      closeOnDispose: false,
+      onClearCache,
+    });
+    parentPort.on('message', (data) => {
+      if (scope.onmessage) scope.onmessage({ data });
     });
   })
   .catch((error) => {
@@ -255,8 +133,7 @@ class NodeComputeWorkerPort<TSetup, TJob, TResult> implements ComputeWorkerPort<
     this.worker = new Worker(NODE_WORKER_BOOTSTRAP, {
       eval: true,
       workerData: {
-        protocolUrl: PROTOCOL_URL,
-        sharedMemoryUrl: SHARED_MEMORY_URL,
+        runnerUrl: RUNNER_URL,
         workerGeometryCacheUrl: WORKER_GEOMETRY_CACHE_URL,
         baseUrl: import.meta.url,
         kernelModuleUrls,
