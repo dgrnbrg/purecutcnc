@@ -16,7 +16,7 @@ Equal-weighted averages (geometric mean in parentheses) across `ONLAY_10`, `JOIN
 | **`v2 04`** (+ Tiled CPU Sim & GPU Replay) | `7.30x` (`6.05x`) | `9.88x` (`7.43x`) | `3.90x` / `4.17x` |
 | **`v3 04`** (Pre-`v4` Clipper2 + peel lift) | `6.28x` (`5.67x`) | `8.58x` (`7.08x`) | `4.30x` / `4.70x` |
 | **`v4 04`** (Surgical regression & serial-wall pass) | `11.09x` (`10.82x`) | `15.77x` (`14.85x`) | `10.13x` / `12.40x` |
-| **`v5 04`** (Post-processing offload, parallel SAB heightmap & shared SoA; `d2d9a6cc`) | **`12.07x`** (`11.69x`) | **`17.34x`** (`16.42x`) | **`11.10x` / `14.24x`** |
+| **`v5 04`** (Post-processing offload, parallel SAB heightmap & shared SoA; `ed1e0dbd`) | **`12.07x`** (`11.69x`) | **`17.34x`** (`16.42x`) | **`11.10x` / `14.24x`** |
 | **`v5 04` vs. `v4 04`** *(Incremental delta)* | **`1.08x`** (`1.08x`) | **`1.11x`** (`1.11x`) | **`1.10x` / `1.15x`** |
 
 ---
@@ -54,7 +54,7 @@ Equal-weighted averages (geometric mean in parentheses) across `ONLAY_10`, `JOIN
 
 ---
 
-## 5. WebGL2 GPU Heightfield Replay vs. Local CPU (`v4 04`, Detail 1200)
+## 5. WebGL2 GPU Heightfield Replay vs. Local CPU (`v5 04` M4 Max / `v4 04` RTX 2070 SUPER, Detail 1200)
 
 | GPU Architecture (Backend) | 4-STL Avg Render | 4-STL Avg Readback (`gl.RED`) | `minTopZ` Parity |
 | :--- | :---: | :---: | :---: |

@@ -2541,6 +2541,142 @@ async function run(): Promise<void> {
     assert.equal(halfOpenRouter.getPeerTelemetry('half-open-peer')?.consecutiveFailures, 0)
   })
 
+  await test('v5 heightmap-bands & SAB-carrying jobs stay strictly local and v5 chip-load/move-opt results pass finite validation', async () => {
+    const hmRouter = new LanCostModelRouter({ minLocalComputeMs: 1 })
+    let remoteDispatches = 0
+    const fastPeer: LanPeerPort<unknown, unknown, unknown> = {
+      peerId: 'fast-peer-sab',
+      label: 'Fast Peer',
+      connected: true,
+      getTelemetry: () => ({
+        peerId: 'fast-peer-sab',
+        label: 'Fast Peer',
+        cores: 16,
+        hasGpu: false,
+        rttMs: 1,
+        effectiveBandwidthBytesPerSec: 120 * 1024 * 1024,
+        remoteThroughputFactor: 2.0,
+        healthy: true,
+        consecutiveFailures: 0,
+        circuitOpenUntilMs: 0,
+        meshBytesTransferred: 0,
+        meshBytesSaved: 0,
+        meshBlobHits: 0,
+      }),
+      post(message) {
+        if (message.kind === 'batch') remoteDispatches += 1
+      },
+      onReply() {},
+      onFailure() {},
+      terminate() {},
+    }
+    hmRouter.registerPeer(fastPeer)
+
+    const sab = new Float32Array(new SharedArrayBuffer(16 * Float32Array.BYTES_PER_ELEMENT)).fill(-Infinity)
+    const hmKernel: ComputeKernel<{ readonly tag: string }, { readonly bandMinRow: number; readonly bandMaxRow: number; readonly sabData: Float32Array }, { readonly bandMinRow: number; readonly bandMaxRow: number; readonly cellRise: number }> = {
+      kernelId: SURFACE_KERNEL_IDS.heightMapBands,
+      create: () => ({
+        run: (jobs) =>
+          jobs.map((job) => {
+            job.payload.sabData[job.payload.bandMinRow] = 5.0
+            return {
+              jobIndex: job.jobIndex,
+              payload: { bandMinRow: job.payload.bandMinRow, bandMaxRow: job.payload.bandMaxRow, cellRise: 0 },
+            }
+          }),
+      }),
+    }
+    const hmOut = await hmRouter.executeBatch({
+      kernel: hmKernel,
+      setup: { tag: 'hm' },
+      contextKey: 'hm-local-only',
+      jobs: [
+        { jobIndex: 0, payload: { bandMinRow: 0, bandMaxRow: 7, sabData: sab } },
+        { jobIndex: 1, payload: { bandMinRow: 8, bandMaxRow: 15, sabData: sab } },
+      ],
+      estimatedLocalComputeMs: 500,
+      inputBytes: 256,
+      outputBytes: 128,
+    })
+    assert.equal(remoteDispatches, 0, 'surface:heightmap-bands must never dispatch to remote LAN peers')
+    assert.equal(hmOut.routing.remoteDispatched, 0)
+    assert.equal(hmOut.routing.localDispatched, 2)
+    assert.equal(sab[0], 5.0)
+    assert.equal(sab[8], 5.0)
+
+    // Any arbitrary kernel whose job payload carries a SharedArrayBuffer view must also stay local-only
+    const customSabKernel: ComputeKernel<{ readonly tag: string }, { readonly target: Float32Array }, { readonly ok: number }> = {
+      kernelId: 'custom:sab-writer',
+      create: () => ({
+        run: (jobs) =>
+          jobs.map((job) => {
+            job.payload.target[job.jobIndex] = 42
+            return { jobIndex: job.jobIndex, payload: { ok: 1 } }
+          }),
+      }),
+    }
+    const sabOut = await hmRouter.executeBatch({
+      kernel: customSabKernel,
+      setup: { tag: 'sab' },
+      contextKey: 'custom-sab-local-only',
+      jobs: [
+        { jobIndex: 0, payload: { target: sab } },
+        { jobIndex: 1, payload: { target: sab } },
+      ],
+      estimatedLocalComputeMs: 500,
+      inputBytes: 256,
+      outputBytes: 128,
+    })
+    assert.equal(remoteDispatches, 0, 'SAB-carrying jobs must never dispatch to remote LAN peers')
+    assert.equal(sabOut.routing.remoteDispatched, 0)
+    assert.equal(sab[0], 42)
+    assert.equal(sab[1], 42)
+
+    // Verify v5 chip-load-feed and linear-move-optimize outputs pass strict finite LAN validation
+    const clfKernel = getRegisteredComputeKernel(SURFACE_KERNEL_IDS.chipLoadFeed)
+    assert.ok(clfKernel, 'chipLoadFeed kernel must be registered')
+    const clfInst = clfKernel.create({
+      mode: 'engagement',
+      tool: { type: 'ball_endmill', radius: 2, vBitAngle: null, taperedBall: null },
+      apNominal: 1,
+      nominalStepover: 0.5,
+      slotScale: 0.25,
+      maxAllowedScale: 1,
+      effectiveBoostEnabled: false,
+      upwardHoldDistance: 1,
+    })
+    const clfRes = clfInst.run([{
+      jobIndex: 0,
+      payload: {
+        startIndex: 0,
+        count: 2,
+        coords: new Float64Array([0, 0, 5, 1, 0, 5, 1, 0, 5, 2, 0, 5]),
+        fedFlags: new Uint8Array([0, 1]),
+        quantizeInWorker: true,
+      },
+    }])[0]
+    assertFiniteResultPayload(clfRes.payload, SURFACE_KERNEL_IDS.chipLoadFeed)
+
+    const lmoKernel = getRegisteredComputeKernel(SURFACE_KERNEL_IDS.linearMoveOptimize)
+    assert.ok(lmoKernel, 'linearMoveOptimize kernel must be registered')
+    const lmoInst = lmoKernel.create({ version: 1 })
+    const lmoRes = lmoInst.run([{
+      jobIndex: 0,
+      payload: {
+        startIndex: 0,
+        count: 1,
+        coords: new Float64Array([1, 2, 3, 1, 2, 3]),
+        kinds: new Uint8Array([1]),
+        feedScales: null,
+        feedScalePresent: null,
+        sourceIds: null,
+        rotaryA: null,
+        rotaryAPresent: null,
+      },
+    }])[0]
+    assertFiniteResultPayload(lmoRes.payload, SURFACE_KERNEL_IDS.linearMoveOptimize)
+  })
+
   console.log(`\n${passed} passed, ${failed} failed`)
   if (failed > 0) process.exit(1)
 }

@@ -18,11 +18,11 @@ All performance figures below are **relative multiples** against `agentco/comput
 - **What it does:** Introduces one shared, memory-governed (`512 MiB` LRU) multiplexed `ComputePool` capped at `<= 6` workers (`min(6, max(1, cores - 2))`), `SharedArrayBuffer` backing for `HeightMap.data`, chunked `AtomicsWorkQueue` claims, and `COOP`/`COEP` headers.
 - **Why it is valuable:** Pure infrastructure (`1.00x–1.01x` incremental on its own), designed to prevent the `v1` 80-worker explosion and per-batch clone overhead so Streams `03` and `04` scale cleanly within browser/tablet memory budgets.
 
-### PR 3 — Stream 03 (`v5`): Parallel 3D CAM, Clipper2 WASM SIMD, Post-Processing Offload & Cold-Start Accel (`PR #52`, `ef895df4`)
+### PR 3 — Stream 03 (`v5`): Parallel 3D CAM, Clipper2 WASM SIMD, Post-Processing Offload & Cold-Start Accel (`PR #52`, `932b66dd`)
 - **What it does:** Builds on `v4` (parallel roughing/finishing/rest planning/peeling/pass-linking, `O(1)` 2-bit raster peel mask, snapshot `linkedRest` cache, Boost-1.0 Clipper2 WASM SIMD with `O(1)` free-list, zero-alloc JS PIP + 128-bit fallback, exact 64-bit cache signatures) with `v5` local Amdahl reductions: deferred single-pass `analyzeBallContactAsync` after `optimizeLinearMovesAsync` + `applyClampWarnings`, chunked multi-worker `optimizeLinearMovesAsync` and `applyFinishSurfaceChipLoadFeedAsync`, inline warm `< 2,048`-cell `fringeJobs`, parallel SAB `buildHeightMapAsync` (`surface:heightmap-bands` with non-SAB fallback), and shared mesh-level `SoaMeshHandle` + `bucketTopZ` reuse across tools with matching `supportBucketRadius`.
 - **Why it is valuable:** Delivers **`1.08x` Cold / `1.11x` Warm** 4-STL avg (**`1.10x` Cold / `1.15x` Warm** wall-time; **`1.25x` Warm** on `JOIN_29+30`) incremental over `v4`, reaching **`12.07x` Cold / `17.34x` Warm** 4-STL avg (**`11.10x` Cold / `14.24x` Warm** wall-time) cumulative vs. `base` on Apple M4 Max with 100% exact move parity.
 
-### PR 4 — Stream 04 (`v5`): Tiled CPU Sim/Verify & WebGL2 GPU Heightfield Replay (`PR #53`, `d2d9a6cc`)
+### PR 4 — Stream 04 (`v5`): Tiled CPU Sim/Verify & WebGL2 GPU Heightfield Replay (`PR #53`, `ed1e0dbd`)
 - **What it does:** Adds modular tiled multi-worker CPU Simulation/Verify (`B6`: `4.35x`, `B7`: `3.36x` on M4 Max), full WebGL2 GPU heightfield material removal (`gpuReplay.ts`) with order-independent depth-packed winner IDs, persistent `gl.RED` PBO async readback, idle ANGLE D3D11 shader prewarm, `MessageChannel` fast PBO polling, and `P0` tapered-ball shank/9th-tool fixes.
 - **Why it is valuable:** Turns Detail-1200 simulation playback from seconds into interactive frames—**`33.40x` render / `34.03x` readback** on Apple M4 Max (ANGLE Metal) and **`84.85x` render / `88.00x` readback** on NVIDIA RTX 2070 SUPER (ANGLE D3D11)—with `100%` exact `minTopZ` parity and clean CPU fallback.
 
@@ -30,15 +30,15 @@ All performance figures below are **relative multiples** against `agentco/comput
 
 ## 2. Line-of-Code (LoC) Impact Across Streams 01–04
 
-Measured directly via `git diff --numstat` across `9128cbc2` → `4d0264b1` → `27a98049` → `248d4309` → `41d9afc9`. Vendored unaltered upstream Boost-1.0 Clipper2 C++ (`12` files) is separated from authored production and test code.
+Measured directly via `git diff --numstat` across `9128cbc2` → `4d0264b1` → `27a98049` → `932b66dd` → `ed1e0dbd`. Vendored unaltered upstream Boost-1.0 Clipper2 C++ (`12` files + license) is separated from authored production and test code.
 
 | Stream (PR) | Total Diff (`+Add / -Del`) | Authored Prod (Net) | Tests (Net) | Vendored Upstream |
 | :--- | :---: | :---: | :---: | :---: |
 | **01** (`#47`) vs. `base` | `35f` (`+11,937 / -616`) | `27f` (`+8,486`) | `8f` (`+2,835`) | `0` |
 | **02** (`#48`) vs. `01` | `28f` (`+6,572 / -1,428`) | `21f` (`+3,431`) | `7f` (`+1,713`) | `0` |
-| **03** (`#52`) vs. `02` | `81f` (`+29,049 / -2,849`) | `62f` (`+14,745`) | `7f` (`+2,819`) | `12f` (`+8,636`) |
-| **04** (`#53`) vs. `03` | `44f` (`+13,987 / -2,179`) | `36f` (`+7,767`) | `8f` (`+4,041`) | `0` |
-| **Total `01`–`04`** vs. `base` | **`162f`** (`+61,437 / -6,964`) | **`123f` (`+34,429`)** | **`27f` (`+11,408`)** | **`12f` (`+8,636`)** |
+| **03** (`#52`, `v5`) vs. `02` | `83f` (`+32,016 / -2,937`) | `62f` (`+16,845`) | `8f` (`+3,575`) | `13f` (`+8,659`) |
+| **04** (`#53`, `v5`) vs. `03` | `44f` (`+13,987 / -2,179`) | `36f` (`+7,767`) | `8f` (`+4,041`) | `0` |
+| **Total `01`–`04` (`v5`)** vs. `base` | **`161f`** (`+64,329 / -6,977`) | **`120f` (`+36,529`)** | **`28f` (`+12,164`)** | **`13f` (`+8,659`)** |
 
 ---
 
@@ -65,9 +65,11 @@ Measured directly via `git diff --numstat` across `9128cbc2` → `4d0264b1` → 
 
 ---
 
-## 4. Per-Operation Breakdowns (`opRough`, `opRoot`, `opRest`)
+## 4. Per-Operation Breakdowns (`v4` Reference: `opRough`, `opRoot`, `opRest`)
 
-### 4.1 Per-Stream Cumulative Per-Op Progression (Apple M4 Max, 4-STL Equal-Weighted Avg vs. `base`)
+*(Cross-architecture `v4 04` per-op reference; `v5 04` adds an incremental `1.08x` Cold / `1.11x` Warm 4-STL avg and `1.25x` Warm on `JOIN_29+30` on top of these figures—see Section 3.1 and [benchmarks-summary.md](benchmarks-summary.md).)*
+
+### 4.1 Per-Stream Cumulative Per-Op Progression (`v4`, Apple M4 Max, 4-STL Equal-Weighted Avg vs. `base`)
 
 | Stream (PR) | `opRough` (Cold / Warm) | `opRoot` (Cold / Warm) | `opRest` (Cold / Warm) |
 | :--- | :---: | :---: | :---: |
@@ -76,14 +78,14 @@ Measured directly via `git diff --numstat` across `9128cbc2` → `4d0264b1` → 
 | **03** (`#52`) | **`2.76x` / `5.15x`** | **`1.80x` / `4.16x`** | **`14.71x` / `17.98x`** |
 | **04** (`#53`) | **`2.83x` / `5.19x`** | **`1.90x` / `4.11x`** | **`14.76x` / `17.71x`** |
 
-### 4.2 Final `04` Per-Op Breakdown by Hardware Architecture (4-STL Avg vs. `base`)
+### 4.2 `v4 04` Per-Op Breakdown by Hardware Architecture (4-STL Avg vs. `base`)
 
 | CPU Architecture | `opRough` (Cold / Warm) | `opRoot` (Cold / Warm) | `opRest` (Cold / Warm) |
 | :--- | :---: | :---: | :---: |
 | **Apple M4 Max** (`6w`) | `2.83x` / **`5.19x`** | `1.90x` / **`4.11x`** | `14.76x` / **`17.71x`** |
 | **Intel Core i5-9600K** (`4w`) | `2.61x` / **`4.89x`** | `2.22x` / **`4.51x`** | `14.42x` / **`14.96x`** |
 
-### 4.3 Final `04` Per-STL Warm Per-Op Multiples (`M4 Max` | `i5-9600K`)
+### 4.3 `v4 04` Per-STL Warm Per-Op Multiples (`M4 Max` | `i5-9600K`)
 
 | Production STL (`Tris`) | Overall Warm (`M4` \| `i5`) | `opRough` Warm (`M4` \| `i5`) | `opRoot` Warm (`M4` \| `i5`) | `opRest` Warm (`M4` \| `i5`) |
 | :--- | :---: | :---: | :---: | :---: |
@@ -94,13 +96,12 @@ Measured directly via `git diff --numstat` across `9128cbc2` → `4d0264b1` → 
 
 ---
 
-## 5. Post-Shipping Next Steps (Post-LAN-Validation)
+## 5. Post-Shipping Next Steps (Post-`v5` & LAN Validation)
 
-With bidirectional physical Gigabit LAN validation complete, the remaining high-signal follow-ups on top of Streams `01`–`04` are strictly **incremental** multipliers:
+With `v5` post-processing offload (`1.25x` Warm on `JOIN_29+30`), parallel SAB `buildHeightMapAsync`, shared `SoaMeshHandle` reuse, and bidirectional physical Gigabit LAN validation complete, the remaining follow-ups on top of `v5` Streams `01`–`04` are strictly **incremental**:
 
 | Follow-Up Opportunity | Realistic Incremental `6w` Gain (M4 Max) | Scope & Effort |
 | :--- | :---: | :--- |
-| **1. Coordinator post-processing offload** (`optimizeLinearMoves`, chip-load feed, tiny `fringeJobs`) | **`1.23x–1.44x` Warm** (`~15.3x–17.9x` cum.) | Heavy `500k+`-move rest passes; medium effort, highest Warm ROI |
-| **2. Cold-start parallelization** (HeightMap rasterization + `ExactCutterSupport` BVH build) | **`1.26x–1.36x` Cold** light / **`1.09x–1.10x`** heavy (`1.00x` Warm) | First-load UX only; medium effort |
-| **3. Opt-in `Stream 05` LAN (`#54`, post-1.0)** | `1.10x` Warm (`2w` i5→M4) today; tighten wire-cost weight | Best reserved for `1–2w` tablets or after #1 shrinks serial floor |
-| **4. Future WebGPU dense grid sweeps** | Revisit once WebGPU is baseline on Safari/iPadOS & Tauri | `restPlanDrops` only; blocked by current WebGL2 browser target |
+| **1. SAB-backed mesh triangles for cold `opRough` / `opRoot`** (`buildMeshSliceIndex`, `buildHeightMapAsync`, base64 decode) | **`1.08x–1.15x` Cold** on `750k`-tri STLs (`1.00x` Warm) | First-load UX only; avoids cold structured-clone copies |
+| **2. Opt-in `Stream 05` LAN (`#54`, post-1.0)** | `1.10x` Warm (`2w` i5→M4) today; tighten wire-cost weight | Best reserved for `1–2w` tablets; `surface:heightmap-bands` & SAB jobs forced local-only |
+| **3. Future WebGPU dense grid sweeps** | Revisit once WebGPU is baseline on Safari/iPadOS & Tauri | `restPlanDrops` only; blocked by current WebGL2 browser target |

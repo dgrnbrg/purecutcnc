@@ -47,7 +47,13 @@ import type {
   SimulationTiledSetup,
 } from '../simulation/simulationPoolHost'
 import type { SurfaceComputePoolProvider } from '../toolpaths/surfaceParallelKernels'
-import { LanCostModelRouter, type LanPeerPort, type LanPeerTelemetry } from './costModelRouter'
+import {
+  LanCostModelRouter,
+  isLocalOnlyLanKernel,
+  jobsContainSharedArrayBuffer,
+  type LanPeerPort,
+  type LanPeerTelemetry,
+} from './costModelRouter'
 import { measureLanCpuBenchmarkScore } from './protocol'
 import {
   createLanWsClientPort,
@@ -484,7 +490,12 @@ export function createLanWorkerRouterBridge(): LanWorkerRouterBridge {
           const kernel = getKernel<TSetup, TJob, TResult>(kernelId)
           if (!kernel) return null
           const localPool = getLocalPool(kernel)
-          if (!hasActivePeers() || jobs.length < 2) {
+          if (
+            !hasActivePeers()
+            || jobs.length < 2
+            || isLocalOnlyLanKernel(kernelId)
+            || jobsContainSharedArrayBuffer(jobs as readonly ComputeJob<unknown>[])
+          ) {
             return await localPool.runBatch(jobs, {
               setup,
               contextKey: batchOptions?.contextKey,

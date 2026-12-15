@@ -11,7 +11,7 @@ A concise engineering retrospective on accelerating PureCutCNC's 3D CAM, simulat
 
 ## 1. The Path to 12x+
 
-We reached `v4` through four distinct iterations—each driven by profiling real `346k–750k`-triangle 3D rest-machining STLs rather than microbenchmarks alone.
+We reached `v5` through five distinct iterations—each driven by profiling real `346k–750k`-triangle 3D rest-machining STLs rather than microbenchmarks alone.
 
 | Generation | Architecture & Key Milestones | 4-STL Warm CAM (Apple M4 Max) | Reference |
 | :--- | :--- | :---: | :--- |
@@ -60,18 +60,17 @@ We did **not** introduce run-to-run nondeterminism or a nondeterminism toggle. A
 
 ## 5. Next Steps & Lower-Hanging Fruit
 
-Remaining opportunities carry modest local Amdahl ceilings compared to the `12.4x` already captured (derived from measured Cold/Warm deltas and `2w` vs. `6w` serial-floor shares on Apple M4 Max):
+`v5` captured both local Amdahl follow-ups identified after `v4` (coordinator post-processing offload reaching **`1.25x` Warm** on `JOIN_29+30` and **`14.24x` Warm wall-time** overall, plus parallel SAB `buildHeightMapAsync` and shared `SoaMeshHandle` reuse). Remaining opportunities carry modest local Amdahl ceilings compared to the **`14.2x` Warm wall-time** already captured:
 
-| Next-Step Opportunity | Measured Target Share (M4 Max) | Realistic `6w` Gain | Theoretical Ceiling |
-| :--- | :---: | :---: | :---: |
-| **Cold-start parallelization** (HeightMap + BVH) — light STLs Cold | `33%–43%` of Cold (`0%` Warm) | `1.26x–1.36x` Cold | `1.49x–1.74x` Cold |
-| **Cold-start parallelization** (HeightMap + BVH) — heavy STLs Cold | `13.5%–14%` of Cold (`0%` Warm) | `1.09x–1.10x` Cold | `1.16x` Cold |
-| **Coordinator post-processing** (`optimizeLinearMoves`, chip-load, tiny fringes) | `40%–65%` of remaining `56%` serial floor | `1.23x–1.44x` Warm (`1.7x–2.2x` at `12w`) | `2.28x` (at `∞` cores, `0` serial) |
+| Next-Step Opportunity | Measured Target Share (M4 Max, `v5`) | Realistic `6w` Gain | Notes |
+| :--- | :---: | :---: | :--- |
+| **SAB-backed mesh triangles for cold `opRough` + `opRoot`** (`buildMeshSliceIndex`, `buildHeightMapAsync`, `decodeBase64Data`) | `~15%–20%` of Cold (`0%` Warm) | `1.08x–1.15x` Cold (`ONLAY_01`) | Eliminates cold structured-clone overhead for `750k`-tri meshes without regressing Warm or light STLs |
+| **Opt-in `Stream 05` LAN (`#54`, post-1.0)** | `1–2w` tablets & slow clients | `1.10x+` Warm (`2w` client) | Tighter remote wire-cost weights for `4w+` desktop clients; `surface:heightmap-bands` & SAB jobs strictly local-only |
+| **Future WebGPU dense grid sweeps** | `restPlanDrops` dense grids | TBD once WebGPU is baseline | Blocked by current WebGL2 browser/iPadOS target |
 
-1. **Ship `Streams 01–04` first (Road-to-1.0 clean; physical LAN validation complete):** Local WASM SIMD + `<=6w` pool + WebGL2 GPU replay already deliver `11x–16x` CAM and `35x–88x` GPU replay across both ARM64 and x64 with zero network overhead; keep `Stream 05` LAN opt-in/post-1.0 for `1–2w` tablets or tighter break-even thresholds (see [shipping-recommendation.md](shipping-recommendation.md)).
-2. **Cold-start parallelization:** Parallelize initial heightmap rasterization and `ExactCutterSupport` BVH construction to improve first-load responsiveness on light STLs (`~1.26x–1.36x` Cold; `1.00x` Warm).
-3. **Coordinator post-processing:** Vectorize or chunk `optimizeLinearMoves` and `applyFinishSurfaceChipLoadFeed` on `500k+`-move rest passes, and threshold tiny `fringeJobs` in `planSurfaceRest3dAsync` (`~1.23x–1.44x` local `6w` Warm; also needed before LAN offload can beat `4w` desktop local cores).
-4. **Future WebGPU grid sweeps:** Revisit GPU offload only for dense unpruned grid sweeps (`restPlanDrops`) if WebGPU becomes a baseline browser/Tauri requirement.
+1. **Ship `Streams 01–04` first (Road-to-1.0 clean; physical LAN validation complete):** Local WASM SIMD + `<=6w` pool + `v5` post-processing offload + WebGL2 GPU replay already deliver `11x–17x` CAM (`14.2x` Warm wall-time) and `33x–88x` GPU replay across both ARM64 and x64 with zero network overhead; keep `Stream 05` LAN opt-in/post-1.0 for `1–2w` tablets or tighter break-even thresholds (see [shipping-recommendation.md](shipping-recommendation.md)).
+2. **SAB-backed mesh triangles for remaining cold setup:** On `ONLAY_01` Cold (`1.11x` over `v4 04`), remaining cold setup sits in `buildHeightMap` and `buildMeshSliceIndex` / base64 decode; migrating decoded mesh buffers to persistent `SharedArrayBuffer` backing avoids cold worker clone copies without regressing Warm or light STLs.
+3. **Future WebGPU grid sweeps:** Revisit GPU offload only for dense unpruned grid sweeps (`restPlanDrops`) if WebGPU becomes a baseline browser/Tauri requirement.
 
 ---
 

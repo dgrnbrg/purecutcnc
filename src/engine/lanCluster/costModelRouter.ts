@@ -242,6 +242,47 @@ export function planCoreWeightedDistribution<TPeer extends LanPeerTelemetry>(
 
 const MAX_RESULT_VALIDATION_DEPTH = 48
 
+/**
+ * Kernels that write directly into coordinator `SharedArrayBuffer` memory (or
+ * return non-finite `-Infinity` grid sentinels) and must never be dispatched
+ * to remote LAN peers.
+ */
+const LOCAL_ONLY_LAN_KERNELS = new Set<string>(['surface:heightmap-bands'])
+
+export function isLocalOnlyLanKernel(kernelId: string): boolean {
+  const baseId = kernelId.indexOf('::') >= 0 ? kernelId.slice(0, kernelId.indexOf('::')) : kernelId
+  return LOCAL_ONLY_LAN_KERNELS.has(kernelId) || LOCAL_ONLY_LAN_KERNELS.has(baseId)
+}
+
+function valueContainsSharedArrayBuffer(value: unknown, depth = 0): boolean {
+  if (typeof SharedArrayBuffer !== 'function' || value === null || value === undefined || depth > 4) {
+    return false
+  }
+  if (value instanceof SharedArrayBuffer) return true
+  if (ArrayBuffer.isView(value)) {
+    return value.buffer instanceof SharedArrayBuffer
+  }
+  if (typeof value !== 'object') return false
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      if (valueContainsSharedArrayBuffer(value[i], depth + 1)) return true
+    }
+    return false
+  }
+  for (const prop of Object.values(value as Record<string, unknown>)) {
+    if (valueContainsSharedArrayBuffer(prop, depth + 1)) return true
+  }
+  return false
+}
+
+export function jobsContainSharedArrayBuffer(jobs: readonly ComputeJob<unknown>[]): boolean {
+  if (typeof SharedArrayBuffer !== 'function') return false
+  for (let i = 0; i < jobs.length; i += 1) {
+    if (valueContainsSharedArrayBuffer(jobs[i].payload)) return true
+  }
+  return false
+}
+
 export function assertFiniteResultPayload(
   value: unknown,
   kernelId: string,
@@ -1302,11 +1343,16 @@ export class LanCostModelRouter {
       const minLocalMs = input.minLocalComputeMs ?? this.options.minLocalComputeMs ?? DEFAULT_MIN_LOCAL_COMPUTE_MS
       const qualifyingPeers: LanPeerTelemetry[] = []
       const qualifyingPeerHedgeBudgetMs = new Map<string, number>()
-      let hasOversizedSingleJob = false
-      for (let i = 0; i < jobs.length; i += 1) {
-        if (estimateJobPayloadWireBytes(jobs[i].payload) > LAN_MAX_SINGLE_JOB_WIRE_BYTES) {
-          hasOversizedSingleJob = true
-          break
+      const forceLocalOnly = isLocalOnlyLanKernel(input.kernel.kernelId)
+        || isLocalOnlyLanKernel(kernelId)
+        || jobsContainSharedArrayBuffer(jobs as readonly ComputeJob<unknown>[])
+      let hasOversizedSingleJob = forceLocalOnly
+      if (!hasOversizedSingleJob) {
+        for (let i = 0; i < jobs.length; i += 1) {
+          if (estimateJobPayloadWireBytes(jobs[i].payload) > LAN_MAX_SINGLE_JOB_WIRE_BYTES) {
+            hasOversizedSingleJob = true
+            break
+          }
         }
       }
 
