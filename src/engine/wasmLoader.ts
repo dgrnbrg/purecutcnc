@@ -211,6 +211,7 @@ export function createSimdWasmController<TExports extends WasmHeapExports>(confi
   let wasmExports: TExports | null = null
   let initPromise: Promise<boolean> | null = null
   let autoInitDisabled = false
+  let generation = 0
 
   const tryAutoInitNodeSync = (): boolean => {
     if (wasmExports !== null) return true
@@ -226,40 +227,46 @@ export function createSimdWasmController<TExports extends WasmHeapExports>(confi
   return {
     async initAsync(source?: WasmSource, disabled = false): Promise<boolean> {
       if (source !== undefined) {
+        const myGen = ++generation
+        initPromise = null
         const valid = await instantiateWasmAsync(source, config.baseUrl, validateExports, config.label)
-        if (valid) {
-          wasmExports = valid
-          autoInitDisabled = false
-          return !disabled
-        }
-        return false
+        if (!valid || myGen !== generation) return false
+        wasmExports = valid
+        autoInitDisabled = false
+        return !disabled
       }
       if (disabled) return false
       if (wasmExports !== null) return true
       if (initPromise !== null) return await initPromise
 
       autoInitDisabled = false
-      initPromise = instantiateWasmAsync(
+      const myGen = generation
+      const pending = instantiateWasmAsync(
         config.defaultUrl,
         config.baseUrl,
         validateExports,
         config.label,
       ).then((valid) => {
-        if (!valid) return false
+        if (!valid || myGen !== generation) return false
         wasmExports = valid
         return true
       })
+      initPromise = pending
       try {
-        return await initPromise
+        return await pending
       } finally {
-        initPromise = null
+        if (initPromise === pending) {
+          initPromise = null
+        }
       }
     },
 
     initSync(bytes: Uint8Array | ArrayBuffer): boolean {
       const valid = instantiateWasmSync(bytes, validateExports)
       if (!valid) return false
+      generation += 1
       wasmExports = valid
+      initPromise = null
       autoInitDisabled = false
       return true
     },
@@ -279,6 +286,7 @@ export function createSimdWasmController<TExports extends WasmHeapExports>(confi
     },
 
     reset(): void {
+      generation += 1
       wasmExports = null
       initPromise = null
       autoInitDisabled = true
