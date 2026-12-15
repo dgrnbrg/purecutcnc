@@ -94,25 +94,20 @@ let totalInFlightBatches = 0
 const fnKeyIds = new WeakMap<(...args: never[]) => unknown, number>()
 let nextFnKeyId = 1
 
-function getFunctionKeyId(fn: ((...args: never[]) => unknown) | undefined): string {
-  if (fn === undefined) return ''
-  let id = fnKeyIds.get(fn)
-  if (id === undefined) {
-    id = nextFnKeyId
-    nextFnKeyId += 1
-    fnKeyIds.set(fn, id)
-  }
-  return String(id)
-}
-
 function poolOptionsCacheKey(options?: ComputePoolOptions): string {
   if (!options) return 'default'
-  const mw = options.maxWorkers !== undefined ? String(options.maxWorkers) : ''
-  const mb = options.maxBufferBytes !== undefined ? String(options.maxBufferBytes) : ''
-  const pw = options.perWorkerBytes !== undefined ? String(options.perWorkerBytes) : ''
-  const es = getFunctionKeyId(options.estimateSetupBytes as ((...args: never[]) => unknown) | undefined)
-  if (mw === '' && mb === '' && pw === '' && es === '') return 'default'
-  return `${mw}|${mb}|${pw}|${es}`
+  const fn = options.estimateSetupBytes as ((...args: never[]) => unknown) | undefined
+  let es = ''
+  if (fn !== undefined) {
+    let id = fnKeyIds.get(fn)
+    if (id === undefined) {
+      id = nextFnKeyId++
+      fnKeyIds.set(fn, id)
+    }
+    es = String(id)
+  }
+  const key = `${options.maxWorkers ?? ''}|${options.maxBufferBytes ?? ''}|${options.perWorkerBytes ?? ''}|${es}`
+  return key === '|||' ? 'default' : key
 }
 
 export type SimulationLockManager = ComputeSubWorkerLockManager
@@ -178,18 +173,11 @@ export function releaseSimulationPoolContexts(
   source?: ComputeWorkerSource<unknown, unknown, unknown> | null,
 ): void {
   if (source === null) return
-  if (source !== undefined) {
-    const byOptions = simulationPoolCache.get(source)
-    if (!byOptions) return
-    for (const pool of byOptions.values()) {
-      if ((poolInFlightBatches.get(pool) ?? 0) > 0) continue
-      pool.releaseContext()
-    }
-    return
-  }
-  for (const pool of activeSimulationPools) {
-    if ((poolInFlightBatches.get(pool) ?? 0) > 0) continue
-    pool.releaseContext()
+  const pools = source !== undefined
+    ? (simulationPoolCache.get(source)?.values() ?? [])
+    : activeSimulationPools
+  for (const pool of pools) {
+    if ((poolInFlightBatches.get(pool) ?? 0) === 0) pool.releaseContext()
   }
 }
 
@@ -197,28 +185,22 @@ export async function disposeSimulationPools(
   source?: ComputeWorkerSource<unknown, unknown, unknown> | null,
 ): Promise<void> {
   if (source === null) return
+  let pools: GenericComputePool[]
   if (source !== undefined) {
     const byOptions = simulationPoolCache.get(source)
     simulationPoolCache.delete(source)
-    const pools = byOptions ? [...byOptions.values()] : []
+    pools = byOptions ? [...byOptions.values()] : []
     byOptions?.clear()
-    for (const pool of pools) {
-      activeSimulationPools.delete(pool)
-      try {
-        await pool.dispose()
-      } catch {
-        // Best-effort pool disposal.
-      }
-    }
-    sourceCleanupMap.get(source)?.()
-    return
+  } else {
+    pools = [...activeSimulationPools]
+    activeSimulationPools.clear()
   }
-  const pools = [...activeSimulationPools]
-  activeSimulationPools.clear()
   for (const pool of pools) {
-    const entry = poolToSource.get(pool)
-    if (entry) {
-      simulationPoolCache.get(entry.source)?.delete(entry.key)
+    if (source !== undefined) {
+      activeSimulationPools.delete(pool)
+    } else {
+      const entry = poolToSource.get(pool)
+      if (entry) simulationPoolCache.get(entry.source)?.delete(entry.key)
     }
     try {
       await pool.dispose()
@@ -226,8 +208,10 @@ export async function disposeSimulationPools(
       // Best-effort pool disposal.
     }
   }
-  for (const cleanup of [...activeSourceCleanups]) {
-    cleanup()
+  if (source !== undefined) {
+    sourceCleanupMap.get(source)?.()
+  } else {
+    for (const cleanup of [...activeSourceCleanups]) cleanup()
   }
 }
 
@@ -304,34 +288,21 @@ export function planStripPartitions(
     const intStart = cursor
     const intEnd = cursor + span - 1
     cursor += span
-
-    if (axis === 'rows') {
-      partitions.push({
-        stripIndex,
-        axis,
-        intColStart: 0,
-        intColEnd: cols - 1,
-        intRowStart: intStart,
-        intRowEnd: intEnd,
-        winColStart: 0,
-        winColEnd: cols - 1,
-        winRowStart: Math.max(0, intStart - halo),
-        winRowEnd: Math.min(rows - 1, intEnd + halo),
-      })
-    } else {
-      partitions.push({
-        stripIndex,
-        axis,
-        intColStart: intStart,
-        intColEnd: intEnd,
-        intRowStart: 0,
-        intRowEnd: rows - 1,
-        winColStart: Math.max(0, intStart - halo),
-        winColEnd: Math.min(cols - 1, intEnd + halo),
-        winRowStart: 0,
-        winRowEnd: rows - 1,
-      })
-    }
+    const winStart = Math.max(0, intStart - halo)
+    const winEnd = Math.min(axisLen - 1, intEnd + halo)
+    const byRows = axis === 'rows'
+    partitions.push({
+      stripIndex,
+      axis,
+      intColStart: byRows ? 0 : intStart,
+      intColEnd: byRows ? cols - 1 : intEnd,
+      intRowStart: byRows ? intStart : 0,
+      intRowEnd: byRows ? intEnd : rows - 1,
+      winColStart: byRows ? 0 : winStart,
+      winColEnd: byRows ? cols - 1 : winEnd,
+      winRowStart: byRows ? winStart : 0,
+      winRowEnd: byRows ? winEnd : rows - 1,
+    })
   }
   return partitions
 }
@@ -390,26 +361,18 @@ function resolveTiledSubKernel(
   >
 }
 
-function inferSubKernelId(
-  sample: unknown,
-  jobPayload: unknown,
-): SimulationTiledSubKernelId | null {
-  if (!sample || typeof sample !== 'object' || !jobPayload || typeof jobPayload !== 'object') return null
-  if ('interiorTopZ' in sample && 'intRowStart' in jobPayload) return TILED_REPLAY_KERNEL_ID
-  if ('heights' in sample && 'rowStart' in jobPayload) return MODEL_TARGET_STRIP_KERNEL_ID
-  if ('cellClasses' in sample && 'rowStart' in jobPayload) return MODEL_DEVIATION_CLASSIFY_KERNEL_ID
-  if ('stripLabels' in sample && 'rowStart' in jobPayload) return MODEL_DEVIATION_REGIONS_KERNEL_ID
+function detectSubKernelFromResult(sample: unknown): SimulationTiledSubKernelId | null {
+  if (!sample || typeof sample !== 'object') return null
+  if ('interiorTopZ' in sample) return TILED_REPLAY_KERNEL_ID
+  if ('heights' in sample) return MODEL_TARGET_STRIP_KERNEL_ID
+  if ('cellClasses' in sample && 'deviation' in sample) return MODEL_DEVIATION_CLASSIFY_KERNEL_ID
+  if ('stripLabels' in sample && 'components' in sample) return MODEL_DEVIATION_REGIONS_KERNEL_ID
   return null
 }
 
-function resultMatchesSubKernel(sample: unknown, subKernelId: SimulationTiledSubKernelId): boolean {
-  if (!sample || typeof sample !== 'object') return false
-  switch (subKernelId) {
-    case TILED_REPLAY_KERNEL_ID: return 'interiorTopZ' in sample
-    case MODEL_TARGET_STRIP_KERNEL_ID: return 'heights' in sample
-    case MODEL_DEVIATION_CLASSIFY_KERNEL_ID: return 'cellClasses' in sample && 'deviation' in sample
-    case MODEL_DEVIATION_REGIONS_KERNEL_ID: return 'stripLabels' in sample && 'components' in sample
-  }
+function jobMatchesSubKernel(jobPayload: unknown, subId: SimulationTiledSubKernelId): boolean {
+  if (!jobPayload || typeof jobPayload !== 'object') return false
+  return subId === TILED_REPLAY_KERNEL_ID ? 'intRowStart' in jobPayload : 'rowStart' in jobPayload
 }
 
 export const SIMULATION_TILED_MULTIPLEX_KERNEL: ComputeKernel<
@@ -432,25 +395,21 @@ export const SIMULATION_TILED_MULTIPLEX_KERNEL: ComputeKernel<
 
   resultTransfer(results) {
     if (results.length === 0) return []
-    const sample = results[0].payload
-    let subId: SimulationTiledSubKernelId | null = null
-    if ('interiorTopZ' in sample) subId = TILED_REPLAY_KERNEL_ID
-    else if ('heights' in sample) subId = MODEL_TARGET_STRIP_KERNEL_ID
-    else if ('cellClasses' in sample) subId = MODEL_DEVIATION_CLASSIFY_KERNEL_ID
-    else if ('stripLabels' in sample) subId = MODEL_DEVIATION_REGIONS_KERNEL_ID
-    if (subId !== null) {
-      const sub = getRegisteredComputeKernel(subId)
-      if (sub?.resultTransfer) {
-        return sub.resultTransfer(results as readonly ComputeJobResult<unknown>[])
-      }
+    const subId = detectSubKernelFromResult(results[0].payload)
+    const sub = subId !== null ? getRegisteredComputeKernel(subId) : undefined
+    if (sub?.resultTransfer) {
+      return sub.resultTransfer(results as readonly ComputeJobResult<unknown>[])
     }
     return collectTransferables(results)
   },
 
   validateResult(result, expectedJob, setup?: SimulationTiledSetup) {
     if (!result || !expectedJob || result.jobIndex !== expectedJob.jobIndex) return false
-    const subId = setup ? setup.subKernelId : inferSubKernelId(result.payload, expectedJob.payload)
-    if (subId === null || !resultMatchesSubKernel(result.payload, subId)) return false
+    const detected = detectSubKernelFromResult(result.payload)
+    const subId = setup ? setup.subKernelId : detected
+    if (subId === null || detected !== subId || (!setup && !jobMatchesSubKernel(expectedJob.payload, subId))) {
+      return false
+    }
     const sub = resolveTiledSubKernel(subId) as unknown as {
       validateResult?(
         r: ComputeJobResult<SimulationTiledResult>,
@@ -462,8 +421,7 @@ export const SIMULATION_TILED_MULTIPLEX_KERNEL: ComputeKernel<
   },
 
   create(setup) {
-    const sub = resolveTiledSubKernel(setup.subKernelId)
-    return sub.create(setup.subSetup)
+    return resolveTiledSubKernel(setup.subKernelId).create(setup.subSetup)
   },
 }
 

@@ -27,28 +27,14 @@ import {
   CrossingFinalizer,
   DEFERRING_CROSSINGS,
   applyMoveKernel,
+  clamp,
+  pointToCellRange,
   type ApplyMoveResult,
   type PackedReplayMoveStream,
   type ReplayWindowBounds,
 } from './replayKernel'
 import type { EdgeCrossingWindow } from './edgeCrossings'
 import type { SimulationGrid, SimulationReplayItem } from './types'
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, value))
-}
-
-function pointToCellRange(
-  min: number,
-  max: number,
-  origin: number,
-  cellSize: number,
-  count: number,
-): [number, number] {
-  const start = clamp(Math.floor((min - origin) / cellSize), 0, count - 1)
-  const end = clamp(Math.floor((max - origin) / cellSize), 0, count - 1)
-  return [Math.min(start, end), Math.max(start, end)]
-}
 
 /**
  * The widest sheet-space angle any cell this move can lower may sit at (issue
@@ -195,23 +181,12 @@ export function wrappedSweepStep(
   return step / pathLength
 }
 
-function sampleLowerBound(sorted: readonly number[], value: number, length = sorted.length): number {
+function sampleBound(sorted: readonly number[], value: number, length: number, upper: boolean): number {
   let low = 0
   let high = length
   while (low < high) {
     const mid = (low + high) >>> 1
-    if (sorted[mid] < value - 1e-12) low = mid + 1
-    else high = mid
-  }
-  return low
-}
-
-function sampleUpperBound(sorted: readonly number[], value: number, length = sorted.length): number {
-  let low = 0
-  let high = length
-  while (low < high) {
-    const mid = (low + high) >>> 1
-    if (sorted[mid] <= value + 1e-12) low = mid + 1
+    if (upper ? sorted[mid] <= value + 1e-12 : sorted[mid] < value - 1e-12) low = mid + 1
     else high = mid
   }
   return low
@@ -357,7 +332,7 @@ export function applyWrappedMoveKernel(
   const fractions = schedule.fractions
   const ramp = fractions.length > 0
   const rampPrefixLength = ramp && reached < 1
-    ? sampleUpperBound(fractions, reached)
+    ? sampleBound(fractions, reached, fractions.length, true)
     : fractions.length
 
   const reachedLo = [0, 0, 0]
@@ -460,8 +435,8 @@ export function applyWrappedMoveKernel(
             if (alongDelta !== 0) {
               const tA = (alongCell - toolRadius - alongFrom) / alongDelta
               const tB = (alongCell + toolRadius - alongFrom) / alongDelta
-              alongFirst = sampleLowerBound(fractions, Math.min(tA, tB), rampPrefixLength)
-              alongLast = sampleUpperBound(fractions, Math.max(tA, tB), rampPrefixLength) - 1
+              alongFirst = sampleBound(fractions, Math.min(tA, tB), rampPrefixLength, false)
+              alongLast = sampleBound(fractions, Math.max(tA, tB), rampPrefixLength, true) - 1
             } else if (Math.abs(alongCell - alongFrom) > toolRadius) {
               alongReachable = false
             }
@@ -474,8 +449,8 @@ export function applyWrappedMoveKernel(
                 if (acrossDelta !== 0) {
                   const tA = (acrossCell - acrossReachForCell - acrossFrom - shifts[image]) / acrossDelta
                   const tB = (acrossCell + acrossReachForCell - acrossFrom - shifts[image]) / acrossDelta
-                  first = Math.max(first, sampleLowerBound(fractions, Math.min(tA, tB), rampPrefixLength))
-                  last = Math.min(last, sampleUpperBound(fractions, Math.max(tA, tB), rampPrefixLength) - 1)
+                  first = Math.max(first, sampleBound(fractions, Math.min(tA, tB), rampPrefixLength, false))
+                  last = Math.min(last, sampleBound(fractions, Math.max(tA, tB), rampPrefixLength, true) - 1)
                 } else if (Math.abs(acrossCell - acrossFrom - shifts[image]) > acrossReachForCell) {
                   continue
                 }
@@ -536,57 +511,22 @@ export function applyWrappedMoveKernel(
           let anyFuture = false
           for (let image = 0; image < imageCount; image += 1) {
             const imageShift = shifts[image]
-            let t = 0
-            if (!sweepStationary) {
-              t = clamp(tBase - imageShift * acrossDelta * invSweepLengthSq, 0, 1)
-            }
+            const t = sweepStationary ? 0 : clamp(tBase - imageShift * acrossDelta * invSweepLengthSq, 0, 1)
             const future = partial && t > reached
             if (future) anyFuture = true
-            const poseT = future ? reached : t
-            const toolCenterZ = sweepStationary ? stationaryZ : sweepZ0 + sweepDz * poseT
-            if (top > toolCenterZ) {
-              const alongOffset = alongCell - (alongFrom + alongDelta * poseT)
-              if (alongOffset <= toolRadius && alongOffset >= -toolRadius) {
-                const angle = (acrossCell - (acrossFrom + imageShift + acrossDelta * poseT)) * invFrameRadius
-                const absAngle = angle < 0 ? -angle : angle
-                if (absAngle < Math.PI / 2) {
-                  let hit = true
-                  if (isBall && toolCenterZ > 0) {
-                    const c = toolCenterZ + toolRadius
-                    const absAngleSq = absAngle * absAngle
-                    const sinLower = absAngle - (absAngleSq * absAngle) / 6
-                    let loLower: number
-                    if (c * sinLower > toolRadius) {
-                      loLower = c
-                    } else {
-                      const k = (c * c) / (2 * toolRadius) - c / 2 - (c * c * absAngleSq) / (6 * toolRadius)
-                      loLower = toolCenterZ + (k > 0 ? absAngleSq * k : 0)
-                    }
-                    hit = top > loLower
-                  }
-                  if (hit) {
-                    const interval = cutterRayIntervalInPlace(
-                      toolType, toolRadius, toolCenterZ, vBitAngle, alongOffset, angle,
-                    )
-                    if (interval !== null) {
-                      reachedLo[reachedCount] = interval.lo
-                      reachedHi[reachedCount] = interval.hi
-                      reachedCount += 1
-                    }
-                  }
-                }
-              }
+            if (wrappedRayInterval(
+              isBall, toolType, toolRadius, vBitAngle,
+              top, alongCell, acrossCell,
+              alongFrom, alongDelta, acrossFrom, acrossDelta, imageShift,
+              future ? reached : t, sweepStationary, stationaryZ, sweepZ0, sweepDz, invFrameRadius,
+            )) {
+              reachedLo[reachedCount] = wrappedRayScratch.lo
+              reachedHi[reachedCount] = wrappedRayScratch.hi
+              reachedCount += 1
             }
           }
           if (reachedCount === 0) continue
-          if (reachedCount === 1) {
-            if (top <= reachedHi[0]) {
-              const candidate = reachedLo[0] > stockBottomZ ? reachedLo[0] : stockBottomZ
-              if (candidate < top - 1e-9) nextTop = candidate
-            }
-          } else {
-            nextTop = fixedPointTop(reachedLo, reachedHi, reachedCount, top, stockBottomZ)
-          }
+          nextTop = fixedPointTop(reachedLo, reachedHi, reachedCount, top, stockBottomZ)
           if (!capRedundant && anyFuture && nextTop < top - 1e-9) {
             let capCount = 0
             for (let image = 0; image < imageCount; image += 1) {

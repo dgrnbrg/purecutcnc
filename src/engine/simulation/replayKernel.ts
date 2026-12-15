@@ -139,6 +139,30 @@ export function configureCutter(
   )
 }
 
+function shouldReplaceTiedWinner(
+  winnerTable: NonNullable<SimulationGrid['moveTable']>,
+  current: number,
+  winner: number,
+  toolRadius: number,
+  x: number,
+  y: number,
+  distSq: number,
+): boolean {
+  let deeper: boolean
+  let level: boolean
+  if (moveTableRadius(winnerTable, current) === toolRadius) {
+    const currentSq = moveTableDistanceSq(winnerTable, current, x, y)
+    deeper = distSq < currentSq - 1e-18
+    level = !deeper && distSq <= currentSq + 1e-18
+  } else {
+    const reach = toolRadius - Math.sqrt(distSq)
+    const currentReach = moveTableReach(winnerTable, current, x, y)
+    deeper = reach > currentReach + 1e-12
+    level = !deeper && reach >= currentReach - 1e-12
+  }
+  return deeper || (level && winner < current)
+}
+
 export function applyMoveKernel(
   grid: SimulationGrid,
   move: ToolpathMove,
@@ -399,20 +423,7 @@ export function applyMoveKernel(
             const tieT = clamp(((x - x0) * segDx + relY * segDy) * invSegLengthSq, 0, 1)
             const tieDx = x - (x0 + segDx * tieT)
             const tieDy = y - (y0 + segDy * tieT)
-            const tieDistSq = tieDx * tieDx + tieDy * tieDy
-            let deeper: boolean
-            let level: boolean
-            if (moveTableRadius(winnerTable, current) === toolRadius) {
-              const currentSq = moveTableDistanceSq(winnerTable, current, x, y)
-              deeper = tieDistSq < currentSq - 1e-18
-              level = !deeper && tieDistSq <= currentSq + 1e-18
-            } else {
-              const reach = toolRadius - Math.sqrt(tieDistSq)
-              const currentReach = moveTableReach(winnerTable, current, x, y)
-              deeper = reach > currentReach + 1e-12
-              level = !deeper && reach >= currentReach - 1e-12
-            }
-            if (deeper || (level && winner < current)) {
+            if (shouldReplaceTiedWinner(winnerTable, current, winner, toolRadius, x, y, tieDx * tieDx + tieDy * tieDy)) {
               winners![idx] = winner
               if (col < winnerColMin) winnerColMin = col
               if (col > winnerColMax) winnerColMax = col
@@ -515,26 +526,16 @@ export function applyMoveKernel(
           if (winners !== undefined) winners[idx] = winner
         } else if (winnerTable !== undefined && Math.fround(nextZ) <= curTopZ + 1e-9) {
           const current = winners![idx]
-          if (current !== winner && current < WINNER_UNKNOWN) {
-            let deeper: boolean
-            let level: boolean
-            if (moveTableRadius(winnerTable, current) === toolRadius) {
-              const currentSq = moveTableDistanceSq(winnerTable, current, x, y)
-              deeper = distanceSq < currentSq - 1e-18
-              level = !deeper && distanceSq <= currentSq + 1e-18
-            } else {
-              const reach = toolRadius - Math.sqrt(distanceSq)
-              const currentReach = moveTableReach(winnerTable, current, x, y)
-              deeper = reach > currentReach + 1e-12
-              level = !deeper && reach >= currentReach - 1e-12
-            }
-            if (deeper || (level && winner < current)) {
-              winners![idx] = winner
-              if (col < winnerColMin) winnerColMin = col
-              if (col > winnerColMax) winnerColMax = col
-              if (row < winnerRowMin) winnerRowMin = row
-              if (row > winnerRowMax) winnerRowMax = row
-            }
+          if (
+            current !== winner
+            && current < WINNER_UNKNOWN
+            && shouldReplaceTiedWinner(winnerTable, current, winner, toolRadius, x, y, distanceSq)
+          ) {
+            winners![idx] = winner
+            if (col < winnerColMin) winnerColMin = col
+            if (col > winnerColMax) winnerColMax = col
+            if (row < winnerRowMin) winnerRowMin = row
+            if (row > winnerRowMax) winnerRowMax = row
           }
         }
         if (
