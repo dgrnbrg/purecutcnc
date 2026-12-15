@@ -296,6 +296,34 @@ export function getOrBuildCachedArtifact<T>(
   return insertCachedArtifact(key, build(), options)
 }
 
+/**
+ * Async variant of {@link getOrBuildCachedArtifact}: checks the cache first,
+ * awaits `build()` on miss, and inserts the result under the 128 MiB LRU budget.
+ */
+export async function getOrBuildCachedArtifactAsync<T>(
+  key: string,
+  build: () => Promise<T>,
+  options?: GetOrBuildCachedArtifactOptions<T>,
+): Promise<Readonly<T>> {
+  const existing = entries.get(key)
+  if (existing) {
+    entries.delete(key)
+    entries.set(key, existing)
+    hits += 1
+    return existing.value as Readonly<T>
+  }
+
+  misses += 1
+  const built = await build()
+  const existingAfterAwait = entries.get(key)
+  if (existingAfterAwait) {
+    entries.delete(key)
+    entries.set(key, existingAfterAwait)
+    return existingAfterAwait.value as Readonly<T>
+  }
+  return insertCachedArtifact(key, built, options)
+}
+
 /** Clear all cached worker geometry artifacts and reset `residentBytes` to 0. */
 export function clearWorkerGeometryCache(): void {
   for (const entry of entries.values()) {

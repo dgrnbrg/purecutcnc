@@ -18,7 +18,7 @@ import { effectiveToolTipRadius } from '../../taperedBallGeometry'
 import type { Operation, Point } from '../../types/project'
 import type { Units } from '../../utils/units'
 import type { ComputeJob, ComputeKernelInstance } from '../computePool/protocol'
-import { buildExactCutterSupport } from './exactCutterSupport'
+import { buildExactCutterSupport, hasCachedExactCutterSupport } from './exactCutterSupport'
 import {
   queryHeightMapTopZ,
   safeToolTipZAt,
@@ -1176,43 +1176,75 @@ export async function planSurfaceRest3dAsync(
 
     const fringeCount = fringeRows.length
     if (fringeCount > 0) {
-      const fringeBatchSize = Math.max(64, Math.ceil(fringeCount / 6))
-      const fringeJobs: ComputeJob<RestPlanDropJob>[] = []
-      for (let start = 0; start < fringeCount; start += fringeBatchSize) {
-        const end = Math.min(fringeCount, start + fringeBatchSize)
-        const cellCoords = new Int32Array((end - start) * 2)
-        for (let i = start; i < end; i += 1) {
-          const out = (i - start) * 2
-          cellCoords[out] = fringeRows[i]
-          cellCoords[out + 1] = fringeCols[i]
+      const inlineFringe = fringeCount < 2048
+        && hasCachedExactCutterSupport(
+          { positions: dropSetup.positions, index: dropSetup.index },
+          heightMap,
+          dropSetup.tool,
+        )
+      if (inlineFringe) {
+        const cellCoords = new Int32Array(fringeCount * 2)
+        for (let i = 0; i < fringeCount; i += 1) {
+          cellCoords[i * 2] = fringeRows[i]
+          cellCoords[i * 2 + 1] = fringeCols[i]
         }
-        fringeJobs.push({ jobIndex: fringeJobs.length, payload: { cellCoords } })
-      }
-      if (fringeJobs.length === 1 && options.surfaceBatchPool) {
-        fringeJobs.push({ jobIndex: 1, payload: { cellCoords: new Int32Array(0) } })
-      }
-      const fringeResults = await runSurfaceKernelBatch(
-        options.surfaceBatchPool,
-        SURFACE_KERNEL_IDS.restPlanDrops,
-        dropSetup,
-        fringeJobs,
-        createRestPlanDropKernelInstance,
-        { contextKey: restDropContextKey, signal: options.signal },
-      )
-      for (let j = 0; j < fringeResults.length; j += 1) {
-        const fJobPayload = fringeJobs[j].payload
-        if (fJobPayload.mode === 'liftEndpoints') continue
-        const coords = fJobPayload.cellCoords
-        const fResPayload = fringeResults[j].payload
-        if (fResPayload.mode === 'liftEndpoints') continue
-        const cutZs = fResPayload.cutZs
-        const surfaceZs = fResPayload.surfaceZs
-        for (let k = 0; k < cutZs.length; k += 1) {
-          const row = coords[k * 2]
-          const col = coords[k * 2 + 1]
-          const idx = row * width + col
-          cellCutZ[idx] = cutZs[k]
-          cellSurfaceZ[idx] = surfaceZs ? surfaceZs[k] : Number.NaN
+        const instance = createRestPlanDropKernelInstance(dropSetup)
+        try {
+          const [fRes] = instance.run([{ jobIndex: 0, payload: { cellCoords } }])
+          const fResPayload = fRes.payload
+          if (fResPayload.mode !== 'liftEndpoints') {
+            const cutZs = fResPayload.cutZs
+            const surfaceZs = fResPayload.surfaceZs
+            for (let k = 0; k < cutZs.length; k += 1) {
+              const row = fringeRows[k]
+              const col = fringeCols[k]
+              const idx = row * width + col
+              cellCutZ[idx] = cutZs[k]
+              cellSurfaceZ[idx] = surfaceZs ? surfaceZs[k] : Number.NaN
+            }
+          }
+        } finally {
+          instance.dispose?.()
+        }
+      } else {
+        const fringeBatchSize = Math.max(64, Math.ceil(fringeCount / 6))
+        const fringeJobs: ComputeJob<RestPlanDropJob>[] = []
+        for (let start = 0; start < fringeCount; start += fringeBatchSize) {
+          const end = Math.min(fringeCount, start + fringeBatchSize)
+          const cellCoords = new Int32Array((end - start) * 2)
+          for (let i = start; i < end; i += 1) {
+            const out = (i - start) * 2
+            cellCoords[out] = fringeRows[i]
+            cellCoords[out + 1] = fringeCols[i]
+          }
+          fringeJobs.push({ jobIndex: fringeJobs.length, payload: { cellCoords } })
+        }
+        if (fringeJobs.length === 1 && options.surfaceBatchPool) {
+          fringeJobs.push({ jobIndex: 1, payload: { cellCoords: new Int32Array(0) } })
+        }
+        const fringeResults = await runSurfaceKernelBatch(
+          options.surfaceBatchPool,
+          SURFACE_KERNEL_IDS.restPlanDrops,
+          dropSetup,
+          fringeJobs,
+          createRestPlanDropKernelInstance,
+          { contextKey: restDropContextKey, signal: options.signal },
+        )
+        for (let j = 0; j < fringeResults.length; j += 1) {
+          const fJobPayload = fringeJobs[j].payload
+          if (fJobPayload.mode === 'liftEndpoints') continue
+          const coords = fJobPayload.cellCoords
+          const fResPayload = fringeResults[j].payload
+          if (fResPayload.mode === 'liftEndpoints') continue
+          const cutZs = fResPayload.cutZs
+          const surfaceZs = fResPayload.surfaceZs
+          for (let k = 0; k < cutZs.length; k += 1) {
+            const row = coords[k * 2]
+            const col = coords[k * 2 + 1]
+            const idx = row * width + col
+            cellCutZ[idx] = cutZs[k]
+            cellSurfaceZ[idx] = surfaceZs ? surfaceZs[k] : Number.NaN
+          }
         }
       }
     }

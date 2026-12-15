@@ -30,6 +30,7 @@
  *   `>= 3 * cellSize` upward hysteresis, and G2/G3 arc preservation.
  */
 
+import type { ComputeJob, ComputeJobResult, ComputeKernelInstance } from '../computePool/protocol'
 import { machineMaxFeedInUnits, type MachineDefinition } from '../gcode/types'
 import { effectiveToolTipRadius } from '../../taperedBallGeometry'
 import type { Operation } from '../../types/project'
@@ -37,6 +38,12 @@ import type { Units } from '../../utils/units'
 import { RAPID_CONTACT_SENTINEL } from './ballContactAnalyzer'
 import { DiscreteFeedRungQuantizer, MAX_FEED_BOOST_SCALE } from './engagement'
 import type { HeightMap } from './finishSurfaceParallel'
+import { fingerprintHeightMap } from './exactCutterSupport'
+import {
+  SURFACE_KERNEL_IDS,
+  runSurfaceKernelBatch,
+  type SurfaceComputePoolProvider,
+} from './surfaceParallelKernels'
 import type { SurfaceInProcessStockMap } from './surfaceStockMap'
 import type { NormalizedTool, ToolpathMove } from './types'
 import type { ToolpathWarning } from './warningCodes'
@@ -528,6 +535,511 @@ export function applyFinishSurfaceChipLoadFeed(
       }
     } else if (move.feedScale !== finalScale) {
       outMoves[i] = { ...move, feedScale: finalScale }
+    }
+  }
+
+  return {
+    valid: true,
+    applied: true,
+    mode,
+    baseFeed,
+    effectiveMaxFeed: maxFeedResolution.effectiveMaxFeed,
+    moves: outMoves,
+    moveChipLoadRatio,
+    warnings,
+  }
+}
+
+export const CHIP_LOAD_FEED_PARALLEL_THRESHOLD = 8_192
+
+export interface ApplyFinishSurfaceChipLoadFeedAsyncOptions {
+  readonly surfaceBatchPool?: SurfaceComputePoolProvider
+  readonly contextKey?: string
+  readonly signal?: AbortSignal
+}
+
+export interface ChipLoadStockMapSnapshot {
+  readonly width: number
+  readonly height: number
+  readonly minX: number
+  readonly minY: number
+  readonly cellSize: number
+  readonly stockZ: Float32Array
+}
+
+export interface ChipLoadFeedSetup {
+  readonly mode: 'engagement' | 'chip_load'
+  readonly tool: Pick<ChipLoadToolInput, 'type' | 'radius' | 'vBitAngle' | 'taperedBall'>
+  readonly apNominal: number
+  readonly nominalStepover: number
+  readonly slotScale: number
+  readonly maxAllowedScale: number
+  readonly effectiveBoostEnabled: boolean
+  readonly upwardHoldDistance: number
+  readonly stockTopZ?: number
+  readonly heightMap?: HeightMap
+  readonly stockMap?: ChipLoadStockMapSnapshot
+}
+
+export interface ChipLoadFeedJob {
+  readonly startIndex: number
+  readonly count: number
+  readonly coords: Float64Array
+  readonly fedFlags: Uint8Array
+  /**
+   * True when this chunk begins at a fresh quantizer state (index 0 or right
+   * after a non-fed move where `quantizer.reset()` occurs), allowing the worker
+   * to run `DiscreteFeedRungQuantizer` directly with exact parity.
+   */
+  readonly quantizeInWorker: boolean
+}
+
+export interface ChipLoadFeedResult {
+  readonly startIndex: number
+  readonly quantized: boolean
+  /** Populated when `quantized === true`: final quantized scale per move (`NaN` for non-fed). */
+  readonly finalScales?: Float64Array
+  /** Populated when `quantized === true`: `0..254` or `RAPID_CONTACT_SENTINEL`. */
+  readonly moveChipLoadRatio?: Uint8Array
+  /** Populated when `quantized === false`: pre-quantizer continuous scale per move. */
+  readonly rawContinuousScales?: Float64Array
+  /** Populated when `quantized === false`: 3D move length per move. */
+  readonly moveLengths?: Float64Array
+}
+
+function sampleStockMapSnapshotZ(map: ChipLoadStockMapSnapshot, x: number, y: number): number {
+  const { width, height, minX, minY, cellSize, stockZ } = map
+  const gx = Math.max(0, Math.min(width - 1, (x - minX) / cellSize - 0.5))
+  const gy = Math.max(0, Math.min(height - 1, (y - minY) / cellSize - 0.5))
+  const c0 = Math.floor(gx)
+  const r0 = Math.floor(gy)
+  const c1 = Math.min(width - 1, c0 + 1)
+  const r1 = Math.min(height - 1, r0 + 1)
+  const tx = gx - c0
+  const ty = gy - r0
+  const z00 = stockZ[r0 * width + c0]
+  const z10 = stockZ[r0 * width + c1]
+  const z01 = stockZ[r1 * width + c0]
+  const z11 = stockZ[r1 * width + c1]
+  return (z00 * (1 - tx) + z10 * tx) * (1 - ty) + (z01 * (1 - tx) + z11 * tx) * ty
+}
+
+function exactFloat32ArraySig(arr: Float32Array): string {
+  const bits = new Uint32Array(arr.buffer, arr.byteOffset, arr.length)
+  let h1 = (0x811c9dc5 ^ bits.length) >>> 0
+  let h2 = (0x9e3779b1 ^ bits.length) >>> 0
+  for (let i = 0; i < bits.length; i += 1) {
+    const v = bits[i]
+    h1 = Math.imul(h1 ^ v, 0x01000193) >>> 0
+    h2 = Math.imul(h2 ^ ((v + i) >>> 0), 0x85ebca6b) >>> 0
+  }
+  return `${bits.length}:${h1.toString(16)}-${h2.toString(16)}`
+}
+
+export function createChipLoadFeedKernelInstance(
+  setup: ChipLoadFeedSetup,
+): ComputeKernelInstance<ChipLoadFeedJob, ChipLoadFeedResult> {
+  const {
+    mode,
+    tool,
+    apNominal,
+    nominalStepover,
+    slotScale,
+    maxAllowedScale,
+    effectiveBoostEnabled,
+    upwardHoldDistance,
+    stockTopZ,
+    heightMap,
+    stockMap,
+  } = setup
+  const overloadThreshold = apNominal * (1 + OVERLOAD_AP_NOISE_RATIO)
+
+  return {
+    run(jobs: readonly ComputeJob<ChipLoadFeedJob>[]): ComputeJobResult<ChipLoadFeedResult>[] {
+      return jobs.map((job) => {
+        const { startIndex, count, coords, fedFlags, quantizeInWorker } = job.payload
+        const finalScales = quantizeInWorker ? new Float64Array(count) : undefined
+        const moveChipLoadRatio = quantizeInWorker ? new Uint8Array(count) : undefined
+        const rawContinuousScales = quantizeInWorker ? undefined : new Float64Array(count)
+        const moveLengths = quantizeInWorker ? undefined : new Float64Array(count)
+        const quantizer = quantizeInWorker
+          ? new DiscreteFeedRungQuantizer({
+              minScale: slotScale,
+              maxScale: maxAllowedScale,
+              upwardHoldDistance,
+            })
+          : null
+
+        for (let i = 0; i < count; i += 1) {
+          if (fedFlags[i] === 0) {
+            if (quantizeInWorker) {
+              finalScales![i] = Number.NaN
+              moveChipLoadRatio![i] = RAPID_CONTACT_SENTINEL
+              quantizer!.reset()
+            } else {
+              rawContinuousScales![i] = Number.NaN
+              moveLengths![i] = 0
+            }
+            continue
+          }
+
+          const off = i * 6
+          const fx = coords[off]
+          const fy = coords[off + 1]
+          const fz = coords[off + 2]
+          const tx = coords[off + 3]
+          const ty = coords[off + 4]
+          const tz = coords[off + 5]
+          const dx = tx - fx
+          const dy = ty - fy
+          const dz = tz - fz
+          const moveLen = Math.hypot(dx, dy, dz)
+
+          let apLocal: number
+          if (stockMap) {
+            const mx = 0.5 * (fx + tx)
+            const my = 0.5 * (fy + ty)
+            const mz = 0.5 * (fz + tz)
+            const zMid = sampleStockMapSnapshotZ(stockMap, mx, my)
+            const zTo = sampleStockMapSnapshotZ(stockMap, tx, ty)
+            const apMid = Number.isFinite(zMid) ? Math.max(0, zMid - mz) : Number.NaN
+            const apTo = Number.isFinite(zTo) ? Math.max(0, zTo - tz) : Number.NaN
+            if (Number.isFinite(apMid) && Number.isFinite(apTo)) {
+              apLocal = Math.max(apMid, apTo)
+            } else if (Number.isFinite(apTo)) {
+              apLocal = apTo
+            } else if (Number.isFinite(apMid)) {
+              apLocal = apMid
+            } else {
+              apLocal = apNominal
+            }
+          } else if (stockTopZ !== undefined && Number.isFinite(stockTopZ)) {
+            apLocal = Math.max(0, stockTopZ - Math.min(fz, tz))
+          } else {
+            apLocal = apNominal
+          }
+
+          let rawContinuousScale: number
+          if (apLocal > overloadThreshold) {
+            rawContinuousScale = axialOverloadScale(apLocal, apNominal, slotScale)
+          } else if (mode === 'chip_load' && effectiveBoostEnabled) {
+            let cosTheta: number
+            if (heightMap) {
+              const mx = 0.5 * (fx + tx)
+              const my = 0.5 * (fy + ty)
+              const hmCos = sampleHeightMapCosTheta(heightMap, mx, my)
+              if (hmCos !== null) {
+                cosTheta = hmCos
+              } else {
+                const dxy = Math.hypot(dx, dy)
+                cosTheta = dxy > 1e-9 ? dxy / Math.hypot(dxy, Math.abs(dz)) : 1
+              }
+            } else {
+              const dxy = Math.hypot(dx, dy)
+              cosTheta = dxy > 1e-9 ? dxy / Math.hypot(dxy, Math.abs(dz)) : 1
+            }
+            const rEffChip = effectiveChipContactRadius(tool, cosTheta, apLocal)
+            rawContinuousScale = radialChipThinningFactor(nominalStepover, rEffChip, true)
+          } else {
+            rawContinuousScale = 1.0
+          }
+
+          rawContinuousScale = Math.min(rawContinuousScale, maxAllowedScale)
+
+          if (quantizeInWorker) {
+            const quantizedScale = quantizer!.step(rawContinuousScale, moveLen)
+            const finalScale = Math.min(quantizedScale, maxAllowedScale)
+            finalScales![i] = finalScale
+            const normalizedRatio = Math.min(1, Math.max(0, finalScale / CHIP_LOAD_MAX_RADIAL_BOOST))
+            moveChipLoadRatio![i] = Math.min(254, Math.max(0, Math.round(normalizedRatio * 254)))
+          } else {
+            rawContinuousScales![i] = rawContinuousScale
+            moveLengths![i] = moveLen
+          }
+        }
+
+        return {
+          jobIndex: job.jobIndex,
+          payload: quantizeInWorker
+            ? { startIndex, quantized: true, finalScales, moveChipLoadRatio }
+            : { startIndex, quantized: false, rawContinuousScales, moveLengths },
+        }
+      })
+    },
+  }
+}
+
+export async function applyFinishSurfaceChipLoadFeedAsync(
+  input: ApplyFinishSurfaceChipLoadFeedInput,
+  options?: ApplyFinishSurfaceChipLoadFeedAsyncOptions,
+): Promise<FinishSurfaceChipLoadFeedResult> {
+  if (options?.signal?.aborted) {
+    const err = new Error('Chip-load feed adaptation aborted')
+    err.name = 'AbortError'
+    throw err
+  }
+  const mode: FinishFeedMode = input.operation.finishFeedMode ?? 'fixed'
+  if (
+    mode === 'fixed'
+    || !options?.surfaceBatchPool
+    || input.moves.length < CHIP_LOAD_FEED_PARALLEL_THRESHOLD
+    || input.aeAtMove !== undefined
+    || input.sampleApLocal !== undefined
+    || input.sampleCosTheta !== undefined
+  ) {
+    return applyFinishSurfaceChipLoadFeed(input)
+  }
+
+  const { moves, operation, tool, units } = input
+  const warnings: ToolpathWarning[] = []
+  const maxFeedResolution = resolveChipLoadMaxFeed({
+    operation,
+    machine: input.machine,
+    units,
+  })
+
+  let baseFeed: number
+  let effectiveBoostEnabled = false
+  let maxAllowedScale = 1.0
+
+  if (mode === 'chip_load') {
+    const base = resolveChipLoadBaseFeed(operation, tool, input.toolDefaultChipLoad)
+    if (!base.valid) {
+      return {
+        valid: false,
+        applied: false,
+        mode,
+        baseFeed: 0,
+        effectiveMaxFeed: maxFeedResolution.effectiveMaxFeed,
+        moves: [],
+        warnings: [{ code: 'finishChipLoadInvalid' }],
+      }
+    }
+    baseFeed = base.baseFeed
+    const requestedBoost = operation.chipLoadAllowBoost ?? true
+    if (requestedBoost && !Number.isFinite(maxFeedResolution.effectiveMaxFeed)) {
+      warnings.push({ code: 'chipLoadBoostNeedsMaxFeed' })
+      effectiveBoostEnabled = false
+      maxAllowedScale = 1.0
+    } else if (!requestedBoost) {
+      effectiveBoostEnabled = false
+      maxAllowedScale = Number.isFinite(maxFeedResolution.effectiveMaxFeed)
+        ? Math.min(1.0, maxFeedResolution.effectiveMaxFeed / baseFeed)
+        : 1.0
+    } else {
+      effectiveBoostEnabled = true
+      maxAllowedScale = Math.min(
+        CHIP_LOAD_MAX_RADIAL_BOOST,
+        maxFeedResolution.effectiveMaxFeed / baseFeed,
+      )
+    }
+  } else {
+    baseFeed = operation.feed
+    effectiveBoostEnabled = false
+    maxAllowedScale = 1.0
+  }
+
+  const slotScale = Math.min(
+    1,
+    Math.max(
+      0.05,
+      input.slotScale !== undefined && Number.isFinite(input.slotScale)
+        ? input.slotScale
+        : DEFAULT_FINISH_SLOT_SCALE,
+    ),
+  )
+  const apNominal = resolveNominalFinishAp({
+    operation,
+    tool,
+    precedingStockToLeaveAxial: input.precedingStockToLeaveAxial,
+    nominalAp: input.nominalAp,
+  })
+  const nominalStepover = input.nominalStepover !== undefined && Number.isFinite(input.nominalStepover)
+    ? input.nominalStepover
+    : operation.stepover
+  const rTip = Math.max(1e-4, effectiveToolTipRadius(tool))
+  const resolvedCellSize = input.cellSize
+    ?? input.heightMap?.cellSize
+    ?? input.stockMap?.cellSize
+    ?? Math.max(1e-3, 0.25 * rTip)
+  const minHold = CHIP_LOAD_HYSTERESIS_CELL_MULTIPLIER * resolvedCellSize
+  const upwardHoldDistance = Math.max(minHold, input.upwardHoldDistance ?? minHold)
+
+  const stockMapSnapshot: ChipLoadStockMapSnapshot | undefined = input.stockMap
+    ? {
+        width: input.stockMap.width,
+        height: input.stockMap.height,
+        minX: input.stockMap.minX,
+        minY: input.stockMap.minY,
+        cellSize: input.stockMap.cellSize,
+        stockZ: input.stockMap.stockZ,
+      }
+    : undefined
+
+  const setup: ChipLoadFeedSetup = {
+    mode,
+    tool: {
+      type: tool.type,
+      radius: tool.radius,
+      vBitAngle: tool.vBitAngle ?? null,
+      taperedBall: tool.taperedBall ?? null,
+    },
+    apNominal,
+    nominalStepover,
+    slotScale,
+    maxAllowedScale,
+    effectiveBoostEnabled,
+    upwardHoldDistance,
+    ...(input.stockTopZ !== undefined ? { stockTopZ: input.stockTopZ } : {}),
+    ...(input.heightMap !== undefined ? { heightMap: input.heightMap } : {}),
+    ...(stockMapSnapshot !== undefined ? { stockMap: stockMapSnapshot } : {}),
+  }
+
+  // Split moves into chunks, snapping boundaries onto non-fed moves (`rapid`/`plunge`)
+  // whenever one lies within +/- 25% of the target boundary so workers can run
+  // `DiscreteFeedRungQuantizer` independently with 100% exact parity.
+  const total = moves.length
+  const targetChunks = Math.min(24, Math.max(2, Math.ceil(total / 8_192)))
+  const baseChunk = Math.ceil(total / targetChunks)
+  const snapRadius = Math.min(2048, Math.floor(baseChunk * 0.25))
+  const boundaries: number[] = [0]
+  let cursor = 0
+  while (cursor < total) {
+    let next = Math.min(total, cursor + baseChunk)
+    if (next < total) {
+      let snapped = -1
+      for (let d = 0; d <= snapRadius; d += 1) {
+        if (next + d < total && !isFedMove(moves[next + d])) {
+          snapped = next + d
+          break
+        }
+        if (d > 0 && next - d > cursor && !isFedMove(moves[next - d])) {
+          snapped = next - d
+          break
+        }
+      }
+      if (snapped > cursor) next = snapped
+    }
+    boundaries.push(next)
+    cursor = next
+  }
+
+  let allBoundariesResetQuantizer = true
+  for (let b = 1; b < boundaries.length - 1; b += 1) {
+    if (isFedMove(moves[boundaries[b]])) {
+      allBoundariesResetQuantizer = false
+      break
+    }
+  }
+
+  const jobs: ComputeJob<ChipLoadFeedJob>[] = []
+  for (let b = 0; b < boundaries.length - 1; b += 1) {
+    const start = boundaries[b]
+    const end = boundaries[b + 1]
+    const count = end - start
+    const coords = new Float64Array(count * 6)
+    const fedFlags = new Uint8Array(count)
+    for (let i = 0; i < count; i += 1) {
+      const m = moves[start + i]
+      const off = i * 6
+      coords[off] = m.from.x
+      coords[off + 1] = m.from.y
+      coords[off + 2] = m.from.z
+      coords[off + 3] = m.to.x
+      coords[off + 4] = m.to.y
+      coords[off + 5] = m.to.z
+      fedFlags[i] = isFedMove(m) ? 1 : 0
+    }
+    jobs.push({
+      jobIndex: b,
+      payload: {
+        startIndex: start,
+        count,
+        coords,
+        fedFlags,
+        quantizeInWorker: allBoundariesResetQuantizer,
+      },
+    })
+  }
+
+  const hmSig = input.heightMap ? fingerprintHeightMap(input.heightMap) : 'none'
+  const smSig = stockMapSnapshot ? exactFloat32ArraySig(stockMapSnapshot.stockZ) : 'none'
+  const tb = tool.taperedBall
+  const tbSig = tb ? `${tb.tipRadius}:${tb.outerRadius}:${tb.tanHeight}:${tb.tanRadius}:${tb.cotBeta}:${tb.fluteTopRadius}` : 'none'
+  const setupSig = `${mode}:${tool.type}:${tool.radius}:${tool.vBitAngle ?? 'n'}:${tbSig}:${apNominal}:${nominalStepover}:${slotScale}:${maxAllowedScale}:${effectiveBoostEnabled ? 1 : 0}:${upwardHoldDistance}:${input.stockTopZ ?? 'n'}:${hmSig}:${smSig}`
+  const resolvedContextKey = options.contextKey
+    ? `${options.contextKey}|clf:${setupSig}`
+    : `chip-load-feed:${setupSig}`
+
+  const chunkResults = await runSurfaceKernelBatch<ChipLoadFeedSetup, ChipLoadFeedJob, ChipLoadFeedResult>(
+    options.surfaceBatchPool,
+    SURFACE_KERNEL_IDS.chipLoadFeed,
+    setup,
+    jobs,
+    createChipLoadFeedKernelInstance,
+    { contextKey: resolvedContextKey, signal: options.signal },
+  )
+
+  const outMoves = moves.slice() as ToolpathMove[]
+  const moveChipLoadRatio = new Uint8Array(total)
+
+  if (allBoundariesResetQuantizer) {
+    for (let c = 0; c < chunkResults.length; c += 1) {
+      const res = chunkResults[c].payload
+      const start = res.startIndex
+      const finalScales = res.finalScales!
+      const ratios = res.moveChipLoadRatio!
+      moveChipLoadRatio.set(ratios, start)
+      for (let i = 0; i < finalScales.length; i += 1) {
+        const finalScale = finalScales[i]
+        if (Number.isNaN(finalScale)) continue
+        const idx = start + i
+        const move = moves[idx]
+        if (Math.abs(finalScale - 1) <= 1e-12) {
+          if (move.feedScale !== undefined) {
+            const copy: ToolpathMove = { ...move }
+            delete copy.feedScale
+            outMoves[idx] = copy
+          }
+        } else if (move.feedScale !== finalScale) {
+          outMoves[idx] = { ...move, feedScale: finalScale }
+        }
+      }
+    }
+  } else {
+    const quantizer = new DiscreteFeedRungQuantizer({
+      minScale: slotScale,
+      maxScale: maxAllowedScale,
+      upwardHoldDistance,
+    })
+    for (let c = 0; c < chunkResults.length; c += 1) {
+      const res = chunkResults[c].payload
+      const start = res.startIndex
+      const rawScales = res.rawContinuousScales!
+      const moveLens = res.moveLengths!
+      for (let i = 0; i < rawScales.length; i += 1) {
+        const idx = start + i
+        const rawScale = rawScales[i]
+        if (Number.isNaN(rawScale)) {
+          moveChipLoadRatio[idx] = RAPID_CONTACT_SENTINEL
+          quantizer.reset()
+          continue
+        }
+        const quantizedScale = quantizer.step(rawScale, moveLens[i])
+        const finalScale = Math.min(quantizedScale, maxAllowedScale)
+        const normalizedRatio = Math.min(1, Math.max(0, finalScale / CHIP_LOAD_MAX_RADIAL_BOOST))
+        moveChipLoadRatio[idx] = Math.min(254, Math.max(0, Math.round(normalizedRatio * 254)))
+        const move = moves[idx]
+        if (Math.abs(finalScale - 1) <= 1e-12) {
+          if (move.feedScale !== undefined) {
+            const copy: ToolpathMove = { ...move }
+            delete copy.feedScale
+            outMoves[idx] = copy
+          }
+        } else if (move.feedScale !== finalScale) {
+          outMoves[idx] = { ...move, feedScale: finalScale }
+        }
+      }
     }
   }
 

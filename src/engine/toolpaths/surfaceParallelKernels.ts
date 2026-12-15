@@ -37,8 +37,12 @@ import {
   type ConstantScallopWorkerSetup,
 } from './finishSurfaceConstantScallop'
 import {
+  createHeightMapBandKernelInstance,
   createParallelScanlineKernelInstance,
   type HeightMap,
+  type HeightMapBandJob,
+  type HeightMapBandResult,
+  type HeightMapBandSetup,
   type ParallelScanlineWorkerJob,
   type ParallelScanlineWorkerResult,
   type ParallelScanlineWorkerSetup,
@@ -109,6 +113,18 @@ import {
   type BallContactChunkResult,
   type BallContactChunkSetup,
 } from './ballContactAnalyzer'
+import {
+  createChipLoadFeedKernelInstance,
+  type ChipLoadFeedJob,
+  type ChipLoadFeedResult,
+  type ChipLoadFeedSetup,
+} from './chipLoadFeed'
+import {
+  createLinearMoveOptimizeKernelInstance,
+  type LinearMoveOptimizeJob,
+  type LinearMoveOptimizeResult,
+  type LinearMoveOptimizeSetup,
+} from './linearMoveOptimization'
 
 export const SURFACE_KERNEL_IDS = {
   parallelScanlines: 'surface:parallel-scanlines',
@@ -126,6 +142,9 @@ export const SURFACE_KERNEL_IDS = {
   restPeelScanlines: 'surface:rest-peel-scanlines',
   stockMapBands: 'surface:stock-map-bands',
   ballContactChunks: 'surface:ball-contact-chunks',
+  linearMoveOptimize: 'surface:linear-move-optimize',
+  chipLoadFeed: 'surface:chip-load-feed',
+  heightMapBands: 'surface:heightmap-bands',
 } as const
 
 export interface SurfaceComputeBatchOptions {
@@ -764,6 +783,97 @@ export function registerAllSurfaceParallelKernels(): void {
       }
       if (!isNumericSequence(p.bins) || p.bins.length !== 9) return false
       return typeof p.totalCutDistance === 'number' && Number.isFinite(p.totalCutDistance) && typeof p.shankLiftHit === 'boolean'
+    },
+  })
+
+  registerComputeKernel<LinearMoveOptimizeSetup, LinearMoveOptimizeJob, LinearMoveOptimizeResult>({
+    kernelId: SURFACE_KERNEL_IDS.linearMoveOptimize,
+    estimateSetupBytes() {
+      return 64
+    },
+    estimatePerWorkerBytes() {
+      return 2 * 1024 * 1024
+    },
+    create(setup) {
+      return createLinearMoveOptimizeKernelInstance(setup)
+    },
+    validateResult(result, expectedJob) {
+      if (!hasValidEnvelope(result, expectedJob)) return false
+      const p = result.payload
+      if (p.startIndex !== expectedJob.payload.startIndex) return false
+      if (!isNumericSequence(p.keptFromIdx) || !isNumericSequence(p.keptToIdx)) return false
+      return p.keptFromIdx.length === p.keptToIdx.length && p.keptFromIdx.length <= expectedJob.payload.count
+    },
+  })
+
+  registerComputeKernel<ChipLoadFeedSetup, ChipLoadFeedJob, ChipLoadFeedResult>({
+    kernelId: SURFACE_KERNEL_IDS.chipLoadFeed,
+    estimateSetupBytes(setup) {
+      return (
+        512
+        + (setup.heightMap ? estimateHeightMapBytes(setup.heightMap) : 0)
+        + (setup.stockMap ? setup.stockMap.stockZ.byteLength : 0)
+      )
+    },
+    estimatePerWorkerBytes(setup) {
+      return (
+        2 * 1024 * 1024
+        + (setup.heightMap ? estimateHeightMapBytes(setup.heightMap) : 0)
+        + (setup.stockMap ? setup.stockMap.stockZ.byteLength : 0)
+      )
+    },
+    create(setup) {
+      return createChipLoadFeedKernelInstance(setup)
+    },
+    validateResult(result, expectedJob) {
+      if (!hasValidEnvelope(result, expectedJob)) return false
+      const p = result.payload
+      const count = expectedJob.payload.count
+      if (p.startIndex !== expectedJob.payload.startIndex) return false
+      if (p.quantized !== expectedJob.payload.quantizeInWorker) return false
+      if (p.quantized) {
+        return (
+          isNumericSequence(p.finalScales)
+          && p.finalScales.length === count
+          && isNumericSequence(p.moveChipLoadRatio)
+          && p.moveChipLoadRatio.length === count
+        )
+      }
+      return (
+        isNumericSequence(p.rawContinuousScales)
+        && p.rawContinuousScales.length === count
+        && isNumericSequence(p.moveLengths)
+        && p.moveLengths.length === count
+      )
+    },
+  })
+
+  registerComputeKernel<HeightMapBandSetup, HeightMapBandJob, HeightMapBandResult>({
+    kernelId: SURFACE_KERNEL_IDS.heightMapBands,
+    estimateSetupBytes(setup) {
+      return (
+        512
+        + setup.positions.byteLength
+        + setup.index.byteLength
+        + (setup.sabData ? setup.sabData.byteLength : 0)
+        + (setup.sabWallCoverage ? setup.sabWallCoverage.byteLength : 0)
+        + (setup.sabModelOnly ? setup.sabModelOnly.byteLength : 0)
+      )
+    },
+    estimatePerWorkerBytes(setup) {
+      const meshBytes = setup.sabData ? 0 : (setup.positions.byteLength + setup.index.byteLength)
+      return 2 * 1024 * 1024 + meshBytes
+    },
+    create(setup) {
+      return createHeightMapBandKernelInstance(setup)
+    },
+    validateResult(result, expectedJob) {
+      if (!hasValidEnvelope(result, expectedJob)) return false
+      const p = result.payload
+      if (p.bandMinRow !== expectedJob.payload.bandMinRow || p.bandMaxRow !== expectedJob.payload.bandMaxRow) {
+        return false
+      }
+      return typeof p.cellRise === 'number' && Number.isFinite(p.cellRise)
     },
   })
 }

@@ -28,7 +28,7 @@ import { appendClampBlockedWarnings, buildProtectedFootprintPaths, clampsBlockin
 import { appendAll } from './appendAll'
 import { finishScallopSpacing, hasConfiguredFinishScallopHeight } from './scallopHeight'
 import type { RetainedMaterialBand, RetainedMaterialCheck } from './retainedMaterial'
-import type { ComputeJob, ComputeKernelInstance } from '../computePool/protocol'
+import type { ComputeJob, ComputeJobResult, ComputeKernelInstance } from '../computePool/protocol'
 import {
   SURFACE_KERNEL_IDS,
   buildSurfaceFloorPredicates,
@@ -68,6 +68,7 @@ import {
   exactMeshBufferFingerprint,
   getCachedArtifact,
   getOrBuildCachedArtifact,
+  getOrBuildCachedArtifactAsync,
 } from './workerGeometryCache'
 import { effectiveToolTipRadius, taperedBallSurfaceOffset, type TaperedBallProfile } from '../../taperedBallGeometry'
 import { convertLength } from '../../utils/units'
@@ -1013,6 +1014,489 @@ export function buildHeightMap(
   }
 }
 
+export const HEIGHTMAP_PARALLEL_MIN_TRIS = 50_000
+export const HEIGHTMAP_PARALLEL_MIN_CELLS = 120_000
+
+export interface BuildHeightMapAsyncOptions {
+  readonly surfaceBatchPool?: SurfaceComputePoolProvider
+  readonly contextKey?: string
+  readonly signal?: AbortSignal
+  /** Force non-SAB band copy path even when `SharedArrayBuffer` is available (for parity tests). */
+  readonly forceNonSab?: boolean
+}
+
+export interface HeightMapBandSetup {
+  readonly positions: Float32Array
+  readonly index: Uint32Array
+  readonly originX: number
+  readonly originY: number
+  readonly cellSize: number
+  readonly width: number
+  readonly height: number
+  readonly minRow: number
+  readonly maxRow: number
+  readonly minCol: number
+  readonly maxCol: number
+  readonly wallStart?: number
+  readonly trackCellRise: boolean
+  readonly sabData: Float32Array | null
+  readonly sabWallCoverage: Uint8Array | null
+  readonly sabModelOnly: Float32Array | null
+}
+
+export interface HeightMapBandJob {
+  readonly bandMinRow: number
+  readonly bandMaxRow: number
+}
+
+export interface HeightMapBandResult {
+  readonly bandMinRow: number
+  readonly bandMaxRow: number
+  readonly cellRise: number
+  readonly bandData?: Float32Array
+  readonly bandWallCoverage?: Uint8Array
+  readonly bandModelOnly?: Float32Array
+  readonly candidateTris?: Int32Array
+  readonly candidateMaxZ?: Float64Array
+  readonly candidateCells?: Int32Array
+  readonly candidateBoxes?: Int32Array
+}
+
+const sabMeshMirrorCache = new WeakMap<
+  Float32Array,
+  WeakMap<Uint32Array, { readonly positions: Float32Array; readonly index: Uint32Array }>
+>()
+
+export function getSabBackedMeshBuffers(
+  positions: Float32Array,
+  index: Uint32Array,
+): { readonly positions: Float32Array; readonly index: Uint32Array } {
+  if (!isSharedMemoryAvailable()) return { positions, index }
+  const posIsSab = typeof SharedArrayBuffer === 'function' && positions.buffer instanceof SharedArrayBuffer
+  const idxIsSab = typeof SharedArrayBuffer === 'function' && index.buffer instanceof SharedArrayBuffer
+  if (posIsSab && idxIsSab) return { positions, index }
+  let byIndex = sabMeshMirrorCache.get(positions)
+  const cached = byIndex?.get(index)
+  if (cached) return cached
+  const sabPos = posIsSab
+    ? positions
+    : (() => {
+        const out = new Float32Array(new SharedArrayBuffer(positions.byteLength))
+        out.set(positions)
+        return out
+      })()
+  const sabIdx = idxIsSab
+    ? index
+    : (() => {
+        const out = new Uint32Array(new SharedArrayBuffer(index.byteLength))
+        out.set(index)
+        return out
+      })()
+  const pair = { positions: sabPos, index: sabIdx }
+  if (!byIndex) {
+    byIndex = new WeakMap()
+    sabMeshMirrorCache.set(positions, byIndex)
+  }
+  byIndex.set(index, pair)
+  return pair
+}
+
+export function createHeightMapBandKernelInstance(
+  setup: HeightMapBandSetup,
+): ComputeKernelInstance<HeightMapBandJob, HeightMapBandResult> {
+  const {
+    positions,
+    index,
+    originX,
+    originY,
+    cellSize,
+    width,
+    height,
+    minRow,
+    maxRow,
+    minCol,
+    maxCol,
+    wallStart,
+    trackCellRise,
+    sabData,
+    sabWallCoverage,
+    sabModelOnly,
+  } = setup
+  const triangleCount = Math.floor(index.length / 3)
+  const wallStartIndex = wallStart !== undefined ? wallStart * 3 : Infinity
+  const hasWalls = wallStart !== undefined
+  const invCellSize = 1 / cellSize
+
+  return {
+    run(jobs: readonly ComputeJob<HeightMapBandJob>[]): ComputeJobResult<HeightMapBandResult>[] {
+      return jobs.map((job) => {
+        const { bandMinRow, bandMaxRow } = job.payload
+        const bandRows = Math.max(0, bandMaxRow - bandMinRow + 1)
+        const bandCells = bandRows * width
+        const useSab = sabData !== null
+        const targetData = useSab ? sabData : new Float32Array(bandCells).fill(-Infinity)
+        const targetWall = hasWalls
+          ? (useSab ? sabWallCoverage! : new Uint8Array(bandCells))
+          : undefined
+        const targetModelOnly = hasWalls
+          ? (useSab ? sabModelOnly! : new Float32Array(bandCells).fill(-Infinity))
+          : undefined
+        const rowBaseOffset = useSab ? 0 : bandMinRow
+
+        let cellRise = 0
+        let candTris: number[] | null = null
+        let candMaxZ: number[] | null = null
+        let candCells: number[] | null = null
+        let candBoxes: number[] | null = null
+
+        for (let t = 0; t < triangleCount; t += 1) {
+          const i = t * 3
+          const i0 = index[i] * 3
+          const i1 = index[i + 1] * 3
+          const i2 = index[i + 2] * 3
+
+          const v0y = positions[i0 + 1], v1y = positions[i1 + 1], v2y = positions[i2 + 1]
+          const tMinY = v0y < v1y ? (v0y < v2y ? v0y : v2y) : (v1y < v2y ? v1y : v2y)
+          const tMaxY = v0y > v1y ? (v0y > v2y ? v0y : v2y) : (v1y > v2y ? v1y : v2y)
+          const fullRowStart = Math.max(0, Math.floor((tMinY - originY) * invCellSize))
+          const fullRowEnd = Math.min(height - 1, Math.floor((tMaxY - originY) * invCellSize))
+          const winRowStart = Math.max(minRow, fullRowStart)
+          const winRowEnd = Math.min(maxRow, fullRowEnd)
+          if (winRowEnd < bandMinRow || winRowStart > bandMaxRow || winRowStart > winRowEnd) continue
+
+          const v0x = positions[i0], v1x = positions[i1], v2x = positions[i2]
+          const tMinX = v0x < v1x ? (v0x < v2x ? v0x : v2x) : (v1x < v2x ? v1x : v2x)
+          const tMaxX = v0x > v1x ? (v0x > v2x ? v0x : v2x) : (v1x > v2x ? v1x : v2x)
+          const fullColStart = Math.max(0, Math.floor((tMinX - originX) * invCellSize))
+          const fullColEnd = Math.min(width - 1, Math.floor((tMaxX - originX) * invCellSize))
+          const colStart = Math.max(minCol, fullColStart)
+          const colEnd = Math.min(maxCol, fullColEnd)
+          if (colStart > colEnd) continue
+
+          const e0x = v1x - v0x, e0y = v1y - v0y
+          const e1x = v2x - v0x, e1y = v2y - v0y
+          const denom = e0x * e1y - e0y * e1x
+          if (Math.abs(denom) < 1e-15) continue
+
+          const v0z = positions[i0 + 2], v1z = positions[i1 + 2], v2z = positions[i2 + 2]
+          const coverageBit: CoverageBit = i >= wallStartIndex ? 2 : 1
+          let triangleRise = 0
+          if (trackCellRise) {
+            const dz0 = v1z - v0z
+            const dz1 = v2z - v0z
+            const dzdx = (dz0 * e1y - dz1 * e0y) / denom
+            const dzdy = (dz1 * e0x - dz0 * e1x) / denom
+            const rise = (Math.abs(dzdx) + Math.abs(dzdy)) * cellSize / 2
+            if (Number.isFinite(rise)) triangleRise = rise
+          }
+
+          const localRowStart = Math.max(bandMinRow, winRowStart)
+          const localRowEnd = Math.min(bandMaxRow, winRowEnd)
+          let touchedInBand = false
+          for (let row = localRowStart; row <= localRowEnd; row += 1) {
+            const cy = originY + (row + 0.5) * cellSize
+            const py = cy - v0y
+            const rowOff = (row - rowBaseOffset) * width
+            for (let col = colStart; col <= colEnd; col += 1) {
+              const cx = originX + (col + 0.5) * cellSize
+              const px = cx - v0x
+              const u = (px * e1y - py * e1x) / denom
+              const v = (py * e0x - px * e0y) / denom
+              if (u < 0 || v < 0 || u + v > 1) continue
+
+              const w = 1 - u - v
+              const z = w * v0z + u * v1z + v * v2z
+              const idx = rowOff + col
+              if (targetWall !== undefined && targetModelOnly !== undefined) {
+                const coverage = targetWall[idx]
+                if (coverageBit === 2) {
+                  if ((coverage & 2) === 0) targetModelOnly[idx] = targetData[idx]
+                  targetWall[idx] = coverage | 2
+                } else {
+                  if ((coverage & 2) !== 0 && z > targetModelOnly[idx]) targetModelOnly[idx] = z
+                  targetWall[idx] |= 1
+                }
+              }
+              if (z > targetData[idx]) targetData[idx] = z
+              touchedInBand = true
+            }
+          }
+
+          if (touchedInBand) {
+            if (triangleRise > cellRise) cellRise = triangleRise
+            continue
+          }
+
+          // Owner-band rule: only the band containing `winRowStart` checks
+          // whether this triangle is a no-centre clip candidate, preventing
+          // duplicate candidates across adjacent row-bands.
+          if (winRowStart < bandMinRow || winRowStart > bandMaxRow) continue
+
+          let touchedOutsideBand = false
+          if (
+            fullColStart < colStart
+            || fullColEnd > colEnd
+            || fullRowStart < localRowStart
+            || fullRowEnd > localRowEnd
+          ) {
+            for (let row = fullRowStart; row <= fullRowEnd && !touchedOutsideBand; row += 1) {
+              const rowInBand = row >= localRowStart && row <= localRowEnd
+              const cy = originY + (row + 0.5) * cellSize
+              const py = cy - v0y
+              for (let col = fullColStart; col <= fullColEnd; col += 1) {
+                if (rowInBand && col >= colStart && col <= colEnd) continue
+                const cx = originX + (col + 0.5) * cellSize
+                const px = cx - v0x
+                const u = (px * e1y - py * e1x) / denom
+                const v = (py * e0x - px * e0y) / denom
+                if (u >= 0 && v >= 0 && u + v <= 1) {
+                  touchedOutsideBand = true
+                  break
+                }
+              }
+            }
+          }
+          if (touchedOutsideBand) continue
+
+          if (candTris === null) {
+            candTris = []
+            candMaxZ = []
+            candCells = []
+            candBoxes = []
+          }
+          const triangleMaxZ = v0z > v1z ? (v0z > v2z ? v0z : v2z) : (v1z > v2z ? v1z : v2z)
+          const singleCell = colStart === colEnd && winRowStart === winRowEnd
+            && tMinX >= originX + colStart * cellSize
+            && tMaxX <= originX + (colStart + 1) * cellSize
+            && tMinY >= originY + winRowStart * cellSize
+            && tMaxY <= originY + (winRowStart + 1) * cellSize
+          candTris.push(i)
+          candMaxZ!.push(triangleMaxZ)
+          candCells!.push(singleCell ? winRowStart * width + colStart : -1)
+          candBoxes!.push(colStart, colEnd, winRowStart, winRowEnd)
+        }
+
+        return {
+          jobIndex: job.jobIndex,
+          payload: {
+            bandMinRow,
+            bandMaxRow,
+            cellRise,
+            ...(useSab ? {} : { bandData: targetData }),
+            ...(!useSab && targetWall !== undefined ? { bandWallCoverage: targetWall } : {}),
+            ...(!useSab && targetModelOnly !== undefined ? { bandModelOnly: targetModelOnly } : {}),
+            ...(candTris !== null
+              ? {
+                  candidateTris: Int32Array.from(candTris),
+                  candidateMaxZ: Float64Array.from(candMaxZ!),
+                  candidateCells: Int32Array.from(candCells!),
+                  candidateBoxes: Int32Array.from(candBoxes!),
+                }
+              : {}),
+          },
+        }
+      })
+    },
+  }
+}
+
+export async function buildHeightMapAsync(
+  positions: Float32Array,
+  index: Uint32Array,
+  bbox: { minX: number; maxX: number; minY: number; maxY: number },
+  cellSize: number,
+  options?: HeightMapBuildOptions,
+  asyncOptions?: BuildHeightMapAsyncOptions,
+): Promise<HeightMap> {
+  if (asyncOptions?.signal?.aborted) {
+    const err = new Error('HeightMap build aborted')
+    err.name = 'AbortError'
+    throw err
+  }
+  const width = Math.max(1, Math.ceil((bbox.maxX - bbox.minX) / cellSize))
+  const height = Math.max(1, Math.ceil((bbox.maxY - bbox.minY) / cellSize))
+  const cellCount = width * height
+  const triangleCount = options?.triangles ? options.triangles.length : Math.floor(index.length / 3)
+  const minRow = Math.max(0, options?.window?.minRow ?? 0)
+  const maxRow = Math.min(height - 1, options?.window?.maxRow ?? height - 1)
+  const minCol = Math.max(0, options?.window?.minCol ?? 0)
+  const maxCol = Math.min(width - 1, options?.window?.maxCol ?? width - 1)
+  const activeRows = Math.max(0, maxRow - minRow + 1)
+
+  if (
+    !asyncOptions?.surfaceBatchPool
+    || options?.triangles !== undefined
+    || minRow > maxRow
+    || minCol > maxCol
+    || activeRows < 16
+    || triangleCount < HEIGHTMAP_PARALLEL_MIN_TRIS
+    || cellCount < HEIGHTMAP_PARALLEL_MIN_CELLS
+  ) {
+    return buildHeightMap(positions, index, bbox, cellSize, options)
+  }
+
+  const useShared = !asyncOptions.forceNonSab && isSharedMemoryAvailable()
+  const data = useShared
+    ? new Float32Array(new SharedArrayBuffer(cellCount * Float32Array.BYTES_PER_ELEMENT))
+    : new Float32Array(cellCount)
+  data.fill(-Infinity)
+
+  const wallStart = options?.wallTriangleStart
+  const wallCoverage = wallStart !== undefined
+    ? (useShared ? new Uint8Array(new SharedArrayBuffer(cellCount)) : new Uint8Array(cellCount))
+    : undefined
+  const modelOnly = wallStart !== undefined
+    ? (useShared
+        ? new Float32Array(new SharedArrayBuffer(cellCount * Float32Array.BYTES_PER_ELEMENT))
+        : new Float32Array(cellCount)
+      ).fill(-Infinity)
+    : undefined
+
+  const meshForWorkers = useShared ? getSabBackedMeshBuffers(positions, index) : { positions, index }
+  const setup: HeightMapBandSetup = {
+    positions: meshForWorkers.positions,
+    index: meshForWorkers.index,
+    originX: bbox.minX,
+    originY: bbox.minY,
+    cellSize,
+    width,
+    height,
+    minRow,
+    maxRow,
+    minCol,
+    maxCol,
+    ...(wallStart !== undefined ? { wallStart } : {}),
+    trackCellRise: Boolean(options?.trackCellRise),
+    sabData: useShared ? data : null,
+    sabWallCoverage: useShared && wallCoverage !== undefined ? wallCoverage : null,
+    sabModelOnly: useShared && modelOnly !== undefined ? modelOnly : null,
+  }
+
+  const bandCount = Math.min(6, Math.max(2, Math.ceil(activeRows / 64)))
+  const rowsPerBand = Math.ceil(activeRows / bandCount)
+  const jobs: ComputeJob<HeightMapBandJob>[] = []
+  for (let r = minRow; r <= maxRow; r += rowsPerBand) {
+    jobs.push({
+      jobIndex: jobs.length,
+      payload: {
+        bandMinRow: r,
+        bandMaxRow: Math.min(maxRow, r + rowsPerBand - 1),
+      },
+    })
+  }
+
+  const meshFp = exactMeshBufferFingerprint(positions, index)
+  const resolvedContextKey = `hm:${asyncOptions.contextKey ?? 'default'}:${meshFp}:${bbox.minX},${bbox.minY},${width}x${height}:${cellSize}:${minRow},${maxRow},${minCol},${maxCol}:${wallStart ?? 'n'}:${options?.trackCellRise ? 1 : 0}:${useShared ? 'sab' : 'copy'}`
+
+  const bandResults = await runSurfaceKernelBatch<HeightMapBandSetup, HeightMapBandJob, HeightMapBandResult>(
+    asyncOptions.surfaceBatchPool,
+    SURFACE_KERNEL_IDS.heightMapBands,
+    setup,
+    jobs,
+    createHeightMapBandKernelInstance,
+    { contextKey: resolvedContextKey, signal: asyncOptions.signal },
+  )
+
+  let cellRise = 0
+  let totalCandidates = 0
+  for (let b = 0; b < bandResults.length; b += 1) {
+    const res = bandResults[b].payload
+    if (res.cellRise > cellRise) cellRise = res.cellRise
+    if (!useShared && res.bandData) {
+      const dstOffset = res.bandMinRow * width
+      data.set(res.bandData, dstOffset)
+      if (wallCoverage && res.bandWallCoverage) wallCoverage.set(res.bandWallCoverage, dstOffset)
+      if (modelOnly && res.bandModelOnly) modelOnly.set(res.bandModelOnly, dstOffset)
+    }
+    if (res.candidateTris) totalCandidates += res.candidateTris.length
+  }
+
+  if (totalCandidates > 0) {
+    const wallStartIndex = wallStart !== undefined ? wallStart * 3 : Infinity
+    const peakThreshold = thinFeaturePeakThreshold(cellSize)
+    const peakLimit = buildPeakLimitMap(data, width, height, minRow, maxRow, minCol, maxCol,
+      wallCoverage !== undefined ? 2 : 1, wallCoverage, modelOnly)
+    const modelPeakLimit = wallCoverage !== undefined
+      ? buildPeakLimitMap(data, width, height, minRow, maxRow, minCol, maxCol, 1, wallCoverage, modelOnly)
+      : undefined
+    const raiseCell = (idx: number, z: number, coverageBit: CoverageBit): void => {
+      if (wallCoverage !== undefined && modelOnly !== undefined) {
+        const coverage = wallCoverage[idx]
+        if (coverageBit === 2) {
+          wallCoverage[idx] = coverage | 2
+        } else {
+          if ((coverage & 2) !== 0 && z > modelOnly[idx]) modelOnly[idx] = z
+          wallCoverage[idx] |= 1
+        }
+      }
+      if (z > data[idx]) data[idx] = z
+    }
+    for (let b = 0; b < bandResults.length; b += 1) {
+      const res = bandResults[b].payload
+      const tris = res.candidateTris
+      const maxes = res.candidateMaxZ
+      const cells = res.candidateCells
+      const boxes = res.candidateBoxes
+      if (!tris || !maxes || !cells || !boxes) continue
+      for (let k = 0; k < tris.length; k += 1) {
+        const i = tris[k]
+        const coverageBit: CoverageBit = i >= wallStartIndex ? 2 : 1
+        const limit = coverageBit === 1 && modelPeakLimit !== undefined ? modelPeakLimit : peakLimit
+        const z = maxes[k]
+        const cell = cells[k]
+        if (cell >= 0) {
+          if (z > limit[cell] + peakThreshold) raiseCell(cell, z, coverageBit)
+          continue
+        }
+        const bo = k * 4
+        const colStart = boxes[bo]
+        const colEnd = boxes[bo + 1]
+        const rowStart = boxes[bo + 2]
+        const rowEnd = boxes[bo + 3]
+        let possible = false
+        for (let row = rowStart; row <= rowEnd && !possible; row += 1) {
+          for (let col = colStart; col <= colEnd; col += 1) {
+            if (z > limit[row * width + col] + peakThreshold) {
+              possible = true
+              break
+            }
+          }
+        }
+        if (!possible) continue
+        const i0 = index[i] * 3
+        const i1 = index[i + 1] * 3
+        const i2 = index[i + 2] * 3
+        const v0x = positions[i0], v0y = positions[i0 + 1], v0z = positions[i0 + 2]
+        const v1x = positions[i1], v1y = positions[i1 + 1], v1z = positions[i1 + 2]
+        const v2x = positions[i2], v2y = positions[i2 + 1], v2z = positions[i2 + 2]
+        const e0x = v1x - v0x, e0y = v1y - v0y
+        const e1x = v2x - v0x, e1y = v2y - v0y
+        if (Math.abs(e0x * e1y - e0y * e1x) < 1e-15) continue
+        for (let row = rowStart; row <= rowEnd; row += 1) {
+          for (let col = colStart; col <= colEnd; col += 1) {
+            const idx = row * width + col
+            if (!(z > limit[idx] + peakThreshold)) continue
+            const cellMinX = bbox.minX + col * cellSize
+            const cellMinY = bbox.minY + row * cellSize
+            const exact = triangleMaxZInCell(v0x, v0y, v0z, v1x, v1y, v1z, v2x, v2y, v2z,
+              cellMinX, cellMinY, cellMinX + cellSize, cellMinY + cellSize)
+            if (exact === Number.NEGATIVE_INFINITY) continue
+            if (!(exact > limit[idx] + peakThreshold)) continue
+            raiseCell(idx, exact, coverageBit)
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    data, width, height, originX: bbox.minX, originY: bbox.minY, cellSize,
+    ...(options?.trackCellRise ? { cellRise } : null),
+    ...(wallCoverage !== undefined ? { wallCoverage } : null),
+    ...(modelOnly !== undefined ? { modelOnly } : null),
+  }
+}
+
 const IDENTITY_HEIGHTMAP_MATRIX = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 } as const
 
 class CachedHeightMapView extends Map<string, HeightMap> {
@@ -1111,6 +1595,51 @@ export function getCachedHeightMap(
   const heightMap = getOrBuildCachedArtifact(
     workerKey,
     () => buildHeightMap(positions, index, bbox, cellSize),
+    { estimateBytes: estimateHeightMapBytes },
+  )
+
+  if (!Object.isFrozen(host)) {
+    if (!host.finishHeightMapCache) {
+      const view = new CachedHeightMapView()
+      view.registerWorkerKey(localKey, workerKey)
+      host.finishHeightMapCache = view
+    } else if (host.finishHeightMapCache instanceof CachedHeightMapView) {
+      host.finishHeightMapCache.registerWorkerKey(localKey, workerKey)
+    } else {
+      host.finishHeightMapCache.set(localKey, heightMap)
+    }
+  }
+  return heightMap
+}
+
+export async function getCachedHeightMapAsync(
+  host: FinishSurfaceParallelCacheHost,
+  positions: Float32Array,
+  index: Uint32Array,
+  bbox: { minX: number; maxX: number; minY: number; maxY: number },
+  cellSize: number,
+  asyncOptions?: BuildHeightMapAsyncOptions,
+): Promise<HeightMap> {
+  const localKey = heightMapCacheKey(bbox, cellSize)
+  const existingMap = host.finishHeightMapCache
+  if (existingMap && !(existingMap instanceof CachedHeightMapView)) {
+    const legacyCached = existingMap.get(localKey)
+    if (legacyCached) return legacyCached
+  }
+
+  const meshHash = exactMeshBufferFingerprint(positions, index)
+  const workerKey = buildWorkerGeometryCacheKey({
+    kind: 'heightMap',
+    definitionId: 'mesh-heightmap',
+    meshHash,
+    transform: IDENTITY_HEIGHTMAP_MATRIX,
+    zTop: 0,
+    zBottom: 0,
+    query: { cellSize, bbox },
+  })
+  const heightMap = await getOrBuildCachedArtifactAsync(
+    workerKey,
+    () => buildHeightMapAsync(positions, index, bbox, cellSize, undefined, asyncOptions),
     { estimateBytes: estimateHeightMapBytes },
   )
 
@@ -2525,6 +3054,44 @@ export async function generateFinishSurfaceParallelAsync(
       retainedCheck,
       restDomainPaths,
       precomputedCurvature,
+    )
+  }
+  // Pre-warm the heightmap in parallel across the ComputePool on cold starts so
+  // `runFinishSurfaceParallelPipeline` hits the warm `workerGeometryCache`.
+  {
+    const { positions: transformedPos, index } = surface.mesh
+    const modelBbox = computeXYBounds(transformedPos)
+    const tipRadius = effectiveToolTipRadius(tool)
+    const stepoverRatio = operation.stepover ?? 0.5
+    const stepoverDistance = Math.max(
+      finishScallopSpacing(operation, tool) ?? stepoverRatio * (2 * tipRadius),
+      1e-3,
+    )
+    const adaptiveActive = hasConfiguredFinishScallopHeight(operation)
+    const regionMask = restDomainPaths ? null : buildRegionMask(regionFeatures)
+    const regionBounds = restDomainPaths
+      ? null
+      : regionMask && !regionMask.baseIncludesSubject
+        ? computeRegionFeatureBounds(regionFeatures)
+        : null
+    const heightMapBbox = regionBounds
+      ? clampExpandedBoundsToModel(regionBounds, modelBbox, tool.radius)
+      : modelBbox
+    const requestedCellSize = adaptiveActive
+      ? Math.min(tipRadius / 3, stepoverDistance * 0.5, Math.max(0.03 * tipRadius, stepoverDistance * 0.125))
+      : Math.min(tipRadius / 3, stepoverDistance * 0.5)
+    const heightMapCellSize = chooseHeightMapCellSize(heightMapBbox, requestedCellSize, [])
+    await getCachedHeightMapAsync(
+      surface.mesh as FinishSurfaceParallelCacheHost,
+      transformedPos,
+      index,
+      heightMapBbox,
+      heightMapCellSize,
+      {
+        surfaceBatchPool: parallelContext.surfaceBatchPool,
+        contextKey: parallelContext.contextKey,
+        signal: parallelContext.signal,
+      },
     )
   }
   return await (runFinishSurfaceParallelPipeline(

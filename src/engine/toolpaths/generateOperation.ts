@@ -55,7 +55,7 @@ import { generatePlasmaProfileToolpath, plasmaSetupIsTop } from './plasma'
 
 import { applyClampWarnings } from './clamps'
 import { applyEdgeRouteTabs, applyTabsToEdgeRoute, applyTabWarnings } from './tabs'
-import { optimizeLinearMoves } from './linearMoveOptimization'
+import { optimizeLinearMoves, optimizeLinearMovesAsync } from './linearMoveOptimization'
 import { generateDrillingToolpath } from './drilling'
 import { edgeRouteTargetWalls, generateEdgeRouteToolpath } from './edge'
 import {
@@ -70,9 +70,12 @@ import {
 } from './finishSurface'
 import type { SurfaceComputePoolProvider } from './surfaceParallelKernels'
 import {
+  analyzeBallContactAsync,
+  ballContactAdvisoriesToWarnings,
   refreshBallContactTelemetry,
   refreshBallContactTelemetryAsync,
   type AnalyzeBallContactAsyncOptions,
+  type BallContactAnalysisInput,
 } from './ballContactAnalyzer'
 import { buildSurfaceCurvatureField, type SurfaceCurvatureField } from './surfaceCurvatureField'
 import type { MachineDefinition } from '../gcode/types'
@@ -791,18 +794,56 @@ function finalizeTopDownFinishSurface(
   return { result, raw }
 }
 
+interface DeferredBallContactPayload {
+  readonly input: BallContactAnalysisInput
+  readonly effectiveTipRadius: number
+}
+
 async function finalizeTopDownFinishSurfaceAsync(
   project: Project,
   operation: Operation,
   generated: ToolpathResult,
   trace: boolean | undefined,
   refreshOptions?: AnalyzeBallContactAsyncOptions,
+  deferredBallContact?: DeferredBallContactPayload,
 ): Promise<OperationToolpathEnvelope> {
   const warned = applyTabWarnings(project, operation, generated)
   const tabbed = applyTabsToEdgeRoute(project, operation, warned)
   const raw = trace ? tabbed : null
-  let result = applyClampWarnings(project, optimizeLinearMoves(tabbed), operation)
-  if (result.ballContactTelemetry && result.moves !== generated.moves) {
+  const optimized = await optimizeLinearMovesAsync(tabbed, refreshOptions)
+  let result = applyClampWarnings(project, optimized, operation)
+  if (deferredBallContact) {
+    const movesChanged = result.moves !== generated.moves
+    let inputForFinal: BallContactAnalysisInput
+    if (movesChanged) {
+      const {
+        moves: _moves,
+        moveRemainingStockRatio: _moveRemainingStockRatio,
+        moveChipLoadRatio: _moveChipLoadRatio,
+        ...restContext
+      } = deferredBallContact.input
+      inputForFinal = {
+        ...restContext,
+        ...(deferredBallContact.input.moveChipLoadRatio !== undefined && restContext.chipLoadMaxBoostScale === undefined
+          ? { chipLoadMaxBoostScale: 2.5 }
+          : {}),
+        moves: result.moves,
+      }
+    } else {
+      inputForFinal = deferredBallContact.input
+    }
+    const telemetry = await analyzeBallContactAsync(inputForFinal, refreshOptions)
+    const advisoryWarnings = ballContactAdvisoriesToWarnings(
+      telemetry,
+      project.meta.units,
+      deferredBallContact.effectiveTipRadius,
+    )
+    result = {
+      ...result,
+      ...(advisoryWarnings.length > 0 ? { warnings: [...result.warnings, ...advisoryWarnings] } : {}),
+      ballContactTelemetry: telemetry,
+    }
+  } else if (result.ballContactTelemetry && result.moves !== generated.moves) {
     result = {
       ...result,
       ballContactTelemetry: await refreshBallContactTelemetryAsync(
@@ -851,7 +892,15 @@ async function computeTopDownToolpathAsync(
       contextKey: options.contextKey,
       signal: options.signal,
     })
-    return finalizeTopDownRoughSurface(project, operation, generated, options.trace)
+    const warned = applyTabWarnings(project, operation, generated)
+    const raw = options.trace ? warned : null
+    const optimized = await optimizeLinearMovesAsync(warned, {
+      surfaceBatchPool: pool,
+      contextKey: options.contextKey,
+      signal: options.signal,
+    })
+    const result = applyClampWarnings(project, optimized, operation)
+    return { result, raw }
   }
   if (operation.kind === 'finish_surface_cleanup') {
     const generated = await generateFinishSurfaceCleanupToolpathAsync(project, operation, {
@@ -859,7 +908,16 @@ async function computeTopDownToolpathAsync(
       contextKey: options.contextKey,
       signal: options.signal,
     })
-    return finalizeTopDownFinishCleanup(project, operation, generated, options.trace)
+    const warned = applyTabWarnings(project, operation, generated)
+    const tabbed = applyTabsToEdgeRoute(project, operation, warned)
+    const raw = options.trace ? tabbed : null
+    const optimized = await optimizeLinearMovesAsync(tabbed, {
+      surfaceBatchPool: pool,
+      contextKey: options.contextKey,
+      signal: options.signal,
+    })
+    const result = applyClampWarnings(project, optimized, operation)
+    return { result, raw }
   }
   if (operation.kind === 'finish_surface') {
     const finishOptions: {
@@ -920,17 +978,30 @@ async function computeTopDownToolpathAsync(
         }
       }
     }
+    let deferredBallContact: DeferredBallContactPayload | undefined
     const generated = await generateFinishSurfaceToolpathAsync(
       project,
       operation,
       restDomain?.surfaceRest,
-      finishOptions as FinishSurfaceOptions,
+      {
+        ...(finishOptions as FinishSurfaceOptions),
+        onDeferBallContactInput: (input, effectiveTipRadius) => {
+          deferredBallContact = { input, effectiveTipRadius }
+        },
+      },
     )
-    return finalizeTopDownFinishSurfaceAsync(project, operation, generated, options.trace, {
-      surfaceBatchPool: pool,
-      contextKey: options.contextKey,
-      signal: options.signal,
-    })
+    return finalizeTopDownFinishSurfaceAsync(
+      project,
+      operation,
+      generated,
+      options.trace,
+      {
+        surfaceBatchPool: pool,
+        contextKey: options.contextKey,
+        signal: options.signal,
+      },
+      deferredBallContact,
+    )
   }
   return computeTopDownToolpath(project, operation, options, materials, restDomain, clearance)
 }

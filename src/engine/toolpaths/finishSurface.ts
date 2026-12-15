@@ -50,6 +50,7 @@ import {
   generateFinishSurfaceParallel,
   generateFinishSurfaceParallelAsync,
   getCachedHeightMap,
+  getCachedHeightMapAsync,
   modelSilhouettePathsForFinishSurface,
   queryHeightMapTopZ,
   safeToolTipZAt,
@@ -86,6 +87,7 @@ import {
   ballContactAdvisoriesToWarnings,
   isBallContactSupportedTool,
   type BallContactSurfaceMeshInput,
+  type BallContactAnalysisInput,
   type BallContactTelemetry,
 } from './ballContactAnalyzer'
 import type { SurfaceCurvatureField } from './surfaceCurvatureField'
@@ -104,6 +106,7 @@ import {
 } from './surfaceRest3dPeel'
 import {
   applyFinishSurfaceChipLoadFeed,
+  applyFinishSurfaceChipLoadFeedAsync,
   CHIP_LOAD_MAX_RADIAL_BOOST,
   resolveChipLoadBaseFeed,
 } from './chipLoadFeed'
@@ -139,6 +142,15 @@ export interface FinishSurfaceOptions {
   readonly contextKey?: string
   /** Optional cooperative abort signal. */
   readonly signal?: AbortSignal
+  /**
+   * Internal pipeline hook: defer `analyzeBallContactAsync` until after
+   * `optimizeLinearMoves` + `applyClampWarnings` in `generateOperation.ts`
+   * so ball-contact telemetry is computed once on the final moves.
+   */
+  readonly onDeferBallContactInput?: (
+    input: BallContactAnalysisInput,
+    effectiveTipRadius: number,
+  ) => void
 }
 
 export interface FinishSurfaceCurvatureGridInput {
@@ -777,13 +789,8 @@ function runFinishSurfaceToolpathPipeline(
       ? Math.max(1e-6, Math.min(tipRadius / 5, spacing))
       : Math.max(1e-6, Math.min(tipRadius / 3, spacing * 0.5))
     const cellSize = chooseHeightMapCellSize(modelBbox, requestedCellSize, [])
-    const heightMap = getCachedHeightMap(
-      surface.mesh as FinishSurfaceParallelCacheHost,
-      transformedPos,
-      index,
-      modelBbox,
-      cellSize,
-    )
+
+    const runRestWithHeightMap = (heightMap: HeightMap): PocketToolpathResult | Promise<PocketToolpathResult> | null => {
 
     const regionMask = buildRegionMask(regionFeatures)
     const centreInset = tool.radius + Math.max(0, operation.stockToLeaveRadial ?? 0)
@@ -1078,6 +1085,32 @@ function runFinishSurfaceToolpathPipeline(
       : null
     const earlyEmpty = applyRestPlan(stockMap, restPlan, peelResult)
     if (earlyEmpty) return earlyEmpty
+    return null
+    }
+
+    if (runAsync && options?.surfaceBatchPool) {
+      return getCachedHeightMapAsync(
+        surface.mesh as FinishSurfaceParallelCacheHost,
+        transformedPos,
+        index,
+        modelBbox,
+        cellSize,
+        {
+          surfaceBatchPool: options.surfaceBatchPool,
+          contextKey: options.contextKey,
+          signal: options.signal,
+        },
+      ).then((hm) => runRestWithHeightMap(hm) as Promise<PocketToolpathResult>)
+    }
+    const syncHeightMap = getCachedHeightMap(
+      surface.mesh as FinishSurfaceParallelCacheHost,
+      transformedPos,
+      index,
+      modelBbox,
+      cellSize,
+    )
+    const restEarlyReturn = runRestWithHeightMap(syncHeightMap)
+    if (restEarlyReturn !== null) return restEarlyReturn
   }
 
   function buildFeedInputs(
@@ -1416,19 +1449,22 @@ function runFinishSurfaceToolpathPipeline(
       const machineForFeed = options?.machine !== undefined
         ? options.machine
         : getActiveMachineDefinition(project)
-      const chipLoadRes = applyFinishSurfaceChipLoadFeed({
-        moves: finalMoves,
-        operation,
-        tool,
-        toolDefaultChipLoad,
-        units: project.meta.units,
-        machine: machineForFeed,
-        heightMap: feedHeightMap,
-        stockMap: feedStockMap,
-        precedingStockToLeaveAxial: feedInputs.precedingAxialLeave,
-        nominalStepover: feedInputs.nominalSpacing,
-        aeAtMove: feedInputs.aeAtMove,
-      })
+      const chipLoadRes = await applyFinishSurfaceChipLoadFeedAsync(
+        {
+          moves: finalMoves,
+          operation,
+          tool,
+          toolDefaultChipLoad,
+          units: project.meta.units,
+          machine: machineForFeed,
+          heightMap: feedHeightMap,
+          stockMap: feedStockMap,
+          precedingStockToLeaveAxial: feedInputs.precedingAxialLeave,
+          nominalStepover: feedInputs.nominalSpacing,
+          aeAtMove: feedInputs.aeAtMove,
+        },
+        { surfaceBatchPool: pool, contextKey: batchContextKey, signal: batchSignal },
+      )
       appendAll(warnings, chipLoadRes.warnings)
       if (!chipLoadRes.valid) {
         return {
@@ -1445,10 +1481,15 @@ function runFinishSurfaceToolpathPipeline(
 
     let ballContactTelemetry: BallContactTelemetry | undefined
     if (isBallContactSupportedTool(tool) && finalMoves.length > 0) {
-      ballContactTelemetry = await analyzeBallContactAsync(
-        buildBallContactInput(finalMoves, parallelStepoverRatioAtMove, chipLoadRatioBuffer),
-        { surfaceBatchPool: pool, contextKey: batchContextKey, signal: batchSignal },
-      )
+      const ballContactInput = buildBallContactInput(finalMoves, parallelStepoverRatioAtMove, chipLoadRatioBuffer)
+      if (options?.onDeferBallContactInput) {
+        options.onDeferBallContactInput(ballContactInput, effectiveToolTipRadius(tool))
+      } else {
+        ballContactTelemetry = await analyzeBallContactAsync(
+          ballContactInput,
+          { surfaceBatchPool: pool, contextKey: batchContextKey, signal: batchSignal },
+        )
+      }
     }
     return finishOutput(finalMoves, strategyResult.stepLevels, ballContactTelemetry)
   }
