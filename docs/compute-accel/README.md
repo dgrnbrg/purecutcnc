@@ -1,0 +1,76 @@
+# PureCutCNC Compute Acceleration (`compute-accel`)
+
+A concise engineering retrospective on accelerating PureCutCNC's 3D CAM, simulation, and verification pipeline from baseline to **12x+ wall-time reduction** (and **35x–49x** GPU heightfield replay) without sacrificing determinism or browser portability.
+
+- **Relative-multiple benchmark breakdown:** [benchmarks-summary.md](benchmarks-summary.md)
+- **Abandoned paths, technique trade-offs, determinism & constraints:** [architecture-and-tradeoffs.md](architecture-and-tradeoffs.md)
+- **Archived engineering plans, audits & raw reports:** [plans/INDEX.md](plans/INDEX.md)
+
+---
+
+## 1. The Path to 12x+
+
+We reached `v4` through four distinct iterations—each driven by profiling real `346k–750k`-triangle 3D rest-machining STLs rather than microbenchmarks alone.
+
+| Generation | Architecture & Key Milestones | 4-STL Warm CAM (Apple M4 Max) | Reference |
+| :--- | :--- | :---: | :--- |
+| **`v1` (`wave5`)** | 11-PR exploration: WASM SIMD, custom C Clipper, per-kernel pools, GPU C1/C2, SAB | `1.5x–1.8x` | [v1-profiling-and-loc.md](plans/v1-profiling-and-loc.md) |
+| **`v2` (`01`–`05`)** | Pruned ~half of `v1` LoC; unified pyramid, shared `<=6w` pool, `O(1)` peel mask, snapshot cache, WebGL2 GPU replay | `7.4x` geom / `9.9x` avg | [v2-benchmarks.md](plans/v2-benchmarks.md) |
+| **`v3` (`03`–`05`)** | Vendored upstream Boost-1.0 Clipper2 WASM SIMD; calibrated LAN router fixing reverse offload | `7.1x` geom / `8.6x` avg | [v4-benchmark-and-pr-report.md](plans/v4-benchmark-and-pr-report.md) |
+| **`v4` (`03`–`05`)** | Zero-alloc JS PIP, `CLIPPER2_HI_PRECISION=0`, parallel rough emission, zero-mesh peel setup, packed peel pass linking, async ball-contact, LAN sub-batching | **`12.4x` wall / `15.8x` avg** | [v4-surgical-fix-plan.md](plans/v4-surgical-fix-plan.md) |
+
+| Subsystem (`v4` vs. Baseline) | Relative Multiple | Hardware Architecture |
+| :--- | :---: | :--- |
+| 4-STL 3D CAM (Cold / Warm wall-time) | **`10.1x` / `12.4x`** | Apple M4 Max (`16` cores, Relaxed SIMD) |
+| 4-STL 3D `opRest` / `opRough` / `opRoot` (Warm avg) | **`17.7x` / `5.2x` / `4.1x`** | Apple M4 Max (`6` sub-workers) |
+| Coordinator Serial Floor Reduction (`v3` → `v4`) | **`4.8x` lower** | Apple M4 Max (`JOIN_29+30`) |
+| WebGL2 GPU Heightfield Replay (Render / Readback) | **`34.7x` / `34.2x`** | Apple M4 Max (ANGLE Metal WebGL2) |
+| WebGL2 GPU Heightfield Replay (Render / Readback, `v2`) | **`48.9x` / `47.5x`** | NVIDIA RTX 2070 SUPER (ANGLE D3D11) |
+| LAN Offload (`2w + 12w` vs. `2w` solo / vs. `base`) | **`1.32x` / `9.35x`** | Apple M4 Max (loopback; physical LAN pending) |
+
+---
+
+## 2. What Didn't Work & Why We Abandoned It
+
+The turning point was the [v1 Staff Audit](plans/v1-staff-audit.md): `v1` added massive code complexity yet left nearly all of 3D rest machining single-threaded. We deleted roughly half of `v1` and reworked two `v3` regressions:
+
+- **WebGL2 GPU HeightMap & Argmax (`v1` `#32`):** Abandoned in `v2`. A fixed `rimSlack` fell back to 1-core CPU on nearly all smooth cells, while single-threaded JS triangle prep and per-call context teardown erased GPU gains.
+- **WebGL2 GPU Verify Pass 4 (`v1` `#33`):** Abandoned in `v2`. Single-core JS sub-cell clipping, `RGBA32F` readback, and 1-core deviation classification lost to tiled multi-worker CPU Verify.
+- **Hand-Rolled C Vatti Clipper (`v1` `#30`):** Abandoned in `v2` for maintenance and safety risk; replaced in `v3`/`v4` with unaltered vendored upstream Clipper2 C++ (Boost-1.0) compiled with `CLIPPER2_HI_PRECISION=0` and an `O(1)` free-list allocator.
+- **Per-Kernel Pools & Single-Item `AtomicsWorkQueue` (`v1` `#27`/`#34`):** Replaced in `v2`. Spawning up to 80 workers and cloning full job arrays to every worker broke WASM batch slicing and caused light-STL regressions.
+- **Per-Point WASM FFI & Heavy Peel Setup (`v3`):** Replaced in `v4`. Marshaling whole polygons across WASM FFI to ray-cast one point was slower than zero-alloc JS + `WeakMap` AABBs; shipping mesh buffers into `RestPeelScanlineSetup` penalized light STLs until endpoint lifting moved onto the already-warm `rest-plan-drops` kernel.
+
+---
+
+## 3. What Paid Off Most & Key Surprises
+
+- **Algorithmic & cache waste beat raw parallelism first:** Replacing `O(N·V)` brute-force `pointInPeelRegions` with an `O(1)` 2-bit raster mask and caching completed prior operations per snapshot (`linkedRest`) delivered the single largest jump from `v1` to `v2`.
+- **Amdahl's Law hid in coordinator post-processing:** Even after parallelizing scanlines, serial roughing emission and peel pass linking capped worker and LAN scaling until `v4` moved both into workers with flat TypedArray buffers (`4.8x` lower serial floor).
+- **Surprising wins:** WebGL2 GPU heightfield replay hit `35x–49x` with exact parity; cutting ~half of `v1`'s LoC made the app dramatically faster; zero-alloc JS beat WASM FFI for single-point predicates.
+- **Surprising traps:** Naive LAN offloading *slowed down* fast hosts (`0.70x` in `v2`) until EWMA throughput calibration, multimodal kernel keys, and `<=12 MiB` sub-batching were added; stride-sampled cache hashes silently poisoned warm worker caches until replaced with exact 64-bit full-buffer signatures.
+
+---
+
+## 4. Determinism Guarantee
+
+We did **not** introduce run-to-run nondeterminism or a nondeterminism toggle. All worker and LAN batches reassemble strictly by `jobIndex`/`levelIndex`/pass index, GPU winner selection uses order-independent depth-buffered bit-packing, and LAN runs enforce exact move-count and Verify parity against local execution. See [architecture-and-tradeoffs.md](architecture-and-tradeoffs.md#3-determinism--parity-model) for the cross-CPU Relaxed SIMD FMA 1-ULP nuance.
+
+---
+
+## 5. Next Steps & Lower-Hanging Fruit
+
+1. **Physical two-machine LAN validation:** Run bidirectional `v4 05` LAN benchmarks (`7%` `opRoot` / `8%` `opRest` stepovers) between Apple M4 Max and Intel i5-9600K over real Ethernet/Wi-Fi to validate EWMA adaptation under physical RTT.
+2. **Cold-start parallelization:** Parallelize initial heightmap rasterization and `ExactCutterSupport` BVH construction (the main remaining cold overhead on `opRoot` and `opRest`).
+3. **Coordinator post-processing:** Vectorize or worker-offload `optimizeLinearMoves` and `applyFinishSurfaceChipLoadFeed` on `500k+`-move rest passes, and threshold tiny `fringeJobs` in `planSurfaceRest3dAsync`.
+4. **Future WebGPU grid sweeps:** Revisit GPU offload only for dense unpruned grid sweeps (`restPlanDrops`) if WebGPU becomes a baseline browser/Tauri requirement.
+
+---
+
+## 6. PureCutCNC Product & Architectural Constraints
+
+Several high-speed avenues are intentionally off-limits today due to [PROJECT.md](../../PROJECT.md) and [ARCHITECTURE.md](../../ARCHITECTURE.md):
+
+- **Browser-first & cross-device (Web + Tauri + iPad tablets):** Rules out native-only C++/Rust/CUDA/Metal CAM backends and keeps us on WebGL2 (no compute shaders or `f64`/`i64`) rather than WebGPU or native GPU APIs.
+- **CNC safety & precision contract:** Demands exact `Float64`/`int64` (`BigInt` fallback) gouge-safe geometry and deterministic output—ruling out lossy `Float32` GPU CAM or nondeterministic parallel heuristics.
+- **Road to 1.0 scope (`PROJECT.md`):** Keeps Streams `01`–`04` self-contained and upstream-ready while quarantining distributed LAN compute (`Stream 05`) as opt-in / post-1.0.
+- **Single-source-of-truth `.camj` / worker isolation:** Requires explicit structured-clone/SAB boundaries and snapshot-scoped cache invalidation rather than shared mutable scene graphs.
