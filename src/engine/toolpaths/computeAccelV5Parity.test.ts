@@ -16,19 +16,16 @@
 
 /**
  * Multi-worker determinism & parity tests for `compute-accel-v5` parallel kernels:
- * 1. `applyFinishSurfaceChipLoadFeedAsync` (both rapid-reset chunking and single
- *    contiguous fed polyline hysteresis continuity, `engagement` & `chip_load`
- *    modes, `moveChipLoadRatio`, and exact cache invalidation).
- * 2. `buildHeightMapAsync` & `getCachedHeightMapAsync` (SAB vs. non-SAB parity
+ * 1. `buildHeightMapAsync` & `getCachedHeightMapAsync` (SAB vs. non-SAB parity
  *    against `buildHeightMap`, thin-feature no-centre clip candidates straddling
  *    row bands, `wallTriangleStart`, `trackCellRise`, and exact cache invalidation).
- * 3. `ExactCutterSupport` shared `SoaMeshHandle` reuse across tools with matching
+ * 2. `ExactCutterSupport` shared `SoaMeshHandle` reuse across tools with matching
  *    `supportBucketRadius`, `hasCachedExactCutterSupport`, and exact invalidation.
- * 4. Deferred single-pass `analyzeBallContactAsync` parity in `computeOperationToolpathAsync`.
+ * 3. Deferred single-pass `analyzeBallContactAsync` parity in `computeOperationToolpathAsync`.
  */
 
 import assert from 'node:assert/strict'
-import { defaultTool, newProject, type Operation, type Tool } from '../../types/project'
+import { defaultTool, newProject, type Tool } from '../../types/project'
 import { initMeshSimdWasm } from '../meshSimdWasm'
 import { createComputePool, type ComputePool } from '../computePool/pool'
 import { createNodeComputeWorkerSource, registerNodeKernelModule } from '../computePool/nodeTransport'
@@ -41,12 +38,6 @@ import {
 import './surfaceParallelKernels'
 import { SURFACE_KERNEL_IDS, type SurfaceComputePoolProvider } from './surfaceParallelKernels'
 import {
-  CHIP_LOAD_FEED_PARALLEL_THRESHOLD,
-  applyFinishSurfaceChipLoadFeed,
-  applyFinishSurfaceChipLoadFeedAsync,
-  createChipLoadFeedKernelInstance,
-} from './chipLoadFeed'
-import {
   HEIGHTMAP_PARALLEL_MIN_CELLS,
   HEIGHTMAP_PARALLEL_MIN_TRIS,
   buildHeightMap,
@@ -58,7 +49,6 @@ import {
   buildExactCutterSupport,
   hasCachedExactCutterSupport,
 } from './exactCutterSupport'
-import { buildSurfaceInProcessStockMap } from './surfaceStockMap'
 import { normalizeToolForProject } from './geometry'
 import {
   clearWorkerGeometryCache,
@@ -68,7 +58,6 @@ import {
 } from './workerGeometryCache'
 import { computeOperationToolpath, computeOperationToolpathAsync } from './generateOperation'
 import { surfaceTestProject } from '../../test/surfaceSlopeFixtures'
-import type { ToolpathMove } from './types'
 
 registerNodeKernelModule(new URL('./surfaceParallelKernels.ts', import.meta.url).href)
 
@@ -172,163 +161,6 @@ function buildDenseGridMesh(
     }
   }
   return { positions, index }
-}
-
-async function testChipLoadFeedAsyncParity(pool: TestPoolHandle): Promise<void> {
-  const project = newProject('ChipLoadAsyncParity', 'mm')
-  const toolRecord: Tool = {
-    ...defaultTool('mm', 1),
-    id: 'ball-6mm',
-    type: 'ball_endmill',
-    diameter: 6,
-    flutes: 2,
-    defaultChipLoad: 0.05,
-    cuttingLength: 18,
-  }
-  const tool = normalizeToolForProject(toolRecord, project)
-
-  const mesh = buildDenseGridMesh(40, 40, 40, 40, (x, y) => 6 + 3 * Math.sin(x * 0.15) * Math.cos(y * 0.15))
-  const heightMap = buildHeightMap(mesh.positions, mesh.index, { minX: 0, maxX: 40, minY: 0, maxY: 40 }, 0.5)
-  const stockMap = buildSurfaceInProcessStockMap({
-    heightMap,
-    initialStockZ: 10.5,
-    passes: [],
-  })
-
-  const op: Operation = {
-    id: 'op-clf',
-    name: 'Finish Chip Load',
-    kind: 'finish_surface',
-    toolRef: toolRecord.id,
-    target: { source: 'features', featureIds: [] },
-    enabled: true,
-    showToolpath: true,
-    feed: 1200,
-    plungeFeed: 400,
-    rpm: 16000,
-    stepdown: 1.0,
-    stepover: 0.15,
-    finishFeedMode: 'chip_load',
-    targetChipLoad: 0.05,
-    chipLoadAllowBoost: true,
-    chipLoadMaxFeed: 3200,
-    stockToLeaveAxial: 0,
-    stockToLeaveRadial: 0,
-  } as unknown as Operation
-
-  // Case A: Toolpath with rapids between passes (worker-side quantization path)
-  const movesWithRapids: ToolpathMove[] = []
-  const totalA = CHIP_LOAD_FEED_PARALLEL_THRESHOLD + 2048
-  for (let i = 0; i < totalA; i += 1) {
-    const pass = Math.floor(i / 64)
-    const step = i % 64
-    const y = (pass % 78) * 0.5 + 0.5
-    const x0 = (step / 64) * 38 + 1
-    const x1 = ((step + 1) / 64) * 38 + 1
-    const z0 = 6 + 3 * Math.sin(x0 * 0.15) * Math.cos(y * 0.15)
-    const z1 = 6 + 3 * Math.sin(x1 * 0.15) * Math.cos(y * 0.15)
-    if (step === 0) {
-      movesWithRapids.push({ kind: 'rapid', from: { x: x0, y, z: 12 }, to: { x: x0, y, z: 12 } })
-    } else {
-      movesWithRapids.push({ kind: 'cut', from: { x: x0, y, z: z0 }, to: { x: x1, y, z: z1 } })
-    }
-  }
-
-  const syncA = applyFinishSurfaceChipLoadFeed({
-    moves: movesWithRapids,
-    operation: op,
-    tool,
-    units: 'mm',
-    heightMap,
-    stockMap,
-    nominalAp: 0.5,
-    nominalStepover: 0.9,
-  })
-  const asyncA = await applyFinishSurfaceChipLoadFeedAsync(
-    {
-      moves: movesWithRapids,
-      operation: op,
-      tool,
-      units: 'mm',
-      heightMap,
-      stockMap,
-      nominalAp: 0.5,
-      nominalStepover: 0.9,
-    },
-    { surfaceBatchPool: pool.provider, contextKey: 'clf-test-a' },
-  )
-  assert.deepEqual(asyncA.moves, syncA.moves, 'chipLoadFeedAsync (with rapids) must match sync moves bit-for-bit')
-  assert.deepEqual(asyncA.moveChipLoadRatio, syncA.moveChipLoadRatio, 'chipLoadFeedAsync (with rapids) ratio must match')
-
-  // Case B: Single unbroken contiguous fed polyline (zero rapids -> coordinator hysteresis stitch)
-  const continuousMoves: ToolpathMove[] = []
-  const totalB = CHIP_LOAD_FEED_PARALLEL_THRESHOLD + 2048
-  for (let i = 0; i < totalB; i += 1) {
-    const t0 = i / totalB
-    const t1 = (i + 1) / totalB
-    const x0 = 2 + 36 * t0
-    const x1 = 2 + 36 * t1
-    const y0 = 20 + 15 * Math.sin(t0 * 40)
-    const y1 = 20 + 15 * Math.sin(t1 * 40)
-    const z0 = 6 + 2.5 * Math.sin(x0 * 0.2)
-    const z1 = 6 + 2.5 * Math.sin(x1 * 0.2)
-    continuousMoves.push({ kind: 'cut', from: { x: x0, y: y0, z: z0 }, to: { x: x1, y: y1, z: z1 } })
-  }
-
-  const syncB = applyFinishSurfaceChipLoadFeed({
-    moves: continuousMoves,
-    operation: op,
-    tool,
-    units: 'mm',
-    heightMap,
-    stockMap,
-    nominalAp: 0.5,
-    nominalStepover: 0.9,
-  })
-  const asyncB = await applyFinishSurfaceChipLoadFeedAsync(
-    {
-      moves: continuousMoves,
-      operation: op,
-      tool,
-      units: 'mm',
-      heightMap,
-      stockMap,
-      nominalAp: 0.5,
-      nominalStepover: 0.9,
-    },
-    { surfaceBatchPool: pool.provider, contextKey: 'clf-test-b' },
-  )
-  assert.deepEqual(asyncB.moves, syncB.moves, 'chipLoadFeedAsync (contiguous polyline) must match sync moves bit-for-bit')
-  assert.deepEqual(asyncB.moveChipLoadRatio, syncB.moveChipLoadRatio, 'chipLoadFeedAsync (contiguous polyline) ratio must match')
-
-  // Mutate stockMap in place and verify exact contextKey invalidation
-  stockMap.stockZ[Math.floor(stockMap.stockZ.length / 2)] = 15.0
-  const syncMut = applyFinishSurfaceChipLoadFeed({
-    moves: movesWithRapids,
-    operation: op,
-    tool,
-    units: 'mm',
-    heightMap,
-    stockMap,
-    nominalAp: 0.5,
-    nominalStepover: 0.9,
-  })
-  const asyncMut = await applyFinishSurfaceChipLoadFeedAsync(
-    {
-      moves: movesWithRapids,
-      operation: op,
-      tool,
-      units: 'mm',
-      heightMap,
-      stockMap,
-      nominalAp: 0.5,
-      nominalStepover: 0.9,
-    },
-    { surfaceBatchPool: pool.provider, contextKey: 'clf-test-a' },
-  )
-  assert.deepEqual(asyncMut.moves, syncMut.moves, 'chipLoadFeedAsync must invalidate worker setup when stockMap mutates')
-
-  console.log('  PASS: applyFinishSurfaceChipLoadFeedAsync rapid-reset, contiguous hysteresis & invalidation parity')
 }
 
 async function testBuildHeightMapAsyncParity(pool: TestPoolHandle): Promise<void> {
@@ -549,55 +381,13 @@ async function testSharedExactCutterSupportAndDeferredBallContact(pool: TestPool
   console.log('  PASS: shared ExactCutterSupport SoA reuse, hasCachedExactCutterSupport & deferred ballContact parity')
 }
 
-function testFiniteKernelPayloadInvariants(): void {
-  // 1. ChipLoadFeed kernel must never emit NaN/Infinity for non-fed moves (both modes)
-  const clf = createChipLoadFeedKernelInstance({
-    mode: 'engagement',
-    tool: { type: 'ball_endmill', radius: 2, vBitAngle: null, taperedBall: null },
-    apNominal: 1,
-    nominalStepover: 0.5,
-    slotScale: 0.25,
-    maxAllowedScale: 1,
-    effectiveBoostEnabled: false,
-    upwardHoldDistance: 1,
-  })
-  const qRes = clf.run([{
-    jobIndex: 0,
-    payload: {
-      startIndex: 0,
-      count: 2,
-      coords: new Float64Array([0, 0, 5, 1, 0, 5, 1, 0, 5, 2, 0, 5]),
-      fedFlags: new Uint8Array([0, 1]),
-      quantizeInWorker: true,
-    },
-  }])[0].payload
-  assert.ok(qRes.finalScales && qRes.finalScales.every((v) => Number.isFinite(v)), 'quantized finalScales must be finite')
-  assert.ok(qRes.finalScales[0] < 0 && qRes.finalScales[1] > 0)
-
-  const uRes = clf.run([{
-    jobIndex: 0,
-    payload: {
-      startIndex: 0,
-      count: 2,
-      coords: new Float64Array([0, 0, 5, 1, 0, 5, 1, 0, 5, 2, 0, 5]),
-      fedFlags: new Uint8Array([0, 1]),
-      quantizeInWorker: false,
-    },
-  }])[0].payload
-  assert.ok(uRes.rawContinuousScales && uRes.rawContinuousScales.every((v) => Number.isFinite(v)), 'unquantized rawContinuousScales must be finite')
-  assert.ok(uRes.rawContinuousScales[0] < 0 && uRes.rawContinuousScales[1] > 0)
-  console.log('  PASS: finite kernel payload invariants (chipLoadFeed)')
-}
-
 async function main(): Promise<void> {
   await initMeshSimdWasm()
   const pool = createTestPool(false)
   try {
     console.log('computeAccelV5Parity tests:')
-    await testChipLoadFeedAsyncParity(pool)
     await testBuildHeightMapAsyncParity(pool)
     await testSharedExactCutterSupportAndDeferredBallContact(pool)
-    testFiniteKernelPayloadInvariants()
     console.log('All computeAccelV5Parity tests PASSED!')
   } finally {
     await pool.dispose()

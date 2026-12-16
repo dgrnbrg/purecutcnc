@@ -106,7 +106,6 @@ import {
 } from './surfaceRest3dPeel'
 import {
   applyFinishSurfaceChipLoadFeed,
-  applyFinishSurfaceChipLoadFeedAsync,
   CHIP_LOAD_MAX_RADIAL_BOOST,
   resolveChipLoadBaseFeed,
 } from './chipLoadFeed'
@@ -1449,22 +1448,19 @@ function runFinishSurfaceToolpathPipeline(
       const machineForFeed = options?.machine !== undefined
         ? options.machine
         : getActiveMachineDefinition(project)
-      const chipLoadRes = await applyFinishSurfaceChipLoadFeedAsync(
-        {
-          moves: finalMoves,
-          operation,
-          tool,
-          toolDefaultChipLoad,
-          units: project.meta.units,
-          machine: machineForFeed,
-          heightMap: feedHeightMap,
-          stockMap: feedStockMap,
-          precedingStockToLeaveAxial: feedInputs.precedingAxialLeave,
-          nominalStepover: feedInputs.nominalSpacing,
-          aeAtMove: feedInputs.aeAtMove,
-        },
-        { surfaceBatchPool: pool, contextKey: batchContextKey, signal: batchSignal },
-      )
+      const chipLoadRes = applyFinishSurfaceChipLoadFeed({
+        moves: finalMoves,
+        operation,
+        tool,
+        toolDefaultChipLoad,
+        units: project.meta.units,
+        machine: machineForFeed,
+        heightMap: feedHeightMap,
+        stockMap: feedStockMap,
+        precedingStockToLeaveAxial: feedInputs.precedingAxialLeave,
+        nominalStepover: feedInputs.nominalSpacing,
+        aeAtMove: feedInputs.aeAtMove,
+      })
       appendAll(warnings, chipLoadRes.warnings)
       if (!chipLoadRes.valid) {
         return {

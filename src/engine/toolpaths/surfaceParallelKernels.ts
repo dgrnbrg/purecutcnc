@@ -110,12 +110,6 @@ import {
   type BallContactChunkResult,
   type BallContactChunkSetup,
 } from './ballContactAnalyzer'
-import {
-  createChipLoadFeedKernelInstance,
-  type ChipLoadFeedJob,
-  type ChipLoadFeedResult,
-  type ChipLoadFeedSetup,
-} from './chipLoadFeed'
 
 export const SURFACE_KERNEL_IDS = {
   parallelScanlines: 'surface:parallel-scanlines',
@@ -133,7 +127,6 @@ export const SURFACE_KERNEL_IDS = {
   restPeelScanlines: 'surface:rest-peel-scanlines',
   stockMapBands: 'surface:stock-map-bands',
   ballContactChunks: 'surface:ball-contact-chunks',
-  chipLoadFeed: 'surface:chip-load-feed',
   heightMapBands: 'surface:heightmap-bands',
 } as const
 
@@ -582,23 +575,6 @@ export function registerAllSurfaceParallelKernels(): void {
       return isNumericSequence(p.bins) && p.bins.length === 9
         && typeof p.totalCutDistance === 'number' && Number.isFinite(p.totalCutDistance)
         && typeof p.shankLiftHit === 'boolean'
-    },
-  )
-
-  registerSurfaceKernel<ChipLoadFeedSetup, ChipLoadFeedJob, ChipLoadFeedResult>(
-    SURFACE_KERNEL_IDS.chipLoadFeed,
-    createChipLoadFeedKernelInstance,
-    (s) => 512 + (s.heightMap ? estimateHeightMapBytes(s.heightMap) : 0) + (s.stockMap ? s.stockMap.stockZ.byteLength : 0),
-    (s) => MIB_2 + (s.heightMap ? estimateHeightMapBytes(s.heightMap) : 0) + (s.stockMap ? s.stockMap.stockZ.byteLength : 0),
-    (p, job) => {
-      const count = job.payload.count
-      if (p.startIndex !== job.payload.startIndex || p.quantized !== job.payload.quantizeInWorker) return false
-      if (p.quantized) {
-        return isNumericSequence(p.finalScales) && p.finalScales.length === count
-          && isNumericSequence(p.moveChipLoadRatio) && p.moveChipLoadRatio.length === count
-      }
-      return isNumericSequence(p.rawContinuousScales) && p.rawContinuousScales.length === count
-        && isNumericSequence(p.moveLengths) && p.moveLengths.length === count
     },
   )
 
