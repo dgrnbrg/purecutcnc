@@ -32,7 +32,7 @@ import {
 } from './moveTable'
 import { createTileSegmentArena } from './tileSegmentArena'
 import {
-  computeSimulationStats, moveIsMaterialRemoving,
+  assertCpuTopZAllocated, computeSimulationStats, moveIsMaterialRemoving,
   type PackedReplayMoveStream, type PackedReplayTool, type ReplayWindowBounds,
 } from './replayKernel'
 import {
@@ -594,13 +594,6 @@ export interface TiledReplayOutcome {
   readonly stripCount: number
 }
 
-function assertCpuReplayGridReady(grid: SimulationGrid, caller: string): void {
-  const expectedCells = grid.cols * grid.rows
-  if (expectedCells > 0 && grid.topZ.length < expectedCells) {
-    throw new Error(`${caller}: simulation grid topZ is unmaterialized (${grid.topZ.length} < ${expectedCells})`)
-  }
-}
-
 function gridNeedsInitialCopy(grid: SimulationGrid): boolean {
   if (grid.initialTopZ !== undefined) return true
   const top = grid.stockTopZ
@@ -660,7 +653,7 @@ function buildReplayPlan(
   readonly splitAxis: StripSplitAxis
   readonly stripCount: number
 } {
-  assertCpuReplayGridReady(grid, 'buildReplayPlan')
+  assertCpuTopZAllocated(grid, 'buildReplayPlan')
   const trackAttribution = options.trackAttribution === true
   const packed = packReplayItems(grid, items, trackAttribution)
   const splitAxis = options.splitAxis ?? (packed.sumAbsDx >= packed.sumAbsDy ? 'rows' : 'cols')

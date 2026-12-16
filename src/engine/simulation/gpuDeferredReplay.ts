@@ -112,12 +112,21 @@ export function canDeferSimulationToGpu(
   items: readonly SimulationReplayItem[],
   options: SimulationBuildOptions = {},
 ): boolean {
-  if (!gl || items.length === 0) return false
-  if (options.wrap !== undefined || options.squareBar !== undefined) return false
-  if (Boolean(project.stock.sourceFeatureId) && !options.flatRoundBar) return false
+  return countEligibleGpuDeferredMoves(gl, project, items, options) !== null
+}
+
+function countEligibleGpuDeferredMoves(
+  gl: WebGL2RenderingContext | null | undefined,
+  project: Project,
+  items: readonly SimulationReplayItem[],
+  options: SimulationBuildOptions = {},
+): number | null {
+  if (!gl || items.length === 0) return null
+  if (options.wrap !== undefined || options.squareBar !== undefined) return null
+  if (Boolean(project.stock.sourceFeatureId) && !options.flatRoundBar) return null
 
   const summary = collectEligibleMoveSummary(items)
-  if (!summary) return false
+  if (!summary) return null
 
   const spec = resolveSimulationGridSpec(project, options)
   const specProbe: Pick<SimulationGrid, 'cols' | 'rows' | 'wrap' | 'profiledCutterReplay' | 'moveTable'> = {
@@ -128,12 +137,24 @@ export function canDeferSimulationToGpu(
     moveTable: undefined,
   }
 
-  return evaluateGpuSimulationEligibility(gl, specProbe, {
+  const eligible = evaluateGpuSimulationEligibility(gl, specProbe, {
     moveCount: summary.moveCount,
     toolCount: summary.tools.length,
     tools: summary.tools,
     flatRoundBar: options.flatRoundBar,
   }).eligible
+  return eligible ? summary.moveCount : null
+}
+
+export function tryBuildGpuDeferredSimulationResult(
+  gl: WebGL2RenderingContext | null | undefined,
+  project: Project,
+  items: readonly SimulationReplayItem[],
+  options: SimulationBuildOptions = {},
+): SimulationResult | null {
+  const moveCount = countEligibleGpuDeferredMoves(gl, project, items, options)
+  if (moveCount === null) return null
+  return buildGpuDeferredSimulationResult(project, items, options, moveCount)
 }
 
 
@@ -156,14 +177,17 @@ export function buildGpuDeferredSimulationResult(
   project: Project,
   items: readonly SimulationReplayItem[],
   options: SimulationBuildOptions = {},
+  precountedMoveCount?: number,
 ): SimulationResult {
   const grid = createSimulationGrid(project, { ...options, deferCpuBuffers: true })
-  let cuttingMoveCount = 0
-  for (let i = 0; i < items.length; i += 1) {
-    const moves = items[i].toolpath.moves
-    for (let m = 0; m < moves.length; m += 1) {
-      if (moveIsMaterialRemoving(moves[m])) {
-        cuttingMoveCount += 1
+  let cuttingMoveCount = precountedMoveCount ?? 0
+  if (precountedMoveCount === undefined) {
+    for (let i = 0; i < items.length; i += 1) {
+      const moves = items[i].toolpath.moves
+      for (let m = 0; m < moves.length; m += 1) {
+        if (moveIsMaterialRemoving(moves[m])) {
+          cuttingMoveCount += 1
+        }
       }
     }
   }
@@ -214,6 +238,13 @@ export function buildGpuDeferredSimulationResult(
     },
     warnings: [],
   }
+}
+
+export function ensureMaterializedCpuGrid(grid: SimulationGrid): SimulationStats | null {
+  if (isGpuDeferredGrid(grid) || grid.topZ.length === 0) {
+    return materializeGpuDeferredGrid(grid)
+  }
+  return null
 }
 
 /**

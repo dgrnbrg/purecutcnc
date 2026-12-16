@@ -66,6 +66,7 @@ import {
 import { spacingToScallopHeight } from '../toolpaths/scallopHeight'
 import { finalizeEdgeCrossings, moveIsMaterialRemoving, replayItemsIntoGrid } from './replay'
 import {
+  assertCpuTopZAllocated,
   classifyModelDeviationTiledAsync,
   extractDeviationStripComponentsAsync,
   getDefaultSimulationWorkerSource,
@@ -83,16 +84,6 @@ import {
 import type { FlatRoundBarDescriptor, SimulationBuildOptions, SimulationGrid, SimulationReplayItem } from './types'
 
 export { gougeDepth }
-
-function assertCpuVerifyGridTopZ(
-  grid: Pick<SimulationGrid, 'topZ' | 'cols' | 'rows'>,
-  caller: string,
-): void {
-  const expected = grid.cols * grid.rows
-  if (expected > 0 && grid.topZ.length < expected) {
-    throw new Error(`${caller}: simulation grid topZ is unmaterialized (${grid.topZ.length} < ${expected})`)
-  }
-}
 
 // ── Public types (consumed by the Verify view, #1269) ───────────────────────
 
@@ -299,7 +290,7 @@ export function replayItemsWithRemovalAttribution(
   grid: SimulationGrid,
   items: readonly SimulationReplayItem[],
 ): RemovalAttribution {
-  assertCpuVerifyGridTopZ(grid, 'replayItemsWithRemovalAttribution')
+  assertCpuTopZAllocated(grid, 'replayItemsWithRemovalAttribution')
   const lastItem = new Int32Array(grid.cols * grid.rows).fill(-1)
   const before = new Float32Array(grid.topZ.length)
   let processedMoveCount = 0
@@ -326,7 +317,7 @@ export async function replayItemsWithRemovalAttributionTiled(
   items: readonly SimulationReplayItem[],
   options: ModelVerifyTiledOptions = {},
 ): Promise<RemovalAttribution> {
-  assertCpuVerifyGridTopZ(grid, 'replayItemsWithRemovalAttributionTiled')
+  assertCpuTopZAllocated(grid, 'replayItemsWithRemovalAttributionTiled')
   const outcome = await tiledReplayItemsIntoGridAsync(grid, items, {
     ...options,
     trackAttribution: true,
@@ -441,7 +432,7 @@ function parseClassifyInputs(
   tolerance: number | ModelDeviationTolerance,
   caller: string,
 ): { topZ: Float32Array; cols: number; rows: number; cellSize: number; lat: number; vert: number } {
-  assertCpuVerifyGridTopZ(simulated, caller)
+  assertCpuTopZAllocated(simulated, caller)
   const { topZ, cols, rows, cellSize } = simulated
   const count = cols * rows
   if (target.length !== count || allowances.radial.length !== count || allowances.axial.length !== count) {
@@ -689,7 +680,7 @@ export function modelDeviationRegions(
   operationIds: readonly string[],
   groupReach?: (operationId: string | null) => number,
 ): ModelDeviationRegion[] {
-  assertCpuVerifyGridTopZ(grid, 'modelDeviationRegions')
+  assertCpuTopZAllocated(grid, 'modelDeviationRegions')
   const { cols, rows, cellSize, topZ } = grid
   const { stripLabels, components } = extractStripDeviationComponents(
     {
@@ -736,7 +727,7 @@ export function mergeStripDeviationRegionsAtSeams(
   stripResults: readonly ModelDeviationRegionsResult[],
   groupReach?: (operationId: string | null) => number,
 ): ModelDeviationRegion[] {
-  assertCpuVerifyGridTopZ(grid, 'mergeStripDeviationRegionsAtSeams')
+  assertCpuTopZAllocated(grid, 'mergeStripDeviationRegionsAtSeams')
   const { cols, rows } = grid
   const orderedStrips = [...stripResults].sort((a, b) => a.rowStart - b.rowStart)
   const offsets: number[] = []
@@ -901,7 +892,7 @@ export async function modelDeviationRegionsTiled(
   groupReach?: (operationId: string | null) => number,
   options: ModelVerifyTiledOptions = {},
 ): Promise<ModelDeviationRegion[]> {
-  assertCpuVerifyGridTopZ(grid, 'modelDeviationRegionsTiled')
+  assertCpuTopZAllocated(grid, 'modelDeviationRegionsTiled')
   const stripResults = await extractDeviationStripComponentsAsync(
     {
       cols: grid.cols,

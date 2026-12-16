@@ -40,6 +40,16 @@ import {
 } from './moveTable'
 import type { DirtyRegion, SimulationGrid, SimulationReplayItem, SimulationStats } from './types'
 
+export function assertCpuTopZAllocated(
+  grid: Pick<SimulationGrid, 'topZ' | 'cols' | 'rows'>,
+  caller: string,
+): void {
+  const expected = grid.cols * grid.rows
+  if (expected > 0 && grid.topZ.length < expected) {
+    throw new Error(`${caller}: simulation grid topZ is unmaterialized (${grid.topZ.length} < ${expected})`)
+  }
+}
+
 export function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value))
 }

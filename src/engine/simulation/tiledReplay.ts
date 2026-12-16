@@ -33,7 +33,7 @@ export function registerAllSimulationKernels(): void {
 }
 
 export {
-  CrossingFinalizer, DEFERRING_CROSSINGS, computeSimulationStats, moveIsMaterialRemoving,
+  CrossingFinalizer, DEFERRING_CROSSINGS, assertCpuTopZAllocated, computeSimulationStats, moveIsMaterialRemoving,
   type ApplyMoveResult, type PackedReplayMoveStream, type PackedReplayTool, type ReplayWindowBounds,
 } from './replayKernel'
 

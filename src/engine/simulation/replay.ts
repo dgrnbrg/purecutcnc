@@ -29,6 +29,7 @@ import {
   CrossingFinalizer,
   DEFERRING_CROSSINGS,
   applyMoveToGrid,
+  assertCpuTopZAllocated,
   computeSimulationStats,
   moveIsMaterialRemoving,
 } from './tiledReplay'
@@ -51,13 +52,6 @@ export {
   type SweepScheduleDerivation,
   type SweepScheduleObserver,
 } from './tiledReplay'
-
-function assertCpuTopZAllocated(grid: SimulationGrid, caller: string): void {
-  const expected = grid.cols * grid.rows
-  if (expected > 0 && grid.topZ.length < expected) {
-    throw new Error(`${caller}: simulation grid topZ is unmaterialized (${grid.topZ.length} < ${expected})`)
-  }
-}
 
 /**
  * A static replay: every item's moves into the grid, then the edge crossings of

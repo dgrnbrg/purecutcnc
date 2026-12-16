@@ -38,7 +38,6 @@
  * and WebGL-unavailable sessions stay on `#29` CPU `replay.ts`.
  */
 
-import { effectiveFeed } from '../toolpaths/feed'
 import type { ToolpathMove } from '../toolpaths/types'
 import { EDGE_CROSSING_STRIDE } from './edgeCrossings'
 import { seedFlatRoundBarTopZ } from './grid'
@@ -46,7 +45,6 @@ import {
   MOVE_TABLE_MAX_TOOLS,
   WINNER_NONE,
   WINNER_UNKNOWN,
-  appendMoveTableEntry,
   extendMoveTable,
   moveTableToolSlot,
   packMoveTableTextureData,
@@ -55,8 +53,8 @@ import {
   type SimulationMoveTable,
 } from './moveTable'
 import {
-  interpolatePoint,
-  moveLength,
+  MoveTimelineCursor,
+  buildPlaybackTableIndex,
   subdivideMoves,
   type PlaybackOptions,
   type PlaybackPose,
@@ -1787,15 +1785,7 @@ export function createGpuPlaybackDriver(
   if (slot < 0) {
     return null
   }
-  const tableIndex = new Int32Array(moves.length)
-  for (let i = 0; i < moves.length; i += 1) {
-    tableIndex[i] = isMaterialCuttingMove(moves[i]) ? appendMoveTableEntry(table, moves[i], slot) : -1
-  }
-  let next = table.count
-  for (let i = moves.length - 1; i >= 0; i -= 1) {
-    if (tableIndex[i] < 0) tableIndex[i] = next
-    else next = tableIndex[i]
-  }
+  const tableIndex = buildPlaybackTableIndex(moves, table, slot)
 
   const liveGrid: SimulationGrid = {
     ...baseGrid,
@@ -1824,53 +1814,21 @@ export function createGpuPlaybackDriver(
     session.snapshotBase()
   }
 
-  const totalPathLength = moves.reduce((sum, m) => sum + moveLength(m), 0)
-  const referenceFeed = options.referenceFeedPerSecond && options.referenceFeedPerSecond > 0
-    ? options.referenceFeedPerSecond
-    : 0
-  const plungeFeed = options.plungeFeedPerSecond && options.plungeFeedPerSecond > 0
-    ? options.plungeFeedPerSecond
-    : 0
-
-  let moveIndex = 0
-  let moveFraction = 0
-  let distanceTraveled = 0
-  let finished = moves.length === 0
-
-  const feedRatioForMove = (move: ToolpathMove): number => {
-    if (referenceFeed <= 0 || move.kind === 'rapid') return 1
-    if (move.kind === 'plunge' && plungeFeed <= 0) return 1
-    const feed = effectiveFeed(move.kind, move.feedScale, referenceFeed, plungeFeed)
-    return Math.max(feed / referenceFeed, 1e-3)
-  }
-
-  const advanceToNextMove = (): void => {
-    moveIndex += 1
-    moveFraction = 0
-    if (moveIndex >= moves.length) {
-      moveIndex = Math.max(0, moves.length - 1)
-      moveFraction = moves.length > 0 ? 1 : 0
-      finished = true
-    }
-  }
-
-  const getWinnerProgress = (): { index: number; fraction: number } => {
-    if (finished || tableIndex.length === 0) return { index: table.count, fraction: 1 }
-    const idx = tableIndex[moveIndex]
-    return { index: idx, fraction: isMaterialCuttingMove(moves[moveIndex]) ? moveFraction : 0 }
-  }
+  const cursor = new MoveTimelineCursor(moves, options)
+  const getWinnerProgress = (): { index: number; fraction: number } =>
+    cursor.getWinnerProgress(tableIndex, table.count)
 
   const syncGpuToCurrentProgress = (): void => {
-    if (finished) {
+    if (cursor.finished) {
       session.executeTo(table.count - 1, 1)
       return
     }
     if (moves.length === 0) return
-    const idx = tableIndex[moveIndex]
-    const cutting = isMaterialCuttingMove(moves[moveIndex])
+    const idx = tableIndex[cursor.moveIndex]
+    const cutting = isMaterialCuttingMove(moves[cursor.moveIndex])
     if (cutting) {
-      if (moveFraction > 1e-9) {
-        session.executeTo(idx, moveFraction)
+      if (cursor.moveFraction > 1e-9) {
+        session.executeTo(idx, cursor.moveFraction)
       } else if (idx > baseCount) {
         session.executeTo(idx - 1, 1)
       } else {
@@ -1884,35 +1842,7 @@ export function createGpuPlaybackDriver(
   }
 
   const step = (amount: number, feedScaled: boolean): boolean => {
-    if (finished || amount <= 0) return false
-    let remaining = amount
-    let changed = false
-
-    while (remaining > 0 && !finished) {
-      const move = moves[moveIndex]
-      const length = moveLength(move)
-      if (length <= 1e-9) {
-        if (isMaterialCuttingMove(move)) changed = true
-        advanceToNextMove()
-        continue
-      }
-      const ratio = feedScaled ? feedRatioForMove(move) : 1
-      const available = length * (1 - moveFraction)
-      const budgetToFinish = available / ratio
-      if (remaining >= budgetToFinish - 1e-9) {
-        if (isMaterialCuttingMove(move)) changed = true
-        distanceTraveled += available
-        remaining -= budgetToFinish
-        advanceToNextMove()
-      } else {
-        const geometric = remaining * ratio
-        moveFraction += geometric / length
-        distanceTraveled += geometric
-        if (isMaterialCuttingMove(move)) changed = true
-        remaining = 0
-      }
-    }
-
+    const changed = cursor.step(amount, feedScaled)
     if (changed) {
       syncGpuToCurrentProgress()
     }
@@ -1922,67 +1852,36 @@ export function createGpuPlaybackDriver(
   return {
     liveGrid,
     moves,
-    totalPathLength,
+    totalPathLength: cursor.totalPathLength,
     session,
     advance(budget: number) {
       return step(budget, true)
     },
     seekToDistance(target: number) {
-      const clampedTarget = Math.max(0, Math.min(totalPathLength, target))
-      const delta = clampedTarget - distanceTraveled
-      if (delta > 0 && !finished) {
-        return step(delta, false)
-      }
-      if (delta >= -1e-9) return false
-      session.resetToBase()
-      moveIndex = 0
-      moveFraction = 0
-      distanceTraveled = 0
-      finished = moves.length === 0
-      if (clampedTarget > 0) {
-        step(clampedTarget, false)
-      }
-      return true
+      return cursor.seekToDistance(
+        target,
+        () => {
+          session.resetToBase()
+          cursor.reset()
+        },
+        (delta) => step(delta, false),
+      )
     },
     seekToFraction(fraction: number) {
-      return this.seekToDistance(fraction * totalPathLength)
+      return this.seekToDistance(fraction * cursor.totalPathLength)
     },
     reset() {
       session.resetToBase()
-      moveIndex = 0
-      moveFraction = 0
-      distanceTraveled = 0
-      finished = moves.length === 0
+      cursor.reset()
     },
     isFinished() {
-      return finished
+      return cursor.finished
     },
     getDistanceTraveled() {
-      return distanceTraveled
+      return cursor.distanceTraveled
     },
     getPose(): PlaybackPose {
-      if (moves.length === 0) return { x: 0, y: 0, z: 0, moveKind: null, feedScale: undefined }
-      if (finished) {
-        const last = moves[moves.length - 1]
-        return {
-          x: last.to.x,
-          y: last.to.y,
-          z: last.to.z,
-          moveKind: last.kind,
-          feedScale: last.feedScale,
-          ...(last.to.a !== undefined ? { a: last.to.a } : {}),
-        }
-      }
-      const move = moves[moveIndex]
-      const p = interpolatePoint(move, moveFraction)
-      return {
-        x: p.x,
-        y: p.y,
-        z: p.z,
-        moveKind: move.kind,
-        feedScale: move.feedScale,
-        ...(p.a !== undefined ? { a: p.a } : {}),
-      }
+      return cursor.getPose()
     },
     getWinnerProgress,
     dispose() {

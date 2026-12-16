@@ -33,7 +33,7 @@
 import * as THREE from 'three'
 import type { AroundFrame } from '../aroundFrame'
 import { createFlatRoundBarLowerHalf } from './flatRoundBarLowerHalf'
-import { isGpuDeferredGrid, materializeGpuDeferredGrid } from './gpuDeferredReplay'
+import { ensureMaterializedCpuGrid } from './gpuDeferredReplay'
 import {
   createHeightfieldTexture,
   createStockPlaneGeometries,
@@ -150,9 +150,7 @@ export function buildSimulationStockScene(
       },
     }
   } else {
-    if (isGpuDeferredGrid(grid) || grid.topZ.length === 0) {
-      materializeGpuDeferredGrid(grid)
-    }
+    ensureMaterializedCpuGrid(grid)
     const cpuHeightTex = createHeightfieldTexture(grid)
     heightfieldTexture = cpuHeightTex
     outline = frame === undefined ? createOutlineCorners(cpuHeightTex, grid) : null

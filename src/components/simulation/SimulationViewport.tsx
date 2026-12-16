@@ -31,7 +31,7 @@ import {
   updateHeightfieldTexture,
   uploadHeightfieldRegion,
 } from '../../engine/simulation/gpuMesh'
-import { isGpuDeferredGrid, materializeGpuDeferredGrid } from '../../engine/simulation/gpuDeferredReplay'
+import { ensureMaterializedCpuGrid, isGpuDeferredGrid } from '../../engine/simulation/gpuDeferredReplay'
 import type {
   GpuPlaybackDriver,
   GpuReplaySession,
@@ -51,7 +51,7 @@ import { WebglStatusOverlay } from '../viewport3d/WebglStatusOverlay'
 import { createOrbitControls, type OrbitControls } from '../viewport3d/orbitControls'
 import type { ViewPreset } from '../viewport3d/viewPresets'
 import { ViewPresetMenu } from '../viewport3d/ViewPresetMenu'
-import type { PlaybackPose } from '../../engine/simulation/playback'
+import type { PlaybackPose, PlaybackToolInfo } from '../../engine/simulation/playback'
 import type { FlatRoundBarDescriptor, SimulationGrid, SimulationResult } from '../../engine/simulation'
 import type { ToolpathMove } from '../../engine/toolpaths/types'
 import { effectiveFeed } from '../../engine/toolpaths/feed'
@@ -71,6 +71,34 @@ import { useLightExposure } from '../viewport3d/lightExposure'
 import { useVerifySceneObjects, verifyFindingBox, verifyKindColours, verifyTintColours } from './verifyScene'
 
 const EMPTY_PLAYBACK_POSE: PlaybackPose = { x: 0, y: 0, z: 0, moveKind: null, feedScale: undefined }
+
+function tryCreateViewportGpuContext<T>(
+  renderer: THREE.WebGLRenderer | null | undefined,
+  grid: SimulationGrid,
+  frame: AroundFrame | undefined,
+  squareBlankSide: number | undefined,
+  stockHasProfile: boolean,
+  flatRoundBar: FlatRoundBarDescriptor | undefined,
+  eligibilityOptions: { moveCount?: number; playbackTool?: PlaybackToolInfo },
+  create: (gl: WebGL2RenderingContext, recordWinners: boolean) => T | null,
+): T | null {
+  if (
+    frame
+    || squareBlankSide !== undefined
+    || (stockHasProfile && !grid.initialTopZ)
+    || !renderer
+  ) {
+    return null
+  }
+  const gl = renderer.getContext()
+  if (!(gl instanceof WebGL2RenderingContext) || gl.isContextLost()) {
+    return null
+  }
+  if (!canUseGpuSimulation(gl, grid, { flatRoundBar, ...eligibilityOptions })) {
+    return null
+  }
+  return create(gl, !flatRoundBar)
+}
 
 export interface SimulationPlaybackInput {
   /**
@@ -947,29 +975,26 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       return
     }
     let cancelled = false
-    const gl = renderer?.getContext()
-    const gpuSession = (
-      !verifyDisplay
-      && !frame
-      && squareBlankSideRef.current === undefined
-      && (!stockHasProfile || Boolean(grid.initialTopZ))
-      && renderer
-      && gl instanceof WebGL2RenderingContext
-      && !gl.isContextLost()
-      && grid.moveTable
-      && grid.moveTable.count > 0
-      && canUseGpuSimulation(gl, grid, { flatRoundBar: flatRoundBarRef.current })
-    )
-      ? createGpuReplaySession(gl, grid, {
-          outlinePassFragmentGlsl: OUTLINE_PASS_FRAGMENT_GLSL,
-          onResetGlState: () => renderer.state.reset(),
-          recordWinners: !flatRoundBarRef.current && !frame && squareBlankSideRef.current === undefined,
-        })
+    const gpuSession = !verifyDisplay && grid.moveTable && grid.moveTable.count > 0
+      ? tryCreateViewportGpuContext(
+          renderer,
+          grid,
+          frame,
+          squareBlankSideRef.current,
+          stockHasProfile,
+          flatRoundBarRef.current,
+          {},
+          (gl, recordWinners) => createGpuReplaySession(gl, grid, {
+            outlinePassFragmentGlsl: OUTLINE_PASS_FRAGMENT_GLSL,
+            onResetGlState: () => renderer!.state.reset(),
+            recordWinners,
+          }),
+        )
       : null
     if (gpuSession && grid.moveTable) {
       gpuSession.executeTo(grid.moveTable.count - 1, 1)
     } else if (isGpuDeferredGrid(grid) || grid.topZ.length === 0) {
-      const cpuStats = materializeGpuDeferredGrid(grid)
+      const cpuStats = ensureMaterializedCpuGrid(grid)
       setFallbackStaticStats(cpuStats ? { removedCellCount: cpuStats.removedCellCount, minTopZ: cpuStats.minTopZ } : null)
     }
     const built = buildSimulationStockScene(grid, color, frame, flatRoundBarRef.current, squareBlankSideRef.current, tint ?? undefined, gpuSession)
@@ -1212,7 +1237,6 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       if (cancelled) return
 
       const renderer = rendererRef.current
-      const gl = renderer?.getContext()
       const baseGrid = playbackInput.getBaseGrid()
       if (webglStatusRef.current === 'context-lost' && (isGpuDeferredGrid(baseGrid) || baseGrid.topZ.length === 0)) {
         setIsPlaybackBuilding(false)
@@ -1225,37 +1249,35 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
         ...(playbackInput.bowlTray ? { bowlTray: playbackInput.bowlTray } : {}),
         ...(playbackInput.taperedBall ? { taperedBall: playbackInput.taperedBall } : {}),
       }
-      const gpuDriver = (
-        !wrappedFrameRef.current
-        && squareBlankSideRef.current === undefined
-        && (!stockHasProfile || Boolean(baseGrid.initialTopZ))
-        && renderer
-        && gl instanceof WebGL2RenderingContext
-        && !gl.isContextLost()
-        && canUseGpuSimulation(gl, baseGrid, {
-          flatRoundBar: flatRoundBarRef.current,
+      const gpuDriver = tryCreateViewportGpuContext(
+        renderer,
+        baseGrid,
+        wrappedFrameRef.current,
+        squareBlankSideRef.current,
+        stockHasProfile,
+        flatRoundBarRef.current,
+        {
           moveCount: (baseGrid.moveTable?.count ?? 0) + playbackInput.moves.length,
           playbackTool,
-        })
+        },
+        (gl, recordWinners) => createGpuPlaybackDriver(
+          gl,
+          baseGrid,
+          playbackInput.moves,
+          playbackTool,
+          {
+            maxSegmentLength: playbackInput.maxSegmentLength,
+            referenceFeedPerSecond: playbackInput.feedPerSecond,
+            plungeFeedPerSecond: playbackInput.plungeFeedPerSecond,
+            outlinePassFragmentGlsl: OUTLINE_PASS_FRAGMENT_GLSL,
+            onResetGlState: () => renderer!.state.reset(),
+            recordWinners,
+          },
+        ),
       )
-        ? createGpuPlaybackDriver(
-            gl,
-            baseGrid,
-            playbackInput.moves,
-            playbackTool,
-            {
-              maxSegmentLength: playbackInput.maxSegmentLength,
-              referenceFeedPerSecond: playbackInput.feedPerSecond,
-              plungeFeedPerSecond: playbackInput.plungeFeedPerSecond,
-              outlinePassFragmentGlsl: OUTLINE_PASS_FRAGMENT_GLSL,
-              onResetGlState: () => renderer.state.reset(),
-              recordWinners: !flatRoundBarRef.current && !wrappedFrameRef.current && squareBlankSideRef.current === undefined,
-            },
-          )
-        : null
 
-      if (!gpuDriver && (isGpuDeferredGrid(baseGrid) || baseGrid.topZ.length === 0)) {
-        materializeGpuDeferredGrid(baseGrid)
+      if (!gpuDriver) {
+        ensureMaterializedCpuGrid(baseGrid)
       }
 
       const controller = gpuDriver ?? new PlaybackController(

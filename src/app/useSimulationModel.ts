@@ -19,11 +19,10 @@ import type { ToolpathWarning } from '../engine/toolpaths/warningCodes'
 import { findOperationTool } from '../toolPolicy'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { SimulationPlaybackInput, SimulationSetupView } from '../components/simulation/SimulationViewport'
-import type { FlatRoundBarDescriptor, SimulationGrid, SimulationReplayItem, SimulationResult } from '../engine/simulation'
+import type { FlatRoundBarDescriptor, SimulationGrid, SimulationResult } from '../engine/simulation'
 import {
-  buildGpuDeferredSimulationResult,
-  canDeferSimulationToGpu,
   isGpuDeferredGrid,
+  tryBuildGpuDeferredSimulationResult,
 } from '../engine/simulation/gpuDeferredReplay'
 import type { ComputeWorkerSource } from '../engine/computePool/protocol'
 import {
@@ -43,6 +42,7 @@ import {
   buildPriorReplayItems,
   computeSimulationResultAsync,
   priorReplayResult,
+  replayItemsForSimulationInput,
   simulationBuildOptions,
   visibleReplayOperations,
   type SimulationResultInput,
@@ -100,38 +100,6 @@ function createSimulationBrowserWorkerSource(): ComputeWorkerSource<unknown, unk
     ) as unknown as SimulationWorkerLike,
     availableParallelism,
   )
-}
-
-function replayItemsForSimulationInput(input: SimulationResultInput): {
-  readonly localProject: Project
-  readonly items: SimulationReplayItem[]
-  readonly options: ReturnType<typeof simulationBuildOptions>
-} {
-  const localProject = input.setupInput?.project ?? input.project
-  const localPaths = input.setupInput?.toolpaths ?? NO_PATHS
-  const options = simulationBuildOptions(input.setupInput, input.simulationDetailCells)
-  const ops = input.simulationMode === 'selected'
-    ? (input.selectedInSetup ? [input.selectedInSetup] : [])
-    : visibleReplayOperations(localProject, input.setupInput?.operations ?? [])
-  const items: SimulationReplayItem[] = []
-  for (const op of ops) {
-    const toolpath = input.simulationMode === 'visible' && input.paths === null ? null : localPaths.get(op.id) ?? null
-    const toolRecord = toolpath ? findOperationTool(localProject, op) : null
-    if (!toolpath || !toolRecord) continue
-    const norm = normalizeToolForProject(toolRecord, localProject)
-    items.push({
-      operationId: op.id,
-      operationName: op.name,
-      toolRef: toolRecord.id,
-      toolType: toolRecord.type,
-      toolRadius: norm.radius,
-      vBitAngle: norm.vBitAngle,
-      ...(norm.bowlTray ? { bowlTray: norm.bowlTray } : {}),
-      ...(norm.taperedBall ? { taperedBall: norm.taperedBall } : {}),
-      toolpath,
-    })
-  }
-  return { localProject, items, options }
 }
 
 /**
@@ -484,8 +452,9 @@ export function useSimulationModel({
         await new Promise<void>((resolve) => { setTimeout(resolve, 0) })
         if (cancelled || controller.signal.aborted || buildEpoch !== requestEpochRef.current) return
         const activeGl = getGpuReplayContextRef.current?.() ?? gpuGl
-        if (canDeferSimulationToGpu(activeGl, packed.localProject, packed.items, packed.options)) {
-          commitResult(buildGpuDeferredSimulationResult(packed.localProject, packed.items, packed.options))
+        const deferred = tryBuildGpuDeferredSimulationResult(activeGl, packed.localProject, packed.items, packed.options)
+        if (deferred) {
+          commitResult(deferred)
           return
         }
         if (workerSource !== null) {
@@ -563,9 +532,12 @@ export function useSimulationModel({
     const needsAsyncMaterialize = selectedIsProfiled && existingBase !== null && isGpuDeferredGrid(existingBase.grid)
     if (existingBase !== null) {
       if (!needsAsyncMaterialize) return
-    } else if (!selectedIsProfiled && canDeferSimulationToGpu(gpuGl, currentSetupInput.project, priorItems, options)) {
-      replayCache.remember(baseKey, buildGpuDeferredSimulationResult(currentSetupInput.project, priorItems, options))
-      return
+    } else if (!selectedIsProfiled) {
+      const deferredBase = tryBuildGpuDeferredSimulationResult(gpuGl, currentSetupInput.project, priorItems, options)
+      if (deferredBase) {
+        replayCache.remember(baseKey, deferredBase)
+        return
+      }
     }
     if (workerSource === null && !needsAsyncMaterialize) return
 
