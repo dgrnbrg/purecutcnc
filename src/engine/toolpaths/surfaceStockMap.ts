@@ -24,8 +24,10 @@ import { operationChainPrefix } from '../operations/operationChains'
 import { setupForOperation } from '../setupOrientation'
 import type { HeightMap } from './finishSurfaceParallel'
 import type { ComputeJob, ComputeKernelInstance } from '../computePool/protocol'
+import { packToolpathCoords6 } from './packedMoveBuffers'
 import {
   SURFACE_KERNEL_IDS,
+  formatSurfaceToolSignature,
   runSurfaceKernelBatch,
   type SurfaceComputePoolProvider,
 } from './surfaceParallelKernels'
@@ -1006,18 +1008,7 @@ export async function buildSurfaceInProcessStockMapAsync(
       const indices = bandBuckets[b][passIndex]
       if (indices.length === 0) continue
       const moves = passes[passIndex].moves
-      const coords = new Float64Array(indices.length * 6)
-      for (let k = 0; k < indices.length; k += 1) {
-        const m = moves[indices[k]]
-        const off = k * 6
-        coords[off] = m.from.x
-        coords[off + 1] = m.from.y
-        coords[off + 2] = m.from.z
-        coords[off + 3] = m.to.x
-        coords[off + 4] = m.to.y
-        coords[off + 5] = m.to.z
-      }
-      passCoords.push({ passIndex, coords })
+      passCoords.push({ passIndex, coords: packToolpathCoords6(moves, indices) })
     }
     if (passCoords.length === 0) continue
     jobs.push({
@@ -1048,10 +1039,8 @@ export async function buildSurfaceInProcessStockMapAsync(
   const toolsSig = setup.tools
     .map((t) => {
       const bt = t.bowlTray
-      const tb = t.taperedBall
       const btSig = bt ? `${bt.radius},${bt.cornerRadius},${bt.flatRadius},${bt.cuttingLength}` : 'none'
-      const tbSig = tb ? `${tb.outerRadius},${tb.tipRadius},${tb.taperAngle},${tb.cuttingLength ?? 0}` : 'none'
-      return `${t.type}:${t.diameter}:${t.radius}:${t.vBitAngle ?? 'none'}:${t.cuttingLength ?? 'none'}:${btSig}:${tbSig}`
+      return `${formatSurfaceToolSignature(t)}:${t.cuttingLength ?? 'none'}:${btSig}`
     })
     .join(';')
   const setupSig = `${setup.width}x${setup.fullHeight}:${setup.originX}:${setup.originY}:${setup.cellSize}:${setup.initialStockZ}:${setup.stockFloorZ}:${toolsSig}`

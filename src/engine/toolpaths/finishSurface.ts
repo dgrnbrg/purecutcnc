@@ -1373,6 +1373,55 @@ function runFinishSurfaceToolpathPipeline(
     }
   }
 
+  function applyChipLoadTail(
+    initialMoves: ToolpathMove[],
+    feedInputs: ReturnType<typeof buildFeedInputs>,
+    feedHeightMap: HeightMap | null | undefined,
+    feedStockMap: SurfaceInProcessStockMap | null | undefined,
+  ):
+    | { readonly aborted: PocketToolpathResult }
+    | { readonly aborted?: undefined; readonly moves: ToolpathMove[]; readonly chipLoadRatioBuffer: Uint8Array | undefined } {
+    const machineForFeed = options?.machine !== undefined
+      ? options.machine
+      : getActiveMachineDefinition(project)
+    const chipLoadRes = applyFinishSurfaceChipLoadFeed({
+      moves: initialMoves,
+      operation,
+      tool,
+      toolDefaultChipLoad,
+      units: project.meta.units,
+      machine: machineForFeed,
+      heightMap: feedHeightMap ?? undefined,
+      stockMap: feedStockMap ?? undefined,
+      precedingStockToLeaveAxial: feedInputs.precedingAxialLeave,
+      nominalStepover: feedInputs.nominalSpacing,
+      aeAtMove: feedInputs.aeAtMove,
+    })
+    appendAll(warnings, chipLoadRes.warnings)
+    if (!chipLoadRes.valid) {
+      return {
+        aborted: {
+          operationId: operation.id,
+          moves: [],
+          warnings,
+          bounds: null,
+          stepLevels: [],
+        },
+      }
+    }
+    return { moves: chipLoadRes.moves, chipLoadRatioBuffer: chipLoadRes.moveChipLoadRatio }
+  }
+
+  function resolvePrecedingPassTools(precedingOps: readonly Operation[]) {
+    const resolved: Array<{ readonly op: Operation; readonly tool: NormalizedTool }> = []
+    for (const precedingOp of precedingOps) {
+      const precedingToolRecord = findOperationTool(project, precedingOp)
+      if (!precedingToolRecord) continue
+      resolved.push({ op: precedingOp, tool: normalizeToolForProject(precedingToolRecord, project) })
+    }
+    return resolved
+  }
+
   async function runAsyncPhase(
     pool: SurfaceComputePoolProvider,
     batchContextKey: string | undefined,
@@ -1458,10 +1507,7 @@ function runFinishSurfaceToolpathPipeline(
         let resolvedPriorPasses = options?.priorPasses
         if (resolvedPriorPasses === undefined && feedInputs.precedingOpsForFeed.length > 0) {
           const built: SurfaceStockSourcePass[] = []
-          for (const precedingOp of feedInputs.precedingOpsForFeed) {
-            const precedingToolRecord = findOperationTool(project, precedingOp)
-            if (!precedingToolRecord) continue
-            const precedingTool = normalizeToolForProject(precedingToolRecord, project)
+          for (const { op: precedingOp, tool: precedingTool } of resolvePrecedingPassTools(feedInputs.precedingOpsForFeed)) {
             const precedingResult = precedingOp.kind === 'rough_surface'
               ? await generateRoughSurfaceToolpathAsync(project, precedingOp, undefined, undefined, {
                   surfaceBatchPool: pool,
@@ -1491,34 +1537,10 @@ function runFinishSurfaceToolpathPipeline(
         }
       }
 
-      const machineForFeed = options?.machine !== undefined
-        ? options.machine
-        : getActiveMachineDefinition(project)
-      const chipLoadRes = applyFinishSurfaceChipLoadFeed({
-        moves: finalMoves,
-        operation,
-        tool,
-        toolDefaultChipLoad,
-        units: project.meta.units,
-        machine: machineForFeed,
-        heightMap: feedHeightMap,
-        stockMap: feedStockMap,
-        precedingStockToLeaveAxial: feedInputs.precedingAxialLeave,
-        nominalStepover: feedInputs.nominalSpacing,
-        aeAtMove: feedInputs.aeAtMove,
-      })
-      appendAll(warnings, chipLoadRes.warnings)
-      if (!chipLoadRes.valid) {
-        return {
-          operationId: operation.id,
-          moves: [],
-          warnings,
-          bounds: null,
-          stepLevels: [],
-        }
-      }
-      finalMoves = chipLoadRes.moves
-      chipLoadRatioBuffer = chipLoadRes.moveChipLoadRatio
+      const chipLoadOutcome = applyChipLoadTail(finalMoves, feedInputs, feedHeightMap, feedStockMap)
+      if (chipLoadOutcome.aborted) return chipLoadOutcome.aborted
+      finalMoves = chipLoadOutcome.moves
+      chipLoadRatioBuffer = chipLoadOutcome.chipLoadRatioBuffer
     }
 
     let ballContactTelemetry: BallContactTelemetry | undefined
@@ -1605,10 +1627,7 @@ function runFinishSurfaceToolpathPipeline(
       let resolvedPriorPasses = options?.priorPasses
       if (resolvedPriorPasses === undefined && feedInputs.precedingOpsForFeed.length > 0) {
         const built: SurfaceStockSourcePass[] = []
-        for (const precedingOp of feedInputs.precedingOpsForFeed) {
-          const precedingToolRecord = findOperationTool(project, precedingOp)
-          if (!precedingToolRecord) continue
-          const precedingTool = normalizeToolForProject(precedingToolRecord, project)
+        for (const { op: precedingOp, tool: precedingTool } of resolvePrecedingPassTools(feedInputs.precedingOpsForFeed)) {
           const precedingResult = precedingOp.kind === 'rough_surface'
             ? generateRoughSurfaceToolpath(project, precedingOp)
             : generateSurfaceCleanToolpath(project, precedingOp)
@@ -1625,34 +1644,10 @@ function runFinishSurfaceToolpathPipeline(
       }
     }
 
-    const machineForFeed = options?.machine !== undefined
-      ? options.machine
-      : getActiveMachineDefinition(project)
-    const chipLoadRes = applyFinishSurfaceChipLoadFeed({
-      moves: finalMoves,
-      operation,
-      tool,
-      toolDefaultChipLoad,
-      units: project.meta.units,
-      machine: machineForFeed,
-      heightMap: feedHeightMap,
-      stockMap: feedStockMap,
-      precedingStockToLeaveAxial: feedInputs.precedingAxialLeave,
-      nominalStepover: feedInputs.nominalSpacing,
-      aeAtMove: feedInputs.aeAtMove,
-    })
-    appendAll(warnings, chipLoadRes.warnings)
-    if (!chipLoadRes.valid) {
-      return {
-        operationId: operation.id,
-        moves: [],
-        warnings,
-        bounds: null,
-        stepLevels: [],
-      }
-    }
-    finalMoves = chipLoadRes.moves
-    chipLoadRatioBuffer = chipLoadRes.moveChipLoadRatio
+    const chipLoadOutcome = applyChipLoadTail(finalMoves, feedInputs, feedHeightMap, feedStockMap)
+    if (chipLoadOutcome.aborted) return chipLoadOutcome.aborted
+    finalMoves = chipLoadOutcome.moves
+    chipLoadRatioBuffer = chipLoadOutcome.chipLoadRatioBuffer
   }
 
   let ballContactTelemetry: BallContactTelemetry | undefined

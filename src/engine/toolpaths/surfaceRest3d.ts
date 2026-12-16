@@ -839,16 +839,25 @@ function finalizeSurfaceRest3dPlan(
   }
 }
 
-export function planSurfaceRest3d(params: PlanSurfaceRest3DParams): SurfaceRest3DPlanWithPaths {
+function prepareSurfaceRest3dSetup(params: PlanSurfaceRest3DParams): {
+  readonly width: number
+  readonly height: number
+  readonly originX: number
+  readonly originY: number
+  readonly cellSize: number
+  readonly rDetail: number
+  readonly sFlatDetail: number
+  readonly restMinResidual: number
+  readonly autoBlendOverlap: number
+  readonly emptyPlan: SurfaceRest3DPlanWithPaths | null
+} {
   const {
     heightMap,
-    stockMap,
     detailTool,
     prevToolTipRadius,
     operation,
     units,
     machinableDomain,
-    finalCutZAt,
     prevOperation,
     prevTool,
     effectiveScallopHeight: explicitScallopHeight,
@@ -875,15 +884,45 @@ export function planSurfaceRest3d(params: PlanSurfaceRest3DParams): SurfaceRest3
     units,
   })
 
-  if (machinableDomain.length === 0 || width <= 0 || height <= 0) {
-    return {
-      restRegions: [],
-      restClipperPaths: [],
-      maxResidualDepth: 0,
-      peelPassCount: 1,
-      autoBlendOverlap,
-    }
+  const emptyPlan = machinableDomain.length === 0 || width <= 0 || height <= 0
+    ? {
+        restRegions: [],
+        restClipperPaths: [],
+        maxResidualDepth: 0,
+        peelPassCount: 1,
+        autoBlendOverlap,
+      }
+    : null
+
+  return {
+    width,
+    height,
+    originX,
+    originY,
+    cellSize,
+    rDetail,
+    sFlatDetail,
+    restMinResidual,
+    autoBlendOverlap,
+    emptyPlan,
   }
+}
+
+export function planSurfaceRest3d(params: PlanSurfaceRest3DParams): SurfaceRest3DPlanWithPaths {
+  const { heightMap, stockMap, machinableDomain, finalCutZAt } = params
+  const {
+    width,
+    height,
+    originX,
+    originY,
+    cellSize,
+    sFlatDetail,
+    restMinResidual,
+    autoBlendOverlap,
+    emptyPlan,
+  } = prepareSurfaceRest3dSetup(params)
+
+  if (emptyPlan) return emptyPlan
 
   const domainMask = new Uint8Array(width * height)
   markDomainMask(domainMask, width, height, originX, originY, cellSize, machinableDomain)
@@ -945,49 +984,20 @@ export async function planSurfaceRest3dAsync(
     return planSurfaceRest3d(params)
   }
 
+  const { heightMap, stockMap, detailTool, machinableDomain, operation } = params
   const {
-    heightMap,
-    stockMap,
-    detailTool,
-    prevToolTipRadius,
-    operation,
-    units,
-    machinableDomain,
-    prevOperation,
-    prevTool,
-    effectiveScallopHeight: explicitScallopHeight,
-  } = params
-
-  const { width, height, originX, originY, cellSize } = heightMap
-  const rDetail = effectiveToolTipRadius(detailTool)
-  const sFlatDetail = finishScallopSpacing(operation, detailTool)
-    ?? Math.max(1e-3, (operation.stepover ?? 0.5) * (2 * rDetail))
-  const sMaxDetail = Math.min(0.90 * rDetail, 3.0 * sFlatDetail)
-
-  const detailScallop = operationEffectiveScallopHeight(operation, detailTool)
-  const prevScallop = prevOperation && prevTool
-    ? operationEffectiveScallopHeight(prevOperation, prevTool)
-    : 0
-  const effectiveScallopHeight = explicitScallopHeight ?? Math.max(detailScallop, prevScallop)
-
-  const { restMinResidual, autoBlendOverlap } = computeAutoBlendOverlap({
-    prevTipRadius: prevToolTipRadius,
-    detailTipRadius: rDetail,
-    detailMaxStepover: sMaxDetail,
-    effectiveScallopHeight,
+    width,
+    height,
+    originX,
+    originY,
     cellSize,
-    units,
-  })
+    sFlatDetail,
+    restMinResidual,
+    autoBlendOverlap,
+    emptyPlan,
+  } = prepareSurfaceRest3dSetup(params)
 
-  if (machinableDomain.length === 0 || width <= 0 || height <= 0) {
-    return {
-      restRegions: [],
-      restClipperPaths: [],
-      maxResidualDepth: 0,
-      peelPassCount: 1,
-      autoBlendOverlap,
-    }
-  }
+  if (emptyPlan) return emptyPlan
 
   const domainMask = new Uint8Array(width * height)
   markDomainMask(domainMask, width, height, originX, originY, cellSize, machinableDomain)

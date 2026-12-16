@@ -34,29 +34,56 @@ export interface PackedToolpathMoves {
   readonly moveSources?: Array<readonly [number, string]>
 }
 
+function writePackedMoveCoords6(
+  out: Float64Array,
+  slot: number,
+  m: ToolpathMove,
+): void {
+  const off = slot * 6
+  out[off] = m.from.x
+  out[off + 1] = m.from.y
+  out[off + 2] = m.from.z
+  out[off + 3] = m.to.x
+  out[off + 4] = m.to.y
+  out[off + 5] = m.to.z
+}
+
 /**
- * Pack `ToolpathMove[]` into compact stride-6 `(from.xyz, to.xyz)` buffers
- * for worker transfer when moves carry no per-move feedScale/arcChordError.
+ * Pack `ToolpathMove[]` (or `[startIndex, endIndex)` slice) into compact stride-6
+ * `(from.xyz, to.xyz)` buffers for worker transfer when moves carry no per-move
+ * feedScale/arcChordError.
  */
-export function packToolpathMoves6(moves: readonly ToolpathMove[]): {
+export function packToolpathMoves6(
+  moves: readonly ToolpathMove[],
+  startIndex = 0,
+  endIndex = moves.length,
+): {
   readonly packedKinds: Uint8Array
   readonly packedCoords: Float64Array
 } {
-  const n = moves.length
+  const n = Math.max(0, endIndex - startIndex)
   const packedKinds = new Uint8Array(n)
   const packedCoords = new Float64Array(n * 6)
   for (let i = 0; i < n; i += 1) {
-    const m = moves[i]
+    const m = moves[startIndex + i]
     packedKinds[i] = moveKindToCode(m.kind)
-    const off = i * 6
-    packedCoords[off] = m.from.x
-    packedCoords[off + 1] = m.from.y
-    packedCoords[off + 2] = m.from.z
-    packedCoords[off + 3] = m.to.x
-    packedCoords[off + 4] = m.to.y
-    packedCoords[off + 5] = m.to.z
+    writePackedMoveCoords6(packedCoords, i, m)
   }
   return { packedKinds, packedCoords }
+}
+
+/**
+ * Pack stride-6 `(from.xyz, to.xyz)` coordinates for selected indices in `moves`.
+ */
+export function packToolpathCoords6(
+  moves: readonly ToolpathMove[],
+  indices: readonly number[],
+): Float64Array {
+  const coords = new Float64Array(indices.length * 6)
+  for (let k = 0; k < indices.length; k += 1) {
+    writePackedMoveCoords6(coords, k, moves[indices[k]])
+  }
+  return coords
 }
 
 /**

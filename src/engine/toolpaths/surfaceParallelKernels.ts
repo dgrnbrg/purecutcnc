@@ -196,7 +196,13 @@ export const EMPTY_SURFACE_FLOOR_CONTEXT: SurfaceFloorConstraintContext = {
   relatedSubtracts: [],
 }
 
-export function formatSurfaceToolSignature(tool: NormalizedTool): string {
+export function formatSurfaceToolSignature(tool: {
+  readonly type: string
+  readonly diameter: number
+  readonly radius: number
+  readonly vBitAngle?: number | null
+  readonly taperedBall?: NormalizedTool['taperedBall']
+}): string {
   const tb = tool.taperedBall
   return `${tool.type}:${tool.diameter}:${tool.radius}:${tool.vBitAngle ?? 'none'}:${tb ? `${tb.outerRadius},${tb.tipRadius},${tb.taperAngle},${tb.cuttingLength ?? 0}` : 'none'}`
 }

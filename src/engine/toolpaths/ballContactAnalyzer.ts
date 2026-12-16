@@ -32,8 +32,10 @@ import {
   type FinishSurfaceParallelCacheHost,
   type HeightMap,
 } from './finishSurfaceParallel'
+import { packToolpathMoves6 } from './packedMoveBuffers'
 import {
   SURFACE_KERNEL_IDS,
+  formatSurfaceToolSignature,
   runSurfaceKernelBatch,
   type SurfaceComputePoolProvider,
 } from './surfaceParallelKernels'
@@ -711,7 +713,7 @@ function evaluateBallContactPacked(
   const sampleStep = Math.max(heightMap.cellSize, 0.5 * rTip)
 
   for (let i = 0; i < count; i += 1) {
-    if (kinds[i] === 0) continue
+    if (kinds[i] <= 1) continue
     const off = i * 6
     const fromX = coords[off]
     const fromY = coords[off + 1]
@@ -1084,23 +1086,10 @@ function prepareBallContactChunks(
   const jobs: ComputeJob<BallContactChunkJob>[] = []
   for (let start = 0; start < moves.length; start += chunkSize) {
     const end = Math.min(moves.length, start + chunkSize)
-    const count = end - start
-    const kinds = new Uint8Array(count)
-    const coords = new Float64Array(count * 6)
-    for (let k = 0; k < count; k += 1) {
-      const m = moves[start + k]
-      kinds[k] = m.kind === 'rapid' || m.kind === 'plunge' ? 0 : 1
-      const off = k * 6
-      coords[off] = m.from.x
-      coords[off + 1] = m.from.y
-      coords[off + 2] = m.from.z
-      coords[off + 3] = m.to.x
-      coords[off + 4] = m.to.y
-      coords[off + 5] = m.to.z
-    }
+    const { packedKinds, packedCoords } = packToolpathMoves6(moves, start, end)
     jobs.push({
       jobIndex: jobs.length,
-      payload: { startIndex: start, kinds, coords },
+      payload: { startIndex: start, kinds: packedKinds, coords: packedCoords },
     })
   }
 
@@ -1217,9 +1206,7 @@ export async function analyzeBallContactAsync(
 
   const { tool, priorStockMap } = input
   const priorSig = priorStockMap ? exactTypedViewSignature(priorStockMap) : 'none'
-  const tb = tool.taperedBall
-  const taperedSig = tb ? `${tb.outerRadius}:${tb.tipRadius}:${tb.taperAngle}:${tb.cuttingLength ?? 0}` : 'none'
-  const setupSig = `${fingerprintHeightMap(heightMap)}:${tool.type}:${tool.diameter}:${tool.radius}:${tool.cuttingLength ?? 'none'}:${taperedSig}:${prepared.setup.stockTopZ}:${Boolean(input.isRestOperation)}:${Boolean(input.hasPrecedingRough)}:${prepared.setup.computeRemainingStockRatio}:${priorSig}`
+  const setupSig = `${fingerprintHeightMap(heightMap)}:${formatSurfaceToolSignature(tool)}:${tool.cuttingLength ?? 'none'}:${prepared.setup.stockTopZ}:${Boolean(input.isRestOperation)}:${Boolean(input.hasPrecedingRough)}:${prepared.setup.computeRemainingStockRatio}:${priorSig}`
   const resolvedContextKey = options.contextKey
     ? `${options.contextKey}|bc:${setupSig}`
     : `ball-contact:${setupSig}`

@@ -226,8 +226,7 @@ export function buildRestDropContextKey(
 ): string {
   const meshFp = exactMeshBufferFingerprint(dropSetup.positions, dropSetup.index)
   const hmFp = fingerprintHeightMap(dropSetup.heightMap)
-  const tb = dropSetup.tool.taperedBall
-  const toolSig = `${dropSetup.tool.type}:${dropSetup.tool.diameter}:${dropSetup.tool.radius}:${dropSetup.tool.vBitAngle ?? 'none'}:${tb ? `${tb.outerRadius},${tb.tipRadius},${tb.taperAngle},${tb.cuttingLength ?? 0}` : 'none'}`
+  const toolSig = formatSurfaceToolSignature(dropSetup.tool)
   const extraSig = JSON.stringify({
     axialLeave: dropSetup.axialLeave,
     floor: dropSetup.floor,

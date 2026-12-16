@@ -88,6 +88,7 @@ import type { FinishModelSurface } from './finishModelSurface'
 import type { ComputeJob, ComputeKernelInstance } from '../computePool/protocol'
 import {
   SURFACE_KERNEL_IDS,
+  createChunkedSurfaceJobs,
   runSurfaceKernelBatch,
   type SurfaceComputePoolProvider,
 } from './surfaceParallelKernels'
@@ -919,16 +920,7 @@ export function createWaterlineBandKernelInstance(
 }
 
 function batchWaterlineBandJobs(tasks: readonly WaterlineBandTask[]): ComputeJob<WaterlineBandWorkerJob>[] {
-  if (tasks.length === 0) return []
-  const batchSize = Math.max(1, Math.ceil(tasks.length / 24))
-  const jobs: ComputeJob<WaterlineBandWorkerJob>[] = []
-  for (let start = 0; start < tasks.length; start += batchSize) {
-    jobs.push({
-      jobIndex: jobs.length,
-      payload: { tasks: tasks.slice(start, start + batchSize) },
-    })
-  }
-  return jobs
+  return createChunkedSurfaceJobs(tasks, 24, (chunk) => ({ tasks: chunk }))
 }
 
 function chargeWaterlineSliceBudget(
@@ -3419,8 +3411,9 @@ function runFinishSurfaceWaterlinePipeline(
     const sliceContextKey = `${baseContextKey}|wl-slice|${meshFingerprint}|tol=${sliceDecimationTolerance}|eb=${effectiveBottom}|top=${modelTopZ}|eps=${sliceSampleEpsilon}|lim=${sliceBudget.limit}`
     const offsetContextKey = `${baseContextKey}|wl-offset|to=${toolOffset}`
     const runSliceBatchAsync = async (): Promise<{ moves: ToolpathMove[]; stepLevels: Set<number> }> => {
-      if (sortedCoarseZs.length > 0) {
-        const jobs: ComputeJob<WaterlineSliceWorkerJob>[] = sortedCoarseZs.map((z, idx) => ({
+      const runAndRecordSlices = async (zs: readonly number[]): Promise<void> => {
+        if (zs.length === 0) return
+        const jobs: ComputeJob<WaterlineSliceWorkerJob>[] = zs.map((z, idx) => ({
           jobIndex: idx,
           payload: { z },
         }))
@@ -3445,6 +3438,8 @@ function runFinishSurfaceWaterlinePipeline(
           if (sliceBudget.exceeded) break
         }
       }
+
+      await runAndRecordSlices(sortedCoarseZs)
       if (sliceBudget.exceeded) return refuseMeshTooDense(sliceBudget, warnings)
 
       if (taperedBallCoarseConfig) {
@@ -3456,32 +3451,7 @@ function runFinishSurfaceWaterlinePipeline(
         if (!sliceBudget.exceeded && sliceBudget.maxSlice < 2000) {
           const envelopeZs = buildEnvelopeSliceZs(sortedCoarseZs, tb.bottomZ, tb.topZ, dzEnv)
           const missingZs = envelopeZs.filter((z) => !preSlicedMeshByKey.has(waterlineZKey(z)))
-          if (missingZs.length > 0) {
-            const envJobs: ComputeJob<WaterlineSliceWorkerJob>[] = missingZs.map((z, idx) => ({
-              jobIndex: idx,
-              payload: { z },
-            }))
-            const envResults = await runSurfaceKernelBatch(
-              pool,
-              SURFACE_KERNEL_IDS.waterlineSlices,
-              sliceSetup,
-              envJobs,
-              createWaterlineSliceKernelInstance,
-              { contextKey: sliceContextKey, signal },
-            )
-            for (let i = 0; i < envResults.length; i += 1) {
-              const r = envResults[i].payload
-              if (sliceBudget.exceeded) break
-              if (r.z <= meshTopZ + sliceSampleEpsilon) {
-                chargeWaterlineSliceBudget(r.sliceVerts, sliceBudget, r.clampedZ)
-              }
-              if (!sliceBudget.exceeded) {
-                restoreCurveChords(r.meshPaths, r.meshPathChords)
-              }
-              preSlicedMeshByKey.set(waterlineZKey(r.z), sliceBudget.exceeded ? [] : r.meshPaths)
-              if (sliceBudget.exceeded) break
-            }
-          }
+          await runAndRecordSlices(missingZs)
         }
         if (sliceBudget.exceeded) return refuseMeshTooDense(sliceBudget, warnings)
         coarseLevelBuild = buildWaterlineLevels(effectiveStepLevels, sliceAtZ, toolOffset, sliceBudget, taperedBallCoarseConfig)

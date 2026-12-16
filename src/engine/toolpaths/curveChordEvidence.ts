@@ -195,6 +195,10 @@ function clipperChords(paths: readonly ClipperPath[]): IntChord[] {
   return chords
 }
 
+function gridCellKey(cx: number, cy: number): number {
+  return Math.imul(cx, 73856093) ^ Math.imul(cy, 19349663)
+}
+
 // Clipper creates new point objects. Reattach only an observed source chord
 // (in either direction), never extrapolate across two sampled chords.
 function matchClipperChords(paths: ClipperPath[], chords: IntChord[], gridTolerance = 0): void {
@@ -202,10 +206,9 @@ function matchClipperChords(paths: ClipperPath[], chords: IntChord[], gridTolera
   const width = Math.max(gridTolerance, 1)
   // A colliding cell only adds candidates, which the endpoint check rejects.
   const buckets = new Map<number, IntChord[]>()
-  const key = (x: number, y: number): number => Math.imul(x, 73856093) ^ Math.imul(y, 19349663)
   for (const chord of chords) {
     for (const directed of [chord, { ...chord, from: chord.to, to: chord.from }]) {
-      const cell = key(Math.floor(directed.from.X / width), Math.floor(directed.from.Y / width))
+      const cell = gridCellKey(Math.floor(directed.from.X / width), Math.floor(directed.from.Y / width))
       const bucket = buckets.get(cell)
       if (bucket) bucket.push(directed)
       else buckets.set(cell, [directed])
@@ -221,7 +224,7 @@ function matchClipperChords(paths: ClipperPath[], chords: IntChord[], gridTolera
       let bestError = Infinity
       for (let x = ix - range; x <= ix + range; x++) {
         for (let y = iy - range; y <= iy + range; y++) {
-          const bucket = buckets.get(key(x, y))
+          const bucket = buckets.get(gridCellKey(x, y))
           if (!bucket) continue
           for (const candidate of bucket) {
             const error = Math.max(
@@ -552,8 +555,6 @@ function attachGeometricRoundJoinChords(
   const minR = Math.max(0, absDelta - roundTol)
   const maxR = absDelta + roundTol
   const cellSize = Math.max(Math.ceil(maxR), 1)
-  const cellKey = (cx: number, cy: number): number => Math.imul(cx, 73856093) ^ Math.imul(cy, 19349663)
-
   const buckets = new Map<number, CornerArcCandidate[]>()
   let candidateCount = 0
 
@@ -586,7 +587,7 @@ function attachGeometricRoundJoinChords(
         turnSign,
         semicircle,
       }
-      const key = cellKey(Math.floor(v.X / cellSize), Math.floor(v.Y / cellSize))
+      const key = gridCellKey(Math.floor(v.X / cellSize), Math.floor(v.Y / cellSize))
       const bucket = buckets.get(key)
       if (bucket) bucket.push(candidate)
       else buckets.set(key, [candidate])
@@ -619,7 +620,7 @@ function attachGeometricRoundJoinChords(
 
       for (let gx = cx - 1; gx <= cx + 1; gx += 1) {
         for (let gy = cy - 1; gy <= cy + 1; gy += 1) {
-          const bucket = buckets.get(cellKey(gx, gy))
+          const bucket = buckets.get(gridCellKey(gx, gy))
           if (!bucket) continue
           for (let b = 0; b < bucket.length; b += 1) {
             const c = bucket[b]

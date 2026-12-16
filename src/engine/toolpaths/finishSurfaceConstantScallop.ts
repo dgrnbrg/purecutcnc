@@ -56,11 +56,14 @@ import type { RetainedMaterialBand, RetainedMaterialCheck } from './retainedMate
 import type { ComputeJob, ComputeJobResult, ComputeKernelInstance } from '../computePool/protocol'
 import {
   SURFACE_KERNEL_IDS,
+  createChunkedSurfaceJobs,
   createSurfaceSupportAndFloor,
+  formatSurfaceToolSignature,
   runSurfaceKernelBatch,
   type SurfaceComputePoolProvider,
   type SurfaceFloorConstraintContext,
 } from './surfaceParallelKernels'
+import { createHash64, formatHash64, mixFloat64Hash, mixU32Hash } from '../bufferHash'
 import type { FinishModelSurface } from './finishModelSurface'
 import { refineSurfacePathAtCliffs } from './surfacePathCliffs'
 import { buildExactCutterSupport, fingerprintHeightMap, type ExactCutterSupport } from './exactCutterSupport'
@@ -949,16 +952,7 @@ function prepareConstantScallopContext(
 function buildConstantScallopContourJobs(
   directedContours: readonly PlannedContour[],
 ): ComputeJob<ConstantScallopContourJob>[] {
-  if (directedContours.length === 0) return []
-  const batchSize = Math.max(1, Math.ceil(directedContours.length / 24))
-  const jobs: ComputeJob<ConstantScallopContourJob>[] = []
-  for (let start = 0; start < directedContours.length; start += batchSize) {
-    jobs.push({
-      jobIndex: jobs.length,
-      payload: { contours: directedContours.slice(start, start + batchSize) },
-    })
-  }
-  return jobs
+  return createChunkedSurfaceJobs(directedContours, 24, (contours) => ({ contours }))
 }
 
 function foldConstantScallopResults(
@@ -1088,15 +1082,23 @@ export async function generateFinishSurfaceConstantScallopAsync(
   }
   const meshFp = exactMeshBufferFingerprint(surface.mesh.positions, surface.mesh.index)
   const hmFp = fingerprintHeightMap(prepared.heightMap)
-  const tb = tool.taperedBall
-  const toolSig = `${tool.type}:${tool.diameter}:${tool.vBitAngle ?? 'none'}:${tb ? `${tb.tipRadius},${tb.taperAngle},${tb.cuttingLength}` : ''}`
+  const domainState = createHash64()
+  mixU32Hash(domainState, prepared.domain.length)
+  for (let p = 0; p < prepared.domain.length; p += 1) {
+    const path = prepared.domain[p]
+    mixU32Hash(domainState, path.length, p)
+    for (let i = 0; i < path.length; i += 1) {
+      mixFloat64Hash(domainState, path[i].X)
+      mixFloat64Hash(domainState, path[i].Y)
+    }
+  }
   const extraKey = JSON.stringify({
     axialLeave,
-    domain: prepared.domain,
+    domain: formatHash64(domainState),
     floor: parallelContext.floorContext,
     retainedBands: parallelContext.retainedBands,
   })
-  const contextKey = `cs:${parallelContext.contextKey ?? 'default'}:${meshFp}:${hmFp}:${toolSig}:${extraKey}`
+  const contextKey = `cs:${parallelContext.contextKey ?? 'default'}:${meshFp}:${hmFp}:${formatSurfaceToolSignature(tool)}:${extraKey}`
   const results = await runSurfaceKernelBatch(
     parallelContext.surfaceBatchPool,
     SURFACE_KERNEL_IDS.constantScallopContours,

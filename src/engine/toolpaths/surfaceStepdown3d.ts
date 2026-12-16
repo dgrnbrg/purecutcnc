@@ -77,6 +77,7 @@ const STEPDOWN_CLIPPER_OPTIONS: CurveClipperOptions = { useClipper2Wasm: true }
 import type { ComputeJob, ComputeKernelInstance } from '../computePool/protocol'
 import {
   SURFACE_KERNEL_IDS,
+  createChunkedSurfaceJobs,
   runSurfaceKernelBatch,
   type SurfaceComputePoolProvider,
 } from './surfaceParallelKernels'
@@ -462,16 +463,7 @@ export function createStepdownLevelKernelInstance(
 function batchStepdownLevelJobs(
   items: readonly StepdownLevelWorkItem[],
 ): ComputeJob<StepdownLevelWorkerJob>[] {
-  if (items.length === 0) return []
-  const batchSize = Math.max(1, Math.ceil(items.length / 24))
-  const jobs: ComputeJob<StepdownLevelWorkerJob>[] = []
-  for (let start = 0; start < items.length; start += batchSize) {
-    jobs.push({
-      jobIndex: jobs.length,
-      payload: { items: items.slice(start, start + batchSize) },
-    })
-  }
-  return jobs
+  return createChunkedSurfaceJobs(items, 24, (chunk) => ({ items: chunk }))
 }
 
 const Z_TOLERANCE = 1e-6
@@ -1609,6 +1601,61 @@ function runResolve3DSurfaceStepdownPipeline(
     envelopeProtectionLevels.length < 8
     || (allModelsHaveCachedSliceIndex && !hasAnyUndercutModel && envelopeProtectionLevels.length <= 16)
 
+  const runLocalSlices = (): {
+    sliceOutputs: StepdownSliceWorkerResult[]
+    targetSectionKeepOuts: ClipperPath[][]
+    neighbourSectionKeepOuts: ClipperPath[][]
+  } => {
+    const localSliceInstance = createStepdownSliceKernelInstance(sliceSetup, {
+      hosts: localSliceHosts,
+      skipChordSerialization: true,
+    })
+    try {
+      const sliceOutputs = localSliceInstance.run(sectionJobs).map((res) => res.payload)
+      const prepared = prepareUndercutPhaseJobs(sliceOutputs)
+      if (prepared.undercutJobs.length > 0) {
+        const undercutOutputs = localSliceInstance.run(prepared.undercutJobs).map((res) => res.payload)
+        mergeUndercutPhaseOutputs(sliceOutputs, undercutOutputs)
+      }
+      return {
+        sliceOutputs,
+        targetSectionKeepOuts: prepared.targetSectionKeepOuts,
+        neighbourSectionKeepOuts: prepared.neighbourSectionKeepOuts,
+      }
+    } finally {
+      localSliceInstance.dispose?.()
+    }
+  }
+
+  const runLocalLevels = (
+    workItems: readonly StepdownLevelWorkItem[],
+    finalDecimation: number,
+  ): Resolve3DSurfaceStepdownResult => {
+    const localLevelInstance = createStepdownLevelKernelInstance(levelSetup)
+    try {
+      const levelOutputs = workItems.length > 0
+        ? localLevelInstance.run([{ jobIndex: 0, payload: { items: workItems } }])[0].payload.items
+        : []
+      return assembleResolvedStepdown(levelOutputs, finalDecimation)
+    } finally {
+      localLevelInstance.dispose?.()
+    }
+  }
+
+  const restoreSlicePayload = (payload: StepdownSliceWorkerResult, undercut: boolean): StepdownSliceWorkerResult => {
+    for (let m = 0; m < payload.models.length; m += 1) {
+      const modelOut = payload.models[m]
+      if (undercut) {
+        if (modelOut.undercutShadow) {
+          restoreCurveChords(modelOut.undercutShadow.shadow, modelOut.undercutShadowChords)
+        }
+      } else {
+        restoreCurveChords(modelOut.section.paths, modelOut.sectionChords)
+      }
+    }
+    return payload
+  }
+
   if (runAsync && options?.surfaceBatchPool) {
     const pool = options.surfaceBatchPool
     const baseContextKey = options.contextKey ?? operation.id
@@ -1626,19 +1673,7 @@ function runResolve3DSurfaceStepdownPipeline(
       let neighbourSectionKeepOuts: ClipperPath[][]
 
       if (sliceLocallyInOneSweep) {
-        const localSliceInstance = createStepdownSliceKernelInstance(sliceSetup, {
-          hosts: localSliceHosts,
-          skipChordSerialization: true,
-        })
-        sliceOutputs = localSliceInstance.run(sectionJobs).map((res) => res.payload)
-        const prepared = prepareUndercutPhaseJobs(sliceOutputs)
-        targetSectionKeepOuts = prepared.targetSectionKeepOuts
-        neighbourSectionKeepOuts = prepared.neighbourSectionKeepOuts
-        if (prepared.undercutJobs.length > 0) {
-          const undercutOutputs = localSliceInstance.run(prepared.undercutJobs).map((res) => res.payload)
-          mergeUndercutPhaseOutputs(sliceOutputs, undercutOutputs)
-        }
-        localSliceInstance.dispose?.()
+        ;({ sliceOutputs, targetSectionKeepOuts, neighbourSectionKeepOuts } = runLocalSlices())
       } else {
         const sectionJobResults = await runSurfaceKernelBatch(
           pool,
@@ -1648,14 +1683,7 @@ function runResolve3DSurfaceStepdownPipeline(
           createStepdownSliceKernelInstance,
           { contextKey: sliceContextKey, signal },
         )
-        sliceOutputs = sectionJobResults.map((res) => {
-          const payload = res.payload
-          for (let m = 0; m < payload.models.length; m += 1) {
-            const modelOut = payload.models[m]
-            restoreCurveChords(modelOut.section.paths, modelOut.sectionChords)
-          }
-          return payload
-        })
+        sliceOutputs = sectionJobResults.map((res) => restoreSlicePayload(res.payload, false))
         const prepared = prepareUndercutPhaseJobs(sliceOutputs)
         targetSectionKeepOuts = prepared.targetSectionKeepOuts
         neighbourSectionKeepOuts = prepared.neighbourSectionKeepOuts
@@ -1668,16 +1696,7 @@ function runResolve3DSurfaceStepdownPipeline(
             createStepdownSliceKernelInstance,
             { contextKey: sliceContextKey, signal },
           )
-          const undercutOutputs = undercutJobResults.map((res) => {
-            const payload = res.payload
-            for (let m = 0; m < payload.models.length; m += 1) {
-              const modelOut = payload.models[m]
-              if (modelOut.undercutShadow) {
-                restoreCurveChords(modelOut.undercutShadow.shadow, modelOut.undercutShadowChords)
-              }
-            }
-            return payload
-          })
+          const undercutOutputs = undercutJobResults.map((res) => restoreSlicePayload(res.payload, true))
           mergeUndercutPhaseOutputs(sliceOutputs, undercutOutputs)
         }
       }
@@ -1694,12 +1713,7 @@ function runResolve3DSurfaceStepdownPipeline(
         folded.workItems.length >= 6 || totalWorkContourPoints >= 4000
 
       if (!dispatchStepdownLevelsToWorkers) {
-        const localLevelInstance = createStepdownLevelKernelInstance(levelSetup)
-        const levelOutputs = folded.workItems.length > 0
-          ? localLevelInstance.run([{ jobIndex: 0, payload: { items: folded.workItems } }])[0].payload.items
-          : []
-        localLevelInstance.dispose?.()
-        return assembleResolvedStepdown(levelOutputs, folded.finalDecimation)
+        return runLocalLevels(folded.workItems, folded.finalDecimation)
       }
 
       const levelJobs = batchStepdownLevelJobs(folded.workItems)
@@ -1724,23 +1738,8 @@ function runResolve3DSurfaceStepdownPipeline(
     })()
   }
 
-  const sliceInstance = createStepdownSliceKernelInstance(sliceSetup, {
-    hosts: localSliceHosts,
-    skipChordSerialization: true,
-  })
-  const sliceOutputs = sliceInstance.run(sectionJobs).map((res) => res.payload)
-  const { undercutJobs, targetSectionKeepOuts, neighbourSectionKeepOuts } = prepareUndercutPhaseJobs(sliceOutputs)
-  if (undercutJobs.length > 0) {
-    const undercutOutputs = sliceInstance.run(undercutJobs).map((res) => res.payload)
-    mergeUndercutPhaseOutputs(sliceOutputs, undercutOutputs)
-  }
-  sliceInstance.dispose?.()
+  const { sliceOutputs, targetSectionKeepOuts, neighbourSectionKeepOuts } = runLocalSlices()
   const folded = foldSliceResultsAndBuildWork(sliceOutputs, targetSectionKeepOuts, neighbourSectionKeepOuts)
   if (folded.aborted) return folded.aborted
-  const levelInstance = createStepdownLevelKernelInstance(levelSetup)
-  const levelOutputs = folded.workItems.length > 0
-    ? levelInstance.run([{ jobIndex: 0, payload: { items: folded.workItems } }])[0].payload.items
-    : []
-  levelInstance.dispose?.()
-  return assembleResolvedStepdown(levelOutputs, folded.finalDecimation)
+  return runLocalLevels(folded.workItems, folded.finalDecimation)
 }

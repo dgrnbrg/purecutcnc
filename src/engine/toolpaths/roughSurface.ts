@@ -63,6 +63,7 @@ const ROUGH_CLIPPER_OPTIONS: CurveClipperOptions = { useClipper2Wasm: true }
 import type { ComputeJob, ComputeKernelInstance } from '../computePool/protocol'
 import {
   SURFACE_KERNEL_IDS,
+  createChunkedSurfaceJobs,
   runSurfaceKernelBatch,
   type SurfaceComputePoolProvider,
 } from './surfaceParallelKernels'
@@ -175,6 +176,7 @@ interface RoughLevelPlanOutput {
   readonly safeLinkPaths: ClipperPath[]
   readonly safeLinkChords?: SerializedCurveChord[]
   readonly regionPlans: RoughRegionOffsetPlan[]
+  readonly directMoves?: ToolpathMove[]
   readonly packedKinds?: Uint8Array
   readonly packedCoords?: Float64Array
   readonly moveSources?: ReadonlyArray<readonly [number, string]>
@@ -439,6 +441,7 @@ function emitRoughOffsetOrSeededRegion(
 function emitNonTrochoidalRoughLevel(
   item: RoughLevelWorkerItem,
   setup: RoughLevelWorkerSetup,
+  packMoves = true,
 ): RoughLevelPlanOutput {
   const operation = setup.operation!
   const safeZ = setup.safeZ!
@@ -486,8 +489,18 @@ function emitNonTrochoidalRoughLevel(
     }
   }
 
-  const packed = packToolpathMoves8(levelMoves)
   const engagementSamples = levelTelemetry ? levelTelemetry.exportPackedSamples() : undefined
+  if (!packMoves) {
+    return {
+      levelIndex: item.levelIndex,
+      safeLinkPaths: [],
+      regionPlans: [],
+      directMoves: levelMoves,
+      warnings: levelWarnings,
+      ...(engagementSamples && engagementSamples.length > 0 ? { engagementSamples } : {}),
+    }
+  }
+  const packed = packToolpathMoves8(levelMoves)
   return {
     levelIndex: item.levelIndex,
     safeLinkPaths: [],
@@ -525,16 +538,7 @@ export function createRoughLevelKernelInstance(
 function batchRoughLevelJobs(
   items: readonly RoughLevelWorkerItem[],
 ): ComputeJob<RoughLevelWorkerJob>[] {
-  if (items.length === 0) return []
-  const batchSize = Math.max(1, Math.ceil(items.length / 24))
-  const jobs: ComputeJob<RoughLevelWorkerJob>[] = []
-  for (let start = 0; start < items.length; start += batchSize) {
-    jobs.push({
-      jobIndex: jobs.length,
-      payload: { items: items.slice(start, start + batchSize) },
-    })
-  }
-  return jobs
+  return createChunkedSurfaceJobs(items, 24, (chunk) => ({ items: chunk }))
 }
 
 interface RoughSurfaceAsyncOptions {
@@ -856,7 +860,7 @@ function runRoughSurfaceSinglePipeline(
       })
     }
     if (emitMovesInWorker) {
-      const emittedOutputs = levelWorkItems.map((item) => emitNonTrochoidalRoughLevel(item, levelSetup))
+      const emittedOutputs = levelWorkItems.map((item) => emitNonTrochoidalRoughLevel(item, levelSetup, false))
       return stitchEmittedRoughLevels(resolved, emittedOutputs, sharedTelemetry, collectEngagementSamples, nominalEngagementRad)
     }
     const levelPlans = levelWorkItems.map((item) => computeRoughLevelPlan(item, levelSetup))
@@ -900,10 +904,11 @@ function stitchEmittedRoughLevels(
     if (telemetry && out.engagementSamples && out.engagementSamples.length > 0) {
       telemetry.appendPackedSamples(out.engagementSamples)
     }
-    if (!out.packedKinds || !out.packedCoords || out.packedKinds.length === 0) continue
-
-    const levelMoves = unpackToolpathMoves8(out.packedKinds, out.packedCoords, out.moveSources)
-    if (levelMoves.length === 0) continue
+    const levelMoves = out.directMoves
+      ?? (out.packedKinds && out.packedCoords && out.packedKinds.length > 0
+        ? unpackToolpathMoves8(out.packedKinds, out.packedCoords, out.moveSources)
+        : null)
+    if (!levelMoves || levelMoves.length === 0) continue
 
     const first = levelMoves[0]
     let safeTarget: ToolpathPoint
