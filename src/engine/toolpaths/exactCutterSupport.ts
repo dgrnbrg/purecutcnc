@@ -52,12 +52,13 @@ import {
 } from '../meshSimdWasm'
 import {
   WORKER_GEOMETRY_CACHE_MAX_BYTES,
-  adjustCachedArtifactBytesDelta,
   buildWorkerGeometryCacheKey,
+  exactMeshBufferFingerprint,
+  getCachedArtifact,
   getOrBuildCachedArtifact,
   hasCachedArtifact,
+  insertCachedArtifact,
 } from './workerGeometryCache'
-import { exactMeshBufferFingerprint } from './modelSection'
 
 const supportHandleFinalizer = typeof FinalizationRegistry === 'function'
   ? new FinalizationRegistry<MeshSimdHandle>((handle) => {
@@ -138,23 +139,122 @@ export function fingerprintHeightMap(heightMap: HeightMap): string {
 interface CachedExactCutterSupportBox {
   readonly support: ExactCutterSupport | null
   readonly byteSize: number
-  readonly wasmHandle: MeshSimdHandle | null
   readonly sharedKey: string | null
 }
 
-interface SharedWasmSupportEntry {
-  readonly wasmHandle: MeshSimdHandle
-  readonly bucketTopZ: Float64Array
+interface CachedWasmSupportIndex {
+  readonly key: string
+  readonly wasmHandle: MeshSimdHandle | null
+  readonly bucketTopZ: Float64Array | null
   readonly byteSize: number
-  refCount: number
-  ownerCacheKey: string | null
-  readonly sharerCacheKeys: Set<string>
 }
 
-const sharedWasmSupportEntries = new Map<string, SharedWasmSupportEntry>()
+interface ResolvedSupportToolParams {
+  readonly isBall: boolean
+  readonly isVBit: boolean
+  readonly isTaperedBall: boolean
+  readonly taperedBall: TaperedBallProfile | null
+  readonly vBitInvSlope: number
+  readonly radius: number
+}
 
-function acquireSharedWasmSupportIndex(
-  workerKey: string,
+function resolveSupportToolParams(tool: NormalizedTool): ResolvedSupportToolParams | null {
+  const isBall = tool.type === 'ball_endmill'
+  const isVBit = tool.type === 'v_bit'
+  const isTaperedBall = tool.type === 'tapered_ball_endmill'
+  const taperedBall = isTaperedBall ? (tool.taperedBall ?? null) : null
+  if (!isBall && !isVBit && !isTaperedBall && tool.type !== 'flat_endmill') return null
+  if (isTaperedBall && !taperedBall) return null
+  let vBitInvSlope = 0
+  if (isVBit) {
+    const angle = tool.vBitAngle
+    if (typeof angle !== 'number' || !Number.isFinite(angle) || angle <= 0 || angle >= 180) return null
+    vBitInvSlope = 1 / Math.tan((angle * 0.5 * Math.PI) / 180)
+  }
+  const radius = taperedBall ? taperedBall.outerRadius : tool.radius
+  if (!(radius > 0)) return null
+  return { isBall, isVBit, isTaperedBall, taperedBall, vBitInvSlope, radius }
+}
+
+function computeSupportZBound(
+  dSq: number,
+  maxZ: number,
+  radius: number,
+  radiusSq: number,
+  isBall: boolean,
+  isVBit: boolean,
+  vBitInvSlope: number,
+  taperedBall: TaperedBallProfile | null,
+): number {
+  if (isBall) {
+    return maxZ - radius + Math.sqrt(radiusSq - dSq)
+  }
+  if (taperedBall !== null) {
+    const d = Math.sqrt(dSq)
+    return d <= taperedBall.fluteTopRadius
+      ? maxZ - taperedBallSurfaceOffset(taperedBall, d)
+      : maxZ - taperedBall.cuttingLength
+  }
+  if (isVBit) {
+    return maxZ - vBitInvSlope * Math.sqrt(dSq)
+  }
+  return maxZ
+}
+
+function scanTriangleBuckets(
+  positions: Float32Array,
+  index: Uint32Array,
+  triangleCount: number,
+  minX: number,
+  minY: number,
+  bucket: number,
+  cols: number,
+  rows: number,
+  targets: {
+    readonly bucketTopZ?: Float64Array
+    readonly triangleMaxZ?: Float64Array
+    readonly box?: Float64Array
+    readonly spans?: Int32Array
+    readonly counts?: Int32Array
+  },
+): void {
+  const { bucketTopZ, triangleMaxZ, box, spans, counts } = targets
+  for (let t = 0; t < triangleCount; t += 1) {
+    const a = index[t * 3] * 3, b = index[t * 3 + 1] * 3, c = index[t * 3 + 2] * 3
+    const x0 = Math.min(positions[a], positions[b], positions[c])
+    const x1 = Math.max(positions[a], positions[b], positions[c])
+    const y0 = Math.min(positions[a + 1], positions[b + 1], positions[c + 1])
+    const y1 = Math.max(positions[a + 1], positions[b + 1], positions[c + 1])
+    const tmax = Math.max(positions[a + 2], positions[b + 2], positions[c + 2])
+    const c0 = Math.max(0, Math.min(cols - 1, Math.floor((x0 - minX) / bucket)))
+    const c1 = Math.max(0, Math.min(cols - 1, Math.floor((x1 - minX) / bucket)))
+    const r0 = Math.max(0, Math.min(rows - 1, Math.floor((y0 - minY) / bucket)))
+    const r1 = Math.max(0, Math.min(rows - 1, Math.floor((y1 - minY) / bucket)))
+    if (triangleMaxZ) triangleMaxZ[t] = tmax
+    if (box) {
+      box[t * 4] = x0
+      box[t * 4 + 1] = y0
+      box[t * 4 + 2] = x1
+      box[t * 4 + 3] = y1
+    }
+    if (spans) {
+      spans[t * 4] = c0
+      spans[t * 4 + 1] = c1
+      spans[t * 4 + 2] = r0
+      spans[t * 4 + 3] = r1
+    }
+    for (let r = r0; r <= r1; r += 1) {
+      const rowOff = r * cols
+      for (let col = c0; col <= c1; col += 1) {
+        const cell = rowOff + col
+        if (bucketTopZ && tmax > bucketTopZ[cell]) bucketTopZ[cell] = tmax
+        if (counts) counts[cell + 1] += 1
+      }
+    }
+  }
+}
+
+function getOrBuildWasmSupportIndex(
   meshHash: string,
   positions: Float32Array,
   index: Uint32Array,
@@ -166,23 +266,20 @@ function acquireSharedWasmSupportIndex(
   rows: number,
   radius: number,
   activeTier: string,
-): { readonly key: string; readonly entry: SharedWasmSupportEntry; readonly created: boolean } | null {
+): CachedWasmSupportIndex | null {
   if (activeTier === 'ts') return null
-  const sharedKey = `${meshHash}|r:${radius}|simd:${activeTier}`
-  const existing = sharedWasmSupportEntries.get(sharedKey)
-  if (existing && isSoaMeshHandleValid(existing.wasmHandle)) {
-    existing.refCount += 1
-    if (existing.ownerCacheKey === null) {
-      existing.ownerCacheKey = workerKey
-      return { key: sharedKey, entry: existing, created: true }
-    }
-    if (existing.ownerCacheKey !== workerKey) {
-      existing.sharerCacheKeys.add(workerKey)
-    }
-    return { key: sharedKey, entry: existing, created: false }
-  }
-  if (existing) {
-    sharedWasmSupportEntries.delete(sharedKey)
+  const sharedKey = buildWorkerGeometryCacheKey({
+    kind: 'meshBuckets',
+    definitionId: 'wasm-soa-support',
+    meshHash,
+    transform: IDENTITY_SUPPORT_MATRIX,
+    zTop: 0,
+    zBottom: 0,
+    query: { toolRadius: radius, extraKey: `simd:${activeTier}` },
+  })
+  const existing = getCachedArtifact<CachedWasmSupportIndex>(sharedKey)
+  if (existing && existing.wasmHandle !== null && existing.bucketTopZ !== null && isSoaMeshHandleValid(existing.wasmHandle)) {
+    return existing
   }
 
   let wasmHandle: MeshSimdHandle | null = null
@@ -206,65 +303,20 @@ function acquireSharedWasmSupportIndex(
   }
 
   const bucketTopZ = new Float64Array(cols * rows).fill(Number.NEGATIVE_INFINITY)
-  for (let t = 0; t < triangleCount; t += 1) {
-    const a = index[t * 3] * 3, b = index[t * 3 + 1] * 3, c = index[t * 3 + 2] * 3
-    const x0 = Math.min(positions[a], positions[b], positions[c])
-    const x1 = Math.max(positions[a], positions[b], positions[c])
-    const y0 = Math.min(positions[a + 1], positions[b + 1], positions[c + 1])
-    const y1 = Math.max(positions[a + 1], positions[b + 1], positions[c + 1])
-    const tmax = Math.max(positions[a + 2], positions[b + 2], positions[c + 2])
-    const c0 = Math.max(0, Math.min(cols - 1, Math.floor((x0 - minX) / bucket)))
-    const c1 = Math.max(0, Math.min(cols - 1, Math.floor((x1 - minX) / bucket)))
-    const r0 = Math.max(0, Math.min(rows - 1, Math.floor((y0 - minY) / bucket)))
-    const r1 = Math.max(0, Math.min(rows - 1, Math.floor((y1 - minY) / bucket)))
-    for (let r = r0; r <= r1; r += 1) {
-      const rowOff = r * cols
-      for (let col = c0; col <= c1; col += 1) {
-        if (tmax > bucketTopZ[rowOff + col]) bucketTopZ[rowOff + col] = tmax
+  scanTriangleBuckets(positions, index, triangleCount, minX, minY, bucket, cols, rows, { bucketTopZ })
+  const built: CachedWasmSupportIndex = { key: sharedKey, wasmHandle, bucketTopZ, byteSize }
+  supportHandleFinalizer?.register(built, wasmHandle, wasmHandle)
+  insertCachedArtifact<CachedWasmSupportIndex>(sharedKey, built, {
+    freeze: false,
+    estimateBytes: (entry) => entry.byteSize,
+    onEvict: (entry) => {
+      if (entry.wasmHandle !== null) {
+        supportHandleFinalizer?.unregister(entry.wasmHandle)
+        freeSoaMeshHandle(entry.wasmHandle)
       }
-    }
-  }
-
-  const entry: SharedWasmSupportEntry = {
-    wasmHandle,
-    bucketTopZ,
-    byteSize,
-    refCount: 1,
-    ownerCacheKey: workerKey,
-    sharerCacheKeys: new Set<string>(),
-  }
-  sharedWasmSupportEntries.set(sharedKey, entry)
-  supportHandleFinalizer?.register(entry, wasmHandle, wasmHandle)
-  return { key: sharedKey, entry, created: true }
-}
-
-function releaseSharedWasmSupportIndex(sharedKey: string, workerKey: string): void {
-  const entry = sharedWasmSupportEntries.get(sharedKey)
-  if (!entry) return
-  entry.sharerCacheKeys.delete(workerKey)
-  entry.refCount -= 1
-  if (entry.refCount <= 0) {
-    entry.ownerCacheKey = null
-    entry.sharerCacheKeys.clear()
-    sharedWasmSupportEntries.delete(sharedKey)
-    supportHandleFinalizer?.unregister(entry.wasmHandle)
-    freeSoaMeshHandle(entry.wasmHandle)
-    return
-  }
-  if (entry.ownerCacheKey === workerKey) {
-    let nextOwner: string | null = null
-    for (const candidateKey of entry.sharerCacheKeys) {
-      entry.sharerCacheKeys.delete(candidateKey)
-      if (hasCachedArtifact(candidateKey)) {
-        nextOwner = candidateKey
-        break
-      }
-    }
-    entry.ownerCacheKey = nextOwner
-    if (nextOwner !== null) {
-      adjustCachedArtifactBytesDelta(nextOwner, entry.byteSize - 256)
-    }
-  }
+    },
+  })
+  return built
 }
 
 function buildExactCutterSupportWorkerKey(
@@ -312,19 +364,16 @@ export function hasCachedExactCutterSupport(
   heightMap: HeightMap,
   tool: NormalizedTool,
 ): boolean {
-  const isBall = tool.type === 'ball_endmill'
-  const isVBit = tool.type === 'v_bit'
-  const isTaperedBall = tool.type === 'tapered_ball_endmill'
-  const taperedBall = isTaperedBall ? (tool.taperedBall ?? null) : null
-  if (!isBall && !isVBit && !isTaperedBall && tool.type !== 'flat_endmill') return false
-  if (isTaperedBall && !taperedBall) return false
-  if (isVBit) {
-    const angle = tool.vBitAngle
-    if (typeof angle !== 'number' || !Number.isFinite(angle) || angle <= 0 || angle >= 180) return false
-  }
-  const radius = taperedBall ? taperedBall.outerRadius : tool.radius
-  if (!(radius > 0)) return false
-  const workerKey = buildExactCutterSupportWorkerKey(mesh, heightMap, tool, radius, isVBit, taperedBall)
+  const resolved = resolveSupportToolParams(tool)
+  if (!resolved) return false
+  const workerKey = buildExactCutterSupportWorkerKey(
+    mesh,
+    heightMap,
+    tool,
+    resolved.radius,
+    resolved.isVBit,
+    resolved.taperedBall,
+  )
   return hasCachedArtifact(workerKey)
 }
 
@@ -337,44 +386,31 @@ export function buildExactCutterSupport(
   heightMap: HeightMap,
   tool: NormalizedTool,
 ): ExactCutterSupport | null {
-  const isBall = tool.type === 'ball_endmill'
-  const isVBit = tool.type === 'v_bit'
-  const isTaperedBall = tool.type === 'tapered_ball_endmill'
-  const taperedBall = isTaperedBall ? (tool.taperedBall ?? null) : null
-  if (!isBall && !isVBit && !isTaperedBall && tool.type !== 'flat_endmill') return null
-  if (isTaperedBall && !taperedBall) return null
-  let vBitInvSlope = 0
-  if (isVBit) {
-    const angle = tool.vBitAngle
-    if (typeof angle !== 'number' || !Number.isFinite(angle) || angle <= 0 || angle >= 180) return null
-    vBitInvSlope = 1 / Math.tan((angle * 0.5 * Math.PI) / 180)
-  }
-  const radius = taperedBall ? taperedBall.outerRadius : tool.radius
-  if (!(radius > 0)) return null
+  const resolved = resolveSupportToolParams(tool)
+  if (!resolved) return null
+  const { isBall, isVBit, taperedBall, vBitInvSlope, radius } = resolved
 
   const meshHash = exactMeshBufferFingerprint(mesh.positions, mesh.index)
   const workerKey = buildExactCutterSupportWorkerKey(mesh, heightMap, tool, radius, isVBit, taperedBall, meshHash)
 
-  return getOrBuildCachedArtifact<CachedExactCutterSupportBox>(
+  let built = false
+  const box = getOrBuildCachedArtifact<CachedExactCutterSupportBox>(
     workerKey,
-    () => buildExactCutterSupportUncached(workerKey, mesh, meshHash, heightMap, tool, radius, isBall, isVBit, vBitInvSlope, taperedBall),
-    {
-      estimateBytes: (box) => box.byteSize,
-      onEvict: (box) => {
-        if (box.sharedKey !== null) {
-          releaseSharedWasmSupportIndex(box.sharedKey, workerKey)
-        }
-        if (box.wasmHandle !== null) {
-          supportHandleFinalizer?.unregister(box.wasmHandle)
-          freeSoaMeshHandle(box.wasmHandle)
-        }
-      },
+    () => {
+      built = true
+      return buildExactCutterSupportUncached(mesh, meshHash, heightMap, tool, radius, isBall, isVBit, vBitInvSlope, taperedBall)
     },
-  ).support
+    {
+      estimateBytes: (entry) => entry.byteSize,
+    },
+  )
+  if (!built && box.sharedKey !== null) {
+    getCachedArtifact<CachedWasmSupportIndex>(box.sharedKey)
+  }
+  return box.support
 }
 
 function buildExactCutterSupportUncached(
-  workerKey: string,
   mesh: SupportMesh,
   meshHash: string,
   heightMap: HeightMap,
@@ -386,7 +422,7 @@ function buildExactCutterSupportUncached(
   taperedBall: TaperedBallProfile | null,
 ): CachedExactCutterSupportBox {
   const near = cliffReach(heightMap, radius)
-  if (!near) return { support: null, byteSize: 64, wasmHandle: null, sharedKey: null }
+  if (!near) return { support: null, byteSize: 64, sharedKey: null }
 
   const { positions, index } = mesh
   const triangleCount = Math.floor(index.length / 3)
@@ -424,27 +460,12 @@ function buildExactCutterSupportUncached(
     // Each triangle's bucket span (first column, last column, first row, last
     // row), kept from the counting pass for the filling pass.
     const spans = new Int32Array(triangleCount * 4)
-    for (let t = 0; t < triangleCount; t += 1) {
-      const a = index[t * 3] * 3, b = index[t * 3 + 1] * 3, c = index[t * 3 + 2] * 3
-      const x0 = Math.min(positions[a], positions[b], positions[c])
-      const x1 = Math.max(positions[a], positions[b], positions[c])
-      const y0 = Math.min(positions[a + 1], positions[b + 1], positions[c + 1])
-      const y1 = Math.max(positions[a + 1], positions[b + 1], positions[c + 1])
-      triangleMaxZ[t] = Math.max(positions[a + 2], positions[b + 2], positions[c + 2])
-      box[t * 4] = x0
-      box[t * 4 + 1] = y0
-      box[t * 4 + 2] = x1
-      box[t * 4 + 3] = y1
-      const c0 = Math.max(0, Math.min(cols - 1, Math.floor((x0 - minX) / bucket)))
-      const c1 = Math.max(0, Math.min(cols - 1, Math.floor((x1 - minX) / bucket)))
-      const r0 = Math.max(0, Math.min(rows - 1, Math.floor((y0 - minY) / bucket)))
-      const r1 = Math.max(0, Math.min(rows - 1, Math.floor((y1 - minY) / bucket)))
-      spans[t * 4] = c0
-      spans[t * 4 + 1] = c1
-      spans[t * 4 + 2] = r0
-      spans[t * 4 + 3] = r1
-      for (let r = r0; r <= r1; r += 1) for (let col = c0; col <= c1; col += 1) counts[r * cols + col + 1] += 1
-    }
+    scanTriangleBuckets(positions, index, triangleCount, minX, minY, bucket, cols, rows, {
+      triangleMaxZ,
+      box,
+      spans,
+      counts,
+    })
     for (let i = 1; i < counts.length; i += 1) counts[i] += counts[i - 1]
     const members = new Int32Array(counts[counts.length - 1])
     const fill = counts.slice(0, cols * rows)
@@ -495,21 +516,8 @@ function buildExactCutterSupportUncached(
           if (bDSq > radiusSq) continue
           const topTriMaxZ = triangleMaxZ[members[start]]
           if (topTriMaxZ <= best) continue
-          if (bDSq > 0) {
-            let bucketBound: number
-            if (isBall) {
-              bucketBound = topTriMaxZ - radius + Math.sqrt(radiusSq - bDSq)
-            } else if (taperedBall) {
-              const bd = Math.sqrt(bDSq)
-              bucketBound = bd <= taperedBall.fluteTopRadius
-                ? topTriMaxZ - taperedBallSurfaceOffset(taperedBall, bd)
-                : topTriMaxZ - taperedBall.cuttingLength
-            } else if (isVBit) {
-              bucketBound = topTriMaxZ - vBitInvSlope * Math.sqrt(bDSq)
-            } else {
-              bucketBound = topTriMaxZ
-            }
-            if (bucketBound <= best) continue
+          if (bDSq > 0 && computeSupportZBound(bDSq, topTriMaxZ, radius, radiusSq, isBall, isVBit, vBitInvSlope, taperedBall) <= best) {
+            continue
           }
           for (let k = start; k < end; k += 1) {
             const t = members[k]
@@ -523,20 +531,9 @@ function buildExactCutterSupportUncached(
             const dy = Math.max(box[t * 4 + 1] - y, 0, y - box[t * 4 + 3])
             const dSq = dx * dx + dy * dy
             if (dSq > radiusSq) continue
-            let bound: number
-            if (isBall) {
-              bound = triangleMaxZ[t] - radius + Math.sqrt(radiusSq - dSq)
-            } else if (taperedBall) {
-              const d = Math.sqrt(dSq)
-              bound = d <= taperedBall.fluteTopRadius
-                ? triangleMaxZ[t] - taperedBallSurfaceOffset(taperedBall, d)
-                : triangleMaxZ[t] - taperedBall.cuttingLength
-            } else if (isVBit) {
-              bound = triangleMaxZ[t] - vBitInvSlope * Math.sqrt(dSq)
-            } else {
-              bound = triangleMaxZ[t]
+            if (computeSupportZBound(dSq, triangleMaxZ[t], radius, radiusSq, isBall, isVBit, vBitInvSlope, taperedBall) <= best) {
+              continue
             }
-            if (bound <= best) continue
             const z = isBall
               ? ballContact(positions, index, t, x, y, radius)
               : taperedBall
@@ -605,6 +602,37 @@ function buildExactCutterSupportUncached(
     return { anyNear, xLo, xHi, yLo, yHi }
   }
 
+  const canExceedInBuckets = (
+    ax: number,
+    ay: number,
+    bx: number,
+    by: number,
+    minZLimit: number,
+    bucketTopZ: Float64Array | null,
+    counts: Int32Array | null,
+    members: Int32Array | null,
+    triangleMaxZ: Float64Array | null,
+  ): boolean => {
+    const { anyNear, xLo, xHi, yLo, yHi } = checkAnyNearOnSegment(ax, ay, bx, by)
+    if (!anyNear) return false
+    const c0 = Math.max(0, Math.floor((xLo - radius - minX) / bucket))
+    const c1 = Math.min(cols - 1, Math.floor((xHi + radius - minX) / bucket))
+    const r0 = Math.max(0, Math.floor((yLo - radius - minY) / bucket))
+    const r1 = Math.min(rows - 1, Math.floor((yHi + radius - minY) / bucket))
+    for (let r = r0; r <= r1; r += 1) {
+      const rowOff = r * cols
+      for (let col = c0; col <= c1; col += 1) {
+        const cell = rowOff + col
+        if (bucketTopZ !== null) {
+          if (bucketTopZ[cell] > minZLimit) return true
+        } else if (counts !== null && members !== null && triangleMaxZ !== null) {
+          if (counts[cell] < counts[cell + 1] && triangleMaxZ[members[counts[cell]]] > minZLimit) return true
+        }
+      }
+    }
+    return false
+  }
+
   const wasmToolSpec: ExactSupportToolSpec = {
     type: tool.type as ExactSupportToolSpec['type'],
     radius,
@@ -613,8 +641,8 @@ function buildExactCutterSupportUncached(
   }
 
   const activeTier = getMeshSimdTier()
-  let acquired = acquireSharedWasmSupportIndex(
-    workerKey,
+  const nearBlockBytes = nearBlockCols * ((hmHeight + 3) >> 2)
+  const acquired = getOrBuildWasmSupportIndex(
     meshHash,
     positions,
     index,
@@ -627,19 +655,11 @@ function buildExactCutterSupportUncached(
     radius,
     activeTier,
   )
-  const nearBlockBytes = nearBlockCols * ((hmHeight + 3) >> 2)
-  if (acquired !== null) {
-    const candidateBytes = (acquired.created ? acquired.entry.byteSize : 256) + nearBlockBytes
-    if (candidateBytes > WORKER_GEOMETRY_CACHE_MAX_BYTES) {
-      releaseSharedWasmSupportIndex(acquired.key, workerKey)
-      acquired = null
-    }
-  }
 
-  if (acquired !== null) {
-    const wasmHandle = acquired.entry.wasmHandle
-    const bucketTopZ = acquired.entry.bucketTopZ
-    const byteSize = (acquired.created ? acquired.entry.byteSize : 256) + nearBlockBytes
+  if (acquired !== null && acquired.wasmHandle !== null && acquired.bucketTopZ !== null) {
+    const wasmHandle = acquired.wasmHandle
+    const bucketTopZ = acquired.bucketTopZ
+    const byteSize = 256 + nearBlockBytes
     let lazyBucketIndex: ReturnType<typeof buildSpatialBucketIndex> | null = null
     const evalFallbackSingle = (x: number, y: number, atLeast: number): number => {
       if (lazyBucketIndex === null) {
@@ -660,19 +680,7 @@ function buildExactCutterSupportUncached(
         return lastQueryShankHit
       },
       canExceedOnSegment(ax: number, ay: number, bx: number, by: number, minZLimit: number): boolean {
-        const { anyNear, xLo, xHi, yLo, yHi } = checkAnyNearOnSegment(ax, ay, bx, by)
-        if (!anyNear) return false
-        const c0 = Math.max(0, Math.floor((xLo - radius - minX) / bucket))
-        const c1 = Math.min(cols - 1, Math.floor((xHi + radius - minX) / bucket))
-        const r0 = Math.max(0, Math.floor((yLo - radius - minY) / bucket))
-        const r1 = Math.min(rows - 1, Math.floor((yHi + radius - minY) / bucket))
-        for (let r = r0; r <= r1; r += 1) {
-          const rowOff = r * cols
-          for (let col = c0; col <= c1; col += 1) {
-            if (bucketTopZ[rowOff + col] > minZLimit) return true
-          }
-        }
-        return false
+        return canExceedInBuckets(ax, ay, bx, by, minZLimit, bucketTopZ, null, null, null)
       },
       tipZAt(x: number, y: number, atLeast: number): number {
         lastQueryShankHit = false
@@ -742,7 +750,7 @@ function buildExactCutterSupportUncached(
         return { tipZs, shankHits }
       },
     }
-    return { support, byteSize, wasmHandle: null, sharedKey: acquired.key }
+    return { support, byteSize, sharedKey: acquired.key }
   }
 
   const spatialIndex = buildSpatialBucketIndex()
@@ -753,19 +761,7 @@ function buildExactCutterSupportUncached(
       return lastQueryShankHit
     },
     canExceedOnSegment(ax: number, ay: number, bx: number, by: number, minZLimit: number): boolean {
-      const { anyNear, xLo, xHi, yLo, yHi } = checkAnyNearOnSegment(ax, ay, bx, by)
-      if (!anyNear) return false
-      const c0 = Math.max(0, Math.floor((xLo - radius - minX) / bucket))
-      const c1 = Math.min(cols - 1, Math.floor((xHi + radius - minX) / bucket))
-      const r0 = Math.max(0, Math.floor((yLo - radius - minY) / bucket))
-      const r1 = Math.min(rows - 1, Math.floor((yHi + radius - minY) / bucket))
-      for (let r = r0; r <= r1; r += 1) {
-        for (let col = c0; col <= c1; col += 1) {
-          const cell = r * cols + col
-          if (counts[cell] < counts[cell + 1] && triangleMaxZ[members[counts[cell]]] > minZLimit) return true
-        }
-      }
-      return false
+      return canExceedInBuckets(ax, ay, bx, by, minZLimit, null, counts, members, triangleMaxZ)
     },
     tipZBatch(xs: ArrayLike<number>, ys: ArrayLike<number>, atLeasts: ArrayLike<number>): ExactSupportBatchResult {
       const count = xs.length
@@ -783,7 +779,7 @@ function buildExactCutterSupportUncached(
       return queryTipZAt(x, y, atLeast)
     },
   }
-  return { support, byteSize, wasmHandle: null, sharedKey: null }
+  return { support, byteSize, sharedKey: null }
 }
 
 const MAX_PACKED_TRIANGLES = 2 ** 21
