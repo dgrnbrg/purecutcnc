@@ -646,7 +646,7 @@ export function queryBlockPyramidSmoothContact(
   const checkShank = cutter.kind === 'tapered_ball' && cutter.fluteTopRadius < cutter.shankRadius - 1e-12
   const trackShank = shankTracker !== undefined && checkShank
   const fluteTopSq = cutter.kind === 'tapered_ball' ? cutter.fluteTopRadius * cutter.fluteTopRadius : 0
-  const cellSlack = trackShank ? 1e-9 : 1e-12
+  const slackFactor = trackShank ? 1e-9 : 1e-11
   const rowChords = getCachedCircularRowChords(outerRadius, cellSize)
 
   let direct = Number.NEGATIVE_INFINITY
@@ -706,7 +706,8 @@ export function queryBlockPyramidSmoothContact(
 
     for (let bc = bcStart; bc <= bcEnd; bc += 1) {
       const bm = blockMaxZ[bOff + bc]
-      if (!Number.isFinite(bm) || !(bm + cellSlack > direct)) continue
+      const pruneSlack = Number.isFinite(direct) ? slackFactor * (1 + (direct > 0 ? direct : -direct)) : 0
+      if (!Number.isFinite(bm) || bm < direct - pruneSlack) continue
 
       const cStart = (bc << 2) < minC ? minC : (bc << 2)
       const cEnd = (bc << 2) + 3 > maxC ? maxC : (bc << 2) + 3
@@ -716,7 +717,6 @@ export function queryBlockPyramidSmoothContact(
       const dMinSq = dxMin * dxMin + dyMinSq
       if (dMinSq > outerRadiusSq + 1e-11 * outerRadiusSq) continue
 
-      const pruneSlack = Number.isFinite(direct) ? (trackShank ? 1e-9 : 1e-11) * (1 + (direct > 0 ? direct : -direct)) : 0
       if (isBall) {
         const u = outerRadius + direct - bm - pruneSlack
         if (u > 0 && outerRadiusSq - dMinSq < u * u) continue
@@ -730,6 +730,7 @@ export function queryBlockPyramidSmoothContact(
         if (bm - minOffset < direct - pruneSlack) continue
       }
 
+      let cellPruneSlack = pruneSlack
       for (let r = rStart; r <= rEnd; r += 1) {
         const dr = r >= row ? r - row : row - r
         const dcMax = dr < rowChords.length ? rowChords[dr] : -1
@@ -744,7 +745,7 @@ export function queryBlockPyramidSmoothContact(
         for (let c = ncLo; c <= ncHi; c += 1) {
           if (seededCenter && r === row && c === col) continue
           const cellZ = data[rowOff + c]
-          if (!Number.isFinite(cellZ) || !(cellZ + cellSlack > direct)) continue
+          if (!Number.isFinite(cellZ) || cellZ < direct - cellPruneSlack) continue
           const dx = originX + (c + 0.5) * cellSize - x
           const dSq = dx * dx + dySq
           if (dSq > outerRadiusSq) continue
@@ -760,6 +761,7 @@ export function queryBlockPyramidSmoothContact(
             direct = z
             contactCol = c
             contactRow = r
+            cellPruneSlack = slackFactor * (1 + (direct > 0 ? direct : -direct))
           }
         }
       }

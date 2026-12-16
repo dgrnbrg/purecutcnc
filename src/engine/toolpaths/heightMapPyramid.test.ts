@@ -282,6 +282,49 @@ function buildSmoothReliefHeightMap(width = 200, height = 200, cellSize = 0.08):
 
   assert.equal(minDistToNodeBoxXY(10, 5, 0, 4, 0, 4), Math.sqrt(6 * 6 + 1 * 1))
   assert.equal(minDistToNodeBoxXY(2, 2, 0, 4, 0, 4), 0)
+
+  // Tapered-ball boundary ULP parity: dx=2.0, dy=-1.5000000000000002 gives
+  // dSq = 6.250000000000001 > 6.25 while Math.sqrt(dSq) = 2.5 <= 2.5 (cell (6,19) -> (0,11)).
+  {
+    const w = 24
+    const h = 24
+    const cs = 0.25
+    const ox = -2.3
+    const oy = 1.7
+    const tbData = new Float32Array(w * h).fill(0)
+    tbData[0 * w + 11] = 10
+    const tbTool = makeTestTool({
+      type: 'tapered_ball_endmill',
+      diameter: 5.0,
+      tipRadius: 0.5,
+      taperAngle: 5,
+      cuttingLength: 20,
+    })
+    const tbProfile = toPyramidCutterProfile(tbTool)
+    const wallCov = new Uint8Array(w * h)
+    wallCov[0 * w + 11] = 2
+    const modelOnly = new Float32Array(w * h).fill(0)
+    modelOnly[0 * w + 11] = 8
+
+    for (const tbHm of [
+      { data: tbData, width: w, height: h, originX: ox, originY: oy, cellSize: cs } as HeightMap,
+      { data: tbData, width: w, height: h, originX: ox, originY: oy, cellSize: cs, wallCoverage: wallCov, modelOnly } as HeightMap,
+    ]) {
+      const tbPyr = buildHeightMapPyramid(tbHm)
+      const qx = ox + (19 + 0.5) * cs
+      const qy = oy + (6 + 0.5) * cs
+      const tip = queryPyramidToolTipZ(qx, qy, tbHm, tbPyr, tbProfile, 0)
+      const brute = safeToolTipZAtBruteForce(qx, qy, tbHm, tbProfile, 0)
+      assert.ok(Object.is(tip, brute), `tapered_ball boundary queryPyramidToolTipZ (6,19): ${tip} !== ${brute}`)
+
+      const gridRes = buildCutterLocationGrid(tbHm, tbTool, { onlyFiniteDataCells: true })
+      const at = 6 * w + 19
+      assert.ok(
+        Object.is(gridRes.cutterLocationZ[at], brute),
+        `tapered_ball boundary buildCutterLocationGrid (6,19): ${gridRes.cutterLocationZ[at]} !== ${brute}`,
+      )
+    }
+  }
   console.log('adversarial rim-grazing & padded needle spikes: 0-ULP exact')
 }
 

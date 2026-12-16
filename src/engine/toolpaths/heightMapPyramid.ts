@@ -810,7 +810,7 @@ function runPyramidQuery(
           const dx = originX + (c + 0.5) * cellSize - x
           const dSq = dx * dx + dySq
           if (pad === 0) {
-            if (dSq > outerRadiusSq) continue
+            if (cutter.kind !== 'tapered_ball' && dSq > outerRadiusSq) continue
           } else {
             if (wallCoverage !== undefined && (wallCoverage[idx] & 2) !== 0 && dSq > outerRadiusSq) {
               cellZ = modelOnly?.[idx] ?? Number.NEGATIVE_INFINITY

@@ -430,14 +430,32 @@ function buildReliefCliffGrid(width = 180, height = 180, cellSize = 0.08): Pyram
   }
   assert.ok(shortShankHits > 0, 'expected shank hits for short-flute tapered ball in safeToolTipZAtWithPyramid')
 
-  // Tie-break test for queryBlockPyramidSmoothContact: flat plateau picks lowest (row, col).
-  const flatData = new Float32Array(16 * 16).fill(3.0)
-  const flatGrid: PyramidHeightGrid = { data: flatData, width: 16, height: 16, originX: 0, originY: 0, cellSize: 0.5 }
-  const flatPyr = buildHeightBlockPyramid(flatGrid.data, 16, 16)
-  const flatSmooth = queryBlockPyramidSmoothContact(4.25, 4.25, flatGrid, flatPyr, { kind: 'flat', radius: 1.5 })
-  assert.equal(flatSmooth.direct, 3.0)
-  assert.equal(flatSmooth.contactRow, 5)
-  assert.equal(flatSmooth.contactCol, 8)
+  // Tie-break test for queryBlockPyramidSmoothContact: flat plateau picks lowest (row, col),
+  // including at high |Z| (>= 100_000) where unscaled 1e-12 slack vanishes below 0.5*ulp(Z).
+  for (const plateauZ of [3.0, 100_000, -100_000]) {
+    const flatData = new Float32Array(16 * 16).fill(plateauZ)
+    const flatGrid: PyramidHeightGrid = { data: flatData, width: 16, height: 16, originX: 0, originY: 0, cellSize: 0.5 }
+    const flatPyr = buildHeightBlockPyramid(flatGrid.data, 16, 16)
+    const qx = 4.25
+    const qy = 4.25
+    const flatSmooth = queryBlockPyramidSmoothContact(qx, qy, flatGrid, flatPyr, { kind: 'flat', radius: 1.5 })
+    let expectedRow = -1
+    let expectedCol = -1
+    for (let r = 0; r < 16 && expectedRow < 0; r += 1) {
+      const dy = (r + 0.5) * 0.5 - qy
+      for (let c = 0; c < 16; c += 1) {
+        const dx = (c + 0.5) * 0.5 - qx
+        if (dx * dx + dy * dy <= 1.5 * 1.5) {
+          expectedRow = r
+          expectedCol = c
+          break
+        }
+      }
+    }
+    assert.equal(flatSmooth.direct, plateauZ, `plateauZ=${plateauZ} direct`)
+    assert.equal(flatSmooth.contactRow, expectedRow, `plateauZ=${plateauZ} contactRow`)
+    assert.equal(flatSmooth.contactCol, expectedCol, `plateauZ=${plateauZ} contactCol`)
+  }
 }
 
 // ── 4. Opt-in CPU ratio gate (`PURECUT_PERF=1`) ────────────────────────────
