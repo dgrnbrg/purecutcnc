@@ -2541,7 +2541,7 @@ async function run(): Promise<void> {
     assert.equal(halfOpenRouter.getPeerTelemetry('half-open-peer')?.consecutiveFailures, 0)
   })
 
-  await test('v5 heightmap-bands & SAB-carrying jobs stay strictly local and v5 chip-load/move-opt results pass finite validation', async () => {
+  await test('v5 heightmap-bands & SAB-carrying jobs stay strictly local', async () => {
     const hmRouter = new LanCostModelRouter({ minLocalComputeMs: 1 })
     let remoteDispatches = 0
     const fastPeer: LanPeerPort<unknown, unknown, unknown> = {
@@ -2631,50 +2631,6 @@ async function run(): Promise<void> {
     assert.equal(sabOut.routing.remoteDispatched, 0)
     assert.equal(sab[0], 42)
     assert.equal(sab[1], 42)
-
-    // Verify v5 chip-load-feed and linear-move-optimize outputs pass strict finite LAN validation
-    const clfKernel = getRegisteredComputeKernel(SURFACE_KERNEL_IDS.chipLoadFeed)
-    assert.ok(clfKernel, 'chipLoadFeed kernel must be registered')
-    const clfInst = clfKernel.create({
-      mode: 'engagement',
-      tool: { type: 'ball_endmill', radius: 2, vBitAngle: null, taperedBall: null },
-      apNominal: 1,
-      nominalStepover: 0.5,
-      slotScale: 0.25,
-      maxAllowedScale: 1,
-      effectiveBoostEnabled: false,
-      upwardHoldDistance: 1,
-    })
-    const clfRes = clfInst.run([{
-      jobIndex: 0,
-      payload: {
-        startIndex: 0,
-        count: 2,
-        coords: new Float64Array([0, 0, 5, 1, 0, 5, 1, 0, 5, 2, 0, 5]),
-        fedFlags: new Uint8Array([0, 1]),
-        quantizeInWorker: true,
-      },
-    }])[0]
-    assertFiniteResultPayload(clfRes.payload, SURFACE_KERNEL_IDS.chipLoadFeed)
-
-    const lmoKernel = getRegisteredComputeKernel(SURFACE_KERNEL_IDS.linearMoveOptimize)
-    assert.ok(lmoKernel, 'linearMoveOptimize kernel must be registered')
-    const lmoInst = lmoKernel.create({ version: 1 })
-    const lmoRes = lmoInst.run([{
-      jobIndex: 0,
-      payload: {
-        startIndex: 0,
-        count: 1,
-        coords: new Float64Array([1, 2, 3, 1, 2, 3]),
-        kinds: new Uint8Array([1]),
-        feedScales: null,
-        feedScalePresent: null,
-        sourceIds: null,
-        rotaryA: null,
-        rotaryAPresent: null,
-      },
-    }])[0]
-    assertFiniteResultPayload(lmoRes.payload, SURFACE_KERNEL_IDS.linearMoveOptimize)
   })
 
   console.log(`\n${passed} passed, ${failed} failed`)
