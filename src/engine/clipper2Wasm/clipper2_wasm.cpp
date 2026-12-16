@@ -351,7 +351,9 @@ void* realloc(void* ptr, size_t size) {
     return nullptr;
   }
   uint32_t addr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ptr));
+  if (addr < g_heap_start + kBlockHdrBytes || addr >= g_heap_end) return nullptr;
   BlockHeader* blk = reinterpret_cast<BlockHeader*>(static_cast<uintptr_t>(addr - kBlockHdrBytes));
+  if (blk->magic != kBlockMagic || (blk->size_and_flags & kBlockAllocFlag) == 0) return nullptr;
   uint32_t old_payload = (blk->size_and_flags & kBlockSizeMask) - kBlockHdrBytes;
   if (size <= old_payload) {
     blk->req_bytes = static_cast<uint32_t>(size);
@@ -628,11 +630,6 @@ uint32_t wasm_allocated_bytes() {
   return g_allocated_bytes;
 }
 
-WASM_EXPORT("wasm_memory_bytes")
-uint32_t wasm_memory_bytes() {
-  return static_cast<uint32_t>(__builtin_wasm_memory_size(0)) * 65536u;
-}
-
 WASM_EXPORT("wasm_alloc")
 uint32_t wasm_alloc(uint32_t bytes) {
   return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(k_malloc(bytes)));
@@ -641,11 +638,6 @@ uint32_t wasm_alloc(uint32_t bytes) {
 WASM_EXPORT("wasm_free")
 void wasm_free(uint32_t ptr) {
   k_free(reinterpret_cast<void*>(static_cast<uintptr_t>(ptr)));
-}
-
-WASM_EXPORT("wasm_clipper_free_result")
-void wasm_clipper_free_result(uint32_t resultPtr) {
-  k_free(reinterpret_cast<void*>(static_cast<uintptr_t>(resultPtr)));
 }
 
 WASM_EXPORT("wasm_clipper_boolean")
@@ -720,51 +712,6 @@ uint32_t wasm_clipper_offset(
   Paths64 sol;
   offsetter.Execute(delta, sol);
   return packFlatPathsResult(sol, offsetter.ErrorCode() == 0);
-}
-
-WASM_EXPORT("wasm_clipper_point_in_polygon")
-int32_t wasm_clipper_point_in_polygon(
-  double x,
-  double y,
-  uint32_t coordsPtr,
-  int32_t pointCount
-) {
-  if (pointCount < 3 || coordsPtr == 0) return 0;
-  const double* coords = reinterpret_cast<const double*>(static_cast<uintptr_t>(coordsPtr));
-  Path64 poly;
-  poly.reserve(static_cast<size_t>(pointCount));
-  for (int32_t i = 0; i < pointCount; ++i) {
-    poly.emplace_back(
-      static_cast<int64_t>(std::round(coords[i * 2])),
-      static_cast<int64_t>(std::round(coords[i * 2 + 1]))
-    );
-  }
-  Point64 pt(static_cast<int64_t>(std::round(x)), static_cast<int64_t>(std::round(y)));
-  PointInPolygonResult res = PointInPolygon(pt, poly);
-  switch (res) {
-    case PointInPolygonResult::IsOutside: return 0;
-    case PointInPolygonResult::IsOn: return -1;
-    case PointInPolygonResult::IsInside: return 1;
-  }
-  return 0;
-}
-
-WASM_EXPORT("wasm_clipper_area")
-double wasm_clipper_area(
-  uint32_t coordsPtr,
-  int32_t pointCount
-) {
-  if (pointCount < 3 || coordsPtr == 0) return 0.0;
-  const double* coords = reinterpret_cast<const double*>(static_cast<uintptr_t>(coordsPtr));
-  Path64 poly;
-  poly.reserve(static_cast<size_t>(pointCount));
-  for (int32_t i = 0; i < pointCount; ++i) {
-    poly.emplace_back(
-      static_cast<int64_t>(std::round(coords[i * 2])),
-      static_cast<int64_t>(std::round(coords[i * 2 + 1]))
-    );
-  }
-  return Area(poly);
 }
 
 } // extern "C"

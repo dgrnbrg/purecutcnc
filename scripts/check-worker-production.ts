@@ -461,39 +461,12 @@ async function main(): Promise<void> {
       nestedProbe.detail,
     )
 
-    {
-      const clipper2WasmProbe = await page.evaluate(async (fileName: string) => {
-        const url = new URL(`./assets/${fileName}`, location.href)
-        const response = await fetch(url)
-        const contentType = response.headers.get('content-type') ?? ''
-        const bytes = new Uint8Array(await response.arrayBuffer())
-        const valid = WebAssembly.validate(bytes)
-        let instantiated = false
-        if (valid) {
-          const compiled = await WebAssembly.instantiate(bytes, {})
-          instantiated = typeof compiled.instance.exports.wasm_clipper_boolean === 'function'
-            && typeof compiled.instance.exports.wasm_clipper_offset === 'function'
-            && typeof compiled.instance.exports.wasm_clipper_point_in_polygon === 'function'
-            && typeof compiled.instance.exports.wasm_clipper_area === 'function'
-        }
-        return {
-          status: response.status,
-          contentType,
-          byteLength: bytes.byteLength,
-          valid,
-          instantiated,
-        }
-      }, clipper2Chunks[0])
-
-      check(
-        `clipper2_simd128.wasm loads under nested path with 200 application/wasm (${clipper2WasmProbe.byteLength} bytes)`,
-        clipper2WasmProbe.status === 200
-          && clipper2WasmProbe.contentType.includes('application/wasm')
-          && clipper2WasmProbe.valid
-          && clipper2WasmProbe.instantiated,
-        JSON.stringify(clipper2WasmProbe),
-      )
-    }
+    await probeWasmAsset(
+      page,
+      'clipper2_simd128.wasm',
+      clipper2Chunks[0],
+      ['wasm_clipper_boolean', 'wasm_clipper_offset'],
+    )
 
     check(
       'no nested worker request failed or returned 4xx/5xx under the nested path',

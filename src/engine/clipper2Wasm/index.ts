@@ -36,17 +36,15 @@ export interface ClipperPolyTreeNode {
   m_Childs: ClipperPolyTreeNode[]
 }
 
-export type Clipper2WasmMemoryStats = WasmBaseMemoryStats
+type Clipper2WasmMemoryStats = WasmBaseMemoryStats
 
 interface Clipper2WasmExports {
   memory: WebAssembly.Memory
   __heap_base: WebAssembly.Global
   wasm_heap_base: () => number
   wasm_allocated_bytes: () => number
-  wasm_memory_bytes: () => number
   wasm_alloc: (bytes: number) => number
   wasm_free: (ptr: number) => void
-  wasm_clipper_free_result: (resultPtr: number) => void
   wasm_clipper_boolean: (
     subjCoordsPtr: number,
     subjCountsPtr: number,
@@ -68,29 +66,15 @@ interface Clipper2WasmExports {
     miterLimit: number,
     arcTolerance: number,
   ) => number
-  wasm_clipper_point_in_polygon: (
-    x: number,
-    y: number,
-    coordsPtr: number,
-    pointCount: number,
-  ) => number
-  wasm_clipper_area: (
-    coordsPtr: number,
-    pointCount: number,
-  ) => number
 }
 
 const CLIPPER2_REQUIRED_EXPORTS = [
   'wasm_heap_base',
   'wasm_allocated_bytes',
-  'wasm_memory_bytes',
   'wasm_alloc',
   'wasm_free',
-  'wasm_clipper_free_result',
   'wasm_clipper_boolean',
   'wasm_clipper_offset',
-  'wasm_clipper_point_in_polygon',
-  'wasm_clipper_area',
 ] as const
 
 const wasmController = createSimdWasmController<Clipper2WasmExports>({
@@ -481,7 +465,7 @@ export function executeClipperBooleanWasm(
     }
     return parsed.paths
   } finally {
-    wasm.wasm_clipper_free_result(run.resultPtr)
+    wasm.wasm_free(run.resultPtr)
     if (run.staging) releaseStaging(wasm, run.staging)
   }
 }
@@ -511,7 +495,7 @@ export function executeClipperBooleanPolyTreeWasm(
     }
     return parsed.root
   } finally {
-    wasm.wasm_clipper_free_result(run.resultPtr)
+    wasm.wasm_free(run.resultPtr)
     if (run.staging) releaseStaging(wasm, run.staging)
   }
 }
@@ -587,7 +571,7 @@ export function executeClipperOffsetWasm(
     }
     return parsed.paths
   } finally {
-    wasm.wasm_clipper_free_result(resultPtr)
+    wasm.wasm_free(resultPtr)
     releaseStaging(wasm, staging)
   }
 }
@@ -656,13 +640,6 @@ export function pointInPolygonWasmScalar(
     iy = ny
   }
   return result
-}
-
-export function pointInPolygonWasm(
-  point: { readonly X: number; readonly Y: number },
-  path: readonly { readonly X: number; readonly Y: number }[],
-): number {
-  return pointInPolygonWasmScalar(Math.round(point.X), Math.round(point.Y), path)
 }
 
 export function clipperAreaWasm(

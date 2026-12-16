@@ -756,11 +756,11 @@ export function buildProtectedFootprintPaths(
 }
 
 export function calculateClipperArea(paths: ClipperPath[], options?: CurveClipperOptions): number {
+  void options
   let total = 0
-  const useWasm = options?.useClipper2Wasm === true
   for (const path of paths) {
     // Area() returns positive for CW, negative for CCW
-    total += useWasm ? clipperAreaWasm(path) : ClipperLib.Clipper.Area(path)
+    total += clipperAreaWasm(path)
   }
   // If the outer contour is CCW, total will be negative.
   return Math.abs(total) / (DEFAULT_CLIPPER_SCALE * DEFAULT_CLIPPER_SCALE)

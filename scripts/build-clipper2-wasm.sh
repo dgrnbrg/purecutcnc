@@ -35,38 +35,17 @@ VENDOR_INCLUDE="$REPO_ROOT/src/engine/clipper2Wasm/vendor/clipper2/include"
 OUT_WASM="$REPO_ROOT/src/engine/clipper2Wasm/clipper2_simd128.wasm"
 MAX_BYTES=262144
 
-CHECK_ONLY=0
-if [[ "${1:-}" == "--check" ]]; then
-  CHECK_ONLY=1
-fi
+# shellcheck source=scripts/wasm-build-common.sh
+source "$SCRIPT_DIR/wasm-build-common.sh"
 
-find_wasi_sdk() {
-  if [[ -n "${WASI_SDK_PATH:-}" && -d "$WASI_SDK_PATH" ]]; then
-    echo "$WASI_SDK_PATH"
-    return 0
-  fi
-  local candidate
-  for candidate in /opt/wasi-sdk "$HOME/.local/wasi-sdk" /usr/local/wasi-sdk; do
-    if [[ -d "$candidate/share/wasi-sysroot" && -x "$candidate/bin/clang++" && -x "$candidate/bin/wasm-ld" ]]; then
-      echo "$candidate"
-      return 0
-    fi
-  done
+wasm_parse_check_flag "$@"
+WASI_SDK="$(wasm_find_wasi_sdk || true)"
+if [[ -z "$WASI_SDK" || ! -d "$WASI_SDK/share/wasi-sysroot" ]]; then
   echo "build-clipper2-wasm: error: wasi-sdk-35.0 not found (install to /opt/wasi-sdk or ~/.local/wasi-sdk, or set WASI_SDK_PATH)" >&2
-  return 1
-}
-
-sha256_of() {
-  if command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$1" | awk '{print $1}'
-  else
-    sha256sum "$1" | awk '{print $1}'
-  fi
-}
-
-WASI_SDK="$(find_wasi_sdk)"
-CLANGXX="${CLANGXX_WASM:-$WASI_SDK/bin/clang++}"
-WASM_LD_BIN="${WASM_LD:-$WASI_SDK/bin/wasm-ld}"
+  exit 1
+fi
+CLANGXX="$(wasm_find_tool "build-clipper2-wasm" "${CLANGXX_WASM:-}" "$WASI_SDK" "bin/clang++" "clang++")"
+WASM_LD_BIN="$(wasm_find_tool "build-clipper2-wasm" "${WASM_LD:-}" "$WASI_SDK" "bin/wasm-ld" "wasm-ld")"
 SYSROOT="$WASI_SDK/share/wasi-sysroot"
 LIB_DIR="$SYSROOT/lib/wasm32-wasip1"
 RT_LIB="$(find "$WASI_SDK/lib/clang/" -name 'libclang_rt.builtins.a' -path '*wasm32-unknown-wasip1/*' 2>/dev/null | head -n 1)"
@@ -112,41 +91,11 @@ BUILT="$TMP_DIR/clipper2_simd128.wasm"
   "$RT_LIB" \
   -o "$BUILT"
 
-SIZE_BYTES="$(wc -c < "$BUILT" | tr -d ' ')"
-if (( SIZE_BYTES >= MAX_BYTES )); then
-  echo "build-clipper2-wasm: error: output size ${SIZE_BYTES} bytes exceeds ${MAX_BYTES} byte limit" >&2
-  exit 1
-fi
-
-node -e '
-const fs = require("fs");
-const bytes = fs.readFileSync(process.argv[1]);
-if (!WebAssembly.validate(bytes)) {
-  console.error("build-clipper2-wasm: WebAssembly.validate failed");
-  process.exit(1);
-}
-const mod = new WebAssembly.Module(bytes);
-const imports = WebAssembly.Module.imports(mod);
-if (imports.length !== 0) {
-  console.error("build-clipper2-wasm: expected zero imports, got:", imports);
-  process.exit(1);
-}
-' "$BUILT"
-
-BUILT_SHA="$(sha256_of "$BUILT")"
-
-if (( CHECK_ONLY == 1 )); then
-  if [[ ! -f "$OUT_WASM" ]]; then
-    echo "build-clipper2-wasm: error: $OUT_WASM does not exist" >&2
-    exit 1
-  fi
-  COMMITTED_SHA="$(sha256_of "$OUT_WASM")"
-  if [[ "$BUILT_SHA" != "$COMMITTED_SHA" ]]; then
-    echo "build-clipper2-wasm: SHA-256 mismatch: built=$BUILT_SHA committed=$COMMITTED_SHA" >&2
-    exit 1
-  fi
-  echo "build-clipper2-wasm (simd128): OK (--check matched SHA-256 $BUILT_SHA, ${SIZE_BYTES} bytes, linker=$WASM_LD_BIN)"
-else
-  cp "$BUILT" "$OUT_WASM"
-  echo "build-clipper2-wasm (simd128): OK ($OUT_WASM, ${SIZE_BYTES} bytes, sha256=$BUILT_SHA, linker=$WASM_LD_BIN)"
-fi
+wasm_verify_and_finalize \
+  "build-clipper2-wasm (simd128)" \
+  "$BUILT" \
+  "$OUT_WASM" \
+  "$MAX_BYTES" \
+  "$CHECK_ONLY" \
+  "$WASM_LD_BIN" \
+  1

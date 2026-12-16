@@ -31,7 +31,7 @@ import {
   getClipper2WasmMemoryStats,
   initClipper2Wasm,
   isClipper2WasmReady,
-  pointInPolygonWasm,
+  pointInPolygonWasmScalar,
   resetClipper2WasmForTest,
   setClipper2WasmDisabledForTest,
 } from './index'
@@ -85,7 +85,11 @@ async function main(): Promise<void> {
     const expected = (ClipperLib.Clipper as unknown as {
       PointInPolygon(p: { X: number; Y: number }, poly: ClipperPath): number
     }).PointInPolygon(pt, outer)
-    assert.equal(pointInPolygonWasm(pt, outer), expected, `PointInPolygon mismatch at (${pt.X}, ${pt.Y})`)
+    assert.equal(
+      pointInPolygonWasmScalar(Math.round(pt.X), Math.round(pt.Y), outer),
+      expected,
+      `PointInPolygon mismatch at (${pt.X}, ${pt.Y})`,
+    )
   }
 
   // 3. Boolean operations & PolyTree island-hole nesting parity
@@ -210,14 +214,14 @@ async function main(): Promise<void> {
   ]
   // Exact cross-product at (100_000_001, 100_000_000) is -1 (strictly outside), whereas naive Float64 rounds to 0 (-1).
   assert.equal(
-    pointInPolygonWasm({ X: 100_000_001, Y: 100_000_000 }, largeDiagTri),
+    pointInPolygonWasmScalar(100_000_001, 100_000_000, largeDiagTri),
     0,
-    'pointInPolygonWasm must classify strictly-outside near-collinear large-coord point as 0 (outside), not -1',
+    'pointInPolygonWasmScalar must classify strictly-outside near-collinear large-coord point as 0 (outside), not -1',
   )
   assert.equal(
-    pointInPolygonWasm({ X: 100_000_001, Y: 100_000_001 }, largeDiagTri),
+    pointInPolygonWasmScalar(100_000_001, 100_000_001, largeDiagTri),
     1,
-    'pointInPolygonWasm must classify strictly-inside near-collinear large-coord point as 1 (inside)',
+    'pointInPolygonWasmScalar must classify strictly-inside near-collinear large-coord point as 1 (inside)',
   )
 
   // > 2^52 falls back to JS clipper-lib (whose RangeTest invokes ClipperLib.Error for > hiRange)
