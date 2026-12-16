@@ -170,10 +170,6 @@ interface HandleState {
 const liveWasmHandles = new Map<number, { handle: MeshSimdHandle; state: HandleState }>()
 const handleStateMap = new WeakMap<MeshSimdHandle, HandleState>()
 
-export function selectPreferredMeshSimdTier(): MeshSimdTier {
-  return validateSimd128() ? 'simd128' : 'ts'
-}
-
 export async function initMeshSimdWasm(source?: WasmSource): Promise<MeshSimdTier> {
   const ok = await wasmController.initAsync(source, tierOverrideForTest === 'ts')
   return ok ? getMeshSimdTier() : 'ts'
@@ -314,7 +310,7 @@ export function uploadSoaMeshHandle(
   return handle
 }
 
-export function ensureSoaMeshSupportBuckets(handle: MeshSimdHandle, radius: number): boolean {
+function ensureSoaMeshSupportBuckets(handle: MeshSimdHandle, radius: number): boolean {
   const resolved = exportsForHandle(handle)
   if (!resolved || !(radius > 0)) return false
   const { wasm, state } = resolved

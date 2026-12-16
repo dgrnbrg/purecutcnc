@@ -180,7 +180,7 @@ export function estimateDerivedArtifactBytes(value: unknown, visited = new WeakS
  * skipping TypedArray views / ArrayBuffers (`Object.freeze` throws on
  * populated ArrayBufferViews) and functions.
  */
-export function freezeCachedArtifact<T>(value: T, visited = new WeakSet<object>()): Readonly<T> {
+function freezeCachedArtifact<T>(value: T, visited = new WeakSet<object>()): Readonly<T> {
   if (value === null || typeof value !== 'object') return value
   if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return value
   if (visited.has(value)) return value

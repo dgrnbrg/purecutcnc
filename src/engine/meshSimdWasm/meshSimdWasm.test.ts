@@ -32,7 +32,6 @@ import {
   isMeshSimdWasmReady,
   isSoaMeshHandleValid,
   queryExactCutterSupportBatchIntoWasm,
-  selectPreferredMeshSimdTier,
   setMeshSimdTierForTest,
   sliceMeshBatchAtZsWasm,
   uploadSoaMeshHandle,
@@ -165,7 +164,6 @@ test('SIMD128 WASM binary validates, stays under 150 KB, and supports TS fallbac
   assert.ok(simdBytes.byteLength > 1000 && simdBytes.byteLength < 153600, `simd128 size ${simdBytes.byteLength}`)
   assert.equal(WebAssembly.validate(simdBytes), true)
   assert.equal(validateSimd128(), true)
-  assert.equal(selectPreferredMeshSimdTier(), 'simd128')
 
   const detectedTier = await initMeshSimdWasm()
   assert.equal(detectedTier, 'simd128')
