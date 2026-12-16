@@ -593,6 +593,19 @@ static void sort_triangles_desc_by_max_z(
   #undef CMP_WORSE
 }
 
+static void init_tri_blocks_sentinel(TriBlock4 *arr, uint32_t count) {
+  for (uint32_t b = 0; b < count; b++) {
+    for (int lane = 0; lane < 4; lane++) {
+      arr[b].min_x[lane] = K_POS_INF;
+      arr[b].min_y[lane] = K_POS_INF;
+      arr[b].max_x[lane] = K_NEG_INF;
+      arr[b].max_y[lane] = K_NEG_INF;
+      arr[b].tri_max_z[lane] = K_NEG_INF;
+      arr[b].tri_id[lane] = -1;
+    }
+  }
+}
+
 WASM_EXPORT("wasm_mesh_build_support")
 int32_t wasm_mesh_build_support(int32_t handle_ptr, double radius_in) {
   if (handle_ptr == 0 || !(radius_in > 0.0)) return 0;
@@ -784,26 +797,8 @@ int32_t wasm_mesh_build_support(int32_t handle_ptr, double radius_in) {
     return 0;
   }
 
-  for (uint32_t b = 0; b < alloc_blocks; b++) {
-    for (int lane = 0; lane < 4; lane++) {
-      blocks[b].min_x[lane] = K_POS_INF;
-      blocks[b].min_y[lane] = K_POS_INF;
-      blocks[b].max_x[lane] = K_NEG_INF;
-      blocks[b].max_y[lane] = K_NEG_INF;
-      blocks[b].tri_max_z[lane] = K_NEG_INF;
-      blocks[b].tri_id[lane] = -1;
-    }
-  }
-  for (uint32_t b = 0; b < alloc_wide_blocks; b++) {
-    for (int lane = 0; lane < 4; lane++) {
-      wide_blocks[b].min_x[lane] = K_POS_INF;
-      wide_blocks[b].min_y[lane] = K_POS_INF;
-      wide_blocks[b].max_x[lane] = K_NEG_INF;
-      wide_blocks[b].max_y[lane] = K_NEG_INF;
-      wide_blocks[b].tri_max_z[lane] = K_NEG_INF;
-      wide_blocks[b].tri_id[lane] = -1;
-    }
-  }
+  init_tri_blocks_sentinel(blocks, alloc_blocks);
+  init_tri_blocks_sentinel(wide_blocks, alloc_wide_blocks);
   for (uint32_t t = 0; t < T; t++) seen[t] = -1;
 
   sort_triangles_desc_by_max_z(order, h->tri_max_z, T);
@@ -1292,6 +1287,30 @@ static double tapered_ball_contact_d(
 /* 4-Wide SIMD Batch ExactCutterSupport Query                                 */
 /* -------------------------------------------------------------------------- */
 
+static inline double cutter_z_upper_bound(
+  double max_z,
+  double d_sq,
+  int32_t tool_type,
+  double radius,
+  double radius_sq,
+  double vbit_inv_slope,
+  const TaperedBallParams *tb
+) {
+  if (tool_type == TOOL_BALL) {
+    return max_z - radius + k_sqrt(radius_sq - d_sq);
+  }
+  if (tool_type == TOOL_TAPERED_BALL) {
+    double bd = k_sqrt(d_sq);
+    return bd <= tb->flute_top_radius
+      ? max_z - tb_surface_offset(tb, bd)
+      : max_z - tb->cutting_length;
+  }
+  if (tool_type == TOOL_VBIT) {
+    return max_z - vbit_inv_slope * k_sqrt(d_sq);
+  }
+  return max_z;
+}
+
 static inline void eval_tri_block4(
   MeshHandle *h,
   const TriBlock4 *blk,
@@ -1396,19 +1415,7 @@ static inline void eval_tri_block4(
     double d_sq_d = dbx * dbx + dby * dby;
     if (d_sq_d > radius_sq) continue;
     if (d_sq_d > 0.0) {
-      double tri_bound;
-      if (tool_type == TOOL_BALL) {
-        tri_bound = tmax_d - radius + k_sqrt(radius_sq - d_sq_d);
-      } else if (tool_type == TOOL_TAPERED_BALL) {
-        double bd = k_sqrt(d_sq_d);
-        tri_bound = bd <= tb->flute_top_radius
-          ? tmax_d - tb_surface_offset(tb, bd)
-          : tmax_d - tb->cutting_length;
-      } else if (tool_type == TOOL_VBIT) {
-        tri_bound = tmax_d - vbit_inv_slope * k_sqrt(d_sq_d);
-      } else {
-        tri_bound = tmax_d;
-      }
+      double tri_bound = cutter_z_upper_bound(tmax_d, d_sq_d, tool_type, radius, radius_sq, vbit_inv_slope, tb);
       if (tri_bound <= cur_best) continue;
     }
 
@@ -1551,19 +1558,9 @@ static double query_single_point(
         if (bDSq > radius_sq) continue;
 
         if (bDSq > 0.0) {
-          double bucket_bound;
-          if (tool_type == TOOL_BALL) {
-            bucket_bound = top_tri_max_z - radius + k_sqrt(radius_sq - bDSq);
-          } else if (tool_type == TOOL_TAPERED_BALL) {
-            double bd = k_sqrt(bDSq);
-            bucket_bound = bd <= tb->flute_top_radius
-              ? top_tri_max_z - tb_surface_offset(tb, bd)
-              : top_tri_max_z - tb->cutting_length;
-          } else if (tool_type == TOOL_VBIT) {
-            bucket_bound = top_tri_max_z - vbit_inv_slope * k_sqrt(bDSq);
-          } else {
-            bucket_bound = top_tri_max_z;
-          }
+          double bucket_bound = cutter_z_upper_bound(
+            top_tri_max_z, bDSq, tool_type, radius, radius_sq, vbit_inv_slope, tb
+          );
           if (bucket_bound <= best) continue;
         }
 
@@ -1818,6 +1815,53 @@ static int chains_push(SliceChain **chains, int32_t *len, int32_t *cap, SliceCha
   return 1;
 }
 
+static int32_t walk_csr_chain(
+  int32_t start_node,
+  const int32_t *adj_off,
+  const int32_t *adj_edges,
+  ChainEdge *edges,
+  int32_t seg_count,
+  int32_t *out_nodes,
+  int32_t *out_closed
+) {
+  int32_t len = 0;
+  int32_t closed = 0;
+  int32_t cur = start_node;
+  int32_t prev = -1;
+  out_nodes[len++] = cur;
+  while (1) {
+    int32_t a_start = adj_off[cur];
+    int32_t a_end = adj_off[cur + 1];
+    int32_t chosen = -1;
+    int32_t fallback_to_prev = -1;
+    for (int32_t k = a_start; k < a_end; k++) {
+      int32_t ce = adj_edges[k];
+      if (edges[ce].visited) continue;
+      int32_t nxt = (edges[ce].a == cur) ? edges[ce].b : edges[ce].a;
+      if (nxt != prev) {
+        chosen = ce;
+        break;
+      }
+      if (fallback_to_prev < 0) fallback_to_prev = ce;
+    }
+    if (chosen < 0) chosen = fallback_to_prev;
+    if (chosen < 0) break;
+
+    edges[chosen].visited = 1u;
+    int32_t nxt = (edges[chosen].a == cur) ? edges[chosen].b : edges[chosen].a;
+    if (nxt == start_node) {
+      closed = 1;
+      break;
+    }
+    out_nodes[len++] = nxt;
+    prev = cur;
+    cur = nxt;
+    if (len > seg_count * 2) break;
+  }
+  *out_closed = closed;
+  return len;
+}
+
 static int chain_and_emit_level(const SliceSeg *segs, int32_t seg_count, SliceOutBuf *out) {
   if (seg_count <= 0) {
     if (!out_push_meta(out, 0)) return 0; /* segmentCount */
@@ -1959,41 +2003,8 @@ static int chain_and_emit_level(const SliceSeg *segs, int32_t seg_count, SliceOu
       ? edges[e0].a
       : ((node_deg[edges[e0].b] != 2) ? edges[e0].b : edges[e0].a);
 
-    /* Forward walk */
-    int32_t fwd_len = 0;
     int32_t fwd_closed = 0;
-    int32_t cur = start_node;
-    int32_t prev = -1;
-    walk_buf[fwd_len++] = cur;
-    while (1) {
-      int32_t a_start = adj_off[cur];
-      int32_t a_end = adj_off[cur + 1];
-      int32_t chosen = -1;
-      int32_t fallback_to_prev = -1;
-      for (int32_t k = a_start; k < a_end; k++) {
-        int32_t ce = adj_edges[k];
-        if (edges[ce].visited) continue;
-        int32_t nxt = (edges[ce].a == cur) ? edges[ce].b : edges[ce].a;
-        if (nxt != prev) {
-          chosen = ce;
-          break;
-        }
-        if (fallback_to_prev < 0) fallback_to_prev = ce;
-      }
-      if (chosen < 0) chosen = fallback_to_prev;
-      if (chosen < 0) break;
-
-      edges[chosen].visited = 1u;
-      int32_t nxt = (edges[chosen].a == cur) ? edges[chosen].b : edges[chosen].a;
-      if (nxt == start_node) {
-        fwd_closed = 1;
-        break;
-      }
-      walk_buf[fwd_len++] = nxt;
-      prev = cur;
-      cur = nxt;
-      if (fwd_len > seg_count * 2) break;
-    }
+    int32_t fwd_len = walk_csr_chain(start_node, adj_off, adj_edges, edges, seg_count, walk_buf, &fwd_closed);
 
     if (fwd_closed) {
       int32_t off = pool_len;
@@ -2004,41 +2015,8 @@ static int chain_and_emit_level(const SliceSeg *segs, int32_t seg_count, SliceOu
       continue;
     }
 
-    /* Backward walk from the same start_node (#689) */
-    int32_t bwd_len = 0;
     int32_t bwd_closed = 0;
-    cur = start_node;
-    prev = -1;
-    walk_back[bwd_len++] = cur;
-    while (1) {
-      int32_t a_start = adj_off[cur];
-      int32_t a_end = adj_off[cur + 1];
-      int32_t chosen = -1;
-      int32_t fallback_to_prev = -1;
-      for (int32_t k = a_start; k < a_end; k++) {
-        int32_t ce = adj_edges[k];
-        if (edges[ce].visited) continue;
-        int32_t nxt = (edges[ce].a == cur) ? edges[ce].b : edges[ce].a;
-        if (nxt != prev) {
-          chosen = ce;
-          break;
-        }
-        if (fallback_to_prev < 0) fallback_to_prev = ce;
-      }
-      if (chosen < 0) chosen = fallback_to_prev;
-      if (chosen < 0) break;
-
-      edges[chosen].visited = 1u;
-      int32_t nxt = (edges[chosen].a == cur) ? edges[chosen].b : edges[chosen].a;
-      if (nxt == start_node) {
-        bwd_closed = 1;
-        break;
-      }
-      walk_back[bwd_len++] = nxt;
-      prev = cur;
-      cur = nxt;
-      if (bwd_len > seg_count * 2) break;
-    }
+    int32_t bwd_len = walk_csr_chain(start_node, adj_off, adj_edges, edges, seg_count, walk_back, &bwd_closed);
 
     if (bwd_closed) {
       int32_t off1 = pool_len;
@@ -2230,6 +2208,62 @@ static inline int32_t upper_bound_d(const double *arr, int32_t n, double target)
   return lo;
 }
 
+static void slice_sweep_triangles(
+  const MeshHandle *h,
+  const double *sorted_zs,
+  int32_t z_count,
+  v128_t vf_min,
+  v128_t vf_max,
+  int32_t *counts,
+  int32_t *write_pos,
+  SliceSeg *segs
+) {
+  uint32_t T = h->tri_count;
+  int emit = (segs != (SliceSeg *)0);
+  for (uint32_t t_base = 0; t_base < T; t_base += 4u) {
+    v128_t vtmin = wasm_v128_load(h->tri_min_z + t_base);
+    v128_t vtmax = wasm_v128_load(h->tri_max_z + t_base);
+    v128_t active = wasm_v128_and(wasm_f32x4_ge(vtmax, vf_min), wasm_f32x4_le(vtmin, vf_max));
+    int32_t mask = wasm_i32x4_bitmask(active);
+    if (mask == 0) continue;
+
+    for (int lane = 0; lane < 4; lane++) {
+      if ((mask & (1 << lane)) == 0) continue;
+      uint32_t t = t_base + (uint32_t)lane;
+      if (t >= T) break;
+      double az = (double)h->az[t], bz = (double)h->bz[t], cz = (double)h->cz[t];
+      double tmin = (double)h->tri_min_z[t];
+      double tmax = (double)h->tri_max_z[t];
+      int32_t first_l = lower_bound_d(sorted_zs, z_count, tmin - SLICE_Z_EPS);
+      int32_t end_l = upper_bound_d(sorted_zs, z_count, tmax + SLICE_Z_EPS);
+      for (int32_t l = first_l; l < end_l; l++) {
+        double z = sorted_zs[l];
+        double dz0 = az - z, dz1 = bz - z, dz2 = cz - z;
+        int32_t above = (dz0 > SLICE_Z_EPS ? 1 : 0) + (dz1 > SLICE_Z_EPS ? 1 : 0) + (dz2 > SLICE_Z_EPS ? 1 : 0);
+        int32_t below = (dz0 < -SLICE_Z_EPS ? 1 : 0) + (dz1 < -SLICE_Z_EPS ? 1 : 0) + (dz2 < -SLICE_Z_EPS ? 1 : 0);
+        if (above == 0 || below == 0) continue;
+        if (!emit) {
+          counts[l] += 1;
+        } else {
+          SliceVec3 p0 = { (double)h->ax[t], (double)h->ay[t], az };
+          SliceVec3 p1 = { (double)h->bx[t], (double)h->by[t], bz };
+          SliceVec3 p2 = { (double)h->cx[t], (double)h->cy[t], cz };
+          SliceVec3 pts[3];
+          int32_t npts = 0;
+          if (edge_cross_z(p0, p1, z, &pts[npts])) npts++;
+          if (edge_cross_z(p1, p2, z, &pts[npts])) npts++;
+          if (npts < 2 && edge_cross_z(p2, p0, z, &pts[npts])) npts++;
+          if (npts >= 2) {
+            int32_t dst = write_pos[l]++;
+            segs[dst].a = pts[0];
+            segs[dst].b = pts[1];
+          }
+        }
+      }
+    }
+  }
+}
+
 WASM_EXPORT("wasm_slice_mesh_batch")
 int32_t wasm_slice_mesh_batch(
   int32_t handle_ptr,
@@ -2270,33 +2304,8 @@ int32_t wasm_slice_mesh_batch(
   v128_t vf_min = wasm_f32x4_splat(f_batch_min_z);
   v128_t vf_max = wasm_f32x4_splat(f_batch_max_z);
 
-  uint32_t T = h->tri_count;
   /* Pass 1: single sweep over triangles binary-searching [triMinZ, triMaxZ] into sorted_zs */
-  for (uint32_t t_base = 0; t_base < T; t_base += 4u) {
-    v128_t vtmin = wasm_v128_load(h->tri_min_z + t_base);
-    v128_t vtmax = wasm_v128_load(h->tri_max_z + t_base);
-    v128_t active = wasm_v128_and(wasm_f32x4_ge(vtmax, vf_min), wasm_f32x4_le(vtmin, vf_max));
-    int32_t mask = wasm_i32x4_bitmask(active);
-    if (mask == 0) continue;
-
-    for (int lane = 0; lane < 4; lane++) {
-      if ((mask & (1 << lane)) == 0) continue;
-      uint32_t t = t_base + (uint32_t)lane;
-      if (t >= T) break;
-      double az = (double)h->az[t], bz = (double)h->bz[t], cz = (double)h->cz[t];
-      double tmin = (double)h->tri_min_z[t];
-      double tmax = (double)h->tri_max_z[t];
-      int32_t first_l = lower_bound_d(sorted_zs, z_count, tmin - SLICE_Z_EPS);
-      int32_t end_l = upper_bound_d(sorted_zs, z_count, tmax + SLICE_Z_EPS);
-      for (int32_t l = first_l; l < end_l; l++) {
-        double z = sorted_zs[l];
-        double dz0 = az - z, dz1 = bz - z, dz2 = cz - z;
-        int32_t above = (dz0 > SLICE_Z_EPS ? 1 : 0) + (dz1 > SLICE_Z_EPS ? 1 : 0) + (dz2 > SLICE_Z_EPS ? 1 : 0);
-        int32_t below = (dz0 < -SLICE_Z_EPS ? 1 : 0) + (dz1 < -SLICE_Z_EPS ? 1 : 0) + (dz2 < -SLICE_Z_EPS ? 1 : 0);
-        if (above > 0 && below > 0) counts[l] += 1;
-      }
-    }
-  }
+  slice_sweep_triangles(h, sorted_zs, z_count, vf_min, vf_max, counts, (int32_t *)0, (SliceSeg *)0);
 
   uint64_t total_segs64 = 0ULL;
   offsets[0] = 0;
@@ -2323,44 +2332,7 @@ int32_t wasm_slice_mesh_batch(
 
   /* Pass 2: single sweep emitting segments into CSR level buckets */
   if (total_segs > 0) {
-    for (uint32_t t_base = 0; t_base < T; t_base += 4u) {
-      v128_t vtmin = wasm_v128_load(h->tri_min_z + t_base);
-      v128_t vtmax = wasm_v128_load(h->tri_max_z + t_base);
-      v128_t active = wasm_v128_and(wasm_f32x4_ge(vtmax, vf_min), wasm_f32x4_le(vtmin, vf_max));
-      int32_t mask = wasm_i32x4_bitmask(active);
-      if (mask == 0) continue;
-
-      for (int lane = 0; lane < 4; lane++) {
-        if ((mask & (1 << lane)) == 0) continue;
-        uint32_t t = t_base + (uint32_t)lane;
-        if (t >= T) break;
-        SliceVec3 p0 = { (double)h->ax[t], (double)h->ay[t], (double)h->az[t] };
-        SliceVec3 p1 = { (double)h->bx[t], (double)h->by[t], (double)h->bz[t] };
-        SliceVec3 p2 = { (double)h->cx[t], (double)h->cy[t], (double)h->cz[t] };
-        double tmin = (double)h->tri_min_z[t];
-        double tmax = (double)h->tri_max_z[t];
-        int32_t first_l = lower_bound_d(sorted_zs, z_count, tmin - SLICE_Z_EPS);
-        int32_t end_l = upper_bound_d(sorted_zs, z_count, tmax + SLICE_Z_EPS);
-        for (int32_t l = first_l; l < end_l; l++) {
-          double z = sorted_zs[l];
-          double dz0 = p0.z - z, dz1 = p1.z - z, dz2 = p2.z - z;
-          int32_t above = (dz0 > SLICE_Z_EPS ? 1 : 0) + (dz1 > SLICE_Z_EPS ? 1 : 0) + (dz2 > SLICE_Z_EPS ? 1 : 0);
-          int32_t below = (dz0 < -SLICE_Z_EPS ? 1 : 0) + (dz1 < -SLICE_Z_EPS ? 1 : 0) + (dz2 < -SLICE_Z_EPS ? 1 : 0);
-          if (above == 0 || below == 0) continue;
-
-          SliceVec3 pts[3];
-          int32_t npts = 0;
-          if (edge_cross_z(p0, p1, z, &pts[npts])) npts++;
-          if (edge_cross_z(p1, p2, z, &pts[npts])) npts++;
-          if (npts < 2 && edge_cross_z(p2, p0, z, &pts[npts])) npts++;
-          if (npts >= 2) {
-            int32_t dst = write_pos[l]++;
-            segs[dst].a = pts[0];
-            segs[dst].b = pts[1];
-          }
-        }
-      }
-    }
+    slice_sweep_triangles(h, sorted_zs, z_count, vf_min, vf_max, (int32_t *)0, write_pos, segs);
   }
 
   SliceOutBuf out = { (int32_t *)0, 0, 0, (double *)0, 0, 0 };
