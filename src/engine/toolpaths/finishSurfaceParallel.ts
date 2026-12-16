@@ -32,10 +32,9 @@ import type { ComputeJob, ComputeJobResult, ComputeKernelInstance } from '../com
 import {
   EMPTY_SURFACE_FLOOR_CONTEXT,
   SURFACE_KERNEL_IDS,
-  buildSurfaceFloorPredicates,
   createChunkedSurfaceJobs,
+  createSurfaceSupportAndFloor,
   formatSurfaceToolSignature,
-  reconstructRetainedMaterialCheck,
   runSurfaceKernelBatch,
   type SurfaceComputePoolProvider,
   type SurfaceFloorConstraintContext,
@@ -113,16 +112,32 @@ function rotatePoint(point: Point, cosTheta: number, sinTheta: number): Point {
   }
 }
 
-function scanlineIntervalsForContours(contours: Point[][], y: number): Array<[number, number]> {
+export function assembleScanlineIntervals(intersections: number[]): Array<[number, number]> {
+  intersections.sort((left, right) => left - right)
+  const intervals: Array<[number, number]> = []
+  for (let index = 0; index + 1 < intersections.length; index += 2) {
+    const start = intersections[index]
+    const end = intersections[index + 1]
+    if (end - start > 1e-9) {
+      intervals.push([start, end])
+    }
+  }
+  return intervals
+}
+
+export function scanlineIntervalsForContours(
+  contours: readonly (readonly Point[])[],
+  y: number,
+): Array<[number, number]> {
   const intersections: number[] = []
   for (const contour of contours) {
-    const closed = contour.length > 0 && pointEpsilonEqual(contour[0], contour[contour.length - 1])
-      ? contour
-      : [...contour, contour[0]]
-
-    for (let index = 0; index < closed.length - 1; index += 1) {
-      const a = closed[index]
-      const b = closed[index + 1]
+    const n = contour.length
+    if (n < 3) continue
+    const closedLast = pointEpsilonEqual(contour[0], contour[n - 1])
+    const edgeCount = closedLast ? n - 1 : n
+    for (let index = 0; index < edgeCount; index += 1) {
+      const a = contour[index]
+      const b = contour[(index + 1) % n]
 
       if (Math.abs(a.y - b.y) <= 1e-9) continue
 
@@ -133,18 +148,149 @@ function scanlineIntervalsForContours(contours: Point[][], y: number): Array<[nu
       intersections.push(a.x + (b.x - a.x) * t)
     }
   }
+  return assembleScanlineIntervals(intersections)
+}
 
-  intersections.sort((left, right) => left - right)
+export interface RunEndpointSpatialGrid {
+  readonly startX: Float64Array
+  readonly startY: Float64Array
+  readonly endX: Float64Array
+  readonly endY: Float64Array
+  readonly minEpX: number
+  readonly maxEpX: number
+  readonly minEpY: number
+  readonly maxEpY: number
+  findLinkCandidate(
+    posX: number,
+    posY: number,
+    maxLinkDistSq: number,
+    used: Uint8Array,
+    accept: (idx: number, reverse: boolean) => boolean,
+  ): { idx: number; reverse: boolean } | null
+}
 
-  const intervals: Array<[number, number]> = []
-  for (let index = 0; index + 1 < intersections.length; index += 2) {
-    const start = intersections[index]
-    const end = intersections[index + 1]
-    if (end - start > 1e-9) {
-      intervals.push([start, end])
-    }
+export function createRunEndpointSpatialGrid<TRun>(
+  runs: readonly TRun[],
+  getStart: (run: TRun) => { readonly x: number; readonly y: number },
+  getEnd: (run: TRun) => { readonly x: number; readonly y: number },
+  gridCell: number,
+): RunEndpointSpatialGrid {
+  const nRuns = runs.length
+  const startX = new Float64Array(nRuns)
+  const startY = new Float64Array(nRuns)
+  const endX = new Float64Array(nRuns)
+  const endY = new Float64Array(nRuns)
+  const startGx = new Int32Array(nRuns)
+  const startGy = new Int32Array(nRuns)
+  const endGx = new Int32Array(nRuns)
+  const endGy = new Int32Array(nRuns)
+
+  let minEpX = Infinity
+  let maxEpX = -Infinity
+  let minEpY = Infinity
+  let maxEpY = -Infinity
+  let minGx = 0x7fffffff
+  let maxGx = -0x7fffffff
+  let minGy = 0x7fffffff
+  let maxGy = -0x7fffffff
+
+  for (let i = 0; i < nRuns; i += 1) {
+    const run = runs[i]
+    const s = getStart(run)
+    const e = getEnd(run)
+    startX[i] = s.x
+    startY[i] = s.y
+    endX[i] = e.x
+    endY[i] = e.y
+    if (s.x < minEpX) minEpX = s.x
+    if (s.x > maxEpX) maxEpX = s.x
+    if (e.x < minEpX) minEpX = e.x
+    if (e.x > maxEpX) maxEpX = e.x
+    if (s.y < minEpY) minEpY = s.y
+    if (s.y > maxEpY) maxEpY = s.y
+    if (e.y < minEpY) minEpY = e.y
+    if (e.y > maxEpY) maxEpY = e.y
+    const sgx = Math.floor(s.x / gridCell)
+    const sgy = Math.floor(s.y / gridCell)
+    const egx = Math.floor(e.x / gridCell)
+    const egy = Math.floor(e.y / gridCell)
+    startGx[i] = sgx
+    startGy[i] = sgy
+    endGx[i] = egx
+    endGy[i] = egy
+    if (sgx < minGx) minGx = sgx
+    if (sgx > maxGx) maxGx = sgx
+    if (egx < minGx) minGx = egx
+    if (egx > maxGx) maxGx = egx
+    if (sgy < minGy) minGy = sgy
+    if (sgy > maxGy) maxGy = sgy
+    if (egy < minGy) minGy = egy
+    if (egy > maxGy) maxGy = egy
   }
-  return intervals
+
+  const gridSpanY = Math.max(4, maxGy - minGy + 5)
+  const endpointGrid = new Map<number, Array<{ idx: number; reverse: boolean }>>()
+  const gridKey = (gx: number, gy: number): number => (gx - minGx + 2) * gridSpanY + (gy - minGy + 2)
+  const addEndpoint = (gx: number, gy: number, idx: number, reverse: boolean): void => {
+    const key = gridKey(gx, gy)
+    let bucket = endpointGrid.get(key)
+    if (!bucket) {
+      bucket = []
+      endpointGrid.set(key, bucket)
+    }
+    bucket.push({ idx, reverse })
+  }
+  for (let i = 0; i < nRuns; i += 1) {
+    addEndpoint(startGx[i], startGy[i], i, false)
+    addEndpoint(endGx[i], endGy[i], i, true)
+  }
+
+  const candidates: Array<{ idx: number; reverse: boolean; distSq: number }> = []
+  return {
+    startX,
+    startY,
+    endX,
+    endY,
+    minEpX,
+    maxEpX,
+    minEpY,
+    maxEpY,
+    findLinkCandidate(posX, posY, maxLinkDistSq, used, accept) {
+      if (nRuns === 0) return null
+      const gx = Math.floor(posX / gridCell)
+      const gy = Math.floor(posY / gridCell)
+      candidates.length = 0
+      for (let dy = -1; dy <= 1; dy += 1) {
+        const ky = gy + dy
+        if (ky < minGy - 1 || ky > maxGy + 1) continue
+        for (let dx = -1; dx <= 1; dx += 1) {
+          const kx = gx + dx
+          if (kx < minGx - 1 || kx > maxGx + 1) continue
+          const bucket = endpointGrid.get(gridKey(kx, ky))
+          if (!bucket) continue
+          for (let bi = 0; bi < bucket.length; bi += 1) {
+            const ep = bucket[bi]
+            const idx = ep.idx
+            if (used[idx]) continue
+            const px = ep.reverse ? endX[idx] : startX[idx]
+            const py = ep.reverse ? endY[idx] : startY[idx]
+            const d2 = (px - posX) ** 2 + (py - posY) ** 2
+            if (d2 <= maxLinkDistSq) {
+              candidates.push({ idx, reverse: ep.reverse, distSq: d2 })
+            }
+          }
+        }
+      }
+      candidates.sort((a, b) => a.distSq - b.distSq)
+      for (let ci = 0; ci < candidates.length; ci += 1) {
+        const cand = candidates[ci]
+        if (accept(cand.idx, cand.reverse)) {
+          return { idx: cand.idx, reverse: cand.reverse }
+        }
+      }
+      return null
+    },
+  }
 }
 
 export function computeXYBounds(positions: Float32Array): { minX: number; maxX: number; minY: number; maxY: number } {
@@ -2550,9 +2696,15 @@ export function createParallelScanlineKernelInstance(
     maxTabTop,
     hasMultipleSubtractSteps,
   } = setup
-  const floorPredicates = buildSurfaceFloorPredicates(floor)
-  const retainedCheck = reconstructRetainedMaterialCheck(retainedBands, tool, axialLeave)
-  const support = buildExactCutterSupport({ positions, index }, heightMap, tool)
+  const { support, floorPredicates, retainedCheck } = createSurfaceSupportAndFloor({
+    heightMap,
+    positions,
+    index,
+    tool,
+    axialLeave,
+    floor,
+    retainedBands,
+  })
   const tipZAt = (x: number, y: number): number => {
     const mapped = smoothToolTipZAt(x, y, heightMap, tool)
     return support ? support.tipZAt(x, y, mapped) : mapped
@@ -3417,64 +3569,41 @@ function runFinishSurfaceParallelPipeline(
           }
           if (collectedRuns.length > 0) {
             const gridCell = Math.max(linkMaxDistance, stepoverDistance * 4, 1e-4)
-            const endpointGrid = new Map<string, Array<{ idx: number; reverse: boolean }>>()
-            const addEndpoint = (x: number, y: number, idx: number, reverse: boolean): void => {
-              const key = `${Math.floor(x / gridCell)}:${Math.floor(y / gridCell)}`
-              let bucket = endpointGrid.get(key)
-              if (!bucket) {
-                bucket = []
-                endpointGrid.set(key, bucket)
-              }
-              bucket.push({ idx, reverse })
-            }
-            for (let i = 0; i < collectedRuns.length; i += 1) {
-              const run = collectedRuns[i]
-              addEndpoint(run[0].x, run[0].y, i, false)
-              addEndpoint(run[run.length - 1].x, run[run.length - 1].y, i, true)
-            }
+            const runGrid = createRunEndpointSpatialGrid(
+              collectedRuns,
+              (run) => run[0],
+              (run) => run[run.length - 1],
+              gridCell,
+            )
             const used = new Uint8Array(collectedRuns.length)
             let remainingCount = collectedRuns.length
             const maxLinkDistSq = linkMaxDistance * linkMaxDistance
             while (remainingCount > 0) {
               let chosenIdx = -1
               let chosenReverse = false
-              let preLifted: ToolpathPoint[] | null = null
+              let preLifted = null as ToolpathPoint[] | null
               if (pos !== null && pos.z < safeZ) {
-                const gx = Math.floor(pos.x / gridCell)
-                const gy = Math.floor(pos.y / gridCell)
-                const candidates: Array<{ idx: number; reverse: boolean; distSq: number }> = []
-                for (let dy = -1; dy <= 1; dy += 1) {
-                  for (let dx = -1; dx <= 1; dx += 1) {
-                    const bucket = endpointGrid.get(`${gx + dx}:${gy + dy}`)
-                    if (!bucket) continue
-                    for (const ep of bucket) {
-                      if (used[ep.idx]) continue
-                      const run = collectedRuns[ep.idx]
-                      const pt = ep.reverse ? run[run.length - 1] : run[0]
-                      const d2 = (pt.x - pos.x) ** 2 + (pt.y - pos.y) ** 2
-                      if (d2 <= maxLinkDistSq) {
-                        candidates.push({ idx: ep.idx, reverse: ep.reverse, distSq: d2 })
-                      }
+                const currentPos = pos
+                const found = runGrid.findLinkCandidate(
+                  currentPos.x,
+                  currentPos.y,
+                  maxLinkDistSq,
+                  used,
+                  (idx, reverse) => {
+                    const run = collectedRuns[idx]
+                    const entry = reverse ? run[run.length - 1] : run[0]
+                    if (retainedCheck !== null && !retainedCheck.segmentIsClear(currentPos, entry)) return false
+                    const lifted = liftedLink(currentPos, entry)
+                    if (lifted) {
+                      preLifted = lifted
+                      return true
                     }
-                  }
-                }
-                candidates.sort((a, b) => a.distSq - b.distSq)
-                for (const cand of candidates) {
-                  const run = collectedRuns[cand.idx]
-                  const entry = cand.reverse ? run[run.length - 1] : run[0]
-                  if (retainedCheck !== null && !retainedCheck.segmentIsClear(pos, entry)) continue
-                  const lifted = liftedLink(pos, entry)
-                  if (lifted) {
-                    chosenIdx = cand.idx
-                    chosenReverse = cand.reverse
-                    preLifted = lifted
-                    break
-                  }
-                  if (safeLinkCheck(pos, entry)) {
-                    chosenIdx = cand.idx
-                    chosenReverse = cand.reverse
-                    break
-                  }
+                    return safeLinkCheck(currentPos, entry)
+                  },
+                )
+                if (found) {
+                  chosenIdx = found.idx
+                  chosenReverse = found.reverse
                 }
               }
               if (chosenIdx < 0) {

@@ -56,8 +56,7 @@ import type { RetainedMaterialBand, RetainedMaterialCheck } from './retainedMate
 import type { ComputeJob, ComputeJobResult, ComputeKernelInstance } from '../computePool/protocol'
 import {
   SURFACE_KERNEL_IDS,
-  buildSurfaceFloorPredicates,
-  reconstructRetainedMaterialCheck,
+  createSurfaceSupportAndFloor,
   runSurfaceKernelBatch,
   type SurfaceComputePoolProvider,
   type SurfaceFloorConstraintContext,
@@ -647,9 +646,15 @@ export function createConstantScallopKernelInstance(
   setup: ConstantScallopWorkerSetup,
 ): ComputeKernelInstance<ConstantScallopContourJob, ConstantScallopContourResult> {
   const domainCheck = createSurfaceDomainCheck(setup.domain)
-  const support = buildExactCutterSupport({ positions: setup.positions, index: setup.index }, setup.heightMap, setup.tool)
-  const floorPredicates = buildSurfaceFloorPredicates(setup.floor)
-  const retainedCheck = reconstructRetainedMaterialCheck(setup.retainedBands, setup.tool, setup.axialLeave)
+  const { support, floorPredicates, retainedCheck } = createSurfaceSupportAndFloor({
+    heightMap: setup.heightMap,
+    positions: setup.positions,
+    index: setup.index,
+    tool: setup.tool,
+    axialLeave: setup.axialLeave,
+    floor: setup.floor,
+    retainedBands: setup.retainedBands,
+  })
   return {
     run(jobs) {
       return jobs.map((job) => {

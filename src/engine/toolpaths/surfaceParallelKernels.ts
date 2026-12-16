@@ -16,7 +16,8 @@
 
 import type { ComputeJob, ComputeJobResult, ComputeKernelInstance } from '../computePool/protocol'
 import { registerComputeKernel } from '../computePool/protocol'
-import type { RetainedMaterialBand } from './retainedMaterial'
+import type { RetainedMaterialBand, RetainedMaterialCheck } from './retainedMaterial'
+import { buildExactCutterSupport, type ExactCutterSupport } from './exactCutterSupport'
 import {
   buildSurfaceFloorPredicates,
   reconstructRetainedMaterialCheck,
@@ -26,6 +27,7 @@ import {
   type SurfaceFloorPredicates,
 } from './surfaceFloorRetained'
 import type { ClipperPath, NormalizedTool } from './types'
+import type { Point } from '../../types/project'
 import {
   createConstantScallopKernelInstance,
   type ConstantScallopContourJob,
@@ -124,6 +126,7 @@ export const SURFACE_KERNEL_IDS = {
 export interface SurfaceComputeBatchOptions {
   readonly contextKey?: string
   readonly signal?: AbortSignal
+  readonly allowSingleJob?: boolean
 }
 
 export interface SurfaceComputePoolProvider {
@@ -153,7 +156,7 @@ export async function runSurfaceKernelBatch<TSetup, TJob, TResult>(
   if (options?.signal?.aborted) {
     throw createAbortError()
   }
-  if (pool && jobs.length >= 2) {
+  if (pool && (jobs.length >= 2 || options?.allowSingleJob === true)) {
     const remote = await pool.runKernelBatch<TSetup, TJob, TResult>(kernelId, setup, jobs, options)
     if (remote !== null) {
       let alreadyOrdered = remote.length === jobs.length
@@ -214,6 +217,34 @@ export function createChunkedSurfaceJobs<TItem, TJob>(
     })
   }
   return jobs
+}
+
+export interface SurfaceSupportAndFloor {
+  readonly support: ExactCutterSupport | null
+  readonly floorPredicates: SurfaceFloorPredicates
+  readonly retainedCheck: RetainedMaterialCheck | null
+  readonly minCutZWithRetained: (point: Point) => number
+}
+
+export function createSurfaceSupportAndFloor(setup: {
+  readonly heightMap: HeightMap
+  readonly positions?: Float32Array
+  readonly index?: Uint32Array
+  readonly tool: NormalizedTool
+  readonly axialLeave: number
+  readonly floor: SurfaceFloorConstraintContext
+  readonly retainedBands: readonly RetainedMaterialBand[] | null | undefined
+}): SurfaceSupportAndFloor {
+  const support = setup.positions && setup.index
+    ? buildExactCutterSupport({ positions: setup.positions, index: setup.index }, setup.heightMap, setup.tool)
+    : null
+  const floorPredicates = buildSurfaceFloorPredicates(setup.floor)
+  const retainedCheck = reconstructRetainedMaterialCheck(setup.retainedBands, setup.tool, setup.axialLeave)
+  const minCutZWithRetained = (point: Point): number => {
+    const base = floorPredicates.minCutZAtPoint(point)
+    return retainedCheck ? Math.max(base, retainedCheck.requiredTipZ(point.x, point.y)) : base
+  }
+  return { support, floorPredicates, retainedCheck, minCutZWithRetained }
 }
 
 export {

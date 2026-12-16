@@ -18,7 +18,7 @@ import { effectiveToolTipRadius } from '../../taperedBallGeometry'
 import type { Operation, Point } from '../../types/project'
 import type { Units } from '../../utils/units'
 import type { ComputeJob, ComputeKernelInstance } from '../computePool/protocol'
-import { buildExactCutterSupport, hasCachedExactCutterSupport } from './exactCutterSupport'
+import { hasCachedExactCutterSupport } from './exactCutterSupport'
 import {
   queryHeightMapTopZ,
   safeToolTipZAt,
@@ -27,15 +27,14 @@ import {
 import { DEFAULT_CLIPPER_SCALE, fromClipperPath } from './geometry'
 import { intersectClipperPaths, unionClipperPaths } from './modelProtection'
 import type { RetainedMaterialBand } from './retainedMaterial'
-import {
-  buildSurfaceFloorPredicates,
-  reconstructRetainedMaterialCheck,
-  type ExpandedTabFootprint,
-  type SurfaceFloorConstraintContext,
+import type {
+  ExpandedTabFootprint,
+  SurfaceFloorConstraintContext,
 } from './surfaceFloorRetained'
 import { finishScallopSpacing, spacingToScallopHeight } from './scallopHeight'
 import {
   SURFACE_KERNEL_IDS,
+  createSurfaceSupportAndFloor,
   runSurfaceKernelBatch,
   type SurfaceComputePoolProvider,
 } from './surfaceParallelKernels'
@@ -394,7 +393,7 @@ function maskToClipperPaths(
   return unionClipperPaths(rectangles)
 }
 
-function pointInRowIntervals(x: number, intervals: Float64Array): boolean {
+export function pointInRowIntervals(x: number, intervals: Float64Array): boolean {
   const pairCount = intervals.length >>> 1
   if (pairCount === 0) return false
   let lo = 0
@@ -553,18 +552,51 @@ export function buildPeelRegionRasterMask(
   return { width: w, height: h, originX, originY, cellSize, cellClass, rowIntervals }
 }
 
+export function packRestPlanDropCoords(
+  rows: readonly number[],
+  cols: readonly number[],
+  batchSize: number,
+  buildSkipAboveCutZ?: (row: number, col: number) => number,
+): ComputeJob<RestPlanDropJob>[] {
+  const count = rows.length
+  const jobs: ComputeJob<RestPlanDropJob>[] = []
+  for (let start = 0; start < count; start += batchSize) {
+    const end = Math.min(count, start + batchSize)
+    const len = end - start
+    const cellCoords = new Int32Array(len * 2)
+    const skipAboveCutZ = buildSkipAboveCutZ ? new Float32Array(len) : undefined
+    for (let i = start; i < end; i += 1) {
+      const r = rows[i]
+      const c = cols[i]
+      const local = i - start
+      cellCoords[local * 2] = r
+      cellCoords[local * 2 + 1] = c
+      if (skipAboveCutZ && buildSkipAboveCutZ) {
+        skipAboveCutZ[local] = buildSkipAboveCutZ(r, c)
+      }
+    }
+    jobs.push({
+      jobIndex: jobs.length,
+      payload: skipAboveCutZ ? { cellCoords, skipAboveCutZ } : { cellCoords },
+    })
+  }
+  return jobs
+}
+
 export function createRestPlanDropKernelInstance(
   setup: RestPlanDropSetup,
 ): ComputeKernelInstance<RestPlanDropJob, RestPlanDropResult> {
   const { heightMap, positions, index, tool, axialLeave, floor, retainedBands } = setup
   const { originX, originY, cellSize } = heightMap
-  const support = buildExactCutterSupport({ positions, index }, heightMap, tool)
-  const floorPredicates = buildSurfaceFloorPredicates(floor)
-  const retainedCheck = reconstructRetainedMaterialCheck(retainedBands, tool, axialLeave)
-  const minCutZWithRetained = (point: Point): number => {
-    const base = floorPredicates.minCutZAtPoint(point)
-    return retainedCheck ? Math.max(base, retainedCheck.requiredTipZ(point.x, point.y)) : base
-  }
+  const { support, floorPredicates, minCutZWithRetained } = createSurfaceSupportAndFloor({
+    heightMap,
+    positions,
+    index,
+    tool,
+    axialLeave,
+    floor,
+    retainedBands,
+  })
 
   let scratchCap = 0
   let batchIndices = new Int32Array(0)
@@ -1012,26 +1044,12 @@ export async function planSurfaceRest3dAsync(
     const batchSize = candidateCount <= 512
       ? Math.max(1, Math.ceil(candidateCount / 4))
       : Math.max(512, Math.ceil(candidateCount / 18))
-    const jobs: ComputeJob<RestPlanDropJob>[] = []
-    for (let start = 0; start < candidateCount; start += batchSize) {
-      const end = Math.min(candidateCount, start + batchSize)
-      const cellCoords = new Int32Array((end - start) * 2)
-      const skipAboveCutZ = usePyramidSkip ? new Float32Array(end - start) : undefined
-      for (let i = start; i < end; i += 1) {
-        const r = candidateRows[i]
-        const c = candidateCols[i]
-        const out = (i - start) * 2
-        cellCoords[out] = r
-        cellCoords[out + 1] = c
-        if (skipAboveCutZ) {
-          skipAboveCutZ[i - start] = stockMap.stockZ[r * width + c] - restMinResidual
-        }
-      }
-      jobs.push({
-        jobIndex: jobs.length,
-        payload: skipAboveCutZ ? { cellCoords, skipAboveCutZ } : { cellCoords },
-      })
-    }
+    const jobs = packRestPlanDropCoords(
+      candidateRows,
+      candidateCols,
+      batchSize,
+      usePyramidSkip ? (r, c) => stockMap.stockZ[r * width + c] - restMinResidual : undefined,
+    )
 
     const results = await runSurfaceKernelBatch(
       options.surfaceBatchPool,
@@ -1134,28 +1152,17 @@ export async function planSurfaceRest3dAsync(
           instance.dispose?.()
         }
       } else {
-        const fringeBatchSize = Math.max(64, Math.ceil(fringeCount / 6))
-        const fringeJobs: ComputeJob<RestPlanDropJob>[] = []
-        for (let start = 0; start < fringeCount; start += fringeBatchSize) {
-          const end = Math.min(fringeCount, start + fringeBatchSize)
-          const cellCoords = new Int32Array((end - start) * 2)
-          for (let i = start; i < end; i += 1) {
-            const out = (i - start) * 2
-            cellCoords[out] = fringeRows[i]
-            cellCoords[out + 1] = fringeCols[i]
-          }
-          fringeJobs.push({ jobIndex: fringeJobs.length, payload: { cellCoords } })
-        }
-        if (fringeJobs.length === 1 && options.surfaceBatchPool) {
-          fringeJobs.push({ jobIndex: 1, payload: { cellCoords: new Int32Array(0) } })
-        }
+        const fringeBatchSize = fringeCount <= 384
+          ? Math.max(1, Math.ceil(fringeCount / 6))
+          : Math.max(64, Math.ceil(fringeCount / 6))
+        const fringeJobs = packRestPlanDropCoords(fringeRows, fringeCols, fringeBatchSize)
         const fringeResults = await runSurfaceKernelBatch(
           options.surfaceBatchPool,
           SURFACE_KERNEL_IDS.restPlanDrops,
           dropSetup,
           fringeJobs,
           createRestPlanDropKernelInstance,
-          { contextKey: restDropContextKey, signal: options.signal },
+          { contextKey: restDropContextKey, signal: options.signal, allowSingleJob: true },
         )
         for (let j = 0; j < fringeResults.length; j += 1) {
           const fJobPayload = fringeJobs[j].payload
