@@ -62,7 +62,7 @@ export const EDGE_CROSSING_NONE = 0
 export const EDGE_CROSSING_EAST = 0
 export const EDGE_CROSSING_SOUTH = 2
 
-export function encodeCrossingPosition(fraction: number): number {
+function encodeCrossingPosition(fraction: number): number {
   return 1 + Math.round(Math.min(1, Math.max(0, fraction)) * 254)
 }
 
@@ -70,13 +70,9 @@ export function decodeCrossingPosition(code: number): number {
   return (code - 1) / 254
 }
 
-export function encodeCrossingAngle(normalX: number, normalY: number): number {
+function encodeCrossingAngle(normalX: number, normalY: number): number {
   const turn = Math.atan2(normalY, normalX) / (2 * Math.PI)
   return Math.round((turn < 0 ? turn + 1 : turn) * 256) & 255
-}
-
-export function decodeCrossingAngle(code: number): number {
-  return (code * 2 * Math.PI) / 256
 }
 
 /**
