@@ -72,13 +72,14 @@ export interface BuildCutterLocationGridOptions {
   readonly cellPad?: number
   readonly onlyFiniteDataCells?: boolean
   readonly stats?: PyramidQueryStats
+  readonly includeSeedTipZ?: boolean
 }
 
 export interface CutterLocationGridResult {
   readonly cutterLocationZ: Float64Array
   readonly valid: Uint8Array
   readonly validCells: number
-  readonly seedTipZ: Float64Array
+  readonly seedTipZ?: Float64Array
 }
 
 const MAX_LEVELS = 12
@@ -1469,6 +1470,7 @@ export function buildCutterLocationGrid(
   const neighbourRadius = outerRadius + pad
   const neighborCells = Math.ceil(neighbourRadius / cellSize)
   const onlyFinite = options?.onlyFiniteDataCells ?? false
+  const includeSeedTipZ = options?.includeSeedTipZ === true
   const mask = options?.validMask
 
   const valid = mask ? new Uint8Array(mask) : new Uint8Array(cellCount)
@@ -1534,13 +1536,16 @@ export function buildCutterLocationGrid(
       cutterLocationZ,
       valid,
       validCells,
-      seedTipZ,
+      ...(includeSeedTipZ ? { seedTipZ } : {}),
     }
   }
 
   if (neighborCells < 8) {
-    const seedTipZ = new Float64Array(cellCount)
-    seedTipZ.fill(Number.NEGATIVE_INFINITY)
+    let seedTipZ: Float64Array | undefined
+    if (includeSeedTipZ) {
+      seedTipZ = new Float64Array(cellCount)
+      seedTipZ.fill(Number.NEGATIVE_INFINITY)
+    }
     const blockPyramid = getCachedHeightBlockPyramid(heightMap)
     const rowChords = fastCircularRowChords(neighbourRadius, cellSize)
     const blockStats: BlockQueryStats | undefined = stats !== undefined
@@ -1587,7 +1592,7 @@ export function buildCutterLocationGrid(
       cutterLocationZ,
       valid,
       validCells,
-      seedTipZ,
+      ...(seedTipZ !== undefined ? { seedTipZ } : {}),
     }
   }
 
@@ -1630,7 +1635,7 @@ export function buildCutterLocationGrid(
     cutterLocationZ,
     valid,
     validCells,
-    seedTipZ,
+    ...(includeSeedTipZ ? { seedTipZ } : {}),
   }
 }
 

@@ -15,8 +15,7 @@
  */
 
 /*
- * Zero-libc, dual-target WebAssembly SIMD128 / Relaxed-SIMD mesh kernel for
- * PureCutCNC:
+ * Zero-libc WebAssembly SIMD128 mesh kernel for PureCutCNC:
  *   1. Resident SoA triangle mesh storage with explicit alloc/free & exact
  *      byte accounting for workerGeometryCache 128 MiB LRU eviction.
  *   2. Single-sweep multi-Z mesh slicing (`wasm_slice_mesh_batch`) with
@@ -336,11 +335,6 @@ int32_t wasm_active_handles(void) {
   return (int32_t)g_active_handles;
 }
 
-WASM_EXPORT("wasm_memory_bytes")
-int32_t wasm_memory_bytes(void) {
-  return (int32_t)((uint32_t)__builtin_wasm_memory_size(0) * 65536u);
-}
-
 WASM_EXPORT("wasm_alloc")
 int32_t wasm_alloc(int32_t bytes) {
   if (bytes < 0) return 0;
@@ -352,30 +346,6 @@ WASM_EXPORT("wasm_free")
 void wasm_free(int32_t ptr) {
   if (ptr == 0) return;
   k_free((void *)(uintptr_t)(uint32_t)ptr);
-}
-
-/* -------------------------------------------------------------------------- */
-/* SIMD128 helpers                                                            */
-/* -------------------------------------------------------------------------- */
-
-static inline v128_t simd_f32x4_madd(v128_t a, v128_t b, v128_t c) {
-  return wasm_f32x4_add(wasm_f32x4_mul(a, b), c);
-}
-
-static inline v128_t simd_f32x4_nmadd(v128_t a, v128_t b, v128_t c) {
-  return wasm_f32x4_sub(c, wasm_f32x4_mul(a, b));
-}
-
-static inline v128_t simd_f32x4_min(v128_t a, v128_t b) {
-  return wasm_f32x4_min(a, b);
-}
-
-static inline v128_t simd_f32x4_max(v128_t a, v128_t b) {
-  return wasm_f32x4_max(a, b);
-}
-
-static inline v128_t simd_laneselect(v128_t a, v128_t b, v128_t mask) {
-  return wasm_v128_bitselect(a, b, mask);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1358,17 +1328,17 @@ static inline void eval_tri_block4(
   v128_t vmaxx = wasm_v128_load(blk->max_x);
   v128_t vmaxy = wasm_v128_load(blk->max_y);
 
-  v128_t dx_raw = simd_f32x4_max(
+  v128_t dx_raw = wasm_f32x4_max(
     vzero,
-    simd_f32x4_max(wasm_f32x4_sub(vminx, vqx), wasm_f32x4_sub(vqx, vmaxx))
+    wasm_f32x4_max(wasm_f32x4_sub(vminx, vqx), wasm_f32x4_sub(vqx, vmaxx))
   );
-  v128_t dy_raw = simd_f32x4_max(
+  v128_t dy_raw = wasm_f32x4_max(
     vzero,
-    simd_f32x4_max(wasm_f32x4_sub(vminy, vqy), wasm_f32x4_sub(vqy, vmaxy))
+    wasm_f32x4_max(wasm_f32x4_sub(vminy, vqy), wasm_f32x4_sub(vqy, vmaxy))
   );
-  v128_t dx = simd_f32x4_max(vzero, wasm_f32x4_sub(dx_raw, vxy_slack));
-  v128_t dy = simd_f32x4_max(vzero, wasm_f32x4_sub(dy_raw, vxy_slack));
-  v128_t d_sq = simd_f32x4_madd(dx, dx, wasm_f32x4_mul(dy, dy));
+  v128_t dx = wasm_f32x4_max(vzero, wasm_f32x4_sub(dx_raw, vxy_slack));
+  v128_t dy = wasm_f32x4_max(vzero, wasm_f32x4_sub(dy_raw, vxy_slack));
+  v128_t d_sq = wasm_f32x4_add(wasm_f32x4_mul(dx, dx), wasm_f32x4_mul(dy, dy));
 
   v128_t vbest_lo = *io_vbest_lo;
   v128_t pre_mask = wasm_v128_and(wasm_f32x4_le(d_sq, vr_sq_slack), wasm_f32x4_gt(vtmax, vbest_lo));
@@ -1381,18 +1351,21 @@ static inline void eval_tri_block4(
   } else {
     v128_t vbound;
     if (tool_type == TOOL_BALL) {
-      v128_t rem = simd_f32x4_max(vzero, wasm_f32x4_sub(vr_sq, d_sq));
+      v128_t rem = wasm_f32x4_max(vzero, wasm_f32x4_sub(vr_sq, d_sq));
       vbound = wasm_f32x4_add(wasm_f32x4_sub(vtmax, vr), wasm_f32x4_sqrt(rem));
     } else if (tool_type == TOOL_VBIT) {
       v128_t d = wasm_f32x4_sqrt(d_sq);
-      vbound = simd_f32x4_nmadd(vinv_slope, d, vtmax);
+      vbound = wasm_f32x4_sub(vtmax, wasm_f32x4_mul(vinv_slope, d));
     } else {
       v128_t d = wasm_f32x4_sqrt(d_sq);
-      v128_t sphere_rem = simd_f32x4_max(vzero, simd_f32x4_nmadd(d, d, vtb_tip_r_sq));
+      v128_t sphere_rem = wasm_f32x4_max(vzero, wasm_f32x4_sub(vtb_tip_r_sq, wasm_f32x4_mul(d, d)));
       v128_t sphere_off = wasm_f32x4_sub(vtb_tip_r, wasm_f32x4_sqrt(sphere_rem));
-      v128_t cone_off = simd_f32x4_min(vtb_cut_len, simd_f32x4_madd(vtb_cot_beta, d, vtb_apex_off));
+      v128_t cone_off = wasm_f32x4_min(
+        vtb_cut_len,
+        wasm_f32x4_add(wasm_f32x4_mul(vtb_cot_beta, d), vtb_apex_off)
+      );
       v128_t is_sphere = wasm_f32x4_le(d, vtb_tan_r);
-      v128_t off = simd_laneselect(sphere_off, cone_off, is_sphere);
+      v128_t off = wasm_v128_bitselect(sphere_off, cone_off, is_sphere);
       vbound = wasm_f32x4_sub(vtmax, off);
     }
     v128_t vmask = wasm_v128_and(pre_mask, wasm_f32x4_gt(vbound, vbest_lo));

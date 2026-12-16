@@ -37,7 +37,7 @@ export { validateSimd128 }
 
 export type MeshSimdTier = 'simd128' | 'ts'
 
-export interface MeshSimdMemoryStats {
+interface MeshSimdMemoryStats {
   readonly tier: MeshSimdTier
   readonly ready: boolean
   readonly simd128Supported: boolean
@@ -57,7 +57,7 @@ export interface MeshSimdHandle {
   freed: boolean
 }
 
-export type ExactSupportToolType =
+type ExactSupportToolType =
   | 'flat_endmill'
   | 'ball_endmill'
   | 'v_bit'
@@ -81,7 +81,6 @@ interface MeshSimdWasmExports {
   wasm_heap_base: () => number
   wasm_allocated_bytes: () => number
   wasm_active_handles: () => number
-  wasm_memory_bytes: () => number
   wasm_alloc: (bytes: number) => number
   wasm_free: (ptr: number) => void
   wasm_mesh_create: (
@@ -182,15 +181,6 @@ export function setMeshSimdTierForTest(tier: MeshSimdTier | null): void {
   }
 }
 
-export function resetMeshSimdWasmForTest(): void {
-  for (const entry of liveWasmHandles.values()) {
-    freeSoaMeshHandle(entry.handle)
-  }
-  liveWasmHandles.clear()
-  wasmController.reset()
-  tierOverrideForTest = null
-}
-
 function resolveActiveExports(): { tier: MeshSimdTier; wasm: MeshSimdWasmExports | null } {
   if (tierOverrideForTest === 'ts' || !validateSimd128()) {
     return { tier: 'ts', wasm: null }
@@ -228,7 +218,7 @@ export function getMeshSimdMemoryStats(): MeshSimdMemoryStats {
 /* Resident SoA Mesh Handle Lifecycle                                         */
 /* -------------------------------------------------------------------------- */
 
-export interface UploadSoaMeshOptions {
+interface UploadSoaMeshOptions {
   readonly supportBucketRadius?: number
 }
 

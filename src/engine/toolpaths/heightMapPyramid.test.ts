@@ -343,8 +343,14 @@ function buildSmoothReliefHeightMap(width = 200, height = 200, cellSize = 0.08):
   for (const tool of tools) {
     const profile = toPyramidCutterProfile(tool)
     const axialLeave = tool.type === 'ball_endmill' ? 0.15 : 0
-    const res = buildCutterLocationGrid(hm, tool, { axialLeave, onlyFiniteDataCells: true })
+    const res = buildCutterLocationGrid(hm, tool, {
+      axialLeave,
+      onlyFiniteDataCells: true,
+      includeSeedTipZ: true,
+    })
     assert.ok(res.validCells > 0)
+    const seedTipZ = res.seedTipZ
+    assert.ok(seedTipZ !== undefined)
 
     for (let r = 0; r < hm.height; r += 1) {
       const y = hm.originY + (r + 0.5) * hm.cellSize
@@ -353,10 +359,10 @@ function buildSmoothReliefHeightMap(width = 200, height = 200, cellSize = 0.08):
         const x = hm.originX + (c + 0.5) * hm.cellSize
         const expected = safeToolTipZAtBruteForce(x, y, hm, profile, 0)
         // Pass 1 lower bound must hold everywhere.
-        if (Number.isFinite(res.seedTipZ[at])) {
+        if (Number.isFinite(seedTipZ[at])) {
           assert.ok(
-            res.seedTipZ[at] <= expected + 0,
-            `${tool.type} (${r},${c}): seed ${res.seedTipZ[at]} > true ${expected}`,
+            seedTipZ[at] <= expected + 0,
+            `${tool.type} (${r},${c}): seed ${seedTipZ[at]} > true ${expected}`,
           )
         }
         if (res.valid[at] === 0) {
