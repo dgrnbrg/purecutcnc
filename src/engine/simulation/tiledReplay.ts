@@ -56,7 +56,7 @@ export {
 
 export {
   REPLAY_STRIP_KERNEL, binMovesToStrips, tiledReplayItemsIntoGridAsync, tiledReplayItemsIntoGridSync,
-  tiledSimulateReplayItemsAsync, tiledSimulateReplayItemsSync,
+  tiledSimulateReplayItemsAsync,
   type ReplayStripJob, type ReplayStripResult, type ReplayStripSetup, type TiledReplayOptions, type TiledReplayOutcome,
 } from './tiledReplayDispatch'
 

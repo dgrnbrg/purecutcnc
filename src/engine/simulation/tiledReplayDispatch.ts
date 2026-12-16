@@ -864,17 +864,6 @@ export async function tiledReplayItemsIntoGridAsync(
   return makeReplayOutcome(plan.moveCount, plan.splitAxis, plan.stripCount, lastItem)
 }
 
-export function tiledSimulateReplayItemsSync(
-  project: Project,
-  items: readonly SimulationReplayItem[],
-  buildOptions: SimulationBuildOptions = {},
-  tiledOptions: TiledReplayOptions = {},
-): SimulationResult {
-  const grid = createSimulationGrid(project, buildOptions)
-  const outcome = tiledReplayItemsIntoGridSync(grid, items, tiledOptions)
-  return { grid, stats: computeSimulationStats(grid, outcome.processedMoveCount), warnings: outcome.warnings }
-}
-
 export async function tiledSimulateReplayItemsAsync(
   project: Project,
   items: readonly SimulationReplayItem[],

@@ -38,9 +38,7 @@ import {
   type ModelDeviationRegion,
   type ModelDeviationTolerance,
 } from './modelDeviation'
-import type { OutlineCorners } from './outlineCorners'
 import type { DirtyRegion, SimulationGrid, SimulationReplayItem } from './types'
-import type { WinnerShading } from './winnerShading'
 
 export {
   canUseGpuSimulation,
@@ -313,75 +311,6 @@ export function disposeGpuBoundStockTextures(textures: GpuBoundStockTextures | n
   textures.outlineTexture?.dispose()
   textures.winnerTexture?.dispose()
   textures.moveTableTexture?.dispose()
-}
-
-function setUniformOnObject(root: THREE.Object3D, key: string, value: unknown): void {
-  root.traverse((obj) => {
-    if (obj instanceof THREE.Mesh && obj.material instanceof THREE.ShaderMaterial) {
-      if (key in obj.material.uniforms) {
-        obj.material.uniforms[key].value = value
-      }
-    }
-  })
-}
-
-export interface BindableStockScene {
-  readonly surface: THREE.Object3D
-  readonly boundary: THREE.Object3D
-  readonly heightfieldTexture: THREE.Texture
-  readonly outline: OutlineCorners | null
-  readonly winners: WinnerShading | null
-}
-
-/**
- * Bind FBO-produced GPU simulation textures (`topZ`, `winners`, `moveTable`,
- * `outlineCorners`) directly into a `SimulationStockScene` via
- * `THREE.ExternalTexture`, eliminating CPU `texImage2D`/`texSubImage2D` uploads
- * on static builds and incremental forward seeks.
- */
-export function bindGpuSimulationTextures(
-  scene: BindableStockScene,
-  session: GpuReplaySession,
-  grid: Pick<SimulationGrid, 'moveTable'>,
-): GpuBoundStockTextures {
-  const heightTexture = makeNearestExternalTexture(session.topZTex, 'gpuSimTopZ')
-  setUniformOnObject(scene.surface, 'uHeightfield', heightTexture)
-  setUniformOnObject(scene.boundary, 'uHeightfield', heightTexture)
-  scene.heightfieldTexture.dispose()
-
-  let outlineTexture: THREE.ExternalTexture | null = null
-  if (session.outlineCornersTex) {
-    outlineTexture = makeNearestExternalTexture(session.outlineCornersTex, 'gpuSimOutlineCorners')
-    setUniformOnObject(scene.surface, 'uOutlineCorners', outlineTexture)
-    setUniformOnObject(scene.boundary, 'uOutlineCorners', outlineTexture)
-    scene.outline?.dispose()
-  }
-
-  let winnerTexture: THREE.ExternalTexture | null = null
-  let moveTableTexture: THREE.ExternalTexture | null = null
-  if (scene.winners && session.hasWinners && session.winnersTex && scene.winners.bindExternalTextures) {
-    winnerTexture = makeNearestExternalTexture(session.winnersTex, 'gpuSimWinners')
-    moveTableTexture = makeNearestExternalTexture(session.moveTableTex, 'gpuSimMoveTable')
-    scene.winners.bindExternalTextures(
-      winnerTexture,
-      moveTableTexture,
-      session.moveCount,
-      grid.moveTable?.tools,
-    )
-  }
-
-  return {
-    heightTexture,
-    outlineTexture,
-    winnerTexture,
-    moveTableTexture,
-    dispose() {
-      heightTexture.dispose()
-      outlineTexture?.dispose()
-      winnerTexture?.dispose()
-      moveTableTexture?.dispose()
-    },
-  }
 }
 
 export interface SimulationViewportDebugHooks {
