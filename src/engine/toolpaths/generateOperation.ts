@@ -55,7 +55,7 @@ import { generatePlasmaProfileToolpath, plasmaSetupIsTop } from './plasma'
 
 import { applyClampWarnings } from './clamps'
 import { applyEdgeRouteTabs, applyTabsToEdgeRoute, applyTabWarnings } from './tabs'
-import { optimizeLinearMoves, optimizeLinearMovesAsync } from './linearMoveOptimization'
+import { optimizeLinearMoves } from './linearMoveOptimization'
 import { generateDrillingToolpath } from './drilling'
 import { edgeRouteTargetWalls, generateEdgeRouteToolpath } from './edge'
 import {
@@ -810,7 +810,7 @@ async function finalizeTopDownFinishSurfaceAsync(
   const warned = applyTabWarnings(project, operation, generated)
   const tabbed = applyTabsToEdgeRoute(project, operation, warned)
   const raw = trace ? tabbed : null
-  const optimized = await optimizeLinearMovesAsync(tabbed, refreshOptions)
+  const optimized = optimizeLinearMoves(tabbed)
   let result = applyClampWarnings(project, optimized, operation)
   if (deferredBallContact) {
     const movesChanged = result.moves !== generated.moves
@@ -894,11 +894,7 @@ async function computeTopDownToolpathAsync(
     })
     const warned = applyTabWarnings(project, operation, generated)
     const raw = options.trace ? warned : null
-    const optimized = await optimizeLinearMovesAsync(warned, {
-      surfaceBatchPool: pool,
-      contextKey: options.contextKey,
-      signal: options.signal,
-    })
+    const optimized = optimizeLinearMoves(warned)
     const result = applyClampWarnings(project, optimized, operation)
     return { result, raw }
   }
@@ -911,11 +907,7 @@ async function computeTopDownToolpathAsync(
     const warned = applyTabWarnings(project, operation, generated)
     const tabbed = applyTabsToEdgeRoute(project, operation, warned)
     const raw = options.trace ? tabbed : null
-    const optimized = await optimizeLinearMovesAsync(tabbed, {
-      surfaceBatchPool: pool,
-      contextKey: options.contextKey,
-      signal: options.signal,
-    })
+    const optimized = optimizeLinearMoves(tabbed)
     const result = applyClampWarnings(project, optimized, operation)
     return { result, raw }
   }

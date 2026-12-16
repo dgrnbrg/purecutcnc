@@ -16,18 +16,15 @@
 
 /**
  * Multi-worker determinism & parity tests for `compute-accel-v5` parallel kernels:
- * 1. `optimizeLinearMovesAsync` (chunk-boundary collinear merging, zero-length
- *    rapid preservation, `arcChordError` deletion, rotary `a`, `feedScale`/`source`,
- *    and hostile out-of-order reassembly).
- * 2. `applyFinishSurfaceChipLoadFeedAsync` (both rapid-reset chunking and single
+ * 1. `applyFinishSurfaceChipLoadFeedAsync` (both rapid-reset chunking and single
  *    contiguous fed polyline hysteresis continuity, `engagement` & `chip_load`
  *    modes, `moveChipLoadRatio`, and exact cache invalidation).
- * 3. `buildHeightMapAsync` & `getCachedHeightMapAsync` (SAB vs. non-SAB parity
+ * 2. `buildHeightMapAsync` & `getCachedHeightMapAsync` (SAB vs. non-SAB parity
  *    against `buildHeightMap`, thin-feature no-centre clip candidates straddling
  *    row bands, `wallTriangleStart`, `trackCellRise`, and exact cache invalidation).
- * 4. `ExactCutterSupport` shared `SoaMeshHandle` reuse across tools with matching
+ * 3. `ExactCutterSupport` shared `SoaMeshHandle` reuse across tools with matching
  *    `supportBucketRadius`, `hasCachedExactCutterSupport`, and exact invalidation.
- * 5. Deferred single-pass `analyzeBallContactAsync` parity in `computeOperationToolpathAsync`.
+ * 4. Deferred single-pass `analyzeBallContactAsync` parity in `computeOperationToolpathAsync`.
  */
 
 import assert from 'node:assert/strict'
@@ -43,12 +40,6 @@ import {
 } from '../computePool/protocol'
 import './surfaceParallelKernels'
 import { SURFACE_KERNEL_IDS, type SurfaceComputePoolProvider } from './surfaceParallelKernels'
-import {
-  LINEAR_MOVE_OPTIMIZE_PARALLEL_THRESHOLD,
-  createLinearMoveOptimizeKernelInstance,
-  optimizeLinearMoves,
-  optimizeLinearMovesAsync,
-} from './linearMoveOptimization'
 import {
   CHIP_LOAD_FEED_PARALLEL_THRESHOLD,
   applyFinishSurfaceChipLoadFeed,
@@ -77,7 +68,7 @@ import {
 } from './workerGeometryCache'
 import { computeOperationToolpath, computeOperationToolpathAsync } from './generateOperation'
 import { surfaceTestProject } from '../../test/surfaceSlopeFixtures'
-import type { ToolpathMove, ToolpathResult } from './types'
+import type { ToolpathMove } from './types'
 
 registerNodeKernelModule(new URL('./surfaceParallelKernels.ts', import.meta.url).href)
 
@@ -181,118 +172,6 @@ function buildDenseGridMesh(
     }
   }
   return { positions, index }
-}
-
-async function testOptimizeLinearMovesAsyncParity(pool: TestPoolHandle, hostilePool: TestPoolHandle): Promise<void> {
-  const count = LINEAR_MOVE_OPTIMIZE_PARALLEL_THRESHOLD + 4096
-  const moves: ToolpathMove[] = []
-  let x = 0
-  let y = 0
-  let z = 10
-
-  // Start with a zero-length rapid entry marker (#467)
-  moves.push({ kind: 'rapid', from: { x: 0, y: 0, z: 10 }, to: { x: 0, y: 0, z: 10 } })
-
-  for (let i = 0; i < count; i += 1) {
-    if (i % 500 === 0) {
-      // Zero-length cut that must be dropped
-      moves.push({ kind: 'cut', from: { x, y, z }, to: { x, y, z } })
-      continue
-    }
-    if (i % 200 === 0) {
-      // Turn 90 degrees / step over Y
-      const ny = y + 1
-      moves.push({ kind: 'cut', from: { x, y, z }, to: { x, y: ny, z }, source: i % 400 === 0 ? 'step' : undefined })
-      y = ny
-      continue
-    }
-    if (i % 333 === 0) {
-      // Helical / non-constant-Z move (must not merge)
-      const nx = x + 0.5
-      const nz = z === 10 ? 9.5 : 10
-      moves.push({ kind: 'cut', from: { x, y, z }, to: { x: nx, y, z: nz } })
-      x = nx
-      z = nz
-      continue
-    }
-    if (i % 777 === 0) {
-      // Rotary move (must not merge or drop)
-      moves.push({ kind: 'cut', from: { x, y, z, a: 0 }, to: { x, y, z, a: 15 } })
-      continue
-    }
-    // Collinear X run that straddles chunk boundaries (including arcChordError & feedScale changes)
-    const nx = x + 0.25
-    const feedScale = Math.floor(i / 50) % 2 === 0 ? undefined : 0.75
-    const arcChordError = i % 7 === 0 ? 0.002 : undefined
-    moves.push({
-      kind: 'cut',
-      from: { x, y, z },
-      to: { x: nx, y, z },
-      ...(feedScale !== undefined ? { feedScale } : {}),
-      ...(arcChordError !== undefined ? { arcChordError } : {}),
-    })
-    x = nx
-  }
-
-  const input: ToolpathResult = {
-    operationId: 'op-opt-parity',
-    moves,
-    warnings: [],
-    bounds: null,
-  }
-
-  const syncOut = optimizeLinearMoves(input)
-  const asyncOut = await optimizeLinearMovesAsync(input, { surfaceBatchPool: pool.provider })
-  const hostileOut = await optimizeLinearMovesAsync(input, { surfaceBatchPool: hostilePool.provider })
-
-  assert.ok(
-    (pool.kernelCounts.get(SURFACE_KERNEL_IDS.linearMoveOptimize) ?? 0) >= 1,
-    'optimizeLinearMovesAsync must dispatch surface:linear-move-optimize above threshold',
-  )
-  assert.deepEqual(asyncOut.moves, syncOut.moves, 'async optimizeLinearMoves must match sync moves bit-for-bit')
-  assert.deepEqual(asyncOut.bounds, syncOut.bounds, 'async optimizeLinearMoves must match sync bounds bit-for-bit')
-  assert.deepEqual(hostileOut.moves, syncOut.moves, 'hostile out-of-order optimizeLinearMoves must match sync')
-  assert.deepEqual(hostileOut.bounds, syncOut.bounds, 'hostile out-of-order bounds must match sync')
-
-  // Edge-case regression: NaN vs undefined in feedScale & rotaryA must match JS !== semantics,
-  // and gentle curves crossing chunk boundaries must match serial left-to-right collinearity exactly.
-  const nanMoves: ToolpathMove[] = []
-  for (let i = 0; i < LINEAR_MOVE_OPTIMIZE_PARALLEL_THRESHOLD + 64; i += 1) {
-    nanMoves.push({
-      kind: 'cut',
-      from: { x: i, y: 0, z: 0, a: i % 2 === 0 ? Number.NaN : undefined },
-      to: { x: i + 1, y: 0, z: 0, a: i % 2 === 0 ? Number.NaN : undefined },
-      feedScale: i % 2 === 0 ? Number.NaN : undefined,
-    })
-  }
-  const nanInput: ToolpathResult = { operationId: 'opt-nan', moves: nanMoves, warnings: [], bounds: null }
-  const nanSync = optimizeLinearMoves(nanInput)
-  const nanAsync = await optimizeLinearMovesAsync(nanInput, { surfaceBatchPool: pool.provider })
-  assert.equal(nanAsync.moves.length, nanSync.moves.length, 'NaN vs undefined feedScale/rotaryA move count must match sync')
-
-  const curveMoves: ToolpathMove[] = []
-  let cx = 0
-  let cy = 0
-  let angle = 0
-  for (let i = 0; i < LINEAR_MOVE_OPTIMIZE_PARALLEL_THRESHOLD + 64; i += 1) {
-    const nx = cx + Math.cos(angle)
-    const ny = cy + Math.sin(angle)
-    curveMoves.push({ kind: 'cut', from: { x: cx, y: cy, z: 0 }, to: { x: nx, y: ny, z: 0 } })
-    cx = nx
-    cy = ny
-    angle += 0.6e-9
-  }
-  const curveInput: ToolpathResult = { operationId: 'opt-curve', moves: curveMoves, warnings: [], bounds: null }
-  const curveSync = optimizeLinearMoves(curveInput)
-  const curveAsync = await optimizeLinearMovesAsync(curveInput, { surfaceBatchPool: hostilePool.provider })
-  assert.equal(curveAsync.moves.length, curveSync.moves.length, 'gentle curve move count must match sync across chunk boundaries')
-  assert.deepEqual(curveAsync.bounds, curveSync.bounds, 'gentle curve bounds must match sync')
-  for (let i = 0; i < curveSync.moves.length; i += 1) {
-    assert.equal(curveAsync.moves[i].from.x, curveSync.moves[i].from.x, `curve from.x mismatch at ${i}`)
-    assert.equal(curveAsync.moves[i].to.x, curveSync.moves[i].to.x, `curve to.x mismatch at ${i}`)
-  }
-
-  console.log('  PASS: optimizeLinearMovesAsync chunk-boundary & hostile-order parity')
 }
 
 async function testChipLoadFeedAsyncParity(pool: TestPoolHandle): Promise<void> {
@@ -707,38 +586,14 @@ function testFiniteKernelPayloadInvariants(): void {
   }])[0].payload
   assert.ok(uRes.rawContinuousScales && uRes.rawContinuousScales.every((v) => Number.isFinite(v)), 'unquantized rawContinuousScales must be finite')
   assert.ok(uRes.rawContinuousScales[0] < 0 && uRes.rawContinuousScales[1] > 0)
-
-  // 2. LinearMoveOptimize kernel must emit finite bounds (0) when all moves in chunk are dropped
-  const lmo = createLinearMoveOptimizeKernelInstance({ version: 1 })
-  const emptyRes = lmo.run([{
-    jobIndex: 0,
-    payload: {
-      startIndex: 0,
-      count: 2,
-      coords: new Float64Array([1, 2, 3, 1, 2, 3, 4, 5, 6, 4, 5, 6]),
-      kinds: new Uint8Array([1, 1]),
-      feedScales: null,
-      feedScalePresent: null,
-      sourceIds: null,
-      rotaryA: null,
-      rotaryAPresent: null,
-    },
-  }])[0].payload
-  assert.equal(emptyRes.hasBounds, false)
-  assert.equal(emptyRes.keptFromIdx.length, 0)
-  for (const val of [emptyRes.minX, emptyRes.minY, emptyRes.minZ, emptyRes.maxX, emptyRes.maxY, emptyRes.maxZ]) {
-    assert.ok(Number.isFinite(val), `empty-chunk bound must be finite (got ${val})`)
-  }
-  console.log('  PASS: finite kernel payload invariants (chipLoadFeed & linearMoveOptimize)')
+  console.log('  PASS: finite kernel payload invariants (chipLoadFeed)')
 }
 
 async function main(): Promise<void> {
   await initMeshSimdWasm()
   const pool = createTestPool(false)
-  const hostilePool = createTestPool(true)
   try {
     console.log('computeAccelV5Parity tests:')
-    await testOptimizeLinearMovesAsyncParity(pool, hostilePool)
     await testChipLoadFeedAsyncParity(pool)
     await testBuildHeightMapAsyncParity(pool)
     await testSharedExactCutterSupportAndDeferredBallContact(pool)
@@ -746,7 +601,6 @@ async function main(): Promise<void> {
     console.log('All computeAccelV5Parity tests PASSED!')
   } finally {
     await pool.dispose()
-    await hostilePool.dispose()
   }
 }
 

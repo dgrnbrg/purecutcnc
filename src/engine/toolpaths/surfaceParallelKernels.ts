@@ -116,12 +116,6 @@ import {
   type ChipLoadFeedResult,
   type ChipLoadFeedSetup,
 } from './chipLoadFeed'
-import {
-  createLinearMoveOptimizeKernelInstance,
-  type LinearMoveOptimizeJob,
-  type LinearMoveOptimizeResult,
-  type LinearMoveOptimizeSetup,
-} from './linearMoveOptimization'
 
 export const SURFACE_KERNEL_IDS = {
   parallelScanlines: 'surface:parallel-scanlines',
@@ -139,7 +133,6 @@ export const SURFACE_KERNEL_IDS = {
   restPeelScanlines: 'surface:rest-peel-scanlines',
   stockMapBands: 'surface:stock-map-bands',
   ballContactChunks: 'surface:ball-contact-chunks',
-  linearMoveOptimize: 'surface:linear-move-optimize',
   chipLoadFeed: 'surface:chip-load-feed',
   heightMapBands: 'surface:heightmap-bands',
 } as const
@@ -590,19 +583,6 @@ export function registerAllSurfaceParallelKernels(): void {
         && typeof p.totalCutDistance === 'number' && Number.isFinite(p.totalCutDistance)
         && typeof p.shankLiftHit === 'boolean'
     },
-  )
-
-  registerSurfaceKernel<LinearMoveOptimizeSetup, LinearMoveOptimizeJob, LinearMoveOptimizeResult>(
-    SURFACE_KERNEL_IDS.linearMoveOptimize,
-    createLinearMoveOptimizeKernelInstance,
-    64,
-    MIB_2,
-    (p, job) =>
-      p.startIndex === job.payload.startIndex
-      && isNumericSequence(p.keptFromIdx)
-      && isNumericSequence(p.keptToIdx)
-      && p.keptFromIdx.length === p.keptToIdx.length
-      && p.keptFromIdx.length <= job.payload.count,
   )
 
   registerSurfaceKernel<ChipLoadFeedSetup, ChipLoadFeedJob, ChipLoadFeedResult>(
