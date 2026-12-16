@@ -225,6 +225,15 @@ export function setSweepScheduleObserver(observer: SweepScheduleObserver | null)
   sweepScheduleObserver = observer
 }
 
+function deriveSweepFractions(
+  grid: SimulationGrid,
+  sweep: ToolpathMove,
+  toolRadius: number,
+): readonly number[] {
+  const tStep = wrappedSweepStep(grid, sweep, toolRadius)
+  return tStep > 0 ? buildSweepFractions(tStep) : EMPTY_SCHEDULE
+}
+
 function sweepScheduleFor(
   grid: SimulationGrid,
   sweep: ToolpathMove,
@@ -241,10 +250,7 @@ function sweepScheduleFor(
     sweepSchedules.set(sweep, entries)
   }
 
-  const tStep = wrappedSweepStep(grid, sweep, toolRadius)
-  const fractions: readonly number[] = tStep > 0
-    ? buildSweepFractions(tStep)
-    : EMPTY_SCHEDULE
+  const fractions = deriveSweepFractions(grid, sweep, toolRadius)
   const entry = { cellSize, toolRadius, fractions }
   entries.push(entry)
   sweepScheduleObserver?.({ move: sweep, cellSize, toolRadius, sampleCount: fractions.length })
@@ -275,6 +281,7 @@ export function applyWrappedMoveKernel(
   sweep: ToolpathMove,
   elapsed: number,
   stripWin?: ReplayWindowBounds,
+  cacheSweepSchedule = true,
 ): ApplyMoveResult {
   const wrap = grid.wrap
   if (!wrap) return { changedCount: 0, dirtyRegion: null }
@@ -328,8 +335,9 @@ export function applyWrappedMoveKernel(
     && acrossDelta === 0
     && (toolType === 'flat_endmill' || toolType === 'drill')
 
-  const schedule = sweepScheduleFor(grid, sweep, toolRadius)
-  const fractions = schedule.fractions
+  const fractions = cacheSweepSchedule
+    ? sweepScheduleFor(grid, sweep, toolRadius).fractions
+    : deriveSweepFractions(grid, sweep, toolRadius)
   const ramp = fractions.length > 0
   const rampPrefixLength = ramp && reached < 1
     ? sampleBound(fractions, reached, fractions.length, true)
@@ -582,6 +590,7 @@ export function applyMoveWithWindow(
   bowlTray?: BowlTrayGeometry,
   taperedBall?: TaperedBallProfile,
   stripWin?: ReplayWindowBounds,
+  cacheSweepSchedule = true,
 ): ApplyMoveResult {
   if (toolType === 'bowl_tray') {
     if (!bowlTray || grid.wrap) return { changedCount: 0, dirtyRegion: null }
@@ -593,7 +602,9 @@ export function applyMoveWithWindow(
     if (!taperedBall || grid.wrap) return { changedCount: 0, dirtyRegion: null }
   }
   if (grid.wrap && toolType !== 'plasma') {
-    return applyWrappedMoveKernel(grid, move, toolRadius, toolType, vBitAngle, sweep, elapsed, stripWin)
+    return applyWrappedMoveKernel(
+      grid, move, toolRadius, toolType, vBitAngle, sweep, elapsed, stripWin, cacheSweepSchedule,
+    )
   }
 
   const result = applyMoveKernel(grid, move, toolRadius, toolType, vBitAngle, winnerIndex, bowlTray, taperedBall, stripWin)
@@ -657,7 +668,6 @@ export function replayMoveStreamOnWindow(
   const winnerIndices = stream.winnerIndices
   const itemIndices = stream.itemIndices
   const tools = stream.tools
-  const isWrapped = Boolean(grid.wrap)
   const scratchMove: ToolpathMove = { kind: 'cut', from: { x: 0, y: 0, z: 0 }, to: { x: 0, y: 0, z: 0 } }
 
   DEFERRING_CROSSINGS.add(grid)
@@ -669,28 +679,16 @@ export function replayMoveStreamOnWindow(
       const winnerIdx = winnerIndices[m]
       const winnerIndex = winnerIdx >= 0 ? winnerIdx : undefined
       if (itemIndices !== undefined) stripWin.itemIndex = itemIndices[m]
-      if (isWrapped && tool.toolType !== 'plasma') {
-        const moveObj: ToolpathMove = {
-          kind: 'cut',
-          from: { x: coords[co], y: coords[co + 1], z: coords[co + 2] },
-          to: { x: coords[co + 3], y: coords[co + 4], z: coords[co + 5] },
-        }
-        applyMoveWithWindow(
-          grid, moveObj, tool.toolRadius, tool.toolType, tool.vBitAngle,
-          moveObj, 1, winnerIndex, tool.bowlTray, tool.taperedBall, stripWin,
-        )
-      } else {
-        scratchMove.from.x = coords[co]
-        scratchMove.from.y = coords[co + 1]
-        scratchMove.from.z = coords[co + 2]
-        scratchMove.to.x = coords[co + 3]
-        scratchMove.to.y = coords[co + 4]
-        scratchMove.to.z = coords[co + 5]
-        applyMoveWithWindow(
-          grid, scratchMove, tool.toolRadius, tool.toolType, tool.vBitAngle,
-          scratchMove, 1, winnerIndex, tool.bowlTray, tool.taperedBall, stripWin,
-        )
-      }
+      scratchMove.from.x = coords[co]
+      scratchMove.from.y = coords[co + 1]
+      scratchMove.from.z = coords[co + 2]
+      scratchMove.to.x = coords[co + 3]
+      scratchMove.to.y = coords[co + 4]
+      scratchMove.to.z = coords[co + 5]
+      applyMoveWithWindow(
+        grid, scratchMove, tool.toolRadius, tool.toolType, tool.vBitAngle,
+        scratchMove, 1, winnerIndex, tool.bowlTray, tool.taperedBall, stripWin, false,
+      )
     }
   } finally {
     DEFERRING_CROSSINGS.delete(grid)

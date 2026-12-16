@@ -123,6 +123,9 @@ export const GPU_REPLAY_MAX_MOVE_INDEX = (1 << 21) - 1
 const _packBuffer = new ArrayBuffer(4)
 const _packU32 = new Uint32Array(_packBuffer)
 const _packF32 = new Float32Array(_packBuffer)
+const CLEAR_DEPTH_ONE = new Float32Array([1.0])
+const CLEAR_ZERO_VEC4 = new Float32Array([0, 0, 0, 0])
+const CLEAR_WINNER_NONE = new Uint32Array([WINNER_NONE, 0, 0, 0])
 
 /**
  * Lossless IEEE-754 bit-pattern encoding for `#1209` `DEPTH_COMPONENT32F`
@@ -1269,18 +1272,16 @@ export function createGpuReplaySession(
         }
       }
       if (hasWinners && !initialWinnerUpload && baseWinnersTex && winnersTex) {
-        const winnerClearVec = new Uint32Array([WINNER_NONE, 0, 0, 0])
         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, baseWinnersTex, 0)
-        gl.clearBufferuiv(gl.COLOR, 0, winnerClearVec)
+        gl.clearBufferuiv(gl.COLOR, 0, CLEAR_WINNER_NONE)
         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, winnersTex, 0)
-        gl.clearBufferuiv(gl.COLOR, 0, winnerClearVec)
+        gl.clearBufferuiv(gl.COLOR, 0, CLEAR_WINNER_NONE)
       }
       if (!seedCrossings) {
-        const zeroVec = new Float32Array([0, 0, 0, 0])
         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, baseCrossingsTex, 0)
-        gl.clearBufferfv(gl.COLOR, 0, zeroVec)
+        gl.clearBufferfv(gl.COLOR, 0, CLEAR_ZERO_VEC4)
         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, edgeCrossingsTex, 0)
-        gl.clearBufferfv(gl.COLOR, 0, zeroVec)
+        gl.clearBufferfv(gl.COLOR, 0, CLEAR_ZERO_VEC4)
       }
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0)
     }
@@ -1540,7 +1541,7 @@ export function createGpuReplaySession(
           gl.colorMask(true, true, true, true)
         } else {
           gl.bindFramebuffer(gl.FRAMEBUFFER, fboPass2)
-          gl.clearBufferfv(gl.DEPTH, 0, new Float32Array([1.0]))
+          gl.clearBufferfv(gl.DEPTH, 0, CLEAR_DEPTH_ONE)
         }
 
         gl.depthFunc(gl.LESS)
@@ -1567,7 +1568,7 @@ export function createGpuReplaySession(
 
       gl.colorMask(true, true, true, true)
       if (!options.seedFromGridTopZ) {
-        gl.clearBufferfv(gl.COLOR, 0, new Float32Array([0, 0, 0, 0]))
+        gl.clearBufferfv(gl.COLOR, 0, CLEAR_ZERO_VEC4)
       }
 
       gl.useProgram(pass3Program.program)
@@ -1579,13 +1580,13 @@ export function createGpuReplaySession(
       gl.uniform1f(pass3Program.getUniformLocation('uStockBottomZ'), grid.stockBottomZ)
 
       // East edges (R, G)
-      gl.clearBufferfv(gl.DEPTH, 0, new Float32Array([1.0]))
+      gl.clearBufferfv(gl.DEPTH, 0, CLEAR_DEPTH_ONE)
       gl.colorMask(true, true, false, false)
       gl.uniform1i(pass3Program.getUniformLocation('uAxis'), 0)
       drawMoveRange(pass3Program, 0, clampedTarget, clampedTarget, clampedFrac, 1)
 
       // South edges (B, A)
-      gl.clearBufferfv(gl.DEPTH, 0, new Float32Array([1.0]))
+      gl.clearBufferfv(gl.DEPTH, 0, CLEAR_DEPTH_ONE)
       gl.colorMask(false, false, true, true)
       gl.uniform1i(pass3Program.getUniformLocation('uAxis'), 1)
       drawMoveRange(pass3Program, 0, clampedTarget, clampedTarget, clampedFrac, 1)
@@ -1740,26 +1741,44 @@ export function createGpuReplaySession(
       endReadAttachment()
     }
 
-    const serializePbo = <T>(pbo: WebGLBuffer, run: () => Promise<T>): Promise<T> => {
-      const prev = pboQueues.get(pbo) ?? Promise.resolve()
-      const next = prev.then(run, run)
-      pboQueues.set(pbo, next.then(() => undefined, () => undefined))
+    interface PboReadRequest {
+      readonly tex: WebGLTexture
+      readonly pbo: WebGLBuffer
+      readonly format: number
+      readonly type: number
+      readonly dst: ArrayBufferView
+    }
+
+    const serializePbos = <T>(pbos: readonly WebGLBuffer[], run: () => Promise<T>): Promise<T> => {
+      const pending = pbos
+        .map((pbo) => pboQueues.get(pbo))
+        .filter((p): p is Promise<void> => p !== undefined)
+      const next = pending.length === 0
+        ? Promise.resolve().then(run)
+        : pending.length === 1
+          ? pending[0].then(run, run)
+          : Promise.all(pending).then(run, run)
+      const done = next.then(() => undefined, () => undefined)
+      for (const pbo of pbos) pboQueues.set(pbo, done)
+      void done.finally(() => {
+        for (const pbo of pbos) {
+          if (pboQueues.get(pbo) === done) pboQueues.delete(pbo)
+        }
+      })
       return next
     }
 
-    const readAttachmentAsync = (
-      tex: WebGLTexture,
-      pbo: WebGLBuffer,
-      format: number,
-      type: number,
-      dst: ArrayBufferView,
+    const readAttachmentsAsync = (
+      requests: readonly PboReadRequest[],
       signal?: AbortSignal,
-    ): Promise<boolean> => serializePbo(pbo, async () => {
+    ): Promise<boolean> => serializePbos(requests.map((r) => r.pbo), async () => {
       if (disposed || signal?.aborted || gl.isContextLost()) return false
-      beginReadAttachment(tex)
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo)
-      ensurePboCapacity(pbo, dst.byteLength)
-      gl.readPixels(0, 0, cols, rows, format, type, 0)
+      for (const req of requests) {
+        beginReadAttachment(req.tex)
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, req.pbo)
+        ensurePboCapacity(req.pbo, req.dst.byteLength)
+        gl.readPixels(0, 0, cols, rows, req.format, req.type, 0)
+      }
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null)
       endReadAttachment()
 
@@ -1775,8 +1794,10 @@ export function createGpuReplaySession(
       const ready = await waitSyncNonBlocking(sync, signal)
       if (!ready || disposed || signal?.aborted || gl.isContextLost()) return false
 
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo)
-      gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, dst)
+      for (const req of requests) {
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, req.pbo)
+        gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, req.dst)
+      }
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null)
       return true
     })
@@ -1885,17 +1906,20 @@ export function createGpuReplaySession(
         const { count, useRed, zBuf, wBuf, cBuf } = prepareGridReadback(
           targetGrid, Boolean(readOpts.includeWinners), Boolean(readOpts.includeCrossings),
         )
-        const okZ = await readAttachmentAsync(topZTex, pboFloat, useRed ? gl.RED : gl.RGBA, gl.FLOAT, zBuf, readOpts.signal)
-        if (!okZ) return false
-        unpackStridedChannel0(targetGrid.topZ, zBuf, count, useRed ? 1 : 4)
+        const requests: PboReadRequest[] = [
+          { tex: topZTex, pbo: pboFloat, format: useRed ? gl.RED : gl.RGBA, type: gl.FLOAT, dst: zBuf },
+        ]
         if (wBuf && targetGrid.winners && winnersTex && pboUint) {
-          const okW = await readAttachmentAsync(winnersTex, pboUint, gl.RGBA_INTEGER, gl.UNSIGNED_INT, wBuf, readOpts.signal)
-          if (!okW) return false
-          unpackStridedChannel0(targetGrid.winners, wBuf, count, 4)
+          requests.push({ tex: winnersTex, pbo: pboUint, format: gl.RGBA_INTEGER, type: gl.UNSIGNED_INT, dst: wBuf })
         }
         if (cBuf) {
-          const okC = await readAttachmentAsync(edgeCrossingsTex, pboBytes, gl.RGBA, gl.UNSIGNED_BYTE, cBuf, readOpts.signal)
-          if (!okC) return false
+          requests.push({ tex: edgeCrossingsTex, pbo: pboBytes, format: gl.RGBA, type: gl.UNSIGNED_BYTE, dst: cBuf })
+        }
+        const ok = await readAttachmentsAsync(requests, readOpts.signal)
+        if (!ok) return false
+        unpackStridedChannel0(targetGrid.topZ, zBuf, count, useRed ? 1 : 4)
+        if (wBuf && targetGrid.winners) {
+          unpackStridedChannel0(targetGrid.winners, wBuf, count, 4)
         }
         return true
       },
@@ -1918,8 +1942,9 @@ export function createGpuReplaySession(
             statsReadBuffer = new Float32Array(neededFloats)
           }
           const readBuf = statsReadBuffer
-          const ok = await readAttachmentAsync(
-            topZTex, pboFloat, useRed ? gl.RED : gl.RGBA, gl.FLOAT, readBuf, signal,
+          const ok = await readAttachmentsAsync(
+            [{ tex: topZTex, pbo: pboFloat, format: useRed ? gl.RED : gl.RGBA, type: gl.FLOAT, dst: readBuf }],
+            signal,
           )
           if (!ok) return null
 

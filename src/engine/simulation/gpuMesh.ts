@@ -28,17 +28,7 @@ import {
   type GpuReplaySession,
 } from './gpuReplay'
 import { createSimulationGrid } from './grid'
-import {
-  cellsSweptByCutter,
-  classifyModelDeviation,
-  modelDeviationRegions,
-  releaseScrap,
-  type ModelCellAllowances,
-  type ModelDeviationClassification,
-  type ModelDeviationRegion,
-  type ModelDeviationTolerance,
-} from './modelDeviation'
-import type { DirtyRegion, SimulationGrid, SimulationReplayItem } from './types'
+import type { DirtyRegion, SimulationGrid } from './types'
 
 export {
   canUseGpuSimulation,
@@ -49,24 +39,6 @@ export {
 }
 
 export const gpuTestCreateSimulationGrid = createSimulationGrid
-
-export function gpuTestCpuVerifyFromTarget(
-  grid: SimulationGrid,
-  target: Float32Array,
-  allowances: ModelCellAllowances,
-  tolerance: ModelDeviationTolerance,
-  cellOperation: Int32Array,
-  operationIds: readonly string[],
-  items?: readonly SimulationReplayItem[],
-): { classification: ModelDeviationClassification; regions: ModelDeviationRegion[] } {
-  const classification = classifyModelDeviation(grid, target, allowances, tolerance)
-  if (items && items.length > 0) {
-    const swept = cellsSweptByCutter(grid, items)
-    releaseScrap(grid, target, classification, cellOperation, swept, tolerance.vertical)
-  }
-  const regions = modelDeviationRegions(grid, target, classification, cellOperation, operationIds)
-  return { classification, regions }
-}
 
 /**
  * Build a `DataTexture` backed by the grid's `topZ` Float32Array. The texture
