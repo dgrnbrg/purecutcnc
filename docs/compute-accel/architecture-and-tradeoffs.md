@@ -49,7 +49,7 @@ PureCutCNC does **not** trade determinism for speed and has **no nondeterminism 
 - **Subtle non-bugs to distinguish from nondeterminism:**
   1. *Dynamic scheduling, deterministic output:* LAN work-stealing and EWMA routing choose *which* peer executes a chunk dynamically, while `assertLanParity` verifies identical move counts and Verify cell counts against local execution.
   2. *Deterministic shifts vs. `base`:* Pre-chaining deterministic roughing start anchors per level and using Clipper2 WASM produce slightly different (still 100% reproducible) move counts than legacy `clipper-lib`.
-  3. *Cross-CPU FMA:* Relaxed SIMD (`f32x4.relaxed_madd`) is deterministic on any given CPU, though heterogeneous LAN peers (one with Relaxed SIMD, one on `simd128`) can theoretically differ by 1 ULP on fused multiply-add.
+  3. *Cross-CPU FMA & Single `simd128` Tier:* Relaxed SIMD (`f32x4.relaxed_madd`) is deterministic on any given CPU, though heterogeneous LAN peers (one with Relaxed SIMD, one on `simd128`) can theoretically differ by 1 ULP on fused multiply-add. `meshSimdWasm` was simplified to a single `simd128` tier after Apple M4 Max ARM64 A/B testing (`n = 3`) showed negligible difference (`-1.25%` cold, `+1.11%` warm), which also eliminates that cross-peer drift; however, x86-64 CPUs with AVX2/FMA (e.g., `i5-9600K`) have not been A/B benchmarked and could potentially benefit from `f32x4.relaxed_madd` if revisited.
 
 ---
 
