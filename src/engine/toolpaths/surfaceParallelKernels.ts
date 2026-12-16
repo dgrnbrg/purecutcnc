@@ -69,12 +69,6 @@ import {
   type StepdownSliceWorkerSetup,
 } from './surfaceStepdown3d'
 import {
-  createCleanupLevelKernelInstance,
-  type CleanupLevelWorkerJob,
-  type CleanupLevelWorkerResult,
-  type CleanupLevelWorkerSetup,
-} from './finishSurfaceCleanup'
-import {
   createRoughLevelKernelInstance,
   type RoughLevelWorkerJob,
   type RoughLevelWorkerResult,
@@ -119,7 +113,6 @@ export const SURFACE_KERNEL_IDS = {
   waterlineBands: 'surface:waterline-bands',
   stepdownSlices: 'surface:stepdown-slices',
   stepdownLevels: 'surface:stepdown-levels',
-  cleanupLevels: 'surface:cleanup-levels',
   roughLevels: 'surface:rough-levels',
   roughLevelClear: 'surface:rough-level-clear',
   linkedRestSweep: 'surface:linked-rest-sweep',
@@ -443,14 +436,6 @@ export function registerAllSurfaceParallelKernels(): void {
     256,
     MIB_4,
     (p, job) => Array.isArray(p.items) && p.items.length === job.payload.items.length,
-  )
-
-  registerSurfaceKernel<CleanupLevelWorkerSetup, CleanupLevelWorkerJob, CleanupLevelWorkerResult>(
-    SURFACE_KERNEL_IDS.cleanupLevels,
-    createCleanupLevelKernelInstance,
-    512,
-    MIB_4,
-    (p, job) => Array.isArray(p.plans) && p.plans.length === job.payload.items.length,
   )
 
   registerSurfaceKernel<RoughLevelWorkerSetup, RoughLevelWorkerJob, RoughLevelWorkerResult>(
