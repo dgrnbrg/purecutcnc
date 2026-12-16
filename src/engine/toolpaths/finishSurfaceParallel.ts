@@ -50,10 +50,11 @@ import {
 } from './surfaceCurvatureField'
 import { optimizeSurfaceLinks } from './surfaceLinkOptimizer'
 import {
+  cutterOuterRadius,
   getCachedCircularRowChords,
   getCachedHeightBlockPyramid,
+  queryBlockPyramidSmoothContact,
   safeToolTipZAtWithPyramid,
-  type PyramidCutterProfile,
 } from './surfacePyramid'
 import {
   getCachedHeightMapPyramid,
@@ -73,7 +74,7 @@ import {
   getOrBuildCachedArtifact,
   getOrBuildCachedArtifactAsync,
 } from './workerGeometryCache'
-import { effectiveToolTipRadius, taperedBallSurfaceOffset, type TaperedBallProfile } from '../../taperedBallGeometry'
+import { effectiveToolTipRadius, taperedBallSurfaceOffset } from '../../taperedBallGeometry'
 import { convertLength } from '../../utils/units'
 import {
   emitParallelSurfaceMoves,
@@ -729,6 +730,249 @@ export function clippedMaxIsLocalPeak(
  * with a full one apart from cells at the window edge (whose missing neighbours
  * read `-Infinity`; those cells are outside the tool's reach).
  */
+interface RasterizeHeightMapBandParams {
+  readonly positions: Float32Array
+  readonly index: Uint32Array
+  readonly originX: number
+  readonly originY: number
+  readonly cellSize: number
+  readonly width: number
+  readonly height: number
+  readonly minRow: number
+  readonly maxRow: number
+  readonly minCol: number
+  readonly maxCol: number
+  readonly bandMinRow: number
+  readonly bandMaxRow: number
+  readonly rowBaseOffset: number
+  readonly wallStartIndex: number
+  readonly trackCellRise: boolean
+  readonly triangles?: Uint32Array | number[]
+  readonly targetData: Float32Array
+  readonly targetWall: Uint8Array | undefined
+  readonly targetModelOnly: Float32Array | undefined
+  readonly useCandidateWorkspace: boolean
+}
+
+function rasterizeHeightMapBand(params: RasterizeHeightMapBandParams): {
+  cellRise: number
+  tris: Int32Array | undefined
+  maxes: Float64Array | undefined
+  cells: Int32Array | undefined
+  boxes: Int32Array | undefined
+  count: number
+} {
+  const {
+    positions,
+    index,
+    originX,
+    originY,
+    cellSize,
+    width,
+    height,
+    minRow,
+    maxRow,
+    minCol,
+    maxCol,
+    bandMinRow,
+    bandMaxRow,
+    rowBaseOffset,
+    wallStartIndex,
+    trackCellRise,
+    triangles,
+    targetData,
+    targetWall,
+    targetModelOnly,
+    useCandidateWorkspace,
+  } = params
+  const triangleCount = triangles ? triangles.length : Math.floor(index.length / 3)
+  let cellRise = 0
+  let candidates: Int32Array | undefined
+  let candidateMax: Float64Array | undefined
+  let candidateCell: Int32Array | undefined
+  let candidateBBox: Int32Array | undefined
+  let candidateCount = 0
+  let candTris: number[] | null = null
+  let candMaxZ: number[] | null = null
+  let candCells: number[] | null = null
+  let candBoxes: number[] | null = null
+
+  for (let t = 0; t < triangleCount; t += 1) {
+    const i = triangles ? triangles[t] : t * 3
+    const i0 = index[i] * 3
+    const i1 = index[i + 1] * 3
+    const i2 = index[i + 2] * 3
+
+    const v0y = positions[i0 + 1], v1y = positions[i1 + 1], v2y = positions[i2 + 1]
+    const tMinY = v0y < v1y ? (v0y < v2y ? v0y : v2y) : (v1y < v2y ? v1y : v2y)
+    const tMaxY = v0y > v1y ? (v0y > v2y ? v0y : v2y) : (v1y > v2y ? v1y : v2y)
+    const fullRowStart = Math.max(0, Math.floor((tMinY - originY) / cellSize))
+    const fullRowEnd = Math.min(height - 1, Math.floor((tMaxY - originY) / cellSize))
+    const winRowStart = Math.max(minRow, fullRowStart)
+    const winRowEnd = Math.min(maxRow, fullRowEnd)
+    if (winRowEnd < bandMinRow || winRowStart > bandMaxRow || winRowStart > winRowEnd) continue
+
+    const v0x = positions[i0], v1x = positions[i1], v2x = positions[i2]
+    const tMinX = v0x < v1x ? (v0x < v2x ? v0x : v2x) : (v1x < v2x ? v1x : v2x)
+    const tMaxX = v0x > v1x ? (v0x > v2x ? v0x : v2x) : (v1x > v2x ? v1x : v2x)
+    const fullColStart = Math.max(0, Math.floor((tMinX - originX) / cellSize))
+    const fullColEnd = Math.min(width - 1, Math.floor((tMaxX - originX) / cellSize))
+    const colStart = Math.max(minCol, fullColStart)
+    const colEnd = Math.min(maxCol, fullColEnd)
+    if (colStart > colEnd) continue
+
+    const e0x = v1x - v0x, e0y = v1y - v0y
+    const e1x = v2x - v0x, e1y = v2y - v0y
+    const denom = e0x * e1y - e0y * e1x
+    if (Math.abs(denom) < 1e-15) continue
+
+    const v0z = positions[i0 + 2], v1z = positions[i1 + 2], v2z = positions[i2 + 2]
+    const coverageBit: CoverageBit = i >= wallStartIndex ? 2 : 1
+    let triangleRise = 0
+    if (trackCellRise) {
+      const dz0 = v1z - v0z
+      const dz1 = v2z - v0z
+      const dzdx = (dz0 * e1y - dz1 * e0y) / denom
+      const dzdy = (dz1 * e0x - dz0 * e1x) / denom
+      const rise = (Math.abs(dzdx) + Math.abs(dzdy)) * cellSize / 2
+      if (Number.isFinite(rise)) triangleRise = rise
+    }
+
+    const localRowStart = Math.max(bandMinRow, winRowStart)
+    const localRowEnd = Math.min(bandMaxRow, winRowEnd)
+    let touchedInBand = false
+    for (let row = localRowStart; row <= localRowEnd; row += 1) {
+      const cy = originY + (row + 0.5) * cellSize
+      const py = cy - v0y
+      const rowOff = (row - rowBaseOffset) * width
+      for (let col = colStart; col <= colEnd; col += 1) {
+        const cx = originX + (col + 0.5) * cellSize
+        const px = cx - v0x
+        const u = (px * e1y - py * e1x) / denom
+        const v = (py * e0x - px * e0y) / denom
+        if (u < 0 || v < 0 || u + v > 1) continue
+
+        const w = 1 - u - v
+        const z = w * v0z + u * v1z + v * v2z
+        const idx = rowOff + col
+        if (targetWall !== undefined && targetModelOnly !== undefined) {
+          const coverage = targetWall[idx]
+          if (coverageBit === 2) {
+            if ((coverage & 2) === 0) targetModelOnly[idx] = targetData[idx]
+            targetWall[idx] = coverage | 2
+          } else {
+            if ((coverage & 2) !== 0 && z > targetModelOnly[idx]) targetModelOnly[idx] = z
+            targetWall[idx] |= 1
+          }
+        }
+        if (z > targetData[idx]) targetData[idx] = z
+        touchedInBand = true
+      }
+    }
+
+    if (touchedInBand) {
+      if (triangleRise > cellRise) cellRise = triangleRise
+      continue
+    }
+
+    // Owner-band rule: only the band containing `winRowStart` checks whether this
+    // triangle is a no-centre clip candidate, preventing duplicate candidates
+    // across adjacent row-bands (always true when band === full window).
+    if (winRowStart < bandMinRow || winRowStart > bandMaxRow) continue
+
+    let touchedOutsideBand = false
+    if (
+      fullColStart < colStart
+      || fullColEnd > colEnd
+      || fullRowStart < localRowStart
+      || fullRowEnd > localRowEnd
+    ) {
+      for (let row = fullRowStart; row <= fullRowEnd && !touchedOutsideBand; row += 1) {
+        const rowInBand = row >= localRowStart && row <= localRowEnd
+        const cy = originY + (row + 0.5) * cellSize
+        const py = cy - v0y
+        for (let col = fullColStart; col <= fullColEnd; col += 1) {
+          if (rowInBand && col >= colStart && col <= colEnd) continue
+          const cx = originX + (col + 0.5) * cellSize
+          const px = cx - v0x
+          const u = (px * e1y - py * e1x) / denom
+          const v = (py * e0x - px * e0y) / denom
+          if (u >= 0 && v >= 0 && u + v <= 1) {
+            touchedOutsideBand = true
+            break
+          }
+        }
+      }
+    }
+    if (touchedOutsideBand) continue
+
+    const triangleMaxZ = v0z > v1z ? (v0z > v2z ? v0z : v2z) : (v1z > v2z ? v1z : v2z)
+    const singleCell = colStart === colEnd && winRowStart === winRowEnd
+      && tMinX >= originX + colStart * cellSize
+      && tMaxX <= originX + (colStart + 1) * cellSize
+      && tMinY >= originY + winRowStart * cellSize
+      && tMaxY <= originY + (winRowStart + 1) * cellSize
+    const cell = singleCell ? winRowStart * width + colStart : -1
+    if (useCandidateWorkspace) {
+      if (candidates === undefined) {
+        const scratch = candidateWorkspace(triangleCount)
+        candidates = scratch.triangles
+        candidateMax = scratch.maxZ
+        candidateCell = scratch.cells
+        candidateBBox = scratch.boxes
+      }
+      const k = candidateCount++
+      candidates[k] = i
+      candidateMax![k] = triangleMaxZ
+      candidateCell![k] = cell
+      const b = k * 4
+      candidateBBox![b] = colStart
+      candidateBBox![b + 1] = colEnd
+      candidateBBox![b + 2] = winRowStart
+      candidateBBox![b + 3] = winRowEnd
+    } else {
+      if (candTris === null) {
+        candTris = []
+        candMaxZ = []
+        candCells = []
+        candBoxes = []
+      }
+      candTris.push(i)
+      candMaxZ!.push(triangleMaxZ)
+      candCells!.push(cell)
+      candBoxes!.push(colStart, colEnd, winRowStart, winRowEnd)
+    }
+  }
+
+  if (useCandidateWorkspace) {
+    return {
+      cellRise,
+      tris: candidates,
+      maxes: candidateMax,
+      cells: candidateCell,
+      boxes: candidateBBox,
+      count: candidateCount,
+    }
+  }
+  return candTris !== null
+    ? {
+        cellRise,
+        tris: Int32Array.from(candTris),
+        maxes: Float64Array.from(candMaxZ!),
+        cells: Int32Array.from(candCells!),
+        boxes: Int32Array.from(candBoxes!),
+        count: candTris.length,
+      }
+    : {
+        cellRise,
+        tris: undefined,
+        maxes: undefined,
+        cells: undefined,
+        boxes: undefined,
+        count: 0,
+      }
+}
+
 export function buildHeightMap(
   positions: Float32Array,
   index: Uint32Array,
@@ -744,7 +988,6 @@ export function buildHeightMap(
     ? new Float32Array(new SharedArrayBuffer(cellCount * Float32Array.BYTES_PER_ELEMENT))
     : new Float32Array(cellCount)
   data.fill(-Infinity)
-  let cellRise = 0
   // #1095 slice D: one byte per cell recording whether the height came from the
   // model, from a retained wall, or both. Only allocated when the caller names
   // the wall triangles, so every existing caller pays nothing.
@@ -766,7 +1009,6 @@ export function buildHeightMap(
   const minCol = Math.max(0, options?.window?.minCol ?? 0)
   const maxCol = Math.min(width - 1, options?.window?.maxCol ?? width - 1)
   const triangles = options?.triangles
-  const triangleCount = triangles ? triangles.length : Math.floor(index.length / 3)
   if (minRow > maxRow || minCol > maxCol) {
     return {
       data, width, height, originX: bbox.minX, originY: bbox.minY, cellSize,
@@ -776,163 +1018,32 @@ export function buildHeightMap(
   }
 
   const wallStartIndex = wallStart !== undefined ? wallStart * 3 : Infinity
-  // #1050 slice C: a no-centre triangle is collected with its global maximum
-  // and the cell box it overlaps. Once every centre sample is in place, a
-  // precomputed 3x3 neighbourhood-max map lets the clip pass reject it with one
-  // comparison per overlapped cell, so only the handful of genuine local peaks
-  // is ever projected and clipped. The cheap rejection is what keeps a fine
-  // smooth mesh near the centre-sampled raster's cost.
-  let candidates: Int32Array | undefined
-  let candidateMax: Float64Array | undefined
-  let candidateCell: Int32Array | undefined
-  let candidateBBox: Int32Array | undefined
-  let candidateCount = 0
-  for (let t = 0; t < triangleCount; t++) {
-    const i = triangles ? triangles[t] : t * 3
-    const coverageBit: CoverageBit = i >= wallStartIndex ? 2 : 1
-    const i0 = index[i] * 3
-    const i1 = index[i + 1] * 3
-    const i2 = index[i + 2] * 3
-
-    const v0x = positions[i0],     v0y = positions[i0 + 1], v0z = positions[i0 + 2]
-    const v1x = positions[i1],     v1y = positions[i1 + 1], v1z = positions[i1 + 2]
-    const v2x = positions[i2],     v2y = positions[i2 + 1], v2z = positions[i2 + 2]
-
-    const tMinX = Math.min(v0x, v1x, v2x)
-    const tMaxX = Math.max(v0x, v1x, v2x)
-    const tMinY = Math.min(v0y, v1y, v2y)
-    const tMaxY = Math.max(v0y, v1y, v2y)
-
-    const fullColStart = Math.max(0, Math.floor((tMinX - bbox.minX) / cellSize))
-    const fullColEnd   = Math.min(width - 1, Math.floor((tMaxX - bbox.minX) / cellSize))
-    const fullRowStart = Math.max(0, Math.floor((tMinY - bbox.minY) / cellSize))
-    const fullRowEnd   = Math.min(height - 1, Math.floor((tMaxY - bbox.minY) / cellSize))
-    const colStart = Math.max(minCol, fullColStart)
-    const colEnd   = Math.min(maxCol, fullColEnd)
-    const rowStart = Math.max(minRow, fullRowStart)
-    const rowEnd   = Math.min(maxRow, fullRowEnd)
-    if (colStart > colEnd || rowStart > rowEnd) continue
-
-    const e0x = v1x - v0x, e0y = v1y - v0y
-    const e1x = v2x - v0x, e1y = v2y - v0y
-    const denom = e0x * e1y - e0y * e1x
-    if (Math.abs(denom) < 1e-15) continue
-    let triangleRise = 0
-    if (options?.trackCellRise) {
-      const dz0 = v1z - v0z
-      const dz1 = v2z - v0z
-      const dzdx = (dz0 * e1y - dz1 * e0y) / denom
-      const dzdy = (dz1 * e0x - dz0 * e1x) / denom
-      const rise = (Math.abs(dzdx) + Math.abs(dzdy)) * cellSize / 2
-      if (Number.isFinite(rise)) triangleRise = rise
-    }
-    let touched = false
-    for (let row = rowStart; row <= rowEnd; row++) {
-      for (let col = colStart; col <= colEnd; col++) {
-        const cx = bbox.minX + (col + 0.5) * cellSize
-        const cy = bbox.minY + (row + 0.5) * cellSize
-
-        const px = cx - v0x, py = cy - v0y
-        const u = (px * e1y - py * e1x) / denom
-        const v = (py * e0x - px * e0y) / denom
-        if (u < 0 || v < 0 || u + v > 1) continue
-
-        const w = 1 - u - v
-        const z = w * v0z + u * v1z + v * v2z
-        const idx = row * width + col
-        if (wallCoverage !== undefined && modelOnly !== undefined) {
-          const coverage = wallCoverage[idx]
-          if (coverageBit === 2) {
-            if ((coverage & 2) === 0) modelOnly[idx] = data[idx]
-            wallCoverage[idx] = coverage | 2
-          } else {
-            if ((coverage & 2) !== 0 && z > modelOnly[idx]) modelOnly[idx] = z
-            wallCoverage[idx] |= 1
-          }
-        }
-        if (z > data[idx]) data[idx] = z
-        touched = true
-      }
-    }
-    if (touched) {
-      // Only a centre-sampled triangle can under-read the surface between its
-      // centre and the cell edge. A no-centre triangle contributes the exact
-      // maximum inside the cell, so it needs no rise allowance and must not
-      // inflate the one scalar the around sampler adds to every sample.
-      if (triangleRise > cellRise) cellRise = triangleRise
-      continue
-    }
-    // A triangle that covers no cell centre contributes nothing to the
-    // centre-sampled map, which is how a fin narrower than a cell used to
-    // vanish. Before treating it as a clip candidate, decide whether it covers
-    // a centre *outside* this window: a full map would then have sampled it
-    // normally and must not also clip, so a windowed map has to agree with the
-    // full one (the strip-culling sampler relies on that).
-    let centreOutsideWindow = false
-    if (fullColStart < colStart || fullColEnd > colEnd || fullRowStart < rowStart || fullRowEnd > rowEnd) {
-      for (let row = fullRowStart; row <= fullRowEnd && !centreOutsideWindow; row++) {
-        const rowInWindow = row >= rowStart && row <= rowEnd
-        for (let col = fullColStart; col <= fullColEnd; col++) {
-          if (rowInWindow && col >= colStart && col <= colEnd) continue
-          const cx = bbox.minX + (col + 0.5) * cellSize
-          const cy = bbox.minY + (row + 0.5) * cellSize
-          const px = cx - v0x, py = cy - v0y
-          const u = (px * e1y - py * e1x) / denom
-          const v = (py * e0x - px * e0y) / denom
-          if (u >= 0 && v >= 0 && u + v <= 1) {
-            centreOutsideWindow = true
-            break
-          }
-        }
-      }
-    }
-    if (centreOutsideWindow) continue
-    if (candidates === undefined) {
-      const scratch = candidateWorkspace(triangleCount)
-      candidates = scratch.triangles
-      candidateMax = scratch.maxZ
-      candidateCell = scratch.cells
-      candidateBBox = scratch.boxes
-    }
-    const tris = candidates!
-    const maxes = candidateMax!
-    const cells = candidateCell!
-    const boxes = candidateBBox!
-    const k = candidateCount++
-    tris[k] = i
-    const triangleMaxZ = v0z > v1z ? (v0z > v2z ? v0z : v2z) : (v1z > v2z ? v1z : v2z)
-    const singleCell = colStart === colEnd && rowStart === rowEnd
-      && tMinX >= bbox.minX + colStart * cellSize
-      && tMaxX <= bbox.minX + (colStart + 1) * cellSize
-      && tMinY >= bbox.minY + rowStart * cellSize
-      && tMaxY <= bbox.minY + (rowStart + 1) * cellSize
-    maxes[k] = triangleMaxZ
-    cells[k] = singleCell ? rowStart * width + colStart : -1
-    const b = k * 4
-    boxes[b] = colStart
-    boxes[b + 1] = colEnd
-    boxes[b + 2] = rowStart
-    boxes[b + 3] = rowEnd
-  }
-
-  // Clip pass, #1050 slice C: a no-centre triangle can only raise a cell its
-  // clipped maximum stands above by more than the threshold. The global maximum
-  // of the triangle is an upper bound for every clipped maximum, so one
-  // comparison per overlapped cell rejects almost every candidate on a fine
-  // smooth mesh; only a survivor is projected and clipped exactly.
-  //
-  // The neighbourhood-max map is computed once from the centre-sampled map,
-  // before any clipped contribution, so the order candidates are visited in
-  // cannot change the result. Two maps only when the caller marks retained
-  // walls (#1095 slice D): a model triangle is judged against the model surface,
-  // a wall triangle against the cell's full top.
-  const tris = candidates
-  const maxes = candidateMax
-  const cells = candidateCell
-  const boxes = candidateBBox
+  const { cellRise, tris, maxes, cells, boxes, count } = rasterizeHeightMapBand({
+    positions,
+    index,
+    originX: bbox.minX,
+    originY: bbox.minY,
+    cellSize,
+    width,
+    height,
+    minRow,
+    maxRow,
+    minCol,
+    maxCol,
+    bandMinRow: minRow,
+    bandMaxRow: maxRow,
+    rowBaseOffset: 0,
+    wallStartIndex,
+    trackCellRise: options?.trackCellRise === true,
+    triangles,
+    targetData: data,
+    targetWall: wallCoverage,
+    targetModelOnly: modelOnly,
+    useCandidateWorkspace: true,
+  })
   if (tris !== undefined && maxes !== undefined && cells !== undefined && boxes !== undefined) {
     applyNoCentrePeakCandidates(
-      [{ tris, maxes, cells, boxes, count: candidateCount }],
+      [{ tris, maxes, cells, boxes, count }],
       positions, index, data, width, height, bbox.minX, bbox.minY, cellSize,
       minRow, maxRow, minCol, maxCol, wallStartIndex, wallCoverage, modelOnly, false,
     )
@@ -1158,10 +1269,8 @@ export function createHeightMapBandKernelInstance(
     wallStart,
     trackCellRise,
   } = setup
-  const triangleCount = Math.floor(index.length / 3)
   const wallStartIndex = wallStart !== undefined ? wallStart * 3 : Infinity
   const hasWalls = wallStart !== undefined
-  const invCellSize = 1 / cellSize
 
   return {
     run(jobs: readonly ComputeJob<HeightMapBandJob>[]): ComputeJobResult<HeightMapBandResult>[] {
@@ -1177,140 +1286,28 @@ export function createHeightMapBandKernelInstance(
         const targetModelOnly = hasWalls
           ? (useSab ? sabModelOnly! : new Float32Array(bandCells).fill(-Infinity))
           : undefined
-        const rowBaseOffset = useSab ? 0 : bandMinRow
-
-        let cellRise = 0
-        let candTris: number[] | null = null
-        let candMaxZ: number[] | null = null
-        let candCells: number[] | null = null
-        let candBoxes: number[] | null = null
-
-        for (let t = 0; t < triangleCount; t += 1) {
-          const i = t * 3
-          const i0 = index[i] * 3
-          const i1 = index[i + 1] * 3
-          const i2 = index[i + 2] * 3
-
-          const v0y = positions[i0 + 1], v1y = positions[i1 + 1], v2y = positions[i2 + 1]
-          const tMinY = v0y < v1y ? (v0y < v2y ? v0y : v2y) : (v1y < v2y ? v1y : v2y)
-          const tMaxY = v0y > v1y ? (v0y > v2y ? v0y : v2y) : (v1y > v2y ? v1y : v2y)
-          const fullRowStart = Math.max(0, Math.floor((tMinY - originY) * invCellSize))
-          const fullRowEnd = Math.min(height - 1, Math.floor((tMaxY - originY) * invCellSize))
-          const winRowStart = Math.max(minRow, fullRowStart)
-          const winRowEnd = Math.min(maxRow, fullRowEnd)
-          if (winRowEnd < bandMinRow || winRowStart > bandMaxRow || winRowStart > winRowEnd) continue
-
-          const v0x = positions[i0], v1x = positions[i1], v2x = positions[i2]
-          const tMinX = v0x < v1x ? (v0x < v2x ? v0x : v2x) : (v1x < v2x ? v1x : v2x)
-          const tMaxX = v0x > v1x ? (v0x > v2x ? v0x : v2x) : (v1x > v2x ? v1x : v2x)
-          const fullColStart = Math.max(0, Math.floor((tMinX - originX) * invCellSize))
-          const fullColEnd = Math.min(width - 1, Math.floor((tMaxX - originX) * invCellSize))
-          const colStart = Math.max(minCol, fullColStart)
-          const colEnd = Math.min(maxCol, fullColEnd)
-          if (colStart > colEnd) continue
-
-          const e0x = v1x - v0x, e0y = v1y - v0y
-          const e1x = v2x - v0x, e1y = v2y - v0y
-          const denom = e0x * e1y - e0y * e1x
-          if (Math.abs(denom) < 1e-15) continue
-
-          const v0z = positions[i0 + 2], v1z = positions[i1 + 2], v2z = positions[i2 + 2]
-          const coverageBit: CoverageBit = i >= wallStartIndex ? 2 : 1
-          let triangleRise = 0
-          if (trackCellRise) {
-            const dz0 = v1z - v0z
-            const dz1 = v2z - v0z
-            const dzdx = (dz0 * e1y - dz1 * e0y) / denom
-            const dzdy = (dz1 * e0x - dz0 * e1x) / denom
-            const rise = (Math.abs(dzdx) + Math.abs(dzdy)) * cellSize / 2
-            if (Number.isFinite(rise)) triangleRise = rise
-          }
-
-          const localRowStart = Math.max(bandMinRow, winRowStart)
-          const localRowEnd = Math.min(bandMaxRow, winRowEnd)
-          let touchedInBand = false
-          for (let row = localRowStart; row <= localRowEnd; row += 1) {
-            const cy = originY + (row + 0.5) * cellSize
-            const py = cy - v0y
-            const rowOff = (row - rowBaseOffset) * width
-            for (let col = colStart; col <= colEnd; col += 1) {
-              const cx = originX + (col + 0.5) * cellSize
-              const px = cx - v0x
-              const u = (px * e1y - py * e1x) / denom
-              const v = (py * e0x - px * e0y) / denom
-              if (u < 0 || v < 0 || u + v > 1) continue
-
-              const w = 1 - u - v
-              const z = w * v0z + u * v1z + v * v2z
-              const idx = rowOff + col
-              if (targetWall !== undefined && targetModelOnly !== undefined) {
-                const coverage = targetWall[idx]
-                if (coverageBit === 2) {
-                  if ((coverage & 2) === 0) targetModelOnly[idx] = targetData[idx]
-                  targetWall[idx] = coverage | 2
-                } else {
-                  if ((coverage & 2) !== 0 && z > targetModelOnly[idx]) targetModelOnly[idx] = z
-                  targetWall[idx] |= 1
-                }
-              }
-              if (z > targetData[idx]) targetData[idx] = z
-              touchedInBand = true
-            }
-          }
-
-          if (touchedInBand) {
-            if (triangleRise > cellRise) cellRise = triangleRise
-            continue
-          }
-
-          // Owner-band rule: only the band containing `winRowStart` checks
-          // whether this triangle is a no-centre clip candidate, preventing
-          // duplicate candidates across adjacent row-bands.
-          if (winRowStart < bandMinRow || winRowStart > bandMaxRow) continue
-
-          let touchedOutsideBand = false
-          if (
-            fullColStart < colStart
-            || fullColEnd > colEnd
-            || fullRowStart < localRowStart
-            || fullRowEnd > localRowEnd
-          ) {
-            for (let row = fullRowStart; row <= fullRowEnd && !touchedOutsideBand; row += 1) {
-              const rowInBand = row >= localRowStart && row <= localRowEnd
-              const cy = originY + (row + 0.5) * cellSize
-              const py = cy - v0y
-              for (let col = fullColStart; col <= fullColEnd; col += 1) {
-                if (rowInBand && col >= colStart && col <= colEnd) continue
-                const cx = originX + (col + 0.5) * cellSize
-                const px = cx - v0x
-                const u = (px * e1y - py * e1x) / denom
-                const v = (py * e0x - px * e0y) / denom
-                if (u >= 0 && v >= 0 && u + v <= 1) {
-                  touchedOutsideBand = true
-                  break
-                }
-              }
-            }
-          }
-          if (touchedOutsideBand) continue
-
-          if (candTris === null) {
-            candTris = []
-            candMaxZ = []
-            candCells = []
-            candBoxes = []
-          }
-          const triangleMaxZ = v0z > v1z ? (v0z > v2z ? v0z : v2z) : (v1z > v2z ? v1z : v2z)
-          const singleCell = colStart === colEnd && winRowStart === winRowEnd
-            && tMinX >= originX + colStart * cellSize
-            && tMaxX <= originX + (colStart + 1) * cellSize
-            && tMinY >= originY + winRowStart * cellSize
-            && tMaxY <= originY + (winRowStart + 1) * cellSize
-          candTris.push(i)
-          candMaxZ!.push(triangleMaxZ)
-          candCells!.push(singleCell ? winRowStart * width + colStart : -1)
-          candBoxes!.push(colStart, colEnd, winRowStart, winRowEnd)
-        }
+        const { cellRise, tris, maxes, cells, boxes } = rasterizeHeightMapBand({
+          positions,
+          index,
+          originX,
+          originY,
+          cellSize,
+          width,
+          height,
+          minRow,
+          maxRow,
+          minCol,
+          maxCol,
+          bandMinRow,
+          bandMaxRow,
+          rowBaseOffset: useSab ? 0 : bandMinRow,
+          wallStartIndex,
+          trackCellRise,
+          targetData,
+          targetWall,
+          targetModelOnly,
+          useCandidateWorkspace: false,
+        })
 
         return {
           jobIndex: job.jobIndex,
@@ -1321,12 +1318,12 @@ export function createHeightMapBandKernelInstance(
             ...(useSab ? {} : { bandData: targetData }),
             ...(!useSab && targetWall !== undefined ? { bandWallCoverage: targetWall } : {}),
             ...(!useSab && targetModelOnly !== undefined ? { bandModelOnly: targetModelOnly } : {}),
-            ...(candTris !== null
+            ...(tris !== undefined
               ? {
-                  candidateTris: Int32Array.from(candTris),
-                  candidateMaxZ: Float64Array.from(candMaxZ!),
-                  candidateCells: Int32Array.from(candCells!),
-                  candidateBoxes: Int32Array.from(candBoxes!),
+                  candidateTris: tris,
+                  candidateMaxZ: maxes!,
+                  candidateCells: cells!,
+                  candidateBoxes: boxes!,
                 }
               : {}),
           },
@@ -1639,210 +1636,6 @@ export async function getCachedHeightMapAsync(
   return heightMap
 }
 
-const pyramidCutterProfileCache = new WeakMap<NormalizedTool, PyramidCutterProfile>()
-
-function getPyramidCutterProfile(tool: NormalizedTool): PyramidCutterProfile {
-  const cached = pyramidCutterProfileCache.get(tool)
-  if (cached !== undefined) return cached
-  let profile: PyramidCutterProfile
-  if (tool.type === 'ball_endmill') {
-    profile = { kind: 'ball', radius: tool.radius }
-  } else if (tool.type === 'v_bit' && tool.vBitAngle && tool.vBitAngle > 0) {
-    profile = {
-      kind: 'v_bit',
-      radius: tool.radius,
-      cotHalfAngle: 1 / Math.tan(((tool.vBitAngle / 2) * Math.PI) / 180),
-    }
-  } else {
-    profile = { kind: 'flat', radius: tool.radius }
-  }
-  pyramidCutterProfileCache.set(tool, profile)
-  return profile
-}
-
-const taperedBallPyramidProfileCache = new WeakMap<TaperedBallProfile, PyramidCutterProfile>()
-
-function getTaperedBallPyramidProfile(profile: TaperedBallProfile): PyramidCutterProfile {
-  const cached = taperedBallPyramidProfileCache.get(profile)
-  if (cached !== undefined) return cached
-  const built: PyramidCutterProfile = {
-    kind: 'tapered_ball',
-    shankRadius: profile.outerRadius,
-    tipRadius: profile.tipRadius,
-    cotTaperAngle: profile.cotBeta,
-    cuttingLength: profile.cuttingLength,
-    tanRadius: profile.tanRadius,
-    fluteTopRadius: profile.fluteTopRadius,
-    coneOffset: profile.apexOffset,
-  }
-  taperedBallPyramidProfileCache.set(profile, built)
-  return built
-}
-
-function taperedBallSafeToolTipZAt(
-  x: number,
-  y: number,
-  heightMap: HeightMap,
-  profile: TaperedBallProfile,
-  pad: number,
-  shankTracker?: { hit: boolean },
-): number {
-  const { width, height, originX, originY, cellSize, data, wallCoverage, modelOnly } = heightMap
-  const toolRadius = profile.outerRadius
-  const radiusSq = toolRadius * toolRadius
-  const neighbourRadius = toolRadius + pad
-  const neighborCells = Math.ceil(neighbourRadius / cellSize)
-  if (neighborCells >= 8) {
-    return queryPyramidToolTipZ(
-      x,
-      y,
-      heightMap,
-      getCachedHeightMapPyramid(heightMap),
-      getTaperedBallPyramidProfile(profile),
-      pad,
-      undefined,
-      shankTracker,
-    )
-  }
-  const col = Math.floor((x - originX) / cellSize)
-  const row = Math.floor((y - originY) / cellSize)
-  const minC = col - neighborCells > 0 ? col - neighborCells : 0
-  const maxC = col + neighborCells < width - 1 ? col + neighborCells : width - 1
-  const minR = row - neighborCells > 0 ? row - neighborCells : 0
-  const maxR = row + neighborCells < height - 1 ? row + neighborCells : height - 1
-  if (minC > maxC || minR > maxR) return Number.NEGATIVE_INFINITY
-
-  let bestFluteZ = Number.NEGATIVE_INFINITY
-  let bestShankZ = Number.NEGATIVE_INFINITY
-  let safeZ = Number.NEGATIVE_INFINITY
-  const checkShank = profile.fluteTopRadius < profile.outerRadius - 1e-12
-  const trackShank = shankTracker !== undefined && checkShank
-  const rowChords = getCachedCircularRowChords(neighbourRadius, cellSize)
-  const pyramid = getCachedHeightBlockPyramid(heightMap)
-  let seededCenter = false
-
-  if (row >= minR && row <= maxR && col >= minC && col <= maxC) {
-    seededCenter = true
-    const idx = row * width + col
-    let centerZ = data[idx]
-    const cx = originX + (col + 0.5) * cellSize
-    const cy = originY + (row + 0.5) * cellSize
-    const dSq = (cx - x) * (cx - x) + (cy - y) * (cy - y)
-    const coverage = wallCoverage?.[idx]
-    if (pad > 0 && coverage !== undefined && (coverage & 2) !== 0 && dSq > radiusSq) {
-      centerZ = modelOnly?.[idx] ?? Number.NEGATIVE_INFINITY
-    }
-    if (Number.isFinite(centerZ)) {
-      const d = pad > 0 ? Math.max(0, Math.sqrt(dSq) - pad) : Math.sqrt(dSq)
-      if (d <= toolRadius) {
-        if (d <= profile.fluteTopRadius) {
-          const z = centerZ - taperedBallSurfaceOffset(profile, d)
-          bestFluteZ = z
-          safeZ = z
-        } else if (checkShank) {
-          const z = centerZ - profile.cuttingLength
-          bestShankZ = z
-          safeZ = z
-        }
-      }
-    }
-  }
-
-  const bCols = pyramid.cols
-  const blockMaxZ = pyramid.maxZ
-  const br0 = minR >> 2
-  const br1 = maxR >> 2
-  const bc0 = minC >> 2
-  const bc1 = maxC >> 2
-  const eps = 1e-11
-
-  for (let br = br0; br <= br1; br += 1) {
-    const rStart = (br << 2) < minR ? minR : (br << 2)
-    const rEnd = (br << 2) + 3 > maxR ? maxR : (br << 2) + 3
-    const minDr = row < rStart ? rStart - row : row > rEnd ? row - rEnd : 0
-    const maxDcInBlockRow = minDr < rowChords.length ? rowChords[minDr] : -1
-    if (maxDcInBlockRow < 0) continue
-
-    const bcStart = (col - maxDcInBlockRow) >> 2 > bc0 ? (col - maxDcInBlockRow) >> 2 : bc0
-    const bcEnd = (col + maxDcInBlockRow) >> 2 < bc1 ? (col + maxDcInBlockRow) >> 2 : bc1
-    if (bcStart > bcEnd) continue
-
-    const yLo = originY + (rStart + 0.5) * cellSize
-    const yHi = originY + (rEnd + 0.5) * cellSize
-    const dyMin = y < yLo ? yLo - y : y > yHi ? y - yHi : 0
-    const dyMinSq = dyMin * dyMin
-    const bOff = br * bCols
-
-    for (let bc = bcStart; bc <= bcEnd; bc += 1) {
-      const bm = blockMaxZ[bOff + bc]
-      const slack = Number.isFinite(safeZ) ? (trackShank ? 1e-9 : eps) * (1 + (safeZ > 0 ? safeZ : -safeZ)) : 0
-      if (!Number.isFinite(bm) || bm <= safeZ - slack) continue
-
-      const cStart = (bc << 2) < minC ? minC : (bc << 2)
-      const cEnd = (bc << 2) + 3 > maxC ? maxC : (bc << 2) + 3
-      const xLo = originX + (cStart + 0.5) * cellSize
-      const xHi = originX + (cEnd + 0.5) * cellSize
-      const dxMin = x < xLo ? xLo - x : x > xHi ? x - xHi : 0
-      const dMinSq = dxMin * dxMin + dyMinSq
-      const reachMin = pad > 0 ? Math.max(0, Math.sqrt(dMinSq) - pad) : Math.sqrt(dMinSq)
-      if (reachMin > toolRadius + eps) continue
-
-      const minOffset = reachMin <= profile.fluteTopRadius
-        ? taperedBallSurfaceOffset(profile, reachMin)
-        : checkShank ? profile.cuttingLength : Number.POSITIVE_INFINITY
-      if (bm - minOffset <= safeZ - slack) continue
-
-      for (let nr = rStart; nr <= rEnd; nr += 1) {
-        const dr = nr >= row ? nr - row : row - nr
-        const dcMax = dr < rowChords.length ? rowChords[dr] : -1
-        if (dcMax < 0) continue
-        const ncLo = col - dcMax > cStart ? col - dcMax : cStart
-        const ncHi = col + dcMax < cEnd ? col + dcMax : cEnd
-        if (ncLo > ncHi) continue
-
-        const cy = originY + (nr + 0.5) * cellSize
-        const dy = cy - y
-        const dySq = dy * dy
-        const rowOff = nr * width
-        for (let nc = ncLo; nc <= ncHi; nc += 1) {
-          if (seededCenter && nr === row && nc === col) continue
-          const idx = rowOff + nc
-          let cellZ = data[idx]
-          const cx = originX + (nc + 0.5) * cellSize
-          const dx = cx - x
-          const dSq = dx * dx + dySq
-          const coverage = wallCoverage?.[idx]
-          if (pad > 0 && coverage !== undefined && (coverage & 2) !== 0 && dSq > radiusSq) {
-            cellZ = modelOnly?.[idx] ?? Number.NEGATIVE_INFINITY
-          }
-          if (!Number.isFinite(cellZ) || cellZ <= safeZ - slack) continue
-          if (pad === 0 && dSq > radiusSq) continue
-          const d = pad > 0 ? Math.max(0, Math.sqrt(dSq) - pad) : Math.sqrt(dSq)
-          if (d > toolRadius) continue
-          if (d <= profile.fluteTopRadius) {
-            const z = cellZ - taperedBallSurfaceOffset(profile, d)
-            if (z > bestFluteZ) bestFluteZ = z
-            if (z > safeZ) safeZ = z
-          } else if (checkShank) {
-            const z = cellZ - profile.cuttingLength
-            if (z > bestShankZ) bestShankZ = z
-            if (z > safeZ) safeZ = z
-          }
-        }
-      }
-    }
-  }
-  if (shankTracker && bestShankZ > bestFluteZ + 1e-9) {
-    shankTracker.hit = true
-  }
-  return safeZ
-}
-
-/**
- * Minimum tool-tip Z at (x, y) given the height map and tool kinematics.
- * Same logic as `applyGougeProtection` but for a single XY query. Returns
- * `-Infinity` if no model cells fall under the tool footprint (free travel).
- */
 export function safeToolTipZAt(
   x: number,
   y: number,
@@ -1859,11 +1652,9 @@ export function safeToolTipZAt(
   shankTracker?: { hit: boolean },
 ): number {
   const pad = cellPad > 0 ? cellPad : 0
-  if (tool.type === 'tapered_ball_endmill' && tool.taperedBall) {
-    return taperedBallSafeToolTipZAt(x, y, heightMap, tool.taperedBall, pad, shankTracker)
-  }
-  const profile = getPyramidCutterProfile(tool)
-  const neighborCells = Math.ceil((tool.radius + pad) / heightMap.cellSize)
+  const profile = toPyramidCutterProfile(tool)
+  const outerRadius = cutterOuterRadius(profile)
+  const neighborCells = Math.ceil((outerRadius + pad) / heightMap.cellSize)
   if (neighborCells >= 8) {
     return queryPyramidToolTipZ(
       x,
@@ -1877,8 +1668,8 @@ export function safeToolTipZAt(
     )
   }
   const pyramid = getCachedHeightBlockPyramid(heightMap)
-  const chords = getCachedCircularRowChords(tool.radius + pad, heightMap.cellSize)
-  return safeToolTipZAtWithPyramid(x, y, heightMap, pyramid, profile, pad, chords)
+  const chords = getCachedCircularRowChords(outerRadius + pad, heightMap.cellSize)
+  return safeToolTipZAtWithPyramid(x, y, heightMap, pyramid, profile, pad, chords, undefined, shankTracker)
 }
 
 /**
@@ -2061,157 +1852,26 @@ export function smoothToolTipZAt(
 
   // The single-sample read, as `safeToolTipZAt` computes it with no pad, and
   // the cell it touches, accelerated by #1201 circular row chords + 4x4 max pyramid.
-  const radius = taperedBall ? taperedBall.outerRadius : tool.radius
-  const radiusSq = radius * radius
-  const reach = Math.ceil(radius / cellSize)
-  const col = Math.floor((x - originX) / cellSize)
-  const row = Math.floor((y - originY) / cellSize)
-  const minR = row - reach > 0 ? row - reach : 0
-  const maxR = row + reach < height - 1 ? row + reach : height - 1
-  const minC = col - reach > 0 ? col - reach : 0
-  const maxC = col + reach < width - 1 ? col + reach : width - 1
-  if (minR > maxR || minC > maxC) return Number.NEGATIVE_INFINITY
-
-  let direct = Number.NEGATIVE_INFINITY
-  let bestFluteDirect = Number.NEGATIVE_INFINITY
-  let bestShankDirect = Number.NEGATIVE_INFINITY
-  let contactCol = -1
-  let contactRow = -1
-
-  const isBall = tool.type === 'ball_endmill'
-  const trackShank = shankTracker !== undefined && checkShank
-  if (reach >= 8) {
-    const contact = queryPyramidSmoothContact(
-      x,
-      y,
-      heightMap,
-      getCachedHeightMapPyramid(heightMap),
-      toPyramidCutterProfile(tool),
-      shankTracker,
-    )
-    direct = contact.direct
-    contactCol = contact.contactCol
-    contactRow = contact.contactRow
-    bestFluteDirect = contact.bestFluteDirect
-    bestShankDirect = contact.bestShankDirect
-  } else {
-    const cellSlack = trackShank ? 1e-9 : 1e-12
-    const pyramid = getCachedHeightBlockPyramid(heightMap)
-    const rowChords = getCachedCircularRowChords(radius, cellSize)
-    let seededCenter = false
-
-    if (row >= minR && row <= maxR && col >= minC && col <= maxC) {
-      seededCenter = true
-      const centerZ = data[row * width + col]
-      if (Number.isFinite(centerZ)) {
-        const dx = originX + (col + 0.5) * cellSize - x
-        const dy = originY + (row + 0.5) * cellSize - y
-        const dSq = dx * dx + dy * dy
-        if (dSq <= radiusSq) {
-          const z = constrainedTipZ(centerZ, dSq, tool, cotHalfAngle)
-          if (checkShank) {
-            if (dSq > fluteTopSq) {
-              bestShankDirect = z
-            } else {
-              bestFluteDirect = z
-            }
-          }
-          direct = z
-          contactCol = col
-          contactRow = row
-        }
-      }
-    }
-
-    const bCols = pyramid.cols
-    const blockMaxZ = pyramid.maxZ
-    const br0 = minR >> 2
-    const br1 = maxR >> 2
-    const bc0 = minC >> 2
-    const bc1 = maxC >> 2
-
-    for (let br = br0; br <= br1; br += 1) {
-      const rStart = (br << 2) < minR ? minR : (br << 2)
-      const rEnd = (br << 2) + 3 > maxR ? maxR : (br << 2) + 3
-      const minDr = row < rStart ? rStart - row : row > rEnd ? row - rEnd : 0
-      const maxDcInBlockRow = minDr < rowChords.length ? rowChords[minDr] : -1
-      if (maxDcInBlockRow < 0) continue
-
-      const bcStart = (col - maxDcInBlockRow) >> 2 > bc0 ? (col - maxDcInBlockRow) >> 2 : bc0
-      const bcEnd = (col + maxDcInBlockRow) >> 2 < bc1 ? (col + maxDcInBlockRow) >> 2 : bc1
-      if (bcStart > bcEnd) continue
-
-      const yLo = originY + (rStart + 0.5) * cellSize
-      const yHi = originY + (rEnd + 0.5) * cellSize
-      const dyMin = y < yLo ? yLo - y : y > yHi ? y - yHi : 0
-      const dyMinSq = dyMin * dyMin
-      const bOff = br * bCols
-
-      for (let bc = bcStart; bc <= bcEnd; bc += 1) {
-        const bm = blockMaxZ[bOff + bc]
-        if (!Number.isFinite(bm) || !(bm + cellSlack > direct)) continue
-
-        const cStart = (bc << 2) < minC ? minC : (bc << 2)
-        const cEnd = (bc << 2) + 3 > maxC ? maxC : (bc << 2) + 3
-        const xLo = originX + (cStart + 0.5) * cellSize
-        const xHi = originX + (cEnd + 0.5) * cellSize
-        const dxMin = x < xLo ? xLo - x : x > xHi ? x - xHi : 0
-        const dMinSq = dxMin * dxMin + dyMinSq
-        if (dMinSq > radiusSq + 1e-11 * radiusSq) continue
-
-        const pruneSlack = Number.isFinite(direct) ? (trackShank ? 1e-9 : 1e-11) * (1 + (direct > 0 ? direct : -direct)) : 0
-        if (isBall) {
-          const u = radius + direct - bm - pruneSlack
-          if (u > 0 && radiusSq - dMinSq < u * u) continue
-        } else {
-          let minOffset = 0
-          if (taperedBall !== null) {
-            const dMin = Math.sqrt(dMinSq)
-            minOffset = dMin <= taperedBall.fluteTopRadius
-              ? taperedBallSurfaceOffset(taperedBall, dMin)
-              : taperedBall.cuttingLength
-          } else if (cotHalfAngle > 0) {
-            minOffset = Math.sqrt(dMinSq) * cotHalfAngle
-          }
-          if (bm - minOffset < direct - pruneSlack) continue
-        }
-
-        for (let r = rStart; r <= rEnd; r += 1) {
-          const dr = r >= row ? r - row : row - r
-          const dcMax = dr < rowChords.length ? rowChords[dr] : -1
-          if (dcMax < 0) continue
-          const ncLo = col - dcMax > cStart ? col - dcMax : cStart
-          const ncHi = col + dcMax < cEnd ? col + dcMax : cEnd
-          if (ncLo > ncHi) continue
-
-          const dy = originY + (r + 0.5) * cellSize - y
-          const dySq = dy * dy
-          const rowOff = r * width
-          for (let c = ncLo; c <= ncHi; c += 1) {
-            if (seededCenter && r === row && c === col) continue
-            const cellZ = data[rowOff + c]
-            if (!Number.isFinite(cellZ) || !(cellZ + cellSlack > direct)) continue
-            const dx = originX + (c + 0.5) * cellSize - x
-            const dSq = dx * dx + dySq
-            if (dSq > radiusSq) continue
-            const z = constrainedTipZ(cellZ, dSq, tool, cotHalfAngle)
-            if (checkShank) {
-              if (dSq > fluteTopSq) {
-                if (z > bestShankDirect) bestShankDirect = z
-              } else if (z > bestFluteDirect) {
-                bestFluteDirect = z
-              }
-            }
-            if (z > direct || (z === direct && (r < contactRow || (r === contactRow && c < contactCol)))) {
-              direct = z
-              contactCol = c
-              contactRow = r
-            }
-          }
-        }
-      }
-    }
-  }
+  const profile = toPyramidCutterProfile(tool)
+  const reach = Math.ceil(cutterOuterRadius(profile) / cellSize)
+  const contact = reach >= 8
+    ? queryPyramidSmoothContact(
+        x,
+        y,
+        heightMap,
+        getCachedHeightMapPyramid(heightMap),
+        profile,
+        shankTracker,
+      )
+    : queryBlockPyramidSmoothContact(
+        x,
+        y,
+        heightMap,
+        getCachedHeightBlockPyramid(heightMap),
+        profile,
+        shankTracker,
+      )
+  const { direct, contactCol, contactRow, bestFluteDirect, bestShankDirect } = contact
   if (!Number.isFinite(direct)) return direct
 
   const ceiling = direct + maxRaise
