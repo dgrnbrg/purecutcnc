@@ -1632,7 +1632,8 @@ async function testAsyncRestPlanAndPeelZeroCoordinatorSupport(): Promise<void> {
       assert(smallAsync.moves[i].to.z === smallSync.moves[i].to.z, `small fallback move[${i}].to.z mismatch`)
     }
 
-    // Regression 1: custom minCutZAtPoint closure without asyncOptions.floor (or diverging from floor) must match sync peel
+    // Regression 1: custom minCutZAtPoint closure without asyncOptions.floor falls back to sync peel;
+    // when asyncOptions.floor is provided, worker floor predicates derive directly from floor + retainedBands (T1.5).
     const customFloorFn = (pt: { x: number; y: number }): number => (pt.x >= 9 && pt.x <= 15 ? 8.8 : 4.0)
     const customClosureOpts = {
       stockMap,
@@ -1665,18 +1666,23 @@ async function testAsyncRestPlanAndPeelZeroCoordinatorSupport(): Promise<void> {
       customAsyncNoFloor.moves.length === customSync.moves.length,
       `custom minCutZAtPoint (no floor) move count mismatch: ${customAsyncNoFloor.moves.length} vs ${customSync.moves.length}`,
     )
-    const customAsyncDivergingFloor = await generateSurfaceRest3dPeelMovesAsync(customClosureOpts, {
+    const syncWithFloor = generateSurfaceRest3dPeelMoves({
+      ...customClosureOpts,
+      minCutZAtPoint: floorPredicates.minCutZAtPoint,
+    })
+    liftPeelMovesWithSupportBatch(syncWithFloor.moves, syncSupport, axialLeave, floorPredicates.minCutZAtPoint, syncWithFloor.stepLevels)
+    const asyncFromProvidedFloor = await generateSurfaceRest3dPeelMovesAsync(customClosureOpts, {
       surfaceBatchPool: provider,
       surfaceMesh: { positions, index },
       heightMap,
       support: syncSupport,
       axialLeave,
-      floor, // diverges from customFloorFn in x=[9..15]
-      contextKey: 'm1-custom-diverging-floor',
+      floor,
+      contextKey: 'm1-provided-floor',
     })
     assert(
-      customAsyncDivergingFloor.moves.length === customSync.moves.length,
-      `custom minCutZAtPoint (diverging floor) move count mismatch: ${customAsyncDivergingFloor.moves.length} vs ${customSync.moves.length}`,
+      asyncFromProvidedFloor.moves.length === syncWithFloor.moves.length,
+      `asyncOptions.floor should govern worker predicates when provided: ${asyncFromProvidedFloor.moves.length} vs ${syncWithFloor.moves.length}`,
     )
 
     // Regression 2: localized stockZ interior mutation between 64-stride samples must not poison peelContextKey

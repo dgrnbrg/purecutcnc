@@ -1159,6 +1159,28 @@ function runFinishSurfaceToolpathPipeline(
     }
   }
 
+  function resolveFeedHeightMapFallbackParams() {
+    const tipRadius = effectiveToolTipRadius(tool)
+    const fallbackBbox = computeXYBounds(transformedPos)
+    const fallbackCellSize = chooseHeightMapCellSize(fallbackBbox, Math.max(1e-3, tipRadius / 3), [])
+    return { fallbackBbox, fallbackCellSize }
+  }
+
+  function assembleFeedStockMapInputs(
+    resolvedPriorPasses: readonly SurfaceStockSourcePass[],
+    feedHeightMap: HeightMap,
+  ) {
+    const initialStockZ = !isBarStock(project.stock) && project.stock.thickness > 0
+      ? project.stock.thickness
+      : modelTopZ
+    return {
+      heightMap: feedHeightMap,
+      initialStockZ,
+      passes: resolvedPriorPasses,
+      stockFloorZ: Number.isFinite(stockFloor) ? stockFloor : Number.NEGATIVE_INFINITY,
+    }
+  }
+
   function resolveFeedStockMapInputs(
     resolvedPriorPasses: readonly SurfaceStockSourcePass[] | undefined,
     existingHeightMap: HeightMap | undefined,
@@ -1171,9 +1193,7 @@ function runFinishSurfaceToolpathPipeline(
     if (!resolvedPriorPasses || resolvedPriorPasses.length === 0) return null
     let feedHeightMap = existingHeightMap
     if (!feedHeightMap) {
-      const tipRadius = effectiveToolTipRadius(tool)
-      const fallbackBbox = computeXYBounds(transformedPos)
-      const fallbackCellSize = chooseHeightMapCellSize(fallbackBbox, Math.max(1e-3, tipRadius / 3), [])
+      const { fallbackBbox, fallbackCellSize } = resolveFeedHeightMapFallbackParams()
       feedHeightMap = getCachedHeightMap(
         surface.mesh as FinishSurfaceParallelCacheHost,
         transformedPos,
@@ -1182,15 +1202,37 @@ function runFinishSurfaceToolpathPipeline(
         fallbackCellSize,
       )
     }
-    const initialStockZ = !isBarStock(project.stock) && project.stock.thickness > 0
-      ? project.stock.thickness
-      : modelTopZ
-    return {
-      heightMap: feedHeightMap,
-      initialStockZ,
-      passes: resolvedPriorPasses,
-      stockFloorZ: Number.isFinite(stockFloor) ? stockFloor : Number.NEGATIVE_INFINITY,
+    return assembleFeedStockMapInputs(resolvedPriorPasses, feedHeightMap)
+  }
+
+  async function resolveFeedStockMapInputsAsync(
+    resolvedPriorPasses: readonly SurfaceStockSourcePass[] | undefined,
+    existingHeightMap: HeightMap | undefined,
+    batchOptions: {
+      readonly surfaceBatchPool: SurfaceComputePoolProvider
+      readonly contextKey?: string
+      readonly signal?: AbortSignal
+    },
+  ): Promise<{
+    heightMap: HeightMap
+    initialStockZ: number
+    passes: readonly SurfaceStockSourcePass[]
+    stockFloorZ: number
+  } | null> {
+    if (!resolvedPriorPasses || resolvedPriorPasses.length === 0) return null
+    let feedHeightMap = existingHeightMap
+    if (!feedHeightMap) {
+      const { fallbackBbox, fallbackCellSize } = resolveFeedHeightMapFallbackParams()
+      feedHeightMap = await getCachedHeightMapAsync(
+        surface.mesh as FinishSurfaceParallelCacheHost,
+        transformedPos,
+        index,
+        fallbackBbox,
+        fallbackCellSize,
+        batchOptions,
+      )
     }
+    return assembleFeedStockMapInputs(resolvedPriorPasses, feedHeightMap)
   }
 
   function buildBallContactInput(
@@ -1433,7 +1475,11 @@ function runFinishSurfaceToolpathPipeline(
           }
           resolvedPriorPasses = built
         }
-        const stockInputs = resolveFeedStockMapInputs(resolvedPriorPasses, feedHeightMap)
+        const stockInputs = await resolveFeedStockMapInputsAsync(resolvedPriorPasses, feedHeightMap, {
+          surfaceBatchPool: pool,
+          contextKey: batchContextKey,
+          signal: batchSignal,
+        })
         if (stockInputs) {
           feedHeightMap = stockInputs.heightMap
           feedStockMap = await buildSurfaceInProcessStockMapAsync({

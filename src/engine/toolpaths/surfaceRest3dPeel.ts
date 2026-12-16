@@ -183,39 +183,6 @@ function exactContoursSignature(contours: readonly (readonly PeelPoint2D[])[]): 
   return `${contours.length}:${totalPts}:${formatHash64(state)}`
 }
 
-function doesMinCutZMatchWorkerFloor(
-  options: SurfaceRest3dPeelOptions,
-  asyncOptions: SurfaceRest3dPeelAsyncOptions | undefined,
-): boolean {
-  if (options.minCutZAtPoint === undefined) return true
-  if (asyncOptions?.floor === undefined) return false
-  const bbox = computeRegionsBBox(options.regions)
-  if (!bbox) return true
-  const floorPreds = buildSurfaceFloorPredicates(asyncOptions.floor)
-  const retainedCheck = reconstructRetainedMaterialCheck(
-    asyncOptions.retainedBands ?? null,
-    options.tool as NormalizedTool,
-    asyncOptions.axialLeave ?? 0,
-  )
-  const workerFn = (pt: Point): number => {
-    const base = floorPreds.minCutZAtPoint(pt)
-    return retainedCheck ? Math.max(base, retainedCheck.requiredTipZ(pt.x, pt.y)) : base
-  }
-  for (let ix = 0; ix <= 2; ix += 1) {
-    const x = bbox.minX + ((bbox.maxX - bbox.minX) * ix) / 2
-    for (let iy = 0; iy <= 2; iy += 1) {
-      const y = bbox.minY + ((bbox.maxY - bbox.minY) * iy) / 2
-      const pt = { x, y }
-      const expected = options.minCutZAtPoint(pt)
-      const actual = workerFn(pt)
-      if (expected !== actual && !(Number.isFinite(expected) && Number.isFinite(actual) && Math.abs(expected - actual) <= 1e-6)) {
-        return false
-      }
-    }
-  }
-  return true
-}
-
 function mergePackedPassChunks(
   chunks: readonly { readonly runLengths: Int32Array; readonly runCoords: Float64Array }[],
 ): { runLengths: Int32Array; runCoords: Float64Array } {
@@ -2313,7 +2280,7 @@ export async function generateSurfaceRest3dPeelMovesAsync(
     throw abortError
   }
 
-  const floorCompatibleWithWorker = doesMinCutZMatchWorkerFloor(options, asyncOptions)
+  const floorCompatibleWithWorker = options.minCutZAtPoint === undefined || asyncOptions?.floor !== undefined
   const hasPoolAndSurface = Boolean(
     asyncOptions?.surfaceBatchPool
     && asyncOptions?.surfaceMesh
@@ -2688,6 +2655,20 @@ export async function generateSurfaceRest3dPeelMovesAsync(
     }
   }
 
+  let workerMinCutZAtPoint = options.minCutZAtPoint
+  if (asyncOptions?.floor !== undefined) {
+    const floorPreds = buildSurfaceFloorPredicates(asyncOptions.floor)
+    const retainedCheck = reconstructRetainedMaterialCheck(
+      asyncOptions.retainedBands ?? null,
+      options.tool as NormalizedTool,
+      asyncOptions.axialLeave ?? 0,
+    )
+    workerMinCutZAtPoint = (pt: Point): number => {
+      const base = floorPreds.minCutZAtPoint(pt)
+      return retainedCheck ? Math.max(base, retainedCheck.requiredTipZ(pt.x, pt.y)) : base
+    }
+  }
+
   for (let p = 0; p < passes.length; p += 1) {
     const pass = passes[p]
     const preLinked = linkedMovesByPass ? linkedMovesByPass[p] : null
@@ -2707,7 +2688,7 @@ export async function generateSurfaceRest3dPeelMovesAsync(
             layerIndex: pass.layerIndex,
             isFinalPass: pass.isFinalPass,
             safeZ: options.safeZ,
-            minCutZAtPoint: options.minCutZAtPoint,
+            minCutZAtPoint: workerMinCutZAtPoint,
             sourceTag: pass.sourceTag,
             outStepLevels: stepLevels,
           }))
@@ -2794,7 +2775,7 @@ export async function generateSurfaceRest3dPeelMovesAsync(
         combinedTipZs = evalSupportTipZs(fallbackSupport, xsArr, ysArr, alArr)
       }
 
-      applyPeelEndpointLifts(collected, combinedTipZs, axialLeave, options.minCutZAtPoint, stepLevels)
+      applyPeelEndpointLifts(collected, combinedTipZs, axialLeave, workerMinCutZAtPoint, stepLevels)
     }
   }
 
