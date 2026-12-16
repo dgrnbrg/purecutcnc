@@ -42,9 +42,7 @@ import { estimateSetupBytes, getRegisteredComputeKernel } from '../computePool/p
 import type { ComputePool } from '../computePool/pool'
 import type {
   SimulationLanBatchBridge,
-  SimulationTiledJob,
-  SimulationTiledResult,
-  SimulationTiledSetup,
+  SimulationTiledSubKernelId,
 } from '../simulation/simulationPoolHost'
 import type { SurfaceComputePoolProvider } from '../toolpaths/surfaceParallelKernels'
 import {
@@ -216,12 +214,13 @@ export interface LanWorkerRouterBridge extends SimulationLanBatchBridge {
     localParallelism: number | undefined,
     signal?: AbortSignal,
   ): SurfaceComputePoolProvider
-  runSimulationTiledBatch<TJob extends SimulationTiledJob, TResult extends SimulationTiledResult>(
-    subSetup: SimulationTiledSetup,
+  runSimulationTiledBatch<TSetup, TJob, TResult>(
+    subKernelId: SimulationTiledSubKernelId,
+    subSetup: TSetup,
     jobs: readonly ComputeJob<TJob>[],
     options: {
-      readonly kernel?: ComputeKernel<SimulationTiledSetup, SimulationTiledJob, SimulationTiledResult>
-      readonly localPool?: ComputePool<SimulationTiledSetup, SimulationTiledJob, SimulationTiledResult> | null
+      readonly kernel: ComputeKernel<TSetup, TJob, TResult>
+      readonly localPool?: ComputePool<TSetup, TJob, TResult> | null
       readonly localSource: ComputeWorkerSource<unknown, unknown, unknown> | null
       readonly poolOptions?: ComputePoolOptions
       readonly contextKey?: string
@@ -536,12 +535,13 @@ export function createLanWorkerRouterBridge(): LanWorkerRouterBridge {
       }
     },
 
-    async runSimulationTiledBatch<TJob extends SimulationTiledJob, TResult extends SimulationTiledResult>(
-      subSetup: SimulationTiledSetup,
+    async runSimulationTiledBatch<TSetup, TJob, TResult>(
+      subKernelId: SimulationTiledSubKernelId,
+      subSetup: TSetup,
       jobs: readonly ComputeJob<TJob>[],
       options: {
-        readonly kernel?: ComputeKernel<SimulationTiledSetup, SimulationTiledJob, SimulationTiledResult>
-        readonly localPool?: ComputePool<SimulationTiledSetup, SimulationTiledJob, SimulationTiledResult> | null
+        readonly kernel: ComputeKernel<TSetup, TJob, TResult>
+        readonly localPool?: ComputePool<TSetup, TJob, TResult> | null
         readonly localSource: ComputeWorkerSource<unknown, unknown, unknown> | null
         readonly poolOptions?: ComputePoolOptions
         readonly contextKey?: string
@@ -557,20 +557,18 @@ export function createLanWorkerRouterBridge(): LanWorkerRouterBridge {
         return null
       }
       const kernel = options.kernel
-        ?? (getRegisteredComputeKernel('simulation:tiled') as
-          | ComputeKernel<SimulationTiledSetup, SimulationTiledJob, SimulationTiledResult>
-          | undefined)
+        ?? (getRegisteredComputeKernel(subKernelId) as ComputeKernel<TSetup, TJob, TResult> | undefined)
       if (!kernel) {
         return null
       }
 
-      const compositeContextKey = `${subSetup.subKernelId}::${options.contextKey ?? 'default'}`
+      const compositeContextKey = `${subKernelId}::${options.contextKey ?? 'default'}`
       const setupBytes = kernel.estimateSetupBytes
         ? kernel.estimateSetupBytes(subSetup)
         : estimateSetupBytes(subSetup)
       const jobBytes = estimateSetupBytes(jobs)
       const inputBytes = setupBytes + jobBytes
-      const estimatedLocalComputeMs = router.estimateLocalComputeMs(subSetup.subKernelId, jobs.length)
+      const estimatedLocalComputeMs = router.estimateLocalComputeMs(subKernelId, jobs.length)
       const avail = options.localSource?.availableParallelism
       const localCores = typeof avail === 'number' && Number.isFinite(avail) && avail >= 1
         ? Math.max(1, Math.floor(avail) - 2)
@@ -579,10 +577,10 @@ export function createLanWorkerRouterBridge(): LanWorkerRouterBridge {
       try {
         const outcome = await router.executeBatch({
           kernel,
-          kernelId: subSetup.subKernelId,
+          kernelId: subKernelId,
           setup: subSetup,
           contextKey: compositeContextKey,
-          jobs: jobs as readonly ComputeJob<SimulationTiledJob>[],
+          jobs,
           localPool: options.localPool ?? null,
           estimatedLocalComputeMs,
           inputBytes,
@@ -591,7 +589,7 @@ export function createLanWorkerRouterBridge(): LanWorkerRouterBridge {
           localCores,
           signal: options.signal,
         })
-        return outcome.results as readonly ComputeJobResult<TResult>[]
+        return outcome.results
       } finally {
         notifyTelemetry()
       }

@@ -174,27 +174,11 @@ export function createNestedWorkerTransport(
         Math.min(MAX_NESTED_COMPUTE_WORKERS, Math.floor(poolOptions?.maxWorkers ?? MAX_NESTED_COMPUTE_WORKERS)),
       )
       const logicalSource = supported ? mux.createLogicalSource(kernel) : null
-      const basePool = createComputePool(kernel, logicalSource, {
+      return createComputePool(kernel, logicalSource, {
         ...poolOptions,
         maxWorkers: cappedMax,
         maxBufferBytes: poolOptions?.maxBufferBytes ?? maxBudgetBytes,
       })
-      return {
-        installContext: (setup, contextKey, jobCountHint) => basePool.installContext(setup, contextKey, jobCountHint),
-        runBatch(jobs, context) {
-          const merged = combineSignals(activeSignal, context?.signal)
-          if (merged.signal === undefined) {
-            return basePool.runBatch(jobs, context)
-          }
-          const nextContext = context !== undefined
-            ? { ...context, signal: merged.signal }
-            : ({ signal: merged.signal } as unknown as ComputeBatchContext<TSetup>)
-          return basePool.runBatch(jobs, nextContext).finally(merged.cleanup)
-        },
-        releaseContext: () => basePool.releaseContext(),
-        stats: () => basePool.stats(),
-        dispose: () => basePool.dispose(),
-      }
     },
 
     evictContext() {
