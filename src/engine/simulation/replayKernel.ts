@@ -44,6 +44,57 @@ export function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value))
 }
 
+export interface WindowClipBounds {
+  readonly winColStart: number
+  readonly winRowStart: number
+  readonly winStride: number
+  readonly colStart: number
+  readonly colEnd: number
+  readonly rowStart: number
+  readonly rowEnd: number
+  readonly empty: boolean
+}
+
+export function resolveWindowClip(
+  moveColStart: number,
+  moveColEnd: number,
+  moveRowStart: number,
+  moveRowEnd: number,
+  gridCols: number,
+  gridRows: number,
+  stripWin?: ReplayWindowBounds,
+): WindowClipBounds {
+  const winColStart = stripWin ? stripWin.colStart : 0
+  const winColEnd = stripWin ? stripWin.colEnd : gridCols - 1
+  const winRowStart = stripWin ? stripWin.rowStart : 0
+  const winRowEnd = stripWin ? stripWin.rowEnd : gridRows - 1
+  const winStride = stripWin ? stripWin.stride : gridCols
+  const colStart = Math.max(moveColStart, winColStart)
+  const colEnd = Math.min(moveColEnd, winColEnd)
+  const rowStart = Math.max(moveRowStart, winRowStart)
+  const rowEnd = Math.min(moveRowEnd, winRowEnd)
+  return {
+    winColStart,
+    winRowStart,
+    winStride,
+    colStart,
+    colEnd,
+    rowStart,
+    rowEnd,
+    empty: colStart > colEnd || rowStart > rowEnd,
+  }
+}
+
+export function unpackMoveCoords(coords: Float64Array, moveIndex: number, out: ToolpathMove): void {
+  const co = moveIndex * 6
+  out.from.x = coords[co]
+  out.from.y = coords[co + 1]
+  out.from.z = coords[co + 2]
+  out.to.x = coords[co + 3]
+  out.to.y = coords[co + 4]
+  out.to.z = coords[co + 5]
+}
+
 export function pointToCellRange(
   min: number,
   max: number,
@@ -181,18 +232,11 @@ export function applyMoveKernel(
 
   const [moveColStart, moveColEnd] = pointToCellRange(minX, maxX, grid.originX, grid.cellSize, grid.cols)
   const [moveRowStart, moveRowEnd] = pointToCellRange(minY, maxY, grid.originY, grid.cellSize, grid.rows)
-  const winColStart = stripWin ? stripWin.colStart : 0
-  const winColEnd = stripWin ? stripWin.colEnd : grid.cols - 1
-  const winRowStart = stripWin ? stripWin.rowStart : 0
-  const winRowEnd = stripWin ? stripWin.rowEnd : grid.rows - 1
-  const winStride = stripWin ? stripWin.stride : grid.cols
-  const colStart = Math.max(moveColStart, winColStart)
-  const colEnd = Math.min(moveColEnd, winColEnd)
-  const rowStart = Math.max(moveRowStart, winRowStart)
-  const rowEnd = Math.min(moveRowEnd, winRowEnd)
-  if (colStart > colEnd || rowStart > rowEnd) {
+  const clip = resolveWindowClip(moveColStart, moveColEnd, moveRowStart, moveRowEnd, grid.cols, grid.rows, stripWin)
+  if (clip.empty) {
     return { changedCount: 0, dirtyRegion: null }
   }
+  const { winColStart, winRowStart, winStride, colStart, colEnd, rowStart, rowEnd } = clip
   const attrLastItem = stripWin?.lastItem
   const attrItemIndex = stripWin?.itemIndex ?? -1
   let changed = 0
@@ -278,26 +322,38 @@ export function applyMoveKernel(
   let winnerRowMin = grid.rows
   let winnerRowMax = -1
 
-  if (isSloped) {
-    const stepU = cellSize * segDx * invSegLength
-    const stepC = cellSize * segDy * invSegLength
-    const firstRelX = originX + (moveColStart + 0.5) * cellSize - x0
-    for (let row = rowStart; row <= rowEnd; row += 1) {
-      const y = originY + (row + 0.5) * cellSize
-      const relY = y - y0
-      const uRow0 = (firstRelX * segDx + relY * segDy) * invSegLength
-      const cRow0 = (firstRelX * segDy - relY * segDx) * invSegLength
-      const rowBase = (row - winRowStart) * winStride - winColStart
-      for (let col = colStart; col <= colEnd; col += 1) {
-        const idx = rowBase + col
-        const curTopZ = topZ[idx]
-        if (minMoveZRounded > curTopZ + 1e-9) continue
+  const stepU = isSloped ? cellSize * segDx * invSegLength : 0
+  const stepC = isSloped ? cellSize * segDy * invSegLength : 0
+  const firstRelX = isSloped ? originX + (moveColStart + 0.5) * cellSize - x0 : 0
+
+  for (let row = rowStart; row <= rowEnd; row += 1) {
+    const y = originY + (row + 0.5) * cellSize
+    const relY = y - y0
+    const relYSegDy = relY * segDy
+    const uRow0 = isSloped ? (firstRelX * segDx + relY * segDy) * invSegLength : 0
+    const cRow0 = isSloped ? (firstRelX * segDy - relY * segDx) * invSegLength : 0
+    const rowBase = (row - winRowStart) * winStride - winColStart
+    for (let col = colStart; col <= colEnd; col += 1) {
+      const idx = rowBase + col
+      const curTopZ = topZ[idx]
+      if (minMoveZRounded > curTopZ + 1e-9) continue
+
+      let x = 0
+      let ddx = 0
+      let ddy = 0
+      let outX = 0
+      let outY = 0
+      let distanceSq = 0
+      let rimCheckDistSq = 0
+      let cutZ = 0
+      let tStar = 0
+
+      if (isSloped) {
         const k = col - moveColStart
         const c = cRow0 + k * stepC
         const cSq = c * c
         if (cSq > radiusSqWithTolerance) continue
         const u = uRow0 + k * stepU
-        let distanceSq: number
         if (u < 0) distanceSq = u * u + cSq
         else if (u > segLength) {
           const uEnd = u - segLength
@@ -306,9 +362,7 @@ export function applyMoveKernel(
         if (distanceSq > radiusSqWithTolerance) continue
 
         const rSecSq = toolRadiusSq - cSq
-        let cutZ: number
-        let tStar = 0
-        let rimCheckDistSq = distanceSq
+        rimCheckDistSq = distanceSq
         if (isBall) {
           const zMargin = Math.abs(curTopZ) * 1e-6 + 1e-6
           const atStart = segDz > 0
@@ -405,94 +459,33 @@ export function applyMoveKernel(
           }
         }
 
-        const nextZ = cutZ > stockBottomZ ? cutZ : stockBottomZ
-        const lowered = nextZ < curTopZ - 1e-9
-        if (lowered) {
-          topZ[idx] = nextZ
-          if (attrLastItem !== undefined && topZ[idx] < curTopZ) attrLastItem[idx] = attrItemIndex
-          changed += 1
-          if (col < dirtyColMin) dirtyColMin = col
-          if (col > dirtyColMax) dirtyColMax = col
-          if (row < dirtyRowMin) dirtyRowMin = row
-          if (row > dirtyRowMax) dirtyRowMax = row
-          if (winners !== undefined) winners[idx] = winner
-        } else if (winnerTable !== undefined && Math.fround(nextZ) <= curTopZ + 1e-9) {
-          const current = winners![idx]
-          if (current !== winner && current < WINNER_UNKNOWN) {
-            const x = originX + (col + 0.5) * cellSize
-            const tieT = clamp(((x - x0) * segDx + relY * segDy) * invSegLengthSq, 0, 1)
-            const tieDx = x - (x0 + segDx * tieT)
-            const tieDy = y - (y0 + segDy * tieT)
-            if (shouldReplaceTiedWinner(winnerTable, current, winner, toolRadius, x, y, tieDx * tieDx + tieDy * tieDy)) {
-              winners![idx] = winner
-              if (col < winnerColMin) winnerColMin = col
-              if (col > winnerColMax) winnerColMax = col
-              if (row < winnerRowMin) winnerRowMin = row
-              if (row > winnerRowMax) winnerRowMax = row
-            }
-          }
-        }
-        if (
-          crossingCutter !== null
-          && (rimCheckDistSq > rimDistanceSq || distanceSq > rimDistanceSq || cutZ <= stockBottomZ)
-          && (lowered || Math.fround(nextZ) <= curTopZ + 1e-9)
-        ) {
+        if (crossingCutter !== null) {
           const relX = firstRelX + k * cellSize
           const t = u <= 0 ? 0 : u >= segLength ? 1 : u * invSegLength
-          const ddx = relX - segDx * t
-          const ddy = relY - segDy * t
-          const outX = relX - segDx * tStar
-          const outY = relY - segDy * tStar
-          const cellZ = lowered ? topZ[idx] : curTopZ
-          let written = stampEdgeCrossings(
-            crossings!, topZ, grid.cols, grid.rows, originX, originY, cellSize, stockBottomZ,
-            crossingCutter, col, row, cellZ, lowered, ddx, ddy,
-          )
-          if ((outX !== 0 && outX * ddx <= 0) || (outY !== 0 && outY * ddy <= 0)) {
-            written |= stampEdgeCrossings(
-              crossings!, topZ, grid.cols, grid.rows, originX, originY, cellSize, stockBottomZ,
-              crossingCutter, col, row, cellZ, lowered,
-              outX !== 0 && outX * ddx <= 0 ? outX : 0,
-              outY !== 0 && outY * ddy <= 0 ? outY : 0,
-            )
-          }
-          if (written !== 0) {
-            if (col - 1 < crossColMin) crossColMin = col - 1
-            if (col > crossColMax) crossColMax = col
-            if (row - 1 < crossRowMin) crossRowMin = row - 1
-            if (row > crossRowMax) crossRowMax = row
-          }
+          ddx = relX - segDx * t
+          ddy = relY - segDy * t
+          outX = relX - segDx * tStar
+          outY = relY - segDy * tStar
         }
-      }
-    }
-  } else {
-    for (let row = rowStart; row <= rowEnd; row += 1) {
-      const y = originY + (row + 0.5) * cellSize
-      const relY = y - y0
-      const relYSegDy = relY * segDy
-      const rowBase = (row - winRowStart) * winStride - winColStart
-      for (let col = colStart; col <= colEnd; col += 1) {
-        const idx = rowBase + col
-        const curTopZ = topZ[idx]
-        if (minMoveZRounded > curTopZ + 1e-9) continue
-
-        const x = originX + (col + 0.5) * cellSize
+        if (winnerTable !== undefined) {
+          x = originX + (col + 0.5) * cellSize
+        }
+      } else {
+        x = originX + (col + 0.5) * cellSize
         const relX = x - x0
-
         let t = 0
         if (!xyStationary) {
           t = clamp((relX * segDx + relYSegDy) * invSegLengthSq, 0, 1)
         }
-        const ddx = relX - segDx * t
-        const ddy = relY - segDy * t
-        const distanceSq = ddx * ddx + ddy * ddy
+        ddx = relX - segDx * t
+        ddy = relY - segDy * t
+        distanceSq = ddx * ddx + ddy * ddy
         if (distanceSq > radiusSqWithTolerance) continue
+        rimCheckDistSq = distanceSq
 
         const toolCenterZ = isPlasma
           ? stockBottomZ
           : xyStationary ? stationaryZ : z0 + segDz * t
-
-        let cutZ: number
         if (isBall) {
           const clampedSq = Math.min(toolRadiusSq, distanceSq)
           cutZ = toolCenterZ + toolRadius - Math.sqrt(toolRadiusSq - clampedSq)
@@ -512,25 +505,30 @@ export function applyMoveKernel(
         } else {
           cutZ = toolCenterZ
         }
+      }
 
-        const nextZ = cutZ > stockBottomZ ? cutZ : stockBottomZ
-        const lowered = nextZ < curTopZ - 1e-9
-        if (lowered) {
-          topZ[idx] = nextZ
-          if (attrLastItem !== undefined && topZ[idx] < curTopZ) attrLastItem[idx] = attrItemIndex
-          changed += 1
-          if (col < dirtyColMin) dirtyColMin = col
-          if (col > dirtyColMax) dirtyColMax = col
-          if (row < dirtyRowMin) dirtyRowMin = row
-          if (row > dirtyRowMax) dirtyRowMax = row
-          if (winners !== undefined) winners[idx] = winner
-        } else if (winnerTable !== undefined && Math.fround(nextZ) <= curTopZ + 1e-9) {
-          const current = winners![idx]
-          if (
-            current !== winner
-            && current < WINNER_UNKNOWN
-            && shouldReplaceTiedWinner(winnerTable, current, winner, toolRadius, x, y, distanceSq)
-          ) {
+      const nextZ = cutZ > stockBottomZ ? cutZ : stockBottomZ
+      const lowered = nextZ < curTopZ - 1e-9
+      if (lowered) {
+        topZ[idx] = nextZ
+        if (attrLastItem !== undefined && topZ[idx] < curTopZ) attrLastItem[idx] = attrItemIndex
+        changed += 1
+        if (col < dirtyColMin) dirtyColMin = col
+        if (col > dirtyColMax) dirtyColMax = col
+        if (row < dirtyRowMin) dirtyRowMin = row
+        if (row > dirtyRowMax) dirtyRowMax = row
+        if (winners !== undefined) winners[idx] = winner
+      } else if (winnerTable !== undefined && Math.fround(nextZ) <= curTopZ + 1e-9) {
+        const current = winners![idx]
+        if (current !== winner && current < WINNER_UNKNOWN) {
+          let tieDistSq = distanceSq
+          if (isSloped) {
+            const tieT = clamp(((x - x0) * segDx + relY * segDy) * invSegLengthSq, 0, 1)
+            const tieDx = x - (x0 + segDx * tieT)
+            const tieDy = y - (y0 + segDy * tieT)
+            tieDistSq = tieDx * tieDx + tieDy * tieDy
+          }
+          if (shouldReplaceTiedWinner(winnerTable, current, winner, toolRadius, x, y, tieDistSq)) {
             winners![idx] = winner
             if (col < winnerColMin) winnerColMin = col
             if (col > winnerColMax) winnerColMax = col
@@ -538,21 +536,32 @@ export function applyMoveKernel(
             if (row > winnerRowMax) winnerRowMax = row
           }
         }
-        if (
-          crossingCutter !== null
-          && (distanceSq > rimDistanceSq || (shapedTip && cutZ <= stockBottomZ))
-          && (lowered || Math.fround(nextZ) <= curTopZ + 1e-9)
-        ) {
-          const written = stampEdgeCrossings(
+      }
+      if (
+        crossingCutter !== null
+        && (isSloped
+          ? (rimCheckDistSq > rimDistanceSq || distanceSq > rimDistanceSq || cutZ <= stockBottomZ)
+          : (distanceSq > rimDistanceSq || (shapedTip && cutZ <= stockBottomZ)))
+        && (lowered || Math.fround(nextZ) <= curTopZ + 1e-9)
+      ) {
+        const cellZ = lowered ? topZ[idx] : curTopZ
+        let written = stampEdgeCrossings(
+          crossings!, topZ, grid.cols, grid.rows, originX, originY, cellSize, stockBottomZ,
+          crossingCutter, col, row, cellZ, lowered, ddx, ddy,
+        )
+        if (isSloped && ((outX !== 0 && outX * ddx <= 0) || (outY !== 0 && outY * ddy <= 0))) {
+          written |= stampEdgeCrossings(
             crossings!, topZ, grid.cols, grid.rows, originX, originY, cellSize, stockBottomZ,
-            crossingCutter, col, row, lowered ? topZ[idx] : curTopZ, lowered, ddx, ddy,
+            crossingCutter, col, row, cellZ, lowered,
+            outX !== 0 && outX * ddx <= 0 ? outX : 0,
+            outY !== 0 && outY * ddy <= 0 ? outY : 0,
           )
-          if (written !== 0) {
-            if (col - 1 < crossColMin) crossColMin = col - 1
-            if (col > crossColMax) crossColMax = col
-            if (row - 1 < crossRowMin) crossRowMin = row - 1
-            if (row > crossRowMax) crossRowMax = row
-          }
+        }
+        if (written !== 0) {
+          if (col - 1 < crossColMin) crossColMin = col - 1
+          if (col > crossColMax) crossColMax = col
+          if (row - 1 < crossRowMin) crossRowMin = row - 1
+          if (row > crossRowMax) crossRowMax = row
         }
       }
     }

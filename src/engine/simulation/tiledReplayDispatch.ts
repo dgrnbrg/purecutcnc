@@ -40,7 +40,8 @@ import {
   getDefaultSimulationWorkerSource, hashMixNumber, hashMixTypedArray, planStripPartitions,
   runSimulationTiledBatch, sliceInterior, wrapGridIndex, type StripPartition, type StripSplitAxis,
 } from './simulationPoolHost'
-import { replayMoveStreamOnWindow, wrappedAcrossReachAngle } from './wrappedReplayKernel'
+import { replayMoveStreamOnWindow } from './replayDispatch'
+import { wrappedAcrossReachAngle } from './wrappedReplayKernel'
 import type { SimulationBuildOptions, SimulationGrid, SimulationReplayItem, SimulationResult } from './types'
 
 // ── Move-Stream Packing & Strip Bbox Binning ────────────────────────────────

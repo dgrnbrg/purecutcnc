@@ -38,7 +38,11 @@ export {
 } from './replayKernel'
 
 export {
-  applyMoveToGrid, replayMoveStreamOnWindow, setSweepScheduleObserver, wrappedAcrossReachAngle,
+  applyMoveToGrid, applyMoveWithWindow, replayMoveStreamOnWindow,
+} from './replayDispatch'
+
+export {
+  setSweepScheduleObserver, wrappedAcrossReachAngle,
   wrappedNeedsSweep, wrappedSweepSampleFractions, wrappedSweepStep,
   type SweepScheduleDerivation, type SweepScheduleObserver,
 } from './wrappedReplayKernel'

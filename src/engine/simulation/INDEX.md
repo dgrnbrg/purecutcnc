@@ -16,8 +16,9 @@ shape. Pure logic + Three.js mesh builders — no React.
 - `replayItemsIntoGridChunked` also accepts a completed-item callback for the
   paired stock comparison, allowing it to attribute height changes to the
   last cut while using the same cancellable replay and finalizing the grid once.
-- `replayKernel.ts` — flat/3D CPU heightfield cut kernel (`applyMoveKernel`), `CrossingFinalizer`, and removal stats (`computeSimulationStats`) including tapered-ball `cuttingLength` shank shoulder clamping
-- `wrappedReplayKernel.ts` — rotary/wrapped cutter-solid ray interval replay kernel, sweep schedule derivation, and periodic seam resolution
+- `replayKernel.ts` — flat/3D CPU heightfield cut kernel (`applyMoveKernel`), `resolveWindowClip`, `unpackMoveCoords`, `CrossingFinalizer`, and removal stats (`computeSimulationStats`, `computeSimulationStatsFromBuffer`) including tapered-ball `cuttingLength` shank shoulder clamping
+- `wrappedReplayKernel.ts` — rotary/wrapped cutter-solid ray interval replay kernel (`applyWrappedMoveKernel`), sweep schedule derivation, and periodic seam resolution
+- `replayDispatch.ts` — neutral flat/wrapped simulation move and packed-stream window orchestrator (`applyMoveWithWindow`, `applyMoveToGrid`, `replayMoveStreamOnWindow`)
 - `simulationPoolHost.ts` — persistent 8-worker simulation/verify worker pool host (`computePool`), worker source acquisition, and pool context lifecycle helpers (`hasInFlightSimulationPoolBatch`, `releaseSimulationPoolContexts`)
 - `tiledReplayDispatch.ts` — strip-tiled CPU simulation replay dispatcher across worker pool strips (`tiledSimulateReplayItemsAsync`) with single-thread deterministic fallback
 - `tiledVerify.ts` — strip-tiled 8-worker Verify kernels: model-target height rasterization, model-deviation cell classification, and strip-local component extraction
