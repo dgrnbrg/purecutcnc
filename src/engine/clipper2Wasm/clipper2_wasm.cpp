@@ -453,49 +453,6 @@ Paths64 readPathsFromWasm(uint32_t coordsPtr, uint32_t countsPtr, int32_t pathCo
   return out;
 }
 
-uint32_t packFlatPathsResult(const Paths64& paths, bool succeeded) {
-  int32_t pathCount = static_cast<int32_t>(paths.size());
-  size_t totalPoints = 0;
-  for (const Path64& p : paths) {
-    totalPoints += p.size();
-  }
-  uint64_t coordsBytes = static_cast<uint64_t>(totalPoints) * 2ULL * sizeof(double);
-  uint64_t countsBytes = static_cast<uint64_t>(pathCount) * sizeof(int32_t);
-  uint64_t totalBytes = kResultHeaderBytes + coordsBytes + countsBytes;
-  if (totalBytes > 0x7FFFFFF0ULL) return 0;
-
-  uint8_t* buf = static_cast<uint8_t*>(k_malloc(static_cast<uint32_t>(totalBytes)));
-  if (!buf) return 0;
-
-  uint32_t baseAddr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(buf));
-  uint32_t coordsAddr = totalPoints > 0 ? (baseAddr + kResultHeaderBytes) : 0u;
-  uint32_t countsAddr = pathCount > 0 ? (baseAddr + kResultHeaderBytes + static_cast<uint32_t>(coordsBytes)) : 0u;
-
-  double* outCoords = coordsAddr ? reinterpret_cast<double*>(static_cast<uintptr_t>(coordsAddr)) : nullptr;
-  int32_t* outCounts = countsAddr ? reinterpret_cast<int32_t*>(static_cast<uintptr_t>(countsAddr)) : nullptr;
-
-  size_t cIdx = 0;
-  for (int32_t i = 0; i < pathCount; ++i) {
-    const Path64& p = paths[static_cast<size_t>(i)];
-    outCounts[i] = static_cast<int32_t>(p.size());
-    for (const Point64& pt : p) {
-      outCoords[cIdx++] = static_cast<double>(pt.x);
-      outCoords[cIdx++] = static_cast<double>(pt.y);
-    }
-  }
-
-  int32_t* hdr = reinterpret_cast<int32_t*>(buf);
-  hdr[0] = pathCount;
-  hdr[1] = static_cast<int32_t>(totalPoints);
-  hdr[2] = static_cast<int32_t>(coordsAddr);
-  hdr[3] = static_cast<int32_t>(countsAddr);
-  hdr[4] = 0;
-  hdr[5] = 0;
-  hdr[6] = succeeded ? 1 : 0;
-  hdr[7] = 0;
-  return baseAddr;
-}
-
 struct FlattenedPolyNode {
   const Path64* path;
   uint8_t isHole;
@@ -516,20 +473,22 @@ void flattenPolyTree(const PolyPath64& node, int32_t parentIdx, std::vector<Flat
   }
 }
 
-uint32_t packPolyTreeResult(const PolyTree64& tree, bool succeeded) {
-  std::vector<FlattenedPolyNode> nodes;
-  flattenPolyTree(tree, -1, nodes);
-
-  int32_t pathCount = static_cast<int32_t>(nodes.size());
+template <typename GetPathFn, typename OnNodeFn>
+uint32_t packPathsResultImpl(
+  int32_t pathCount,
+  bool includePolyTree,
+  bool succeeded,
+  GetPathFn&& getPath,
+  OnNodeFn&& onNode
+) {
   size_t totalPoints = 0;
-  for (const FlattenedPolyNode& n : nodes) {
-    totalPoints += n.path->size();
+  for (int32_t i = 0; i < pathCount; ++i) {
+    totalPoints += getPath(i)->size();
   }
-
   uint64_t coordsBytes = static_cast<uint64_t>(totalPoints) * 2ULL * sizeof(double);
   uint64_t countsBytes = static_cast<uint64_t>(pathCount) * sizeof(int32_t);
-  uint64_t parentBytes = static_cast<uint64_t>(pathCount) * sizeof(int32_t);
-  uint64_t isHoleBytes = static_cast<uint64_t>(pathCount) * sizeof(uint8_t);
+  uint64_t parentBytes = includePolyTree ? static_cast<uint64_t>(pathCount) * sizeof(int32_t) : 0ULL;
+  uint64_t isHoleBytes = includePolyTree ? static_cast<uint64_t>(pathCount) * sizeof(uint8_t) : 0ULL;
   uint64_t totalBytes = kResultHeaderBytes + coordsBytes + countsBytes + parentBytes + isHoleBytes;
   if (totalBytes > 0x7FFFFFF0ULL) return 0;
 
@@ -542,9 +501,9 @@ uint32_t packPolyTreeResult(const PolyTree64& tree, bool succeeded) {
   cursor += static_cast<uint32_t>(coordsBytes);
   uint32_t countsAddr = pathCount > 0 ? cursor : 0u;
   cursor += static_cast<uint32_t>(countsBytes);
-  uint32_t parentAddr = pathCount > 0 ? cursor : 0u;
+  uint32_t parentAddr = (includePolyTree && pathCount > 0) ? cursor : 0u;
   cursor += static_cast<uint32_t>(parentBytes);
-  uint32_t isHoleAddr = pathCount > 0 ? cursor : 0u;
+  uint32_t isHoleAddr = (includePolyTree && pathCount > 0) ? cursor : 0u;
 
   double* outCoords = coordsAddr ? reinterpret_cast<double*>(static_cast<uintptr_t>(coordsAddr)) : nullptr;
   int32_t* outCounts = countsAddr ? reinterpret_cast<int32_t*>(static_cast<uintptr_t>(countsAddr)) : nullptr;
@@ -553,11 +512,10 @@ uint32_t packPolyTreeResult(const PolyTree64& tree, bool succeeded) {
 
   size_t cIdx = 0;
   for (int32_t i = 0; i < pathCount; ++i) {
-    const FlattenedPolyNode& n = nodes[static_cast<size_t>(i)];
-    outCounts[i] = static_cast<int32_t>(n.path->size());
-    outParents[i] = n.parentIdx;
-    outIsHole[i] = n.isHole;
-    for (const Point64& pt : *n.path) {
+    const Path64* p = getPath(i);
+    outCounts[i] = static_cast<int32_t>(p->size());
+    onNode(i, outParents, outIsHole);
+    for (const Point64& pt : *p) {
       outCoords[cIdx++] = static_cast<double>(pt.x);
       outCoords[cIdx++] = static_cast<double>(pt.y);
     }
@@ -573,6 +531,32 @@ uint32_t packPolyTreeResult(const PolyTree64& tree, bool succeeded) {
   hdr[6] = succeeded ? 1 : 0;
   hdr[7] = 0;
   return baseAddr;
+}
+
+uint32_t packFlatPathsResult(const Paths64& paths, bool succeeded) {
+  return packPathsResultImpl(
+    static_cast<int32_t>(paths.size()),
+    false,
+    succeeded,
+    [&](int32_t i) { return &paths[static_cast<size_t>(i)]; },
+    [](int32_t, int32_t*, uint8_t*) {}
+  );
+}
+
+uint32_t packPolyTreeResult(const PolyTree64& tree, bool succeeded) {
+  std::vector<FlattenedPolyNode> nodes;
+  flattenPolyTree(tree, -1, nodes);
+  return packPathsResultImpl(
+    static_cast<int32_t>(nodes.size()),
+    true,
+    succeeded,
+    [&](int32_t i) { return nodes[static_cast<size_t>(i)].path; },
+    [&](int32_t i, int32_t* outParents, uint8_t* outIsHole) {
+      const FlattenedPolyNode& n = nodes[static_cast<size_t>(i)];
+      outParents[i] = n.parentIdx;
+      outIsHole[i] = n.isHole;
+    }
+  );
 }
 
 ClipType mapClipType(int32_t clipType) {

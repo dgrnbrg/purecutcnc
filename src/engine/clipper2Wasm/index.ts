@@ -24,8 +24,10 @@ import ClipperLib from 'clipper-lib'
 import type { ClipperPath } from '../toolpaths/types'
 import {
   createSimdWasmController,
+  createWasmScratchArena,
   getWasmBaseMemoryStats,
   type WasmBaseMemoryStats,
+  type WasmScratchRegion,
   type WasmSource,
 } from '../wasmLoader'
 
@@ -90,7 +92,6 @@ const wasmController = createSimdWasmController<Clipper2WasmExports>({
 const MAX_SAFE_CLIPPER_COORD = 2 ** 30
 const DEFAULT_ARCTOLERANCE = 0.25
 const DEFAULT_MITER_LIMIT = 2.0
-const MAX_SCRATCH_RETAIN_BYTES = 256 * 1024
 
 // WASM ABI clipType constants (0=Union, 1=Intersection, 2=Difference, 3=Xor)
 const ABI_CLIP_UNION = 0
@@ -104,83 +105,29 @@ const ABI_FILL_NON_ZERO = 1
 const ABI_FILL_POSITIVE = 2
 const ABI_FILL_NEGATIVE = 3
 
-let disabledForTest = false
-
-interface WasmStagingScratch {
-  ptr: number
-  capBytes: number
-}
-
-const stagingScratchMap = new WeakMap<Clipper2WasmExports, WasmStagingScratch>()
+const stagingArena = createWasmScratchArena<Clipper2WasmExports>(() => wasmController.getExports(), {
+  retainMaxBytes: 256 * 1024,
+})
+wasmController.onReset((exports) => stagingArena.freeRetained(exports))
 
 export async function initClipper2Wasm(source?: WasmSource): Promise<boolean> {
-  return wasmController.initAsync(source, disabledForTest)
+  return wasmController.initAsync(source)
 }
 
 export function isClipper2WasmReady(): boolean {
-  return wasmController.getExports(disabledForTest) !== null
+  return wasmController.getExports() !== null
 }
 
 export function setClipper2WasmDisabledForTest(disabled: boolean): void {
-  disabledForTest = disabled
+  wasmController.setDisabledForTest(disabled)
 }
 
 export function resetClipper2WasmForTest(): void {
-  const active = wasmController.peekExports()
-  if (active !== null) {
-    const scratch = stagingScratchMap.get(active)
-    if (scratch && scratch.ptr !== 0) {
-      active.wasm_free(scratch.ptr)
-    }
-    stagingScratchMap.delete(active)
-  }
   wasmController.reset()
-  disabledForTest = false
 }
 
 export function getClipper2WasmMemoryStats(): Clipper2WasmMemoryStats {
-  return getWasmBaseMemoryStats(resolveActiveWasm())
-}
-
-function resolveActiveWasm(): Clipper2WasmExports | null {
-  return wasmController.getExports(disabledForTest)
-}
-
-function acquireStaging(
-  wasm: Clipper2WasmExports,
-  neededBytes: number,
-): { ptr: number; ephemeral: boolean } | null {
-  const aligned = Math.max(16, (neededBytes + 15) & ~15)
-  if (aligned > MAX_SCRATCH_RETAIN_BYTES) {
-    const ptr = wasm.wasm_alloc(aligned)
-    return ptr === 0 ? null : { ptr, ephemeral: true }
-  }
-  let scratch = stagingScratchMap.get(wasm)
-  if (!scratch) {
-    scratch = { ptr: 0, capBytes: 0 }
-    stagingScratchMap.set(wasm, scratch)
-  }
-  if (scratch.capBytes < aligned || scratch.ptr === 0) {
-    if (scratch.ptr !== 0) {
-      wasm.wasm_free(scratch.ptr)
-      scratch.ptr = 0
-      scratch.capBytes = 0
-    }
-    const ptr = wasm.wasm_alloc(aligned)
-    if (ptr === 0) return null
-    scratch.ptr = ptr
-    scratch.capBytes = aligned
-  }
-  return { ptr: scratch.ptr, ephemeral: false }
-}
-
-function releaseStaging(
-  wasm: Clipper2WasmExports,
-  staging: { ptr: number; ephemeral: boolean },
-): void {
-  if (staging.ephemeral && staging.ptr !== 0) {
-    wasm.wasm_free(staging.ptr)
-  }
+  return getWasmBaseMemoryStats(wasmController.getExports())
 }
 
 function isSafeCoord(value: number, maxCoord: number = MAX_SAFE_CLIPPER_COORD): boolean {
@@ -396,7 +343,7 @@ function runBooleanWasmInternal(
   abiClipType: number,
   abiFillRule: number,
   outPolyTree: boolean,
-): { resultPtr: number; staging: { ptr: number; ephemeral: boolean } | null } | null {
+): { resultPtr: number; staging: WasmScratchRegion | null } | null {
   const subjStats = pathsStats(subjPaths)
   const clipStats = pathsStats(clipPaths)
   if (!subjStats.safe || !clipStats.safe) return null
@@ -407,9 +354,9 @@ function runBooleanWasmInternal(
   const countsBytes = totalPaths * 4
   const totalStagingBytes = coordsBytes + countsBytes
 
-  let staging: { ptr: number; ephemeral: boolean } | null = null
+  let staging: WasmScratchRegion | null = null
   if (totalStagingBytes > 0) {
-    staging = acquireStaging(wasm, totalStagingBytes)
+    staging = stagingArena.acquire(totalStagingBytes)
     if (!staging) return null
   }
 
@@ -434,7 +381,7 @@ function runBooleanWasmInternal(
     outPolyTree ? 1 : 0,
   )
   if (resultPtr === 0) {
-    if (staging) releaseStaging(wasm, staging)
+    if (staging) stagingArena.release(staging)
     return null
   }
   return { resultPtr, staging }
@@ -447,7 +394,7 @@ export function executeClipperBooleanWasm(
   subjFillType: number = ClipperLib.PolyFillType.pftNonZero,
   clipFillType: number = subjFillType,
 ): ClipperPath[] {
-  const wasm = resolveActiveWasm()
+  const wasm = wasmController.getExports()
   const abiClip = mapClipTypeToAbi(clipType)
   const abiFill = subjFillType === clipFillType ? mapFillTypeToAbi(subjFillType) : null
   if (!wasm || abiClip === null || abiFill === null) {
@@ -466,7 +413,7 @@ export function executeClipperBooleanWasm(
     return parsed.paths
   } finally {
     wasm.wasm_free(run.resultPtr)
-    if (run.staging) releaseStaging(wasm, run.staging)
+    if (run.staging) stagingArena.release(run.staging)
   }
 }
 
@@ -477,7 +424,7 @@ export function executeClipperBooleanPolyTreeWasm(
   subjFillType: number = ClipperLib.PolyFillType.pftNonZero,
   clipFillType: number = subjFillType,
 ): ClipperPolyTreeNode {
-  const wasm = resolveActiveWasm()
+  const wasm = wasmController.getExports()
   const abiClip = mapClipTypeToAbi(clipType)
   const abiFill = subjFillType === clipFillType ? mapFillTypeToAbi(subjFillType) : null
   if (!wasm || abiClip === null || abiFill === null) {
@@ -496,7 +443,7 @@ export function executeClipperBooleanPolyTreeWasm(
     return parsed.root
   } finally {
     wasm.wasm_free(run.resultPtr)
-    if (run.staging) releaseStaging(wasm, run.staging)
+    if (run.staging) stagingArena.release(run.staging)
   }
 }
 
@@ -527,7 +474,7 @@ export function executeClipperOffsetWasm(
   const effectiveArcTol = Number.isFinite(arcTolerance) && arcTolerance > 0 ? arcTolerance : DEFAULT_ARCTOLERANCE
   const effectiveMiter = Number.isFinite(miterLimit) && miterLimit > 0 ? miterLimit : DEFAULT_MITER_LIMIT
 
-  const wasm = resolveActiveWasm()
+  const wasm = wasmController.getExports()
   const maxDisplacement = Math.ceil(Math.abs(delta) * Math.max(1, effectiveMiter))
   if (!wasm || !Number.isFinite(delta) || maxDisplacement >= MAX_SAFE_CLIPPER_COORD) {
     return runOffsetFallback(paths, delta, joinType, endType, effectiveMiter, effectiveArcTol)
@@ -540,7 +487,7 @@ export function executeClipperOffsetWasm(
 
   const coordsBytes = stats.totalPoints * 16
   const countsBytes = paths.length * 4
-  const staging = acquireStaging(wasm, coordsBytes + countsBytes)
+  const staging = stagingArena.acquire(coordsBytes + countsBytes)
   if (!staging) {
     return runOffsetFallback(paths, delta, joinType, endType, effectiveMiter, effectiveArcTol)
   }
@@ -560,7 +507,7 @@ export function executeClipperOffsetWasm(
     effectiveArcTol,
   )
   if (resultPtr === 0) {
-    releaseStaging(wasm, staging)
+    stagingArena.release(staging)
     return runOffsetFallback(paths, delta, joinType, endType, effectiveMiter, effectiveArcTol)
   }
 
@@ -572,7 +519,7 @@ export function executeClipperOffsetWasm(
     return parsed.paths
   } finally {
     wasm.wasm_free(resultPtr)
-    releaseStaging(wasm, staging)
+    stagingArena.release(staging)
   }
 }
 
