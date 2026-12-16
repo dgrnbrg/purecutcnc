@@ -21,13 +21,18 @@ import { useProjectStore } from '../../store/projectStore'
 import { taperedBallGeometry, toolDeadTipAngleDeg } from '../../taperedBallGeometry'
 import { projectWithFeatures } from '../../test/projectFixtures'
 import { defaultTool, newProject, rectProfile, type Operation, type SketchFeature, type Tool } from '../../types/project'
+import { createComputePool } from '../computePool/pool'
+import { createNodeComputeWorkerSource, registerNodeKernelModule } from '../computePool/nodeTransport'
+import { getRegisteredComputeKernel, type ComputeJob, type ComputeJobResult, type ComputeKernel } from '../computePool/protocol'
 import {
   analyzeBallContact,
+  analyzeBallContactAsync,
   ballContactAdvisoriesToWarnings,
   BIT_FIT_WARNING_CODES,
   RAPID_CONTACT_SENTINEL,
   type BallContactToolInput,
 } from './ballContactAnalyzer'
+import type { SurfaceComputePoolProvider } from './surfaceParallelKernels'
 import { generateFinishSurfaceToolpath } from './finishSurface'
 import { computeOperationToolpath } from './generateOperation'
 import { normalizeToolForProject } from './geometry'
@@ -1017,5 +1022,105 @@ test('analyzeBallContact invalidates curvature cache when heightMap.data Float32
   )
   assert.deepEqual(afterMutateSameBuffer.advisories, freshBufferCopy.advisories)
 })
+
+await (async () => {
+  registerNodeKernelModule(new URL('./surfaceParallelKernels.ts', import.meta.url).href)
+  const source = createNodeComputeWorkerSource({ availableParallelism: 4 })
+  const pools = new Map<string, ReturnType<typeof createComputePool<unknown, unknown, unknown>>>()
+  const seenKeys: string[] = []
+  const provider: SurfaceComputePoolProvider = {
+    async runKernelBatch<TSetup, TJob, TResult>(
+      kernelId: string,
+      setup: TSetup,
+      jobs: readonly ComputeJob<TJob>[],
+      options?: { readonly contextKey?: string },
+    ): Promise<readonly ComputeJobResult<TResult>[] | null> {
+      if (options?.contextKey) seenKeys.push(options.contextKey)
+      const kernel = getRegisteredComputeKernel(kernelId) as ComputeKernel<unknown, unknown, unknown> | undefined
+      if (!kernel) return null
+      let pool = pools.get(kernelId)
+      if (!pool) {
+        pool = createComputePool(kernel, source, { maxWorkers: 2 })
+        pools.set(kernelId, pool)
+      }
+      return (await pool.runBatch(jobs as readonly ComputeJob<unknown>[], {
+        setup,
+        contextKey: options?.contextKey,
+      })) as readonly ComputeJobResult<TResult>[]
+    },
+  }
+
+  try {
+    const hm = {
+      width: 64,
+      height: 64,
+      originX: 0,
+      originY: 0,
+      cellSize: 0.5,
+      data: new Float32Array(64 * 64).fill(5.0),
+    }
+    const moves: ToolpathMove[] = Array.from({ length: 140 }, (_, i) => ({
+      kind: 'cut',
+      from: { x: 8, y: 4 + (i % 20) * 1.0, z: 0.5 },
+      to: { x: 18, y: 4 + (i % 20) * 1.0, z: 0.5 },
+    }))
+    const shortBall = makeBallTool(4, 2)
+    const longBall = makeBallTool(4, 20)
+
+    await analyzeBallContactAsync(
+      { moves, tool: shortBall, heightMap: hm, modelTopZ: 5 },
+      { surfaceBatchPool: provider, contextKey: 'shared-bc' },
+    )
+    const asyncLong = await analyzeBallContactAsync(
+      { moves, tool: longBall, heightMap: hm, modelTopZ: 5 },
+      { surfaceBatchPool: provider, contextKey: 'shared-bc' },
+    )
+    const syncLong = analyzeBallContact({ moves, tool: longBall, heightMap: hm, modelTopZ: 5 })
+    assert.deepEqual(asyncLong.advisories, syncLong.advisories)
+
+    const p1 = new Float32Array(64 * 64).fill(2)
+    const p2 = new Float32Array(64 * 64).fill(2)
+    p2[266] = 25 // non-32-stride index inside cell (col=10, row=4)
+    const pmMoves: ToolpathMove[] = Array.from({ length: 140 }, () => ({
+      kind: 'cut',
+      from: { x: 5.0, y: 2.25, z: 1.0 },
+      to: { x: 5.5, y: 2.25, z: 1.0 },
+    }))
+    await analyzeBallContactAsync(
+      { moves: pmMoves, tool: longBall, heightMap: hm, priorStockMap: p1 },
+      { surfaceBatchPool: provider, contextKey: 'shared-pm' },
+    )
+    const asyncP2 = await analyzeBallContactAsync(
+      { moves: pmMoves, tool: longBall, heightMap: hm, priorStockMap: p2 },
+      { surfaceBatchPool: provider, contextKey: 'shared-pm' },
+    )
+    const syncP2 = analyzeBallContact({ moves: pmMoves, tool: longBall, heightMap: hm, priorStockMap: p2 })
+    assert.deepEqual(asyncP2.advisories, syncP2.advisories)
+    assert.deepEqual(asyncP2.moveRemainingStockRatio, syncP2.moveRemainingStockRatio)
+
+    const precomputed = new Uint8Array(pmMoves.length).fill(42)
+    await analyzeBallContactAsync(
+      { moves: pmMoves, tool: longBall, heightMap: hm, priorStockMap: p1, moveRemainingStockRatio: precomputed },
+      { surfaceBatchPool: provider, contextKey: 'shared-crs' },
+    )
+    const asyncCrs = await analyzeBallContactAsync(
+      { moves: pmMoves, tool: longBall, heightMap: hm, priorStockMap: p1 },
+      { surfaceBatchPool: provider, contextKey: 'shared-crs' },
+    )
+    const syncCrs = analyzeBallContact({ moves: pmMoves, tool: longBall, heightMap: hm, priorStockMap: p1 })
+    assert.deepEqual(asyncCrs.moveRemainingStockRatio, syncCrs.moveRemainingStockRatio)
+
+    assert.equal(seenKeys.length, 6)
+    assert.notEqual(seenKeys[0], seenKeys[1], 'cuttingLength mutation must change |bc: contextKey')
+    assert.notEqual(seenKeys[2], seenKeys[3], 'priorStockMap unsampled mutation must change |bc: contextKey')
+    assert.notEqual(seenKeys[4], seenKeys[5], 'computeRemainingStockRatio toggle must change |bc: contextKey')
+    console.log('  PASS: analyzeBallContactAsync distinguishes cuttingLength, priorStockMap, and computeRemainingStockRatio under shared contextKey')
+  } finally {
+    for (const pool of pools.values()) {
+      await pool.dispose()
+    }
+    pools.clear()
+  }
+})()
 
 console.log('All ballContactAnalyzer tests passed!')
