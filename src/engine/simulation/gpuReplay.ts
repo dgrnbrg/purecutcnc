@@ -277,6 +277,42 @@ function readWebgl2RendererName(gl: WebGL2RenderingContext): string | null {
   }
 }
 
+function probeGlCapabilities(
+  gl: WebGL2RenderingContext | null | undefined,
+  forceSoftwareGpu?: boolean,
+): { ok: true; hasFloatBlend: boolean; minExt: number; maxExt: number; renderer: string | null }
+  | { ok: false; reason: string; renderer: string | null } {
+  if (!gl) return { ok: false, reason: 'WebGL2 context unavailable', renderer: null }
+  if (typeof WebGL2RenderingContext !== 'undefined' && !(gl instanceof WebGL2RenderingContext)) {
+    return { ok: false, reason: 'not a WebGL2 context', renderer: null }
+  }
+  if (typeof gl.isContextLost === 'function' && gl.isContextLost()) {
+    return { ok: false, reason: 'WebGL2 context lost', renderer: null }
+  }
+
+  const renderer = readWebgl2RendererName(gl)
+  const forceSoftware = isGpuComputeForceSoftwareEnabled(forceSoftwareGpu)
+  if (isSoftwareRendererName(renderer) && !forceSoftware) {
+    return { ok: false, reason: `software renderer rejected (${renderer ?? 'unknown'})`, renderer }
+  }
+  if (!gl.getExtension('EXT_color_buffer_float')) {
+    return { ok: false, reason: 'EXT_color_buffer_float unsupported', renderer }
+  }
+
+  const blendExt = gl.getExtension('EXT_blend_minmax') as { MIN_EXT: number; MAX_EXT: number } | null
+  const hasCoreMinMax = typeof gl.MIN === 'number' && typeof gl.MAX === 'number'
+  if (!blendExt && !hasCoreMinMax) {
+    return { ok: false, reason: 'EXT_blend_minmax unsupported', renderer }
+  }
+  return {
+    ok: true,
+    hasFloatBlend: gl.getExtension('EXT_float_blend') !== null,
+    minExt: blendExt?.MIN_EXT ?? gl.MIN,
+    maxExt: blendExt?.MAX_EXT ?? gl.MAX,
+    renderer,
+  }
+}
+
 /**
  * Evaluate whether GPU heightfield simulation can execute for `grid` on `gl`:
  * - Flat block or `#1049` flat round bar (rejects wrapped `around`, `#1016`
@@ -333,44 +369,20 @@ export function evaluateGpuSimulationEligibility(
     }
   }
 
-  if (!gl) return denied('WebGL2 context unavailable')
-  if (typeof WebGL2RenderingContext !== 'undefined' && !(gl instanceof WebGL2RenderingContext)) {
-    return denied('not a WebGL2 context')
-  }
-  if (typeof gl.isContextLost === 'function' && gl.isContextLost()) {
-    return denied('WebGL2 context lost')
-  }
+  const cap = probeGlCapabilities(gl, options.forceSoftwareGpu)
+  if (!cap.ok) return denied(cap.reason, cap.renderer)
 
-  const renderer = readWebgl2RendererName(gl)
-  const forceSoftware = isGpuComputeForceSoftwareEnabled(options.forceSoftwareGpu)
-  if (isSoftwareRendererName(renderer) && !forceSoftware) {
-    return denied(`software renderer rejected (${renderer ?? 'unknown'})`, renderer)
-  }
-
-  if (!gl.getExtension('EXT_color_buffer_float')) {
-    return denied('EXT_color_buffer_float unsupported', renderer)
-  }
-
-  const blendExt = gl.getExtension('EXT_blend_minmax') as { MIN_EXT: number; MAX_EXT: number } | null
-  const hasCoreMinMax = typeof gl.MIN === 'number' && typeof gl.MAX === 'number'
-  if (!blendExt && !hasCoreMinMax) {
-    return denied('EXT_blend_minmax unsupported', renderer)
-  }
-  const minExt = blendExt?.MIN_EXT ?? gl.MIN
-  const maxExt = blendExt?.MAX_EXT ?? gl.MAX
-  const hasFloatBlend = gl.getExtension('EXT_float_blend') !== null
-
-  const maxTexSize = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE))
+  const maxTexSize = Number(gl!.getParameter(gl!.MAX_TEXTURE_SIZE))
   if (!Number.isFinite(maxTexSize) || maxTexSize < MOVE_TABLE_TEXTURE_WIDTH || maxTexSize < Math.max(grid.cols, grid.rows)) {
-    return denied(`MAX_TEXTURE_SIZE ${maxTexSize} insufficient`, renderer)
+    return denied(`MAX_TEXTURE_SIZE ${maxTexSize} insufficient`, cap.renderer)
   }
 
   return {
     eligible: true,
-    hasFloatBlend,
-    minExt,
-    maxExt,
-    renderer,
+    hasFloatBlend: cap.hasFloatBlend,
+    minExt: cap.minExt,
+    maxExt: cap.maxExt,
+    renderer: cap.renderer,
   }
 }
 
@@ -789,8 +801,6 @@ class TrackedGlResources {
   readonly renderbuffers: WebGLRenderbuffer[] = []
   readonly buffers: WebGLBuffer[] = []
   readonly vertexArrays: WebGLVertexArrayObject[] = []
-  readonly programs: WebGLProgram[] = []
-  readonly shaders: WebGLShader[] = []
   readonly syncs = new Set<WebGLSync>()
   readonly syncWaiterCleanups = new Set<() => void>()
   disposed = false
@@ -802,8 +812,8 @@ class TrackedGlResources {
       renderbuffers: this.renderbuffers.length,
       buffers: this.buffers.length,
       vertexArrays: this.vertexArrays.length,
-      programs: this.programs.length,
-      shaders: this.shaders.length,
+      programs: 0,
+      shaders: 0,
       syncs: this.syncs.size,
     }
   }
@@ -877,34 +887,17 @@ class TrackedGlResources {
       try { gl.deleteSync(sync) } catch { /* ignore */ }
     }
     this.syncs.clear()
-    for (const vao of this.vertexArrays) {
-      try { gl.deleteVertexArray(vao) } catch { /* ignore */ }
+    const disposeList = <T>(items: T[], del: (item: T) => void): void => {
+      for (const item of items) {
+        try { del(item) } catch { /* ignore */ }
+      }
+      items.length = 0
     }
-    this.vertexArrays.length = 0
-    for (const fbo of this.framebuffers) {
-      try { gl.deleteFramebuffer(fbo) } catch { /* ignore */ }
-    }
-    this.framebuffers.length = 0
-    for (const rbo of this.renderbuffers) {
-      try { gl.deleteRenderbuffer(rbo) } catch { /* ignore */ }
-    }
-    this.renderbuffers.length = 0
-    for (const buf of this.buffers) {
-      try { gl.deleteBuffer(buf) } catch { /* ignore */ }
-    }
-    this.buffers.length = 0
-    for (const tex of this.textures) {
-      try { gl.deleteTexture(tex) } catch { /* ignore */ }
-    }
-    this.textures.length = 0
-    for (const prog of this.programs) {
-      try { gl.deleteProgram(prog) } catch { /* ignore */ }
-    }
-    this.programs.length = 0
-    for (const shader of this.shaders) {
-      try { gl.deleteShader(shader) } catch { /* ignore */ }
-    }
-    this.shaders.length = 0
+    disposeList(this.vertexArrays, (vao) => gl.deleteVertexArray(vao))
+    disposeList(this.framebuffers, (fbo) => gl.deleteFramebuffer(fbo))
+    disposeList(this.renderbuffers, (rbo) => gl.deleteRenderbuffer(rbo))
+    disposeList(this.buffers, (buf) => gl.deleteBuffer(buf))
+    disposeList(this.textures, (tex) => gl.deleteTexture(tex))
   }
 }
 
@@ -927,30 +920,8 @@ function checkPrewarmGlCapability(
   forceSoftwareGpu?: boolean,
 ): { ok: true; hasFloatBlend: boolean } | { ok: false } {
   if (isGpuComputeDisabled()) return { ok: false }
-  if (!gl) return { ok: false }
-  if (typeof WebGL2RenderingContext !== 'undefined' && !(gl instanceof WebGL2RenderingContext)) {
-    return { ok: false }
-  }
-  if (typeof gl.isContextLost === 'function' && gl.isContextLost()) {
-    return { ok: false }
-  }
-  const renderer = readWebgl2RendererName(gl)
-  const forceSoftware = isGpuComputeForceSoftwareEnabled(forceSoftwareGpu)
-  if (isSoftwareRendererName(renderer) && !forceSoftware) {
-    return { ok: false }
-  }
-  if (!gl.getExtension('EXT_color_buffer_float')) {
-    return { ok: false }
-  }
-  const blendExt = gl.getExtension('EXT_blend_minmax')
-  const hasCoreMinMax = typeof gl.MIN === 'number' && typeof gl.MAX === 'number'
-  if (!blendExt && !hasCoreMinMax) {
-    return { ok: false }
-  }
-  return {
-    ok: true,
-    hasFloatBlend: gl.getExtension('EXT_float_blend') !== null,
-  }
+  const cap = probeGlCapabilities(gl, forceSoftwareGpu)
+  return cap.ok ? { ok: true, hasFloatBlend: cap.hasFloatBlend } : { ok: false }
 }
 
 function buildPrewarmProgramSpecs(
@@ -1563,6 +1534,14 @@ export function createGpuReplaySession(
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0)
     }
 
+    const copyStateTextures = (fromBase: boolean): void => {
+      copyTextureGpu(fromBase ? baseTopZTex : topZTex, fromBase ? topZTex : baseTopZTex, cols, rows)
+      if (hasWinners && baseWinnersTex && winnersTex) {
+        copyTextureGpu(fromBase ? baseWinnersTex : winnersTex, fromBase ? winnersTex : baseWinnersTex, cols, rows)
+      }
+      copyTextureGpu(fromBase ? baseCrossingsTex : edgeCrossingsTex, fromBase ? edgeCrossingsTex : baseCrossingsTex, cols, rows)
+    }
+
     const bindMoveQuadUniforms = (
       prog: CachedGlProgram,
       moveStart: number,
@@ -1637,9 +1616,7 @@ export function createGpuReplaySession(
       if (clampedTarget < 0) {
         stateVersion += 1
         inFlightStats = null
-        copyTextureGpu(baseTopZTex, topZTex, cols, rows)
-        if (hasWinners && baseWinnersTex && winnersTex) copyTextureGpu(baseWinnersTex, winnersTex, cols, rows)
-        copyTextureGpu(baseCrossingsTex, edgeCrossingsTex, cols, rows)
+        copyStateTextures(true)
         currentMoveIndex = -1
         currentMoveFraction = 1
         updateOutlineCorners()
@@ -1651,9 +1628,7 @@ export function createGpuReplaySession(
 
       let startIdx: number
       if (!isForward) {
-        copyTextureGpu(baseTopZTex, topZTex, cols, rows)
-        if (hasWinners && baseWinnersTex && winnersTex) copyTextureGpu(baseWinnersTex, winnersTex, cols, rows)
-        copyTextureGpu(baseCrossingsTex, edgeCrossingsTex, cols, rows)
+        copyStateTextures(true)
         startIdx = 0
       } else {
         startIdx = currentMoveFraction < 1 ? currentMoveIndex : currentMoveIndex + 1
@@ -1931,12 +1906,7 @@ export function createGpuReplaySession(
       })
     }
 
-    const readAttachmentSync = (
-      tex: WebGLTexture,
-      format: number,
-      type: number,
-      dst: ArrayBufferView,
-    ): void => {
+    const beginReadAttachment = (tex: WebGLTexture): void => {
       gl.bindFramebuffer(gl.FRAMEBUFFER, fboCopy)
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0)
       gl.readBuffer(gl.COLOR_ATTACHMENT0)
@@ -1944,9 +1914,22 @@ export function createGpuReplaySession(
       gl.pixelStorei(gl.PACK_ROW_LENGTH, 0)
       gl.pixelStorei(gl.PACK_SKIP_PIXELS, 0)
       gl.pixelStorei(gl.PACK_SKIP_ROWS, 0)
-      gl.readPixels(0, 0, cols, rows, format, type, dst)
+    }
+
+    const endReadAttachment = (): void => {
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0)
       gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    }
+
+    const readAttachmentSync = (
+      tex: WebGLTexture,
+      format: number,
+      type: number,
+      dst: ArrayBufferView,
+    ): void => {
+      beginReadAttachment(tex)
+      gl.readPixels(0, 0, cols, rows, format, type, dst)
+      endReadAttachment()
     }
 
     const serializePbo = <T>(pbo: WebGLBuffer, run: () => Promise<T>): Promise<T> => {
@@ -1965,19 +1948,12 @@ export function createGpuReplaySession(
       signal?: AbortSignal,
     ): Promise<boolean> => serializePbo(pbo, async () => {
       if (disposed || signal?.aborted || gl.isContextLost()) return false
-      gl.bindFramebuffer(gl.FRAMEBUFFER, fboCopy)
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0)
-      gl.readBuffer(gl.COLOR_ATTACHMENT0)
-      gl.pixelStorei(gl.PACK_ALIGNMENT, 4)
-      gl.pixelStorei(gl.PACK_ROW_LENGTH, 0)
-      gl.pixelStorei(gl.PACK_SKIP_PIXELS, 0)
-      gl.pixelStorei(gl.PACK_SKIP_ROWS, 0)
+      beginReadAttachment(tex)
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo)
       ensurePboCapacity(pbo, dst.byteLength)
       gl.readPixels(0, 0, cols, rows, format, type, 0)
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null)
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0)
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+      endReadAttachment()
 
       const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)
       if (!sync) {
@@ -1997,6 +1973,47 @@ export function createGpuReplaySession(
       return true
     })
 
+    const prepareGridReadback = (
+      targetGrid: SimulationGrid,
+      includeWinners: boolean,
+      includeCrossings: boolean,
+    ) => {
+      const count = cols * rows
+      if (targetGrid.topZ.length !== count) {
+        targetGrid.topZ = new Float32Array(count)
+      }
+      const useRed = supportsRedFloatReadback()
+      const zBuf = new Float32Array(useRed ? count : count * 4)
+      let wBuf: Uint32Array | null = null
+      if (includeWinners && hasWinners && winnersTex) {
+        if (!targetGrid.winners || targetGrid.winners.length !== count) {
+          targetGrid.winners = new Uint32Array(count)
+        }
+        wBuf = new Uint32Array(count * 4)
+      }
+      let cBuf: Uint8Array | null = null
+      if (includeCrossings) {
+        if (!targetGrid.edgeCrossings || targetGrid.edgeCrossings.length !== count * EDGE_CROSSING_STRIDE) {
+          targetGrid.edgeCrossings = new Uint8Array(count * EDGE_CROSSING_STRIDE)
+        }
+        cBuf = targetGrid.edgeCrossings
+      }
+      return { count, useRed, zBuf, wBuf, cBuf }
+    }
+
+    const unpackStridedChannel0 = (
+      dst: Float32Array | Uint32Array,
+      src: Float32Array | Uint32Array,
+      count: number,
+      stride: number,
+    ): void => {
+      if (stride === 1) {
+        dst.set(src)
+      } else {
+        for (let i = 0; i < count; i += 1) dst[i] = src[i * stride]
+      }
+    }
+
     return {
       cols,
       rows,
@@ -2014,11 +2031,7 @@ export function createGpuReplaySession(
       },
       snapshotBase() {
         if (disposed || gl.isContextLost()) return
-        copyTextureGpu(topZTex, baseTopZTex, cols, rows)
-        if (hasWinners && baseWinnersTex && winnersTex) {
-          copyTextureGpu(winnersTex, baseWinnersTex, cols, rows)
-        }
-        copyTextureGpu(edgeCrossingsTex, baseCrossingsTex, cols, rows)
+        copyStateTextures(false)
         currentMoveIndex = -1
         currentMoveFraction = 1
         restoreDefaultGlState(gl, options.onResetGlState)
@@ -2027,11 +2040,7 @@ export function createGpuReplaySession(
         if (disposed || gl.isContextLost()) return
         stateVersion += 1
         inFlightStats = null
-        copyTextureGpu(baseTopZTex, topZTex, cols, rows)
-        if (hasWinners && baseWinnersTex && winnersTex) {
-          copyTextureGpu(baseWinnersTex, winnersTex, cols, rows)
-        }
-        copyTextureGpu(baseCrossingsTex, edgeCrossingsTex, cols, rows)
+        copyStateTextures(true)
         currentMoveIndex = -1
         currentMoveFraction = 1
         updateOutlineCorners()
@@ -2065,40 +2074,19 @@ export function createGpuReplaySession(
       updateOutlineCorners,
       async readbackIntoGridAsync(targetGrid: SimulationGrid, readOpts: GpuReplayReadbackOptions = {}): Promise<boolean> {
         if (disposed || readOpts.signal?.aborted || gl.isContextLost()) return false
-        const count = cols * rows
-        if (targetGrid.topZ.length !== count) {
-          targetGrid.topZ = new Float32Array(count)
-        }
-        const useRed = supportsRedFloatReadback()
-        if (useRed) {
-          const redFloat = new Float32Array(count)
-          const okZ = await readAttachmentAsync(topZTex, pboFloat, gl.RED, gl.FLOAT, redFloat, readOpts.signal)
-          if (!okZ) return false
-          targetGrid.topZ.set(redFloat)
-        } else {
-          const rgbaFloat = new Float32Array(count * 4)
-          const okZ = await readAttachmentAsync(topZTex, pboFloat, gl.RGBA, gl.FLOAT, rgbaFloat, readOpts.signal)
-          if (!okZ) return false
-          for (let i = 0; i < count; i += 1) {
-            targetGrid.topZ[i] = rgbaFloat[i * 4]
-          }
-        }
-        if (readOpts.includeWinners && hasWinners && winnersTex && pboUint) {
-          if (!targetGrid.winners || targetGrid.winners.length !== count) {
-            targetGrid.winners = new Uint32Array(count)
-          }
-          const rgbaUint = new Uint32Array(count * 4)
-          const okW = await readAttachmentAsync(winnersTex, pboUint, gl.RGBA_INTEGER, gl.UNSIGNED_INT, rgbaUint, readOpts.signal)
+        const { count, useRed, zBuf, wBuf, cBuf } = prepareGridReadback(
+          targetGrid, Boolean(readOpts.includeWinners), Boolean(readOpts.includeCrossings),
+        )
+        const okZ = await readAttachmentAsync(topZTex, pboFloat, useRed ? gl.RED : gl.RGBA, gl.FLOAT, zBuf, readOpts.signal)
+        if (!okZ) return false
+        unpackStridedChannel0(targetGrid.topZ, zBuf, count, useRed ? 1 : 4)
+        if (wBuf && targetGrid.winners && winnersTex && pboUint) {
+          const okW = await readAttachmentAsync(winnersTex, pboUint, gl.RGBA_INTEGER, gl.UNSIGNED_INT, wBuf, readOpts.signal)
           if (!okW) return false
-          for (let i = 0; i < count; i += 1) {
-            targetGrid.winners[i] = rgbaUint[i * 4]
-          }
+          unpackStridedChannel0(targetGrid.winners, wBuf, count, 4)
         }
-        if (readOpts.includeCrossings) {
-          if (!targetGrid.edgeCrossings || targetGrid.edgeCrossings.length !== count * EDGE_CROSSING_STRIDE) {
-            targetGrid.edgeCrossings = new Uint8Array(count * EDGE_CROSSING_STRIDE)
-          }
-          const okC = await readAttachmentAsync(edgeCrossingsTex, pboBytes, gl.RGBA, gl.UNSIGNED_BYTE, targetGrid.edgeCrossings, readOpts.signal)
+        if (cBuf) {
+          const okC = await readAttachmentAsync(edgeCrossingsTex, pboBytes, gl.RGBA, gl.UNSIGNED_BYTE, cBuf, readOpts.signal)
           if (!okC) return false
         }
         return true
@@ -2150,36 +2138,15 @@ export function createGpuReplaySession(
       },
       readbackIntoGridSync(targetGrid: SimulationGrid, includeWinners = true, includeCrossings = true): void {
         if (disposed || gl.isContextLost()) return
-        const count = cols * rows
-        if (targetGrid.topZ.length !== count) {
-          targetGrid.topZ = new Float32Array(count)
+        const { count, useRed, zBuf, wBuf, cBuf } = prepareGridReadback(targetGrid, includeWinners, includeCrossings)
+        readAttachmentSync(topZTex, useRed ? gl.RED : gl.RGBA, gl.FLOAT, zBuf)
+        unpackStridedChannel0(targetGrid.topZ, zBuf, count, useRed ? 1 : 4)
+        if (wBuf && targetGrid.winners && winnersTex) {
+          readAttachmentSync(winnersTex, gl.RGBA_INTEGER, gl.UNSIGNED_INT, wBuf)
+          unpackStridedChannel0(targetGrid.winners, wBuf, count, 4)
         }
-        if (supportsRedFloatReadback()) {
-          const redFloat = new Float32Array(count)
-          readAttachmentSync(topZTex, gl.RED, gl.FLOAT, redFloat)
-          targetGrid.topZ.set(redFloat)
-        } else {
-          const rgbaFloat = new Float32Array(count * 4)
-          readAttachmentSync(topZTex, gl.RGBA, gl.FLOAT, rgbaFloat)
-          for (let i = 0; i < count; i += 1) {
-            targetGrid.topZ[i] = rgbaFloat[i * 4]
-          }
-        }
-        if (includeWinners && hasWinners && winnersTex) {
-          if (!targetGrid.winners || targetGrid.winners.length !== count) {
-            targetGrid.winners = new Uint32Array(count)
-          }
-          const rgbaUint = new Uint32Array(count * 4)
-          readAttachmentSync(winnersTex, gl.RGBA_INTEGER, gl.UNSIGNED_INT, rgbaUint)
-          for (let i = 0; i < count; i += 1) {
-            targetGrid.winners[i] = rgbaUint[i * 4]
-          }
-        }
-        if (includeCrossings) {
-          if (!targetGrid.edgeCrossings || targetGrid.edgeCrossings.length !== count * EDGE_CROSSING_STRIDE) {
-            targetGrid.edgeCrossings = new Uint8Array(count * EDGE_CROSSING_STRIDE)
-          }
-          readAttachmentSync(edgeCrossingsTex, gl.RGBA, gl.UNSIGNED_BYTE, targetGrid.edgeCrossings)
+        if (cBuf) {
+          readAttachmentSync(edgeCrossingsTex, gl.RGBA, gl.UNSIGNED_BYTE, cBuf)
         }
         restoreDefaultGlState(gl, options.onResetGlState)
       },

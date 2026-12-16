@@ -216,46 +216,18 @@ export function copyDirtyRectToNonSharedStaging(
   const neededBytes = rowBytes * height
   const stagingBuf = acquireNonSharedStagingBytes(neededBytes)
 
-  if (data instanceof Float32Array) {
-    const components = Math.max(1, Math.round(data.length / totalCells))
-    const out = new Float32Array(stagingBuf, 0, width * height * components)
-    const rowStride = width * components
-    for (let r = 0; r < height; r += 1) {
-      const srcStart = ((rowMin + r) * cols + colMin) * components
-      out.set(data.subarray(srcStart, srcStart + rowStride), r * rowStride)
-    }
-    return { view: out, colMin, rowMin, width, height, bytesPerTexel }
-  }
-
-  if (data instanceof Uint8Array) {
-    const components = Math.max(1, Math.round(data.length / totalCells))
-    const out = new Uint8Array(stagingBuf, 0, width * height * components)
-    const rowStride = width * components
-    for (let r = 0; r < height; r += 1) {
-      const srcStart = ((rowMin + r) * cols + colMin) * components
-      out.set(data.subarray(srcStart, srcStart + rowStride), r * rowStride)
-    }
-    return { view: out, colMin, rowMin, width, height, bytesPerTexel }
-  }
-
-  if (data instanceof Uint32Array) {
-    const components = Math.max(1, Math.round(data.length / totalCells))
-    const out = new Uint32Array(stagingBuf, 0, width * height * components)
-    const rowStride = width * components
-    for (let r = 0; r < height; r += 1) {
-      const srcStart = ((rowMin + r) * cols + colMin) * components
-      out.set(data.subarray(srcStart, srcStart + rowStride), r * rowStride)
-    }
-    return { view: out, colMin, rowMin, width, height, bytesPerTexel }
-  }
-
   const srcBytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
   const outBytes = new Uint8Array(stagingBuf, 0, neededBytes)
   for (let r = 0; r < height; r += 1) {
     const srcStart = ((rowMin + r) * cols + colMin) * bytesPerTexel
     outBytes.set(srcBytes.subarray(srcStart, srcStart + rowBytes), r * rowBytes)
   }
-  return { view: outBytes, colMin, rowMin, width, height, bytesPerTexel }
+  const view: ArrayBufferView = data instanceof Float32Array
+    ? new Float32Array(stagingBuf, 0, neededBytes / Float32Array.BYTES_PER_ELEMENT)
+    : data instanceof Uint32Array
+      ? new Uint32Array(stagingBuf, 0, neededBytes / Uint32Array.BYTES_PER_ELEMENT)
+      : outBytes
+  return { view, colMin, rowMin, width, height, bytesPerTexel }
 }
 
 /**
