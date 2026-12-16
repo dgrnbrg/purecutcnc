@@ -50,15 +50,9 @@ import type { NormalizedTool, ToolpathMove, ToolpathPoint } from './types'
  */
 export const PEEL_AIR_SKIP_EPSILON = 1e-4
 
-/**
- * Semi-finish stepover multiplier for intermediate peel layers (`1.5×` detail spacing).
- */
-export const PEEL_SEMI_FINISH_SPACING_MULTIPLIER = 1.5
+const PEEL_SEMI_FINISH_SPACING_MULTIPLIER = 1.5
 
-/**
- * Lateral stagger factor (`0.5 * stepdown`) applied across alternating peel layers.
- */
-export const PEEL_STAGGER_STEPDOWN_FACTOR = 0.5
+const PEEL_STAGGER_STEPDOWN_FACTOR = 0.5
 
 const MAX_PEEL_LAYERS = 1024
 const MAX_RESIDUAL_GRID_SAMPLES = 400_000
@@ -114,7 +108,7 @@ export interface SurfaceRest3dPeelPlan {
   readonly layers: readonly SurfaceRest3dPeelLayer[]
 }
 
-export interface SurfaceRest3dPeelOptions {
+interface SurfaceRest3dPeelOptions {
   readonly stockMap: SurfaceStockMapLike
   readonly finalCutZ: (x: number, y: number) => number
   readonly tool: Pick<NormalizedTool, 'radius' | 'type' | 'taperedBall' | 'cuttingLength'>
@@ -143,7 +137,7 @@ export function registerPrecomputedSurfaceZForCellCutZ(
   cellSurfaceZByCellCutZ.set(cellCutZ, cellSurfaceZ)
 }
 
-export function getPrecomputedSurfaceZForCellCutZ(
+function getPrecomputedSurfaceZForCellCutZ(
   cellCutZ: Float64Array | undefined,
 ): Float64Array | undefined {
   return cellCutZ ? cellSurfaceZByCellCutZ.get(cellCutZ) : undefined
@@ -270,7 +264,7 @@ export function buildRestDropContextKey(
     : `rest-plan-drops:${meshFp}:${hmFp}:${toolSig}:${extraSig}`
 }
 
-export interface SurfaceRest3dPeelAsyncOptions {
+interface SurfaceRest3dPeelAsyncOptions {
   readonly surfaceBatchPool?: SurfaceComputePoolProvider
   readonly surfaceMesh?: { readonly positions: Float32Array; readonly index: Uint32Array }
   readonly heightMap?: HeightMap
@@ -316,13 +310,13 @@ export interface RestPeelScanlineSetup {
   readonly safeZ?: number
 }
 
-export interface RestPeelScanlineRowSpec {
+interface RestPeelScanlineRowSpec {
   readonly rotY: number
   readonly xMinClip: number
   readonly xMaxClip: number
 }
 
-export interface RestPeelScanlineRunJob {
+interface RestPeelScanlineRunJob {
   readonly mode?: 'scanlines'
   readonly passArrayIndex: number
   readonly layerIndex: number
@@ -331,7 +325,7 @@ export interface RestPeelScanlineRunJob {
   readonly rows: readonly RestPeelScanlineRowSpec[]
 }
 
-export interface RestPeelLinkPassJob {
+interface RestPeelLinkPassJob {
   readonly mode: 'linkPass'
   readonly passArrayIndex: number
   readonly layerIndex: number
@@ -345,14 +339,14 @@ export type RestPeelScanlineJob =
   | RestPeelScanlineRunJob
   | RestPeelLinkPassJob
 
-export interface RestPeelScanlineRunResult {
+interface RestPeelScanlineRunResult {
   readonly mode?: 'scanlines'
   readonly passArrayIndex: number
   readonly runLengths: Int32Array
   readonly runCoords: Float64Array
 }
 
-export interface RestPeelLinkPassResult {
+interface RestPeelLinkPassResult {
   readonly mode: 'linkPass'
   readonly passArrayIndex: number
   readonly packedKinds: Uint8Array
@@ -372,7 +366,7 @@ export interface SurfaceRest3dPeelLayerMoves {
   readonly moves: ToolpathMove[]
 }
 
-export interface SurfaceRest3dPeelResult {
+interface SurfaceRest3dPeelResult {
   readonly plan: SurfaceRest3dPeelPlan
   readonly layers: readonly SurfaceRest3dPeelLayerMoves[]
   readonly moves: ToolpathMove[]
@@ -622,31 +616,6 @@ function createPeelRegionContainment(
     }
     return pointInRowEdgeIndex(x, y, rowEdges)
   }
-}
-
-/**
- * Even-odd point-in-polygon test across all closed loops in `regions`.
- */
-export function pointInPeelRegions(
-  x: number,
-  y: number,
-  regions: readonly (readonly PeelPoint2D[])[],
-): boolean {
-  let inside = false
-  for (const loop of regions) {
-    const n = loop.length
-    if (n < 3) continue
-    for (let i = 0, j = n - 1; i < n; j = i, i += 1) {
-      const xi = loop[i].x
-      const yi = loop[i].y
-      const xj = loop[j].x
-      const yj = loop[j].y
-      const intersects = (yi > y) !== (yj > y)
-        && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi
-      if (intersects) inside = !inside
-    }
-  }
-  return inside
 }
 
 /**
@@ -1752,17 +1721,20 @@ function linkCollectedRunsToPassMoves(options: {
       }
 
       const entry: ToolpathPoint = { x: refined[0].x, y: refined[0].y, z: refined[0].z }
-      if (preLifted && pos && pos.z < safeZ) {
-        for (let li = 0; li < preLifted.length - 1; li += 1) {
-          outStepLevels.add(preLifted[li + 1].z)
+      const pushLiftedLink = (lifted: readonly SampledCutPoint[]): void => {
+        for (let li = 0; li < lifted.length - 1; li += 1) {
+          outStepLevels.add(lifted[li + 1].z)
           moves.push({
             kind: 'cut',
-            from: { x: preLifted[li].x, y: preLifted[li].y, z: preLifted[li].z },
-            to: { x: preLifted[li + 1].x, y: preLifted[li + 1].y, z: preLifted[li + 1].z },
+            from: { x: lifted[li].x, y: lifted[li].y, z: lifted[li].z },
+            to: { x: lifted[li + 1].x, y: lifted[li + 1].y, z: lifted[li + 1].z },
             ...(sourceTag ? { source: sourceTag } : {}),
           })
         }
         pos = entry
+      }
+      if (preLifted && pos && pos.z < safeZ) {
+        pushLiftedLink(preLifted)
       } else if (preDirect && pos && pos.z < safeZ) {
         pos = transitionToCutEntry(moves, pos, entry, safeZ, linkMaxDistance, canLinkDirectly)
       } else {
@@ -1771,16 +1743,7 @@ function linkCollectedRunsToPassMoves(options: {
           if (!directCheck.ok) {
             const lifted = directCheck.containmentFailed ? null : buildLiftedPeelLink(pos, entry)
             if (lifted && lifted.length >= 2) {
-              for (let li = 0; li < lifted.length - 1; li += 1) {
-                outStepLevels.add(lifted[li + 1].z)
-                moves.push({
-                  kind: 'cut',
-                  from: { x: lifted[li].x, y: lifted[li].y, z: lifted[li].z },
-                  to: { x: lifted[li + 1].x, y: lifted[li + 1].y, z: lifted[li + 1].z },
-                  ...(sourceTag ? { source: sourceTag } : {}),
-                })
-              }
-              pos = entry
+              pushLiftedLink(lifted)
             } else {
               pos = retractToSafe(moves, pos, safeZ)
             }
@@ -1850,6 +1813,24 @@ function evalPeelSampleZ(
   return (isPeelAirPoint(zPeel, stock) || isPeelAirPoint(zPeel, refStock)) ? null : zPeel
 }
 
+function computePeelScanlineYRange(
+  spacing: number,
+  staggerOffset: number,
+  rotMinY: number,
+  rotMaxY: number,
+  activeWindow: LayerActiveWindow | null | undefined,
+): { readonly startRotY: number; readonly endRotY: number } {
+  const phase = (spacing * 0.5 + staggerOffset) % spacing
+  const baseStartRotY = rotMinY + phase
+  const firstLineIndex = activeWindow
+    ? Math.max(0, Math.floor((activeWindow.rotMinY - spacing - baseStartRotY) / spacing))
+    : 0
+  return {
+    startRotY: baseStartRotY + firstLineIndex * spacing,
+    endRotY: activeWindow ? Math.min(rotMaxY, activeWindow.rotMaxY + spacing) : rotMaxY,
+  }
+}
+
 function generateSinglePassMoves(options: {
   readonly stockMap: SurfaceStockMapLike
   readonly finalCutZ: (x: number, y: number) => number
@@ -1902,13 +1883,7 @@ function generateSinglePassMoves(options: {
 
   if (activeWindow?.empty) return []
 
-  const phase = (spacing * 0.5 + staggerOffset) % spacing
-  const baseStartRotY = rotMinY + phase
-  const firstLineIndex = activeWindow
-    ? Math.max(0, Math.floor((activeWindow.rotMinY - spacing - baseStartRotY) / spacing))
-    : 0
-  const startRotY = baseStartRotY + firstLineIndex * spacing
-  const endRotY = activeWindow ? Math.min(rotMaxY, activeWindow.rotMaxY + spacing) : rotMaxY
+  const { startRotY, endRotY } = computePeelScanlineYRange(spacing, staggerOffset, rotMinY, rotMaxY, activeWindow)
 
   const collectedRuns: SampledCutPoint[][] = []
   for (let rotY = startRotY; rotY < endRotY; rotY += spacing) {
@@ -2128,18 +2103,7 @@ interface PreparedSurfaceRest3dPeel {
 function prepareSurfaceRest3dPeel(
   options: SurfaceRest3dPeelOptions,
 ): { readonly plan: SurfaceRest3dPeelPlan; readonly ready: PreparedSurfaceRest3dPeel | null } {
-  const plan = planSurfaceRest3dPeel({
-    stockMap: options.stockMap,
-    finalCutZ: options.finalCutZ,
-    tool: options.tool,
-    operation: options.operation,
-    effectiveMaxStepdown: options.effectiveMaxStepdown,
-    spacing: options.spacing,
-    regions: options.regions,
-    maxResidualDepth: options.maxResidualDepth,
-    minCutZAtPoint: options.minCutZAtPoint,
-    rasterMask: options.rasterMask,
-  })
+  const plan = planSurfaceRest3dPeel(options)
 
   const bbox = computeRegionsBBox(options.regions)
   const includeFinalPass = options.includeFinalPass ?? true
@@ -2400,13 +2364,7 @@ export async function generateSurfaceRest3dPeelMovesAsync(
       : null
     const rows: RestPeelScanlineRowSpec[] = []
     if (!activeWindow?.empty) {
-      const phase = (layer.spacing * 0.5 + layer.staggerOffset) % layer.spacing
-      const baseStartRotY = rotMinY + phase
-      const firstLineIndex = activeWindow
-        ? Math.max(0, Math.floor((activeWindow.rotMinY - layer.spacing - baseStartRotY) / layer.spacing))
-        : 0
-      const startRotY = baseStartRotY + firstLineIndex * layer.spacing
-      const endRotY = activeWindow ? Math.min(rotMaxY, activeWindow.rotMaxY + layer.spacing) : rotMaxY
+      const { startRotY, endRotY } = computePeelScanlineYRange(layer.spacing, layer.staggerOffset, rotMinY, rotMaxY, activeWindow)
       const xMinClip = activeWindow ? activeWindow.rotMinX - sampleStep : Number.NEGATIVE_INFINITY
       const xMaxClip = activeWindow ? activeWindow.rotMaxX + sampleStep : Number.POSITIVE_INFINITY
       for (let rotY = startRotY; rotY < endRotY; rotY += layer.spacing) {

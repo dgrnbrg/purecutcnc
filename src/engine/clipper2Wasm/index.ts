@@ -133,10 +133,6 @@ export async function initClipper2Wasm(source?: WasmSource): Promise<boolean> {
   return wasmController.initAsync(source, disabledForTest)
 }
 
-export function initClipper2WasmSync(bytes: Uint8Array | ArrayBuffer): boolean {
-  return wasmController.initSync(bytes) && !disabledForTest
-}
-
 export function isClipper2WasmReady(): boolean {
   return wasmController.getExports(disabledForTest) !== null
 }

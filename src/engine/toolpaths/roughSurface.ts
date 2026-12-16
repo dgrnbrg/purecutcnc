@@ -139,7 +139,7 @@ export interface RoughLevelWorkerSetup {
   readonly nominalEngagementRad?: number
 }
 
-export interface RoughLevelWorkerItem {
+interface RoughLevelWorkerItem {
   readonly levelIndex: number
   readonly z?: number
   readonly startAnchor?: Point | null
@@ -155,7 +155,7 @@ export interface RoughLevelWorkerJob {
   readonly items: readonly RoughLevelWorkerItem[]
 }
 
-export interface RoughRegionOffsetPlan {
+interface RoughRegionOffsetPlan {
   readonly baseTree: OffsetRegionNode | null
   readonly baseTreeChords?: SerializedCurveChord[]
   readonly seedStacks: Array<{
@@ -170,7 +170,7 @@ export interface RoughRegionOffsetPlan {
   readonly rasterSegments?: Point[][]
 }
 
-export interface RoughLevelPlanOutput {
+interface RoughLevelPlanOutput {
   readonly levelIndex: number
   readonly safeLinkPaths: ClipperPath[]
   readonly safeLinkChords?: SerializedCurveChord[]
@@ -281,6 +281,161 @@ function computeRoughLevelPlan(
   }
 }
 
+function prepareRoughLevelContext(
+  operation: Operation,
+  toolRadius: number,
+  toolDiameter: number,
+  effectiveStepover: number,
+  regionMasked: boolean,
+  insetRegions: ResolvedPocketRegion[],
+  safeLinkPaths: ClipperPath[],
+  currentPosition: ToolpathPoint | null,
+  warnings: ToolpathWarning[],
+) {
+  const safeLinkSampleSpacing = Math.max(toolRadius * 0.5, effectiveStepover * 0.25)
+  const safeLinkCheck = safeLinkPaths.length > 0
+    ? (from: ToolpathPoint, to: ToolpathPoint): boolean =>
+        segmentInsideClipperPaths(safeLinkPaths, from, to, safeLinkSampleSpacing, ROUGH_CLIPPER_OPTIONS)
+    : undefined
+  const regionIndexByRef = new Map<ResolvedPocketRegion, number>()
+  for (let ri = 0; ri < insetRegions.length; ri += 1) regionIndexByRef.set(insetRegions[ri], ri)
+  const orderedRegions = orderRegionsGreedy(insetRegions, currentPosition ? { x: currentPosition.x, y: currentPosition.y } : null)
+  const levelTangentLink = usesTangentLinks(operation.kind, operation.pocketPattern) && operation.roundLinkCorners
+    ? pocketTangentLinkOptions(operation.roundLinkCorners, toolDiameter, insetRegions)
+    : undefined
+  const warn = (warning: ToolpathWarning): void => appendUniqueWarning(warnings, warning)
+  const levelXyLead = !roughingRingIsTheFinishedWall(operation)
+    ? undefined
+    : beginXyLeadLevel(resolveXyLeadOptions(operation, toolDiameter, insetRegions, regionMasked, warn), warn)
+  return { safeLinkCheck, regionIndexByRef, orderedRegions, levelTangentLink, levelXyLead }
+}
+
+function makeRoughWallCleanup(operation: Operation, toolRadius: number, warnings: ToolpathWarning[]) {
+  const wallCleanup = clearingControlApplies(operation.kind, 'cleanWallCorners')
+    && operation.roundOutsideCorners && operation.cleanWallCorners === true
+    ? { enabled: true as const, onFallback: (): void => appendUniqueWarning(warnings, { code: 'pocketWallCornerCleanupFallback' }) }
+    : undefined
+  return { wallCleanup, wallCleanupToolRadius: wallCleanup ? toolRadius : undefined }
+}
+
+function makeRoughEntryPolicy(
+  operation: Operation,
+  toolDiameter: number,
+  regions: ResolvedPocketRegion[],
+  slotScale: number | null,
+  entryStartZ: number,
+  warnings: ToolpathWarning[],
+) {
+  return withEntryStartZ(
+    withEntryHandoffFeedScale(
+      createEntryPolicy(operation, toolDiameter, regions, (w) => appendUniqueWarning(warnings, w)),
+      slotScale,
+    ),
+    entryStartZ,
+  )
+}
+
+function emitRoughRasterRegions(
+  moves: ToolpathMove[],
+  startPosition: ToolpathPoint | null,
+  levelZ: number,
+  safeZ: number,
+  maxLinkDistance: number,
+  setup: Pick<RoughLevelWorkerSetup, 'toolDiameter' | 'effectiveStepover' | 'pocketAngle' | 'direction'>,
+  regionMasked: boolean,
+  operation: Operation,
+  slotScale: number | null,
+  entryStartZ: number,
+  ctx: ReturnType<typeof prepareRoughLevelContext>,
+  regionPlans: readonly RoughRegionOffsetPlan[],
+  warnings: ToolpathWarning[],
+): { readonly position: ToolpathPoint | null; readonly emitted: boolean } {
+  let currentPosition = startPosition
+  const boundaryContours: Point[][] = []
+  const segments: Point[][] = []
+  for (let orderedIdx = 0; orderedIdx < ctx.orderedRegions.length; orderedIdx += 1) {
+    const region = ctx.orderedRegions[orderedIdx]
+    const regionPlan = regionPlans[ctx.regionIndexByRef.get(region) ?? 0]
+    appendAll(
+      boundaryContours,
+      regionPlan?.rasterBoundaryContours ?? applyContourDirection(buildContourLoops([region]), setup.direction),
+    )
+    const regionSegs = regionPlan?.rasterSegments
+      ?? buildPocketParallelSegments([region], setup.effectiveStepover, setup.pocketAngle)
+    const flipParity = orderedIdx % 2 === 1
+    for (let si = 0; si < regionSegs.length; si += 1) {
+      segments.push(flipParity ? [...regionSegs[si]].reverse() : regionSegs[si])
+    }
+  }
+  if (boundaryContours.length === 0 && segments.length === 0) return { position: currentPosition, emitted: false }
+  const entryPolicy = makeRoughEntryPolicy(operation, setup.toolDiameter, [...ctx.orderedRegions], slotScale, entryStartZ, warnings)
+  warnXyLeadDeclined(operation, false, regionMasked, (w) => appendUniqueWarning(warnings, w))
+
+  for (const contour of orderClosedContoursGreedy(boundaryContours, currentPosition ? { x: currentPosition.x, y: currentPosition.y } : null)) {
+    currentPosition = transitionToCutEntry(moves, currentPosition, contourStartPoint(contour, levelZ), safeZ, maxLinkDistance, ctx.safeLinkCheck, entryPolicy)
+    const cutMoves = toClosedCutMoves(contour, levelZ)
+    appendAll(moves, cutMoves)
+    currentPosition = cutMoves.at(-1)?.to ?? currentPosition
+  }
+  for (const segment of orderOpenSegmentsGreedy(segments, currentPosition ? { x: currentPosition.x, y: currentPosition.y } : null)) {
+    currentPosition = transitionToCutEntry(moves, currentPosition, contourStartPoint(segment, levelZ), safeZ, maxLinkDistance, ctx.safeLinkCheck, entryPolicy)
+    const cutMoves = toOpenCutMoves(segment, levelZ)
+    appendAll(moves, cutMoves)
+    currentPosition = cutMoves.at(-1)?.to ?? currentPosition
+  }
+  return { position: currentPosition, emitted: true }
+}
+
+function emitRoughOffsetOrSeededRegion(
+  moves: ToolpathMove[],
+  startPosition: ToolpathPoint | null,
+  region: ResolvedPocketRegion,
+  regionPlan: RoughRegionOffsetPlan,
+  levelZ: number,
+  safeZ: number,
+  maxLinkDistance: number,
+  setup: Pick<RoughLevelWorkerSetup, 'effectiveStepover' | 'islandJoinType' | 'direction' | 'smoothRadius' | 'seedCircles' | 'seedStart'>,
+  ctx: ReturnType<typeof prepareRoughLevelContext>,
+  entryPolicy: ReturnType<typeof withEntryStartZ>,
+  wallCleanup: { readonly enabled: true; readonly onFallback: () => void } | undefined,
+  wallCleanupToolRadius: number | undefined,
+): ToolpathPoint | null {
+  let currentPosition = startPosition
+  const nodeOptions = {
+    direction: setup.direction,
+    safeLinkCheck: ctx.safeLinkCheck,
+    loops: 'all' as const,
+    smoothRadius: setup.smoothRadius,
+    depth: 0,
+    entryPolicy,
+    tangentLink: ctx.levelTangentLink,
+    wallCleanup,
+    toolRadius: wallCleanupToolRadius,
+    xyLead: ctx.levelXyLead,
+  }
+  const seedStacks = setup.seedCircles && setup.seedStart > 0 ? regionPlan.seedStacks : []
+  if (seedStacks.length === 0) {
+    return cutOffsetRegionNode(
+      moves,
+      regionPlan.baseTree ?? buildOffsetRegionTree(region, setup.effectiveStepover, setup.islandJoinType, ROUGH_CLIPPER_OPTIONS),
+      levelZ, safeZ, maxLinkDistance, currentPosition, 'outer-first', nodeOptions,
+    )
+  }
+  for (const stack of seedStacks) {
+    currentPosition = retractToSafe(moves, currentPosition, safeZ)
+    let previousCircleEnd: ToolpathPoint | null = null
+    for (const baseCircle of stack.circles) {
+      const circle = rotateContourToNearestEntry(baseCircle, previousCircleEnd ?? currentPosition)
+      currentPosition = transitionToCutEntry(moves, currentPosition, contourStartPoint(circle, levelZ), safeZ, maxLinkDistance, undefined, entryPolicy)
+      const circleMoves = toClosedCutMoves(circle, levelZ)
+      appendAll(moves, circleMoves)
+      currentPosition = circleMoves.at(-1)?.to ?? currentPosition
+      previousCircleEnd = currentPosition
+    }
+  }
+  return cutOffsetRegionNode(moves, { region, children: regionPlan.seededChildren ?? [] }, levelZ, safeZ, maxLinkDistance, currentPosition, 'outer-first', nodeOptions)
+}
+
 function emitNonTrochoidalRoughLevel(
   item: RoughLevelWorkerItem,
   setup: RoughLevelWorkerSetup,
@@ -289,7 +444,6 @@ function emitNonTrochoidalRoughLevel(
   const safeZ = setup.safeZ!
   const maxLinkDistance = setup.maxLinkDistance!
   const regionMasked = setup.regionMasked ?? false
-  const smoothRadius = setup.smoothRadius
   const slotScale = setup.slotScale ?? null
   const slotDistance = setup.slotDistance ?? 0
   const ownTrailTolerance = setup.ownTrailTolerance ?? 0
@@ -300,240 +454,35 @@ function emitNonTrochoidalRoughLevel(
   const levelTelemetry = setup.collectEngagementSamples
     ? new EngagementTelemetryAccumulator(setup.nominalEngagementRad ?? Math.PI)
     : null
-
-  const wallCleanup = clearingControlApplies(operation.kind, 'cleanWallCorners') && operation.roundOutsideCorners
-    && operation.cleanWallCorners === true
-    ? {
-        enabled: true as const,
-        onFallback: (): void => appendUniqueWarning(levelWarnings, { code: 'pocketWallCornerCleanupFallback' }),
-      }
-    : undefined
-  const wallCleanupToolRadius = wallCleanup ? setup.toolRadius : undefined
-
-  const safeLinkPaths = levelPlan.safeLinkPaths
-  const safeLinkSampleSpacing = Math.max(setup.toolRadius * 0.5, setup.effectiveStepover * 0.25)
-  const safeLinkCheck = safeLinkPaths.length > 0
-    ? (from: ToolpathPoint, to: ToolpathPoint): boolean =>
-        segmentInsideClipperPaths(safeLinkPaths, from, to, safeLinkSampleSpacing, ROUGH_CLIPPER_OPTIONS)
-    : undefined
-
-  let currentPosition: ToolpathPoint | null = item.startAnchor
-    ? { x: item.startAnchor.x, y: item.startAnchor.y, z: safeZ }
-    : null
-
-  const regionIndexByRef = new Map<ResolvedPocketRegion, number>()
-  for (let ri = 0; ri < item.insetRegions.length; ri += 1) {
-    regionIndexByRef.set(item.insetRegions[ri], ri)
-  }
-  const orderedRegions = orderRegionsGreedy(
-    item.insetRegions,
-    currentPosition ? { x: currentPosition.x, y: currentPosition.y } : null,
+  const { wallCleanup, wallCleanupToolRadius } = makeRoughWallCleanup(operation, setup.toolRadius, levelWarnings)
+  let currentPosition: ToolpathPoint | null = item.startAnchor ? { x: item.startAnchor.x, y: item.startAnchor.y, z: safeZ } : null
+  const ctx = prepareRoughLevelContext(
+    operation, setup.toolRadius, setup.toolDiameter, setup.effectiveStepover,
+    regionMasked, item.insetRegions, levelPlan.safeLinkPaths, currentPosition, levelWarnings,
   )
 
-  const levelTangentLink = usesTangentLinks(operation.kind, operation.pocketPattern) && operation.roundLinkCorners
-    ? pocketTangentLinkOptions(
-      operation.roundLinkCorners,
-      setup.toolDiameter,
-      item.insetRegions,
-    )
-    : undefined
-
-  const levelXyLead = !roughingRingIsTheFinishedWall(operation)
-    ? undefined
-    : beginXyLeadLevel(
-      resolveXyLeadOptions(
-        operation,
-        setup.toolDiameter,
-        item.insetRegions,
-        regionMasked,
-        (warning) => appendUniqueWarning(levelWarnings, warning),
-      ),
-      (warning) => appendUniqueWarning(levelWarnings, warning),
-    )
-
   if (setup.rasterSegments) {
-    const boundaryContours: Point[][] = []
-    const segments: Point[][] = []
-    for (let orderedIdx = 0; orderedIdx < orderedRegions.length; orderedIdx += 1) {
-      const region = orderedRegions[orderedIdx]
-      const regionPlan = levelPlan.regionPlans[regionIndexByRef.get(region) ?? 0]
-      if (regionPlan?.rasterBoundaryContours) {
-        appendAll(boundaryContours, regionPlan.rasterBoundaryContours)
-      } else {
-        appendAll(boundaryContours, applyContourDirection(buildContourLoops([region]), setup.direction))
-      }
-      const regionSegs = regionPlan?.rasterSegments
-        ?? buildPocketParallelSegments([region], setup.effectiveStepover, setup.pocketAngle)
-      const flipParity = orderedIdx % 2 === 1
-      for (let si = 0; si < regionSegs.length; si += 1) {
-        const seg = regionSegs[si]
-        segments.push(flipParity ? [...seg].reverse() : seg)
-      }
-    }
-    if (boundaryContours.length > 0 || segments.length > 0) {
-      const entryPolicy = withEntryStartZ(
-        withEntryHandoffFeedScale(
-          createEntryPolicy(
-            operation,
-            setup.toolDiameter,
-            orderedRegions,
-            (warning) => appendUniqueWarning(levelWarnings, warning),
-          ),
-          slotScale,
-        ),
-        item.rasterEntryStartZ ?? safeZ,
-      )
-      warnXyLeadDeclined(operation, false, regionMasked, (warning) => appendUniqueWarning(levelWarnings, warning))
-
-      const orderedBoundaryContours = orderClosedContoursGreedy(
-        boundaryContours,
-        currentPosition ? { x: currentPosition.x, y: currentPosition.y } : null,
-      )
-      for (const contour of orderedBoundaryContours) {
-        currentPosition = transitionToCutEntry(
-          levelMoves,
-          currentPosition,
-          contourStartPoint(contour, levelZ),
-          safeZ,
-          maxLinkDistance,
-          safeLinkCheck,
-          entryPolicy,
-        )
-        const cutMoves = toClosedCutMoves(contour, levelZ)
-        appendAll(levelMoves, cutMoves)
-        currentPosition = cutMoves.at(-1)?.to ?? currentPosition
-      }
-
-      const orderedSegments = orderOpenSegmentsGreedy(
-        segments,
-        currentPosition ? { x: currentPosition.x, y: currentPosition.y } : null,
-      )
-      for (const segment of orderedSegments) {
-        currentPosition = transitionToCutEntry(
-          levelMoves,
-          currentPosition,
-          contourStartPoint(segment, levelZ),
-          safeZ,
-          maxLinkDistance,
-          safeLinkCheck,
-          entryPolicy,
-        )
-        const cutMoves = toOpenCutMoves(segment, levelZ)
-        appendAll(levelMoves, cutMoves)
-        currentPosition = cutMoves.at(-1)?.to ?? currentPosition
-      }
-
-      applyLevelFeed(
-        levelMoves,
-        0,
-        operation,
-        slotScale,
-        slotDistance,
-        ownTrailTolerance,
-        setup.toolDiameter,
-        setup.effectiveStepover,
-        levelTelemetry,
-      )
+    const rasterResult = emitRoughRasterRegions(
+      levelMoves, currentPosition, levelZ, safeZ, maxLinkDistance, setup, regionMasked,
+      operation, slotScale, item.rasterEntryStartZ ?? safeZ, ctx, levelPlan.regionPlans, levelWarnings,
+    )
+    currentPosition = rasterResult.position
+    if (rasterResult.emitted) {
+      applyLevelFeed(levelMoves, 0, operation, slotScale, slotDistance, ownTrailTolerance, setup.toolDiameter, setup.effectiveStepover, levelTelemetry)
     }
   } else {
-    for (const region of orderedRegions) {
-      const origRegionIdx = regionIndexByRef.get(region) ?? 0
-      const entryStartZ = item.regionEntryStartZs?.[origRegionIdx] ?? safeZ
-      const entryPolicy = withEntryStartZ(
-        withEntryHandoffFeedScale(
-          createEntryPolicy(
-            operation,
-            setup.toolDiameter,
-            [region],
-            (warning) => appendUniqueWarning(levelWarnings, warning),
-          ),
-          slotScale,
-        ),
-        entryStartZ,
+    for (const region of ctx.orderedRegions) {
+      const origRegionIdx = ctx.regionIndexByRef.get(region) ?? 0
+      const entryPolicy = makeRoughEntryPolicy(
+        operation, setup.toolDiameter, [region], slotScale, item.regionEntryStartZs?.[origRegionIdx] ?? safeZ, levelWarnings,
       )
-      const regionPlan = levelPlan.regionPlans[origRegionIdx]
-      const seedStacks = setup.seedCircles && setup.seedStart > 0 ? regionPlan.seedStacks : []
-      if (seedStacks.length === 0) {
-        currentPosition = cutOffsetRegionNode(
-          levelMoves,
-          regionPlan.baseTree ?? buildOffsetRegionTree(region, setup.effectiveStepover, setup.islandJoinType, ROUGH_CLIPPER_OPTIONS),
-          levelZ,
-          safeZ,
-          maxLinkDistance,
-          currentPosition,
-          'outer-first',
-          {
-            direction: setup.direction,
-            safeLinkCheck,
-            loops: 'all',
-            smoothRadius,
-            depth: 0,
-            entryPolicy,
-            tangentLink: levelTangentLink,
-            wallCleanup,
-            toolRadius: wallCleanupToolRadius,
-            xyLead: levelXyLead,
-          },
-        )
-        continue
-      }
-
-      for (const stack of seedStacks) {
-        currentPosition = retractToSafe(levelMoves, currentPosition, safeZ)
-        let previousCircleEnd: ToolpathPoint | null = null
-        for (const baseCircle of stack.circles) {
-          const circle = rotateContourToNearestEntry(baseCircle, previousCircleEnd ?? currentPosition)
-          currentPosition = transitionToCutEntry(
-            levelMoves,
-            currentPosition,
-            contourStartPoint(circle, levelZ),
-            safeZ,
-            maxLinkDistance,
-            undefined,
-            entryPolicy,
-          )
-          const circleMoves = toClosedCutMoves(circle, levelZ)
-          appendAll(levelMoves, circleMoves)
-          currentPosition = circleMoves.at(-1)?.to ?? currentPosition
-          previousCircleEnd = currentPosition
-        }
-      }
-
-      currentPosition = cutOffsetRegionNode(
-        levelMoves,
-        { region, children: regionPlan.seededChildren ?? [] },
-        levelZ,
-        safeZ,
-        maxLinkDistance,
-        currentPosition,
-        'outer-first',
-        {
-          direction: setup.direction,
-          safeLinkCheck,
-          loops: 'all',
-          smoothRadius,
-          depth: 0,
-          entryPolicy,
-          tangentLink: levelTangentLink,
-          wallCleanup,
-          toolRadius: wallCleanupToolRadius,
-          xyLead: levelXyLead,
-        },
+      currentPosition = emitRoughOffsetOrSeededRegion(
+        levelMoves, currentPosition, region, levelPlan.regionPlans[origRegionIdx], levelZ, safeZ, maxLinkDistance,
+        setup, ctx, entryPolicy, wallCleanup, wallCleanupToolRadius,
       )
     }
-
     if (levelMoves.length > 0) {
-      applyLevelFeed(
-        levelMoves,
-        0,
-        operation,
-        slotScale,
-        slotDistance,
-        ownTrailTolerance,
-        setup.toolDiameter,
-        setup.effectiveStepover,
-        levelTelemetry,
-      )
+      applyLevelFeed(levelMoves, 0, operation, slotScale, slotDistance, ownTrailTolerance, setup.toolDiameter, setup.effectiveStepover, levelTelemetry)
     }
   }
 
@@ -588,10 +537,34 @@ function batchRoughLevelJobs(
   return jobs
 }
 
-export interface RoughSurfaceAsyncOptions {
+interface RoughSurfaceAsyncOptions {
   readonly surfaceBatchPool?: SurfaceComputePoolProvider
   readonly contextKey?: string
   readonly signal?: AbortSignal
+}
+
+function finalizeMultiFeatureRough(
+  operationId: string,
+  results: readonly PocketToolpathResult[],
+  isTrochoidal: boolean,
+  sharedTelemetry: EngagementTelemetryAccumulator | null,
+): PocketToolpathResult {
+  // A target that failed closed must not be silently skipped while its
+  // neighbours are cut; multi-target trochoidal stays atomic.
+  if (isTrochoidal && results.some((part) => hasFatalPocketTrochoidalWarning(part.warnings))) {
+    return {
+      operationId,
+      moves: [],
+      warnings: results.flatMap((part) => part.warnings),
+      bounds: null,
+      stepLevels: [],
+      ...(sharedTelemetry ? { engagementTelemetry: sharedTelemetry.toTelemetry() } : {}),
+    }
+  }
+  const merged = mergePocketToolpathResults(operationId, [...results], { orderBlocks: 'nearest' })
+  return sharedTelemetry
+    ? { ...merged, engagementTelemetry: sharedTelemetry.toTelemetry() }
+    : merged
 }
 
 export function generateRoughSurfaceToolpath(
@@ -603,29 +576,13 @@ export function generateRoughSurfaceToolpath(
     : []
   const isTrochoidal = areaCoverage(effectivePocketPattern(operation.kind, operation.pocketPattern)).trochoidal
   if (featureFirstParts.length > 1 && everyPartKeepsAMesh(project, featureFirstParts)) {
-    const parts = featureFirstParts
     const sharedTelemetry = createSharedEngagementTelemetry(project, operation)
     // One ceiling per operation, drawn on by every target — the reason
     // planning/TROCHOIDAL_EDGE_DESIGN.md § Machining order gives.
     const sharedTrochoidalBudget = isTrochoidal ? createPocketTrochoidalBudget() : null
-    const results = parts.map((subOp) =>
+    const results = featureFirstParts.map((subOp) =>
       generateRoughSurfaceToolpathSingle(project, subOp, sharedTelemetry, sharedTrochoidalBudget))
-    // A target that failed closed must not be silently skipped while its
-    // neighbours are cut; multi-target trochoidal stays atomic.
-    if (isTrochoidal && results.some((part) => hasFatalPocketTrochoidalWarning(part.warnings))) {
-      return {
-        operationId: operation.id,
-        moves: [],
-        warnings: results.flatMap((part) => part.warnings),
-        bounds: null,
-        stepLevels: [],
-        ...(sharedTelemetry ? { engagementTelemetry: sharedTelemetry.toTelemetry() } : {}),
-      }
-    }
-    const merged = mergePocketToolpathResults(operation.id, results, { orderBlocks: 'nearest' })
-    return sharedTelemetry
-      ? { ...merged, engagementTelemetry: sharedTelemetry.toTelemetry() }
-      : merged
+    return finalizeMultiFeatureRough(operation.id, results, isTrochoidal, sharedTelemetry)
   }
   return generateRoughSurfaceToolpathSingle(
     project,
@@ -653,11 +610,10 @@ export async function generateRoughSurfaceToolpathAsync(
     : []
   const isTrochoidal = areaCoverage(effectivePocketPattern(operation.kind, operation.pocketPattern)).trochoidal
   if (featureFirstParts.length > 1 && everyPartKeepsAMesh(project, featureFirstParts)) {
-    const parts = featureFirstParts
     const opTelemetry = createSharedEngagementTelemetry(project, operation)
     const sharedTrochoidalBudget = isTrochoidal ? createPocketTrochoidalBudget() : null
     const results: PocketToolpathResult[] = []
-    for (const subOp of parts) {
+    for (const subOp of featureFirstParts) {
       results.push(await generateRoughSurfaceToolpathSingleAsync(
         project,
         subOp,
@@ -666,20 +622,7 @@ export async function generateRoughSurfaceToolpathAsync(
         options,
       ))
     }
-    if (isTrochoidal && results.some((part) => hasFatalPocketTrochoidalWarning(part.warnings))) {
-      return {
-        operationId: operation.id,
-        moves: [],
-        warnings: results.flatMap((part) => part.warnings),
-        bounds: null,
-        stepLevels: [],
-        ...(opTelemetry ? { engagementTelemetry: opTelemetry.toTelemetry() } : {}),
-      }
-    }
-    const merged = mergePocketToolpathResults(operation.id, results, { orderBlocks: 'nearest' })
-    return opTelemetry
-      ? { ...merged, engagementTelemetry: opTelemetry.toTelemetry() }
-      : merged
+    return finalizeMultiFeatureRough(operation.id, results, isTrochoidal, opTelemetry)
   }
   return generateRoughSurfaceToolpathSingleAsync(
     project,
@@ -1079,201 +1022,42 @@ function emitRoughSurfaceFromPlans(
   }
   let currentPosition: ToolpathPoint | null = null
 
-  // Wall-corner cleanup (issue #633). The declaration decides whether this kind
-  // offers the control; the gate mirrors surface.ts's exactly.
-  const wallCleanup = clearingControlApplies(operation.kind, 'cleanWallCorners') && operation.roundOutsideCorners
-    && operation.cleanWallCorners === true
-    ? {
-        enabled: true as const,
-        onFallback: (): void => appendUniqueWarning(warnings, { code: 'pocketWallCornerCleanupFallback' }),
-      }
-    : undefined
-  // Passed only alongside the cleanup context, deliberately. `toolRadius` also
-  // gates a redundant-loop prune inside the ring walker (`pocket.ts:2044`) that
-  // has nothing to do with wall cleanup: `pocket` and `surface_clean` pass it
-  // unconditionally and have always had that prune, while this kind never has.
-  // Passing it unconditionally here shortens saved programs by 20-27% on the
-  // committed 3D fixtures — a real improvement, but an undeclared output change
-  // for every saved project, which this issue explicitly does not make. That
-  // prune is its own question with its own evidence.
-  const wallCleanupToolRadius = wallCleanup ? resolved.tool.radius : undefined
+  // Wall-corner cleanup (issue #633) and redundant-loop prune gate (`pocket.ts:2044`).
+  const { wallCleanup, wallCleanupToolRadius } = makeRoughWallCleanup(operation, resolved.tool.radius, warnings)
+  const emitSetup = {
+    toolDiameter: resolved.tool.diameter,
+    effectiveStepover: resolved.effectiveStepover,
+    pocketAngle: operation.pocketAngle,
+    islandJoinType,
+    direction: resolved.direction,
+    smoothRadius,
+    seedCircles: coverage.seedCircles,
+    seedStart,
+  }
 
   for (let levelIdx = 0; levelIdx < resolved.levels.length; levelIdx += 1) {
     const level = resolved.levels[levelIdx]
     const levelPlan = levelPlans[levelIdx]
     const levelStartIndex = allMoves.length
     allStepLevels.add(level.z)
-
-    const safeLinkPaths = levelPlan.safeLinkPaths
-    const safeLinkSampleSpacing = Math.max(resolved.tool.radius * 0.5, resolved.effectiveStepover * 0.25)
-    const safeLinkCheck = safeLinkPaths.length > 0
-      ? (from: ToolpathPoint, to: ToolpathPoint): boolean =>
-          segmentInsideClipperPaths(safeLinkPaths, from, to, safeLinkSampleSpacing, ROUGH_CLIPPER_OPTIONS)
-      : undefined
-
-    const regionIndexByRef = new Map<ResolvedPocketRegion, number>()
-    for (let ri = 0; ri < level.insetRegions.length; ri += 1) {
-      regionIndexByRef.set(level.insetRegions[ri], ri)
-    }
-    const orderedRegions = orderRegionsGreedy(
-      level.insetRegions,
-      currentPosition ? { x: currentPosition.x, y: currentPosition.y } : null,
+    const ctx = prepareRoughLevelContext(
+      operation, resolved.tool.radius, resolved.tool.diameter, resolved.effectiveStepover,
+      resolved.regionMasked, level.insetRegions, levelPlan.safeLinkPaths, currentPosition, warnings,
     )
 
-    // Tangential S-links for rough_surface rings (issue #621). The domain is
-    // the level's own inset regions — the same clearable boundary the per-level
-    // safeLinkCheck enforces for straight links. A link that leaves it drives
-    // the cutter through standing stock.
-    const levelTangentLink = usesTangentLinks(operation.kind, operation.pocketPattern) && operation.roundLinkCorners
-      ? pocketTangentLinkOptions(
-        operation.roundLinkCorners,
-        resolved.tool.diameter,
-        level.insetRegions,
-      )
-      : undefined
-
-    // Per level, not per band: 3D roughing recomputes its clearable region at
-    // every level, so the lead's domain is this level's own inset regions --
-    // the same boundary the level's safeLinkCheck enforces. Only when the pass
-    // leaves no radial stock, because only then is the ring it cuts the wall
-    // that survives (issue #695). This kind traverses OUTER-FIRST, so unlike
-    // pocket clearing its wall-adjacent ring really is the one the descent
-    // lands on.
-    const levelXyLead = !roughingRingIsTheFinishedWall(operation)
-      ? undefined
-      : beginXyLeadLevel(
-        resolveXyLeadOptions(
-          operation,
-          resolved.tool.diameter,
-          level.insetRegions,
-          resolved.regionMasked,
-          (warning) => appendUniqueWarning(warnings, warning),
-        ),
-        (warning) => appendUniqueWarning(warnings, warning),
-      )
-
-    // No previous-level start here, unlike pocket and surface clearing. Those
-    // reuse one XY footprint for every level, so the previous level's floor is
-    // guaranteed cleared and the entry can start just above it. 3D roughing
-    // recomputes the clearable region per level, so a level can expose area the
-    // level above never cut — descending to the previous cut Z there would
-    // drive the tool through standing stock. Each branch below instead starts
-    // its entry at the bar's surface over that level's region plus clearance
-    // (#1054 slice 3), which is the same global safe Z for anything that is not
-    // a round bar.
-    //
-    // That protection is pattern-independent and guards every branch below:
-    // entries synthesize against this level's own regions, and every link that
-    // stays at depth must pass this level's safeLinkCheck or the transition
-    // retracts to safe Z first. A raster shortcut across standing stock is
-    // rejected exactly like a ring-to-ring one.
-
     if (coverage.rasterSegments) {
-      // The level boundary is cut first, exactly as the pocket and surface_clean
-      // raster branches do: scanlines alone leave a scalloped ridge of standing
-      // stock at the silhouette on every level, while the offset pattern's
-      // outermost ring is that same contour. Contours are rebuilt per level
-      // because 3D roughing has no level-independent footprint to reuse.
-      const boundaryContours: Point[][] = []
-      const segments: Point[][] = []
-      for (let orderedIdx = 0; orderedIdx < orderedRegions.length; orderedIdx += 1) {
-        const region = orderedRegions[orderedIdx]
-        const regionPlan = levelPlan.regionPlans[regionIndexByRef.get(region) ?? 0]
-        if (regionPlan?.rasterBoundaryContours) {
-          appendAll(boundaryContours, regionPlan.rasterBoundaryContours)
-        } else {
-          appendAll(boundaryContours, applyContourDirection(buildContourLoops([region]), resolved.direction))
-        }
-        const regionSegs = regionPlan?.rasterSegments
-          ?? buildPocketParallelSegments([region], resolved.effectiveStepover, operation.pocketAngle)
-        const flipParity = orderedIdx % 2 === 1
-        for (let si = 0; si < regionSegs.length; si += 1) {
-          const seg = regionSegs[si]
-          segments.push(flipParity ? [...seg].reverse() : seg)
-        }
-      }
-      if (boundaryContours.length === 0 && segments.length === 0) {
-        continue
-      }
-      // The entry hands off at the reduced feed when one applies, so the first
-      // cut after a plunge is not run at full feed into a slot.
-      const entryPolicy = withEntryStartZ(
-        withEntryHandoffFeedScale(
-          createEntryPolicy(
-            operation,
-            resolved.tool.diameter,
-            orderedRegions,
-            (warning) => appendUniqueWarning(warnings, warning),
-          ),
-          slotScale,
-        ),
-        // A round bar's surface over this level's region is the highest material
-        // the entry has to reach (#1054 slice 3); `safeZ` for anything else.
-        barEntryStartZ(project, level.z, roughRegionLoops(orderedRegions), getOperationClearance(project), resolved.safeZ, resolved.tool.diameter / 2),
+      const rasterResult = emitRoughRasterRegions(
+        allMoves, currentPosition, level.z, resolved.safeZ, resolved.maxLinkDistance, emitSetup, resolved.regionMasked,
+        operation, slotScale,
+        barEntryStartZ(project, level.z, roughRegionLoops(ctx.orderedRegions), getOperationClearance(project), resolved.safeZ, resolved.tool.diameter / 2),
+        ctx, levelPlan.regionPlans, warnings,
       )
-      // Raster clearing has no ring for a lead to join, so a request here is
-      // answered rather than dropped (issue #695).
-      warnXyLeadDeclined(operation, false, resolved.regionMasked, (warning) => appendUniqueWarning(warnings, warning))
-
-      const orderedBoundaryContours = orderClosedContoursGreedy(
-        boundaryContours,
-        currentPosition ? { x: currentPosition.x, y: currentPosition.y } : null,
-      )
-      for (const contour of orderedBoundaryContours) {
-        currentPosition = transitionToCutEntry(
-          allMoves,
-          currentPosition,
-          contourStartPoint(contour, level.z),
-          resolved.safeZ,
-          resolved.maxLinkDistance,
-          safeLinkCheck,
-          entryPolicy,
-        )
-        const cutMoves = toClosedCutMoves(contour, level.z)
-        appendAll(allMoves, cutMoves)
-        currentPosition = cutMoves.at(-1)?.to ?? currentPosition
-      }
-
-      const orderedSegments = orderOpenSegmentsGreedy(
-        segments,
-        currentPosition ? { x: currentPosition.x, y: currentPosition.y } : null,
-      )
-      for (const segment of orderedSegments) {
-        currentPosition = transitionToCutEntry(
-          allMoves,
-          currentPosition,
-          contourStartPoint(segment, level.z),
-          resolved.safeZ,
-          resolved.maxLinkDistance,
-          safeLinkCheck,
-          entryPolicy,
-        )
-        const cutMoves = toOpenCutMoves(segment, level.z)
-        appendAll(allMoves, cutMoves)
-        currentPosition = cutMoves.at(-1)?.to ?? currentPosition
-      }
-
+      currentPosition = rasterResult.position
+      if (!rasterResult.emitted) continue
       applyFeedForLevel(levelStartIndex)
       continue
     }
 
-    // Trochoidal clearing (issue #789). This kind offered the pattern from the
-    // day it shipped (#676) and traced plain contours at `toolDiameter x
-    // stepover` instead, so a user who asked for light orbits got a heavier
-    // contour cut with nothing said.
-    //
-    // Resolved per LEVEL, not per operation, because 3D roughing recomputes its
-    // clearable region at every level — a passage the channel cannot enter
-    // exists at some depths and not others, and only a per-level scan can name
-    // it. The width and pitch warnings carry no coordinates, so they dedup to
-    // one each; tight spots are named per location, as they are for pocket.
-    //
-    // `level.insetRegions` is already eroded by `tool.radius + radialLeave`
-    // upstream in `resolve3DSurfaceStepdown`, which is what `regionsInsetBy`
-    // corrects for. That inset also drives level SELECTION (the floor-area
-    // threshold), the silhouette envelope and clamp expansion, so the guide
-    // offset is applied here on top of it rather than by widening it there —
-    // widening it there would change which levels exist.
     const levelTrochoidalPlan = coverage.trochoidal
       ? resolveTrochoidalClearing({
         operation,
@@ -1287,53 +1071,15 @@ function emitRoughSurfaceFromPlans(
       : null
     if (coverage.trochoidal && !levelTrochoidalPlan) break
 
-    for (const region of orderedRegions) {
-      const entryPolicy = withEntryStartZ(
-        withEntryHandoffFeedScale(
-          createEntryPolicy(
-            operation,
-            resolved.tool.diameter,
-            [region],
-            (warning) => appendUniqueWarning(warnings, warning),
-          ),
-          slotScale,
-        ),
-        // Each region starts from the bar's surface over it, never the box top
-        // (#1054 slice 3). 3D roughing recomputes its regions per level, so this
-        // is per region rather than the pocket's per level.
+    for (const region of ctx.orderedRegions) {
+      const entryPolicy = makeRoughEntryPolicy(
+        operation, resolved.tool.diameter, [region], slotScale,
         barEntryStartZ(project, level.z, roughRegionLoops([region]), getOperationClearance(project), resolved.safeZ, resolved.tool.diameter / 2),
+        warnings,
       )
-      const regionPlan = levelPlan.regionPlans[regionIndexByRef.get(region) ?? 0]
-      const cutRingsForRegion = (
-        from: ToolpathPoint | null,
-      ): ToolpathPoint | null =>
-        cutOffsetRegionNode(
-          allMoves,
-          regionPlan.baseTree ?? buildOffsetRegionTree(region, resolved.effectiveStepover, islandJoinType, ROUGH_CLIPPER_OPTIONS),
-          level.z,
-          resolved.safeZ,
-          resolved.maxLinkDistance,
-          from,
-          'outer-first',
-          {
-            direction: resolved.direction,
-            safeLinkCheck,
-            loops: 'all',
-            smoothRadius,
-            depth: 0,
-            entryPolicy,
-            tangentLink: levelTangentLink,
-            wallCleanup,
-            toolRadius: wallCleanupToolRadius,
-            xyLead: levelXyLead,
-          },
-        )
+      const regionPlan = levelPlan.regionPlans[ctx.regionIndexByRef.get(region) ?? 0]
 
       if (levelTrochoidalPlan) {
-        // Guides, not contours: each ring is inset by half a channel plus the
-        // safety allowance so the orbit cannot nick a wall, spaced by the
-        // channel rather than the cutter, and grown an extra guide wherever the
-        // tree stops short of the middle.
         for (const guideRegion of buildInsetRegions(
           region,
           levelTrochoidalPlan.inset,
@@ -1359,79 +1105,22 @@ function emitRoughSurfaceFromPlans(
             'outer-first',
             {
               direction: resolved.direction,
-              safeLinkCheck,
+              safeLinkCheck: ctx.safeLinkCheck,
               loops: 'all',
               depth: 0,
               entryPolicy,
               toolRadius: wallCleanupToolRadius,
               trochoidal: levelTrochoidalPlan.ringOptions,
             },
-            // The orbit emitter reports budget and guide failures here; without
-            // it a ring that could not be emitted leaves its channel full and
-            // says nothing.
             warnings,
           )
         }
         continue
       }
 
-      const seedStacks = coverage.seedCircles && seedStart > 0 ? regionPlan.seedStacks : []
-      if (seedStacks.length === 0) {
-        // Plain offset, or seeded_offset where no open area schedules three
-        // circles: the shipped rings, unchanged.
-        currentPosition = cutRingsForRegion(currentPosition)
-        continue
-      }
-
-      // Phase 1 (issue #554): full circles innermost first, one independent
-      // stack per open area. Every cross-stack transition retracts — a stack's
-      // internal links are safe only over the disc the stack itself cleared.
-      for (const stack of seedStacks) {
-        currentPosition = retractToSafe(allMoves, currentPosition, resolved.safeZ)
-        let previousCircleEnd: ToolpathPoint | null = null
-        for (const baseCircle of stack.circles) {
-          // A seed circle clears open floor; nothing it cuts survives into the
-          // part, so it takes no lead (issue #695).
-          const circle = rotateContourToNearestEntry(baseCircle, previousCircleEnd ?? currentPosition)
-          currentPosition = transitionToCutEntry(
-            allMoves,
-            currentPosition,
-            contourStartPoint(circle, level.z),
-            resolved.safeZ,
-            resolved.maxLinkDistance,
-            undefined,
-            entryPolicy,
-          )
-          const circleMoves = toClosedCutMoves(circle, level.z)
-          appendAll(allMoves, circleMoves)
-          currentPosition = circleMoves.at(-1)?.to ?? currentPosition
-          previousCircleEnd = currentPosition
-        }
-      }
-
-      // Phase 2: the ring tree offsets around each extended seed island, but
-      // the root keeps its own island list so the laps phase 1 already ran are
-      // not cut a second time (the same construction pocket uses).
-      currentPosition = cutOffsetRegionNode(
-        allMoves,
-        { region, children: regionPlan.seededChildren ?? [] },
-        level.z,
-        resolved.safeZ,
-        resolved.maxLinkDistance,
-        currentPosition,
-        'outer-first',
-        {
-          direction: resolved.direction,
-          safeLinkCheck,
-          loops: 'all',
-          smoothRadius,
-          depth: 0,
-          entryPolicy,
-          tangentLink: levelTangentLink,
-          wallCleanup,
-          toolRadius: wallCleanupToolRadius,
-          xyLead: levelXyLead,
-        },
+      currentPosition = emitRoughOffsetOrSeededRegion(
+        allMoves, currentPosition, region, regionPlan, level.z, resolved.safeZ, resolved.maxLinkDistance,
+        emitSetup, ctx, entryPolicy, wallCleanup, wallCleanupToolRadius,
       )
     }
 
