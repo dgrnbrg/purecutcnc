@@ -1046,7 +1046,13 @@ export async function buildSurfaceInProcessStockMapAsync(
   }
 
   const toolsSig = setup.tools
-    .map((t) => `${t.type}:${t.diameter}:${t.radius}:${t.vBitAngle ?? 'none'}:${t.taperedBall ? `${t.taperedBall.outerRadius},${t.taperedBall.tipRadius},${t.taperedBall.taperAngle},${t.taperedBall.cuttingLength ?? 0}` : ''}`)
+    .map((t) => {
+      const bt = t.bowlTray
+      const tb = t.taperedBall
+      const btSig = bt ? `${bt.radius},${bt.cornerRadius},${bt.flatRadius},${bt.cuttingLength}` : 'none'
+      const tbSig = tb ? `${tb.outerRadius},${tb.tipRadius},${tb.taperAngle},${tb.cuttingLength ?? 0}` : 'none'
+      return `${t.type}:${t.diameter}:${t.radius}:${t.vBitAngle ?? 'none'}:${t.cuttingLength ?? 'none'}:${btSig}:${tbSig}`
+    })
     .join(';')
   const setupSig = `${setup.width}x${setup.fullHeight}:${setup.originX}:${setup.originY}:${setup.cellSize}:${setup.initialStockZ}:${setup.stockFloorZ}:${toolsSig}`
   const resolvedContextKey = contextKey
