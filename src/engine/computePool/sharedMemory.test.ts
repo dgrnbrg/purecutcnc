@@ -15,10 +15,9 @@
  */
 
 /**
- * Unit and real `worker_threads` tests for `AtomicsWorkQueue` (`claimNext`
- * and `claimChunk`), `1x` shared `inflightBytes` budget accounting, graceful
- * un-isolated fallback, `shareSetupTypedArrays`, and non-shared WebGL staging
- * copies.
+ * Unit and real `worker_threads` tests for `AtomicsWorkQueue` (`claimChunk`),
+ * `1x` shared `inflightBytes` budget accounting, graceful un-isolated fallback,
+ * `shareSetupTypedArrays`, and non-shared WebGL staging copies.
  *
  * Run with: npx tsx src/engine/computePool/sharedMemory.test.ts
  */
@@ -122,28 +121,19 @@ if (!isMainThread && workerData && (workerData as { kind?: string }).kind === 'a
   }
   const queue = AtomicsWorkQueue.fromBuffer(buffer, totalJobs)
   const claimed: number[] = []
-  if (chunkSize !== undefined && chunkSize > 1) {
-    while (true) {
-      const range = queue.claimChunk(chunkSize)
-      if (range === null) break
-      for (let idx = range.start; idx < range.end; idx += 1) {
-        claimed.push(idx)
-      }
-      queue.markCompleted(range.end - range.start)
-    }
-  } else {
-    while (true) {
-      const idx = queue.claimNext()
-      if (idx < 0) break
+  const step = chunkSize ?? 1
+  while (true) {
+    const range = queue.claimChunk(step)
+    if (range === null) break
+    for (let idx = range.start; idx < range.end; idx += 1) {
       claimed.push(idx)
-      queue.markCompleted(1)
     }
   }
   parentPort?.postMessage({ workerId, claimed })
 }
 
 async function runTests(): Promise<void> {
-  // 1. Availability & fallback checks.
+  // 1. Availability & SAB-required AtomicsWorkQueue checks.
   assert.equal(isSharedMemoryAvailable(), true, 'SAB must be available in Node worker_threads host')
   assert.equal(isSharedMemoryAvailable(false), false, 'override false disables SAB')
   assert.equal(isSharedBuffer, isSharedArrayBufferLike)
@@ -154,32 +144,27 @@ async function runTests(): Promise<void> {
   try {
     globalHost.crossOriginIsolated = false
     assert.equal(isSharedMemoryAvailable(), false, 'global crossOriginIsolated=false must disable SAB')
-
-    const fallbackQueue = AtomicsWorkQueue.create(10)
-    assert.equal(fallbackQueue.isShared, false)
-    assert.equal(isSharedArrayBufferLike(fallbackQueue.buffer), false)
+    assert.throws(() => AtomicsWorkQueue.create(10), /unavailable/)
   } finally {
     if (prevCoi === undefined) delete globalHost.crossOriginIsolated
     else globalHost.crossOriginIsolated = prevCoi
   }
+  assert.throws(() => AtomicsWorkQueue.create(10, { crossOriginIsolated: false }), /unavailable/)
 
-  // 2. AtomicsWorkQueue single-process claiming (`claimNext` and `claimChunk`) & abort propagation.
+  // 2. AtomicsWorkQueue single-process claiming (`claimChunk`) & abort propagation.
   {
-    const queue = AtomicsWorkQueue.create(12)
+    const queue = AtomicsWorkQueue.create(12, { crossOriginIsolated: true })
     assert.equal(queue.isShared, true)
     assert.equal(queue.totalJobs, 12)
-    assert.equal(queue.claimNext(), 0)
-    assert.equal(queue.claimNext(), 1)
+    assert.deepEqual(queue.claimChunk(1), { start: 0, end: 1 })
+    assert.deepEqual(queue.claimChunk(1), { start: 1, end: 2 })
     assert.deepEqual(queue.claimChunk(4), { start: 2, end: 6 })
     assert.deepEqual(queue.claimChunk(4), { start: 6, end: 10 })
-    assert.equal(queue.isAborted(), false)
     queue.abort()
-    assert.equal(queue.isAborted(), true)
-    assert.equal(queue.claimNext(), -1, 'aborted queue must immediately stop claiming')
+    assert.equal(queue.claimChunk(1), null, 'aborted queue must immediately stop claiming')
     assert.equal(queue.claimChunk(4), null, 'aborted queue must return null for claimChunk')
 
     queue.reset(7)
-    assert.equal(queue.isAborted(), false)
     const chunks: Array<{ readonly start: number; readonly end: number }> = []
     while (true) {
       const next = queue.claimChunk(3)
@@ -193,15 +178,15 @@ async function runTests(): Promise<void> {
     ])
 
     // Empty queue returns null cleanly.
-    const emptyQueue = AtomicsWorkQueue.create(0)
+    const emptyQueue = AtomicsWorkQueue.create(0, { crossOriginIsolated: true })
     assert.equal(emptyQueue.claimChunk(4), null)
-    assert.equal(emptyQueue.claimNext(), -1)
+    assert.equal(emptyQueue.claimChunk(1), null)
   }
 
-  // 3. Concurrent multi-worker AtomicsWorkQueue claiming (`claimNext` & `claimChunk`): zero drops, zero duplicates.
+  // 3. Concurrent multi-worker AtomicsWorkQueue claiming (`claimChunk`): zero drops, zero duplicates.
   for (const chunkSize of [1, 7] as const) {
     const totalJobs = 400
-    const queue = AtomicsWorkQueue.create(totalJobs)
+    const queue = AtomicsWorkQueue.create(totalJobs, { crossOriginIsolated: true })
     const workerCount = 4
     const results = await Promise.all(
       Array.from({ length: workerCount }, (_, workerId) => (
@@ -241,7 +226,6 @@ async function runTests(): Promise<void> {
     }
     assert.equal(totalClaimed, totalJobs, `all jobs claimed across workers (chunkSize=${chunkSize})`)
     assert.equal(seen.size, totalJobs, `zero dropped jobs (chunkSize=${chunkSize})`)
-    assert.equal(queue.completedCount, totalJobs)
   }
 
   // 4. 1x inflightBytes budget accounting (130 MiB mesh: 8 workers SAB vs 3 workers cloned).
@@ -438,8 +422,16 @@ async function runTests(): Promise<void> {
       allowances: new Float32Array([0.05]),
     }
 
-    const wrappedA = shareSetupTypedArrays(samplePayload, { immutableCache: true })
-    const wrappedB = shareSetupTypedArrays(samplePayload, { immutableCache: true })
+    const mutableBufferKeys = [
+      'topZ',
+      'target',
+      'cellClasses',
+      'deviation',
+      'cellOperation',
+      'allowances',
+    ]
+    const wrappedA = shareSetupTypedArrays(samplePayload, { immutableCache: true, mutableBufferKeys })
+    const wrappedB = shareSetupTypedArrays(samplePayload, { immutableCache: true, mutableBufferKeys })
 
     assert.equal(isSharedArrayBufferView(samplePayload.f32), false)
     assert.equal(isSharedArrayBufferView(samplePayload.heightMap.data), false)
@@ -488,7 +480,7 @@ async function runTests(): Promise<void> {
     assert.notEqual(wrappedA.allowances.buffer, wrappedB.allowances.buffer)
 
     samplePayload.target[0] = 99.25
-    const wrappedC = shareSetupTypedArrays(samplePayload, { immutableCache: true })
+    const wrappedC = shareSetupTypedArrays(samplePayload, { immutableCache: true, mutableBufferKeys })
     assert.equal(wrappedC.target[0], 99.25)
 
     const uncachedA = shareSetupTypedArrays(samplePayload)
@@ -515,6 +507,8 @@ async function runTests(): Promise<void> {
     }
     const mockSurfaceKernel: ComputeKernel<MockSurfaceSetup, number, number> = {
       kernelId: 'surface:mock-scanlines',
+      shareSetupViaSab: true,
+      immutableSharedSetupCache: true,
       create() {
         return {
           run(jobs) {

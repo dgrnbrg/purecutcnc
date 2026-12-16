@@ -51,7 +51,6 @@ import {
   computeSetupFailure,
   copyComputeSetup,
   estimateSetupByteBreakdown,
-  estimateSetupBytes,
   isComputeSetupFailure,
 } from './protocol'
 import { AtomicsWorkQueue, isSharedMemoryAvailable, shareSetupTypedArrays } from './sharedMemory'
@@ -251,13 +250,16 @@ export function createComputePool<TSetup, TJob, TResult>(
   const shouldShareSetup = (): boolean => (
     source?.supportsSharedMemory === true
     && isSharedMemoryAvailable()
-    && (kernel.kernelId.startsWith('surface:') || kernel.kernelId.startsWith('simulation:'))
+    && (kernel.shareSetupViaSab ?? (kernel.kernelId.startsWith('surface:') || kernel.kernelId.startsWith('simulation:')))
   )
 
   const prepareWorkerSetup = (setup: TSetup): TSetup => (
     shouldShareSetup()
       ? shareSetupTypedArrays(setup, {
-          immutableCache: kernel.kernelId.startsWith('surface:'),
+          immutableCache: kernel.immutableSharedSetupCache ?? kernel.kernelId.startsWith('surface:'),
+          ...(kernel.mutableSetupBufferKeys !== undefined
+            ? { mutableBufferKeys: kernel.mutableSetupBufferKeys }
+            : {}),
         })
       : setup
   )
@@ -268,56 +270,44 @@ export function createComputePool<TSetup, TJob, TResult>(
     return next
   }
 
-  const measureSetupBytes = (setup: TSetup): number => {
-    if (kernel.estimateSetupBytes) return kernel.estimateSetupBytes(setup)
-    if (options.estimateSetupBytes) return options.estimateSetupBytes(setup)
-    return estimateSetupBytes(setup)
+  interface SetupPlanEntry {
+    readonly plan: ComputePoolWorkerPlan
+    readonly setupBytes: number
   }
 
-  const measureSharedSetupBytes = (setup: TSetup, breakdownSharedBytes: number): number => {
-    if (kernel.estimateSharedSetupBytes) return Math.max(0, kernel.estimateSharedSetupBytes(setup))
-    if (options.sharedSetupBytes !== undefined) return Math.max(0, options.sharedSetupBytes)
-    return breakdownSharedBytes
-  }
-
-  const measurePerWorkerBytes = (setup: TSetup, sharedBytes: number, breakdownPrivateBytes: number): number => {
-    if (options.perWorkerBytes !== undefined) return Math.max(0, options.perWorkerBytes)
-    if (kernel.estimatePerWorkerBytes) return Math.max(0, kernel.estimatePerWorkerBytes(setup) - sharedBytes)
-    if (options.estimateSetupBytes) return Math.max(0, options.estimateSetupBytes(setup) - sharedBytes)
-    return breakdownPrivateBytes
-  }
-
-  const planForSetup = (setup: TSetup, jobCount: number): ComputePoolWorkerPlan => {
+  const planForSetup = (setup: TSetup, jobCount: number): SetupPlanEntry => {
     const breakdown = estimateSetupByteBreakdown(setup)
-    const sharedBytes = measureSharedSetupBytes(setup, breakdown.sharedBytes)
-    const perWorkerBytes = measurePerWorkerBytes(setup, sharedBytes, breakdown.privateBytes)
-    return planComputePool({
-      jobCount,
-      ...(source?.availableParallelism !== undefined
-        ? { availableParallelism: source.availableParallelism }
-        : {}),
-      perWorkerBytes,
-      sharedSetupBytes: sharedBytes,
-      maxWorkers,
-      maxBufferBytes,
-    })
+    const sharedBytes = breakdown.sharedBytes
+    const perWorkerBytes = kernel.estimatePerWorkerBytes
+      ? Math.max(0, kernel.estimatePerWorkerBytes(setup) - sharedBytes)
+      : kernel.estimateSetupBytes
+        ? Math.max(0, kernel.estimateSetupBytes(setup) - sharedBytes)
+        : breakdown.privateBytes
+    const totalSetupBytes = kernel.estimateSetupBytes
+      ? Math.max(0, kernel.estimateSetupBytes(setup))
+      : breakdown.totalBytes
+    return {
+      setupBytes: totalSetupBytes,
+      plan: planComputePool({
+        jobCount,
+        ...(source?.availableParallelism !== undefined
+          ? { availableParallelism: source.availableParallelism }
+          : {}),
+        perWorkerBytes,
+        sharedSetupBytes: sharedBytes,
+        maxWorkers,
+        maxBufferBytes,
+      }),
+    }
   }
 
-  const cloneSetup = (setup: TSetup): TSetup => (
-    kernel.copySetup ? kernel.copySetup(setup) : copyComputeSetup(setup)
-  )
+  const cloneSetup = (setup: TSetup): TSetup => copyComputeSetup(setup)
 
-  const cloneJobs = (jobs: readonly ComputeJob<TJob>[]): readonly ComputeJob<TJob>[] => (
-    kernel.copyJobs ? kernel.copyJobs(jobs) : copyComputeSetup(jobs)
-  )
+  const cloneJobs = (jobs: readonly ComputeJob<TJob>[]): readonly ComputeJob<TJob>[] => copyComputeSetup(jobs)
 
-  const transferOfSetup = (setup: TSetup): ArrayBuffer[] => (
-    kernel.setupTransfer ? kernel.setupTransfer(setup) : collectTransferables(setup)
-  )
+  const transferOfSetup = (setup: TSetup): ArrayBuffer[] => collectTransferables(setup)
 
-  const transferOfJobs = (jobs: readonly ComputeJob<TJob>[]): ArrayBuffer[] => (
-    kernel.jobTransfer ? kernel.jobTransfer(jobs) : collectTransferables(jobs)
-  )
+  const transferOfJobs = (jobs: readonly ComputeJob<TJob>[]): ArrayBuffer[] => collectTransferables(jobs)
 
   const runSerial = (
     setup: TSetup,
@@ -634,9 +624,11 @@ export function createComputePool<TSetup, TJob, TResult>(
     rawSetup: TSetup,
     workerSetup: TSetup,
     contextKey: string | undefined,
-    workerCount: number,
+    workerPlan: ComputePoolWorkerPlan,
+    computedSetupBytes: number,
     signal?: AbortSignal,
   ): Promise<void> => {
+    const workerCount = workerPlan.workers
     if (signal?.aborted) {
       throw createAbortError('compute pool: install aborted')
     }
@@ -744,14 +736,9 @@ export function createComputePool<TSetup, TJob, TResult>(
     installedContextKey = contextKey ?? null
     installedSetup = rawSetup
     installedSharedSetup = workerSetup
-    setupBytes = measureSetupBytes(workerSetup)
-    const workerPlan = planForSetup(workerSetup, workerCount)
+    setupBytes = computedSetupBytes
     sharedSetupBytes = workerPlan.sharedSetupBytes
-    inflightBytes = estimateTotalPoolBytes({
-      workerCount,
-      sharedSetupBytes: workerPlan.sharedSetupBytes,
-      perWorkerBytes: workerPlan.perWorkerBytes,
-    })
+    inflightBytes = workerPlan.inflightBytes
     installs += 1
     mode = 'parallel'
   }
@@ -768,8 +755,7 @@ export function createComputePool<TSetup, TJob, TResult>(
     batchCounter += 1
     const batchId = batchCounter
     const dispatchEpoch = epoch
-    const workStealingRequested = options.useWorkStealing === true
-      || (options.useWorkStealing !== false && kernel.workStealing?.enabled === true)
+    const workStealingRequested = kernel.workStealing?.enabled === true
     const useWorkStealing = isSharedMemoryAvailable()
       && source?.supportsSharedMemory === true
       && workStealingRequested
@@ -893,23 +879,23 @@ export function createComputePool<TSetup, TJob, TResult>(
     return true
   }
 
-  const recordSerialMetrics = (setup: TSetup, serialPlan = planForSetup(setup, 1)): void => {
+  const recordSerialMetrics = (setup: TSetup, serialEntry = planForSetup(setup, 1)): void => {
     mode = 'serial'
-    setupBytes = measureSetupBytes(setup)
-    sharedSetupBytes = serialPlan.sharedSetupBytes
-    inflightBytes = serialPlan.inflightBytes
+    setupBytes = serialEntry.setupBytes
+    sharedSetupBytes = serialEntry.plan.sharedSetupBytes
+    inflightBytes = serialEntry.plan.inflightBytes
   }
 
   const setSerialInstalledContext = (
     setup: TSetup,
     contextKey: string | undefined,
-    serialPlan?: ComputePoolWorkerPlan,
+    serialEntry?: SetupPlanEntry,
   ): void => {
     invalidateWorkerContext()
     installedSetup = setup
     installedSharedSetup = null
     installedContextKey = contextKey ?? null
-    recordSerialMetrics(setup, serialPlan)
+    recordSerialMetrics(setup, serialEntry)
   }
 
   return {
@@ -925,9 +911,13 @@ export function createComputePool<TSetup, TJob, TResult>(
         const workerSetup = cachedMatch && installedSharedSetup !== null
           ? installedSharedSetup
           : (jobCountHint > 1 ? prepareWorkerSetup(setup) : setup)
-        const workerPlan = planForSetup(workerSetup, jobCountHint)
+        const { plan: workerPlan, setupBytes: workerSetupBytes } = planForSetup(workerSetup, jobCountHint)
         if (workerPlan.workers <= 1) {
-          setSerialInstalledContext(setup, contextKey, workerSetup === setup ? workerPlan : undefined)
+          setSerialInstalledContext(
+            setup,
+            contextKey,
+            workerSetup === setup ? { plan: workerPlan, setupBytes: workerSetupBytes } : undefined,
+          )
           return
         }
         if (cachedMatch && allWorkersInstalled(workerPlan.workers)) {
@@ -937,7 +927,7 @@ export function createComputePool<TSetup, TJob, TResult>(
         installedSharedSetup = workerSetup
         for (let attempt = 0; attempt <= MAX_EVICTION_RETRIES; attempt += 1) {
           try {
-            await installOnWorkers(setup, workerSetup, contextKey, workerPlan.workers)
+            await installOnWorkers(setup, workerSetup, contextKey, workerPlan, workerSetupBytes)
             break
           } catch (error) {
             if (isContextEvictedError(error) && !disposed && attempt < MAX_EVICTION_RETRIES) {
@@ -998,14 +988,17 @@ export function createComputePool<TSetup, TJob, TResult>(
             const workerSetup = cachedMatch && installedSharedSetup !== null
               ? installedSharedSetup
               : (jobs.length >= 2 ? prepareWorkerSetup(setup) : setup)
-            const workerPlan = planForSetup(workerSetup, jobs.length)
+            const { plan: workerPlan, setupBytes: workerSetupBytes } = planForSetup(workerSetup, jobs.length)
             if (workerPlan.workers <= 1) {
-              recordSerialMetrics(setup, workerSetup === setup ? workerPlan : undefined)
+              recordSerialMetrics(
+                setup,
+                workerSetup === setup ? { plan: workerPlan, setupBytes: workerSetupBytes } : undefined,
+              )
               return runSerial(setup, contextKey, jobs)
             }
             const needsInstall = !cachedMatch || !allWorkersInstalled(workerPlan.workers)
             if (needsInstall) {
-              await installOnWorkers(setup, workerSetup, contextKey, workerPlan.workers, signal)
+              await installOnWorkers(setup, workerSetup, contextKey, workerPlan, workerSetupBytes, signal)
             }
             const workers = Math.min(ports.length, workerPlan.workers, jobs.length)
             if (workers <= 1) {
@@ -1217,9 +1210,7 @@ export function createComputeMultiplexer(options: ComputeMultiplexerOptions): Co
     setup: unknown,
   ): { readonly sharedBytes: number; readonly perWorkerBytes: number } => {
     const breakdown = estimateSetupByteBreakdown(setup)
-    const sharedBytes = kernel.estimateSharedSetupBytes
-      ? Math.max(0, kernel.estimateSharedSetupBytes(setup))
-      : breakdown.sharedBytes
+    const sharedBytes = breakdown.sharedBytes
     const perWorkerBytes = kernel.estimatePerWorkerBytes
       ? Math.max(0, kernel.estimatePerWorkerBytes(setup) - sharedBytes)
       : kernel.estimateSetupBytes

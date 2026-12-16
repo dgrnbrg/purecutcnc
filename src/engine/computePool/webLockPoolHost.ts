@@ -61,7 +61,6 @@ export interface WebLockPoolHost {
     worker: PoolHostWorkerLike,
     index?: number,
   ): ComputeWorkerPort<TSetup, TJob, TResult>
-  releaseLockAndStopPings(): void
   cleanup(): void
 }
 
@@ -327,8 +326,6 @@ export function createWebLockPoolHost(options: WebLockPoolHostOptions = {}): Web
         },
       }
     },
-
-    releaseLockAndStopPings,
 
     cleanup(): void {
       releaseLockAndStopPings()

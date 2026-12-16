@@ -21,8 +21,6 @@
  * - Uses `SharedArrayBuffer` + `Atomics` when `crossOriginIsolated === true`
  *   (or inside Node `worker_threads` when `crossOriginIsolated` is not explicitly
  *   `false`) and `typeof SharedArrayBuffer !== 'undefined'`.
- * - Falls back gracefully to regular non-shared `ArrayBuffer` backing when
- *   cross-origin isolation is unavailable (e.g. embedded iframes).
  */
 
 interface SharedMemoryAvailabilityOptions {
@@ -88,25 +86,12 @@ function wrapViewWithBuffer<T extends ArrayBufferView>(view: T, buffer: ArrayBuf
 export interface ShareSetupTypedArraysOptions extends SharedMemoryAvailabilityOptions {
   /**
    * Cache full-buffer (`byteOffset === 0 && byteLength === buffer.byteLength`)
-   * immutable typed arrays in a `WeakMap` across repeated calls. Mutable
-   * simulation/verify buffer keys (`topZ`, `target`, `cellClasses`, `deviation`,
-   * `cellOperation`, `allowances`, etc.) are never cached even when enabled.
+   * immutable typed arrays in a `WeakMap` across repeated calls. Keys listed in
+   * `mutableBufferKeys` are never cached even when enabled.
    */
   readonly immutableCache?: boolean
+  readonly mutableBufferKeys?: readonly string[]
 }
-
-const MUTABLE_SETUP_BUFFER_KEYS = new Set([
-  'topZ',
-  'target',
-  'cellClasses',
-  'deviation',
-  'cellOperation',
-  'allowances',
-  'radialAllowance',
-  'axialAllowance',
-  'intendedCeilings',
-  'edgeCrossings',
-])
 
 const immutableSharedBufferCache = new WeakMap<ArrayBufferLike, SharedArrayBuffer>()
 
@@ -122,6 +107,7 @@ function shareSetupValue<T>(
   value: T,
   propKey: string,
   immutableCache: boolean,
+  mutableKeys: ReadonlySet<string> | null,
   cloned: WeakMap<object, unknown>,
   ancestors: Set<object>,
 ): T {
@@ -129,7 +115,7 @@ function shareSetupValue<T>(
   if (isSharedArrayBufferLike(value)) return value
 
   if (value instanceof ArrayBuffer) {
-    const canCache = immutableCache && !MUTABLE_SETUP_BUFFER_KEYS.has(propKey)
+    const canCache = immutableCache && !(mutableKeys !== null && mutableKeys.has(propKey))
     if (canCache) {
       const cached = immutableSharedBufferCache.get(value)
       if (cached !== undefined) return cached as unknown as T
@@ -149,7 +135,7 @@ function shareSetupValue<T>(
     const existing = cloned.get(value)
     if (existing !== undefined) return existing as T
     const isFullBuffer = value.byteOffset === 0 && value.byteLength === value.buffer.byteLength
-    const canCache = immutableCache && isFullBuffer && !MUTABLE_SETUP_BUFFER_KEYS.has(propKey)
+    const canCache = immutableCache && isFullBuffer && !(mutableKeys !== null && mutableKeys.has(propKey))
     let sab: SharedArrayBuffer | undefined
     if (canCache) {
       sab = immutableSharedBufferCache.get(value.buffer)
@@ -176,7 +162,7 @@ function shareSetupValue<T>(
     const out: unknown[] = new Array(value.length)
     for (let i = 0; i < value.length; i += 1) {
       const child = value[i]
-      const next = shareSetupValue(child, propKey, immutableCache, cloned, ancestors)
+      const next = shareSetupValue(child, propKey, immutableCache, mutableKeys, cloned, ancestors)
       if (next !== child) changed = true
       out[i] = next
     }
@@ -196,7 +182,7 @@ function shareSetupValue<T>(
   const out: Record<string, unknown> = {}
   for (const key of Object.keys(record)) {
     const child = record[key]
-    const next = shareSetupValue(child, key, immutableCache, cloned, ancestors)
+    const next = shareSetupValue(child, key, immutableCache, mutableKeys, cloned, ancestors)
     if (next !== child) changed = true
     out[key] = next
   }
@@ -219,10 +205,14 @@ export function shareSetupTypedArrays<T>(
   if (!isSharedMemoryAvailable(options?.crossOriginIsolated)) {
     return setup
   }
+  const mutableKeys = options?.mutableBufferKeys && options.mutableBufferKeys.length > 0
+    ? new Set(options.mutableBufferKeys)
+    : null
   return shareSetupValue(
     setup,
     '',
     options?.immutableCache === true,
+    mutableKeys,
     new WeakMap<object, unknown>(),
     new Set<object>(),
   )
@@ -241,21 +231,22 @@ export function cloneToNonShared<T extends ArrayBufferView>(view: T): T {
 const NEXT_SLOT = 0
 const ABORT_SLOT = 1
 const TOTAL_SLOT = 2
-const COMPLETED_SLOT = 3
-const ATOMICS_WORK_QUEUE_SLOTS = 4
+const ATOMICS_WORK_QUEUE_SLOTS = 3
 const ATOMICS_WORK_QUEUE_BYTES = ATOMICS_WORK_QUEUE_SLOTS * Int32Array.BYTES_PER_ELEMENT
 
 /**
  * Lock-free dynamic work-stealing cursor & instant abort flag backed by
- * `SharedArrayBuffer` + `Int32Array` + `Atomics` (or a regular `ArrayBuffer`
- * fallback when cross-origin isolation is unavailable).
+ * `SharedArrayBuffer` + `Int32Array` + `Atomics`.
  */
 export class AtomicsWorkQueue {
-  readonly buffer: ArrayBufferLike
+  readonly buffer: SharedArrayBuffer
   readonly control: Int32Array
   readonly isShared: boolean
 
   private constructor(buffer: ArrayBufferLike) {
+    if (!isSharedArrayBufferLike(buffer)) {
+      throw new Error('AtomicsWorkQueue: buffer must be a SharedArrayBuffer')
+    }
     if (buffer.byteLength < ATOMICS_WORK_QUEUE_BYTES) {
       throw new Error(
         `AtomicsWorkQueue: buffer must be at least ${ATOMICS_WORK_QUEUE_BYTES} bytes, got ${buffer.byteLength}`,
@@ -263,16 +254,15 @@ export class AtomicsWorkQueue {
     }
     this.buffer = buffer
     this.control = new Int32Array(buffer, 0, ATOMICS_WORK_QUEUE_SLOTS)
-    this.isShared = isSharedArrayBufferLike(buffer)
+    this.isShared = true
   }
 
   static create(totalJobs: number, options?: SharedMemoryAvailabilityOptions): AtomicsWorkQueue {
+    if (!isSharedMemoryAvailable(options?.crossOriginIsolated)) {
+      throw new Error('AtomicsWorkQueue: SharedArrayBuffer is unavailable')
+    }
     const count = Math.max(0, Math.floor(totalJobs))
-    const useShared = isSharedMemoryAvailable(options?.crossOriginIsolated)
-    const buffer = useShared
-      ? new SharedArrayBuffer(ATOMICS_WORK_QUEUE_BYTES)
-      : new ArrayBuffer(ATOMICS_WORK_QUEUE_BYTES)
-    const queue = new AtomicsWorkQueue(buffer)
+    const queue = new AtomicsWorkQueue(new SharedArrayBuffer(ATOMICS_WORK_QUEUE_BYTES))
     queue.reset(count)
     return queue
   }
@@ -292,18 +282,6 @@ export class AtomicsWorkQueue {
     return Atomics.load(this.control, TOTAL_SLOT)
   }
 
-  get nextCursor(): number {
-    return Atomics.load(this.control, NEXT_SLOT)
-  }
-
-  get completedCount(): number {
-    return Atomics.load(this.control, COMPLETED_SLOT)
-  }
-
-  isAborted(): boolean {
-    return Atomics.load(this.control, ABORT_SLOT) !== 0
-  }
-
   abort(): void {
     Atomics.store(this.control, ABORT_SLOT, 1)
   }
@@ -312,7 +290,6 @@ export class AtomicsWorkQueue {
     const count = Math.max(0, Math.floor(totalJobs))
     Atomics.store(this.control, ABORT_SLOT, 0)
     Atomics.store(this.control, TOTAL_SLOT, count)
-    Atomics.store(this.control, COMPLETED_SLOT, 0)
     Atomics.store(this.control, NEXT_SLOT, 0)
   }
 
@@ -336,18 +313,5 @@ export class AtomicsWorkQueue {
     }
     const end = Math.min(total, start + size)
     return { start, end }
-  }
-
-  /**
-   * Atomically claim the next unclaimed job index, or return `-1` when all
-   * jobs have been claimed or the abort flag has been raised.
-   */
-  claimNext(): number {
-    const chunk = this.claimChunk(1)
-    return chunk === null ? -1 : chunk.start
-  }
-
-  markCompleted(count = 1): number {
-    return Atomics.add(this.control, COMPLETED_SLOT, count) + count
   }
 }

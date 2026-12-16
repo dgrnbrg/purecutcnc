@@ -31,7 +31,6 @@ import type {
   ComputeKernel,
   ComputePoolOptions,
   ComputeWorkerPort,
-  ComputeWorkerSource,
 } from '../../engine/computePool/protocol'
 import { createComputeMultiplexer, createComputePool } from '../../engine/computePool/pool'
 import type { ComputeBatchContext, ComputePool } from '../../engine/computePool/pool'
@@ -68,7 +67,6 @@ export interface NestedWorkerTransportStats {
 export interface NestedWorkerTransport {
   readonly supported: boolean
   readonly parentLockName: string
-  readonly source: ComputeWorkerSource<unknown, unknown, unknown> | null
   setAvailableParallelism(value: number | undefined): void
   setActiveSignal(signal: AbortSignal | null): void
   getOrCreatePool<TSetup, TJob, TResult>(
@@ -151,16 +149,11 @@ export function createNestedWorkerTransport(
     createPhysicalPort,
   })
 
-  const sharedSource: ComputeWorkerSource<unknown, unknown, unknown> | null = supported
-    ? mux.createLogicalSource({ kernelId: 'compute-pool:shared', create: () => ({ run: () => [] }) })
-    : null
-
   return {
     supported,
     get parentLockName() {
       return host.parentLockName
     },
-    source: sharedSource,
 
     setAvailableParallelism(value) {
       parallelism = value

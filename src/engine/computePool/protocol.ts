@@ -64,14 +64,15 @@ export interface ComputeKernel<TSetup, TJob, TResult> {
   readonly kernelId: string
   /** Opt-in work-stealing metadata; undefined/false => static 1/W partitioning (zero W*J clone). */
   readonly workStealing?: ComputeKernelWorkStealing
+  /** Share setup typed arrays via SharedArrayBuffer when available. */
+  readonly shareSetupViaSab?: boolean
+  /** Cache full-buffer immutable shared arrays across repeated installs. */
+  readonly immutableSharedSetupCache?: boolean
+  /** Property keys whose typed arrays are mutated and must not be cached as immutable. */
+  readonly mutableSetupBufferKeys?: readonly string[]
   create(setup: TSetup): ComputeKernelInstance<TJob, TResult>
   estimateSetupBytes?(setup: TSetup): number
-  estimateSharedSetupBytes?(setup: TSetup): number
   estimatePerWorkerBytes?(setup: TSetup): number
-  copySetup?(setup: TSetup): TSetup
-  copyJobs?(jobs: readonly ComputeJob<TJob>[]): readonly ComputeJob<TJob>[]
-  setupTransfer?(setup: TSetup): ArrayBuffer[]
-  jobTransfer?(jobs: readonly ComputeJob<TJob>[]): ArrayBuffer[]
   resultTransfer?(results: readonly ComputeJobResult<TResult>[]): ArrayBuffer[]
   readonly validateResult?: (result: ComputeJobResult<TResult>, job: ComputeJob<TJob>, setup?: TSetup) => boolean
 }
@@ -83,7 +84,6 @@ export type ComputeWorkerRequest<TSetup = unknown, TJob = unknown> =
       readonly protocolVersion: number
       readonly epoch: number
       readonly setup: TSetup
-      readonly leaseToken?: string
       readonly parentLockName?: string
     }
   | {
@@ -104,7 +104,6 @@ export type ComputeWorkerRequest<TSetup = unknown, TJob = unknown> =
   | {
       readonly kind: 'ping'
       readonly epoch: number
-      readonly leaseToken?: string
     }
   | {
       readonly kind: 'dispose'
@@ -154,10 +153,6 @@ export interface ComputeWorkerSource<TSetup = unknown, TJob = unknown, TResult =
 export interface ComputePoolOptions {
   readonly maxWorkers?: number
   readonly maxBufferBytes?: number
-  readonly perWorkerBytes?: number
-  readonly sharedSetupBytes?: number
-  readonly useWorkStealing?: boolean
-  readonly estimateSetupBytes?: (setup: unknown) => number
 }
 
 export interface ComputePoolStats {
@@ -407,7 +402,6 @@ export function isComputeWorkerRequest(value: unknown): value is ComputeWorkerRe
         && typeof value.epoch === 'number'
         && Number.isInteger(value.epoch)
         && 'setup' in value
-        && (value.leaseToken === undefined || typeof value.leaseToken === 'string')
         && (value.parentLockName === undefined || typeof value.parentLockName === 'string')
     case 'batch':
       return typeof value.epoch === 'number'
@@ -435,7 +429,6 @@ export function isComputeWorkerRequest(value: unknown): value is ComputeWorkerRe
     case 'ping':
       return typeof value.epoch === 'number'
         && Number.isInteger(value.epoch)
-        && (value.leaseToken === undefined || typeof value.leaseToken === 'string')
     case 'dispose':
       return true
     default:
