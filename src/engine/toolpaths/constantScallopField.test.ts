@@ -285,7 +285,6 @@ function testByteIdenticalContoursAcrossFixtures(): void {
   const localSpacing = new Float64Array(holed.width * holed.height).fill(0.9)
   const dialField = buildGeodesicDistanceField(holed, {
     localSpacing,
-    queueMode: 'dial',
     recordMedialPeaks: true,
   })
   assert(dialField, 'dial field with holes')
@@ -348,7 +347,7 @@ function testZeroAllocationContourPerfGate(): void {
   })
 }
 
-function testLargeGridUsesDialByDefaultAndHeapWhenRequested(): void {
+function testLargeGridDialPopCountAndDeterminism(): void {
   const width = 500
   const height = 500
   const largeGrid = grid(width, height, (col, row) => 0.05 * (col + row))
@@ -358,24 +357,17 @@ function testLargeGridUsesDialByDefaultAndHeapWhenRequested(): void {
   const defaultField = buildGeodesicDistanceField(largeGrid, { stats: defaultStats })
   assert(defaultField, 'default >=250k field without localSpacing')
   assert(defaultStats.pops === width * height, `expected dial pops=${width * height}, got ${defaultStats.pops}`)
-  const explicitDialNoLocal = buildGeodesicDistanceField(largeGrid, { queueMode: 'dial' })
-  assert(explicitDialNoLocal, 'explicit dial >=250k field without localSpacing')
-  nodeAssert.deepEqual(defaultField.distance, explicitDialNoLocal.distance, '>=250k default without localSpacing must match dial')
-
-  const explicitHeap = buildGeodesicDistanceField(largeGrid, { queueMode: 'heap' })
-  assert(explicitHeap, 'explicit heap >=250k field')
-  assert(
-    Math.abs(defaultField.distance[250 * width + 250] - explicitHeap.distance[250 * width + 250]) < 1e-6,
-    '>=250k dial default must closely match explicit heap',
-  )
+  const repeatNoLocal = buildGeodesicDistanceField(largeGrid)
+  assert(repeatNoLocal, 'repeat >=250k field without localSpacing')
+  nodeAssert.deepEqual(defaultField.distance, repeatNoLocal.distance, '>=250k uniform Dial must be deterministic')
 
   const dialStats = { pops: 0 }
   const defaultAdaptive = buildGeodesicDistanceField(largeGrid, { localSpacing, stats: dialStats })
   assert(defaultAdaptive, 'default >=250k field with localSpacing')
   assert(dialStats.pops === width * height, `expected dial pops=${width * height}, got ${dialStats.pops}`)
-  const explicitDial = buildGeodesicDistanceField(largeGrid, { localSpacing, queueMode: 'dial' })
-  assert(explicitDial, 'explicit dial >=250k field')
-  nodeAssert.deepEqual(defaultAdaptive.distance, explicitDial.distance, '>=250k default with localSpacing must match dial')
+  const repeatAdaptive = buildGeodesicDistanceField(largeGrid, { localSpacing })
+  assert(repeatAdaptive, 'repeat >=250k field with localSpacing')
+  nodeAssert.deepEqual(defaultAdaptive.distance, repeatAdaptive.distance, '>=250k localSpacing Dial must be deterministic')
 }
 
 function run(): void {
@@ -386,7 +378,7 @@ function run(): void {
   testAmbiguousCellProducesTwoDeterministicSegments()
   testByteIdenticalContoursAcrossFixtures()
   testOpenChainBeforeClosedTraversal()
-  testLargeGridUsesDialByDefaultAndHeapWhenRequested()
+  testLargeGridDialPopCountAndDeterminism()
   testZeroAllocationContourPerfGate()
   console.log('constantScallopField tests passed')
 }

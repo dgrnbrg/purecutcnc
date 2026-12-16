@@ -791,7 +791,7 @@ export function generateFinishSurfaceConstantScallop(
         const offsetScale = kappa < 0 ? Math.max(0.25, 1 + tipRadius * kappa) : 1
         localSpacing[i] = Math.min(sMax, Math.max(sMin, sSurface * offsetScale))
       }
-      field = buildGeodesicDistanceField(grid, { localSpacing, queueMode: 'dial' })
+      field = buildGeodesicDistanceField(grid, { localSpacing })
       contourSpacing = 1
     } else {
       field = buildGeodesicDistanceField(grid)

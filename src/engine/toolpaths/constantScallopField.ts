@@ -49,13 +49,7 @@ export interface BuildGeodesicDistanceOptions {
    * normalized into pass units: `hypot(xy, dz) / (0.5 * (sLocal[from] + sLocal[to]))`.
    */
   localSpacing?: Float32Array | Float64Array
-  /**
-   * Priority queue implementation:
-   * - `'dial'`: 2-level Dial radix queue with `Δw = 0.005`-pass buckets (default)
-   * - `'heap'`: binary `DistanceHeap`
-   */
-  queueMode?: 'dial' | 'heap'
-  /** Override bucket width for `'dial'` mode (defaults to `0.005` pass units). */
+  /** Override bucket width for Dial radix queue (defaults to `0.005` pass units). */
   bucketWidth?: number
   /** Optional pop counter / observer for deterministic work-count tests. */
   stats?: { pops: number }
@@ -573,94 +567,6 @@ const NEIGHBOR_DX = new Int8Array(DIJKSTRA_NEIGHBORS.map(([dx]) => dx))
 const NEIGHBOR_DY = new Int8Array(DIJKSTRA_NEIGHBORS.map(([, dy]) => dy))
 const NEIGHBOR_XY_MULT = new Float64Array(DIJKSTRA_NEIGHBORS.map(([dx, dy]) => Math.hypot(dx, dy)))
 
-interface PriorityDistanceQueue {
-  readonly empty: boolean
-  addOrDecrease(node: number): void
-  pop(): number
-}
-
-class DistanceHeap implements PriorityDistanceQueue {
-  private readonly distance: Float64Array
-  private readonly nodes: Int32Array
-  private readonly positions: Int32Array
-  private size = 0
-
-  constructor(distance: Float64Array) {
-    this.distance = distance
-    this.nodes = new Int32Array(distance.length)
-    this.positions = new Int32Array(distance.length)
-    this.positions.fill(-1)
-  }
-
-  get empty(): boolean {
-    return this.size === 0
-  }
-
-  addOrDecrease(node: number): void {
-    const existing = this.positions[node]
-    if (existing >= 0) {
-      this.siftUp(existing)
-      return
-    }
-    const at = this.size
-    this.size += 1
-    this.nodes[at] = node
-    this.positions[node] = at
-    this.siftUp(at)
-  }
-
-  pop(): number {
-    const root = this.nodes[0]
-    this.size -= 1
-    this.positions[root] = -1
-    if (this.size > 0) {
-      const replacement = this.nodes[this.size]
-      this.nodes[0] = replacement
-      this.positions[replacement] = 0
-      this.siftDown(0)
-    }
-    return root
-  }
-
-  private before(left: number, right: number): boolean {
-    const leftDistance = this.distance[left]
-    const rightDistance = this.distance[right]
-    return leftDistance < rightDistance || (leftDistance === rightDistance && left < right)
-  }
-
-  private swap(left: number, right: number): void {
-    const leftNode = this.nodes[left]
-    const rightNode = this.nodes[right]
-    this.nodes[left] = rightNode
-    this.nodes[right] = leftNode
-    this.positions[leftNode] = right
-    this.positions[rightNode] = left
-  }
-
-  private siftUp(start: number): void {
-    let at = start
-    while (at > 0) {
-      const parent = (at - 1) >> 1
-      if (!this.before(this.nodes[at], this.nodes[parent])) break
-      this.swap(at, parent)
-      at = parent
-    }
-  }
-
-  private siftDown(start: number): void {
-    let at = start
-    while (true) {
-      const left = at * 2 + 1
-      if (left >= this.size) return
-      const right = left + 1
-      const best = right < this.size && this.before(this.nodes[right], this.nodes[left]) ? right : left
-      if (!this.before(this.nodes[best], this.nodes[at])) return
-      this.swap(at, best)
-      at = best
-    }
-  }
-}
-
 /**
  * 2-level Dial radix priority queue (Contract 02 §3):
  * - Level 0: growable coarse groups of 64 fine buckets (`Int32Array` doubly-linked list)
@@ -668,7 +574,7 @@ class DistanceHeap implements PriorityDistanceQueue {
  *   non-empty bitmask (`fineLow` + `fineHigh`) and FIFO insertion order so
  *   equal-distance boundary seeds pop in deterministic `cellIndex` order.
  */
-class DialRadixQueue implements PriorityDistanceQueue {
+class DialRadixQueue {
   private readonly distance: Float64Array
   private readonly invBucketWidth: number
   private readonly nodeBucket: Int32Array
@@ -835,7 +741,7 @@ function isBoundaryCell(grid: ConstantScallopGrid, col: number, row: number): bo
     || valid[center + width + 1] === 0
 }
 
-function seedBoundary(grid: ConstantScallopGrid, distance: Float64Array, queue: PriorityDistanceQueue): number {
+function seedBoundary(grid: ConstantScallopGrid, distance: Float64Array, queue: DialRadixQueue): number {
   let seeds = 0
   for (let row = 0; row < grid.height; row += 1) {
     for (let col = 0; col < grid.width; col += 1) {
@@ -849,37 +755,13 @@ function seedBoundary(grid: ConstantScallopGrid, distance: Float64Array, queue: 
   return seeds
 }
 
-function relaxFromLegacy(
-  grid: ConstantScallopGrid,
-  distance: Float64Array,
-  queue: PriorityDistanceQueue,
-  from: number,
-): void {
-  const fromRow = Math.floor(from / grid.width)
-  const fromCol = from - fromRow * grid.width
-  const fromZ = grid.cutterLocationZ[from]
-  for (const [dx, dy] of DIJKSTRA_NEIGHBORS) {
-    const col = fromCol + dx
-    const row = fromRow + dy
-    if (col < 0 || col >= grid.width || row < 0 || row >= grid.height) continue
-    const to = row * grid.width + col
-    if (grid.valid[to] === 0) continue
-    const dz = grid.cutterLocationZ[to] - fromZ
-    const xy = grid.cellSize * Math.hypot(dx, dy)
-    const candidate = distance[from] + Math.hypot(xy, dz)
-    if (candidate + 1e-12 >= distance[to]) continue
-    distance[to] = candidate
-    queue.addOrDecrease(to)
-  }
-}
-
 function relaxFromFast(
   width: number,
   height: number,
   cutterLocationZ: Float64Array,
   valid: Uint8Array,
   distance: Float64Array,
-  queue: PriorityDistanceQueue,
+  queue: DialRadixQueue,
   xySqTable: Float64Array,
   from: number,
   localSpacing?: Float32Array | Float64Array,
@@ -918,26 +800,14 @@ export function buildGeodesicDistanceField(
   if (localSpacing && localSpacing.length !== cellCount) return null
   const distance = new Float64Array(cellCount)
   distance.fill(Infinity)
-  const queueMode = options?.queueMode ?? 'dial'
   const bucketWidth = options?.bucketWidth !== undefined && options.bucketWidth > 0 && Number.isFinite(options.bucketWidth)
     ? options.bucketWidth
     : localSpacing
       ? DEFAULT_DIAL_BUCKET_PASS
       : DEFAULT_DIAL_BUCKET_PASS * Math.max(1e-9, grid.cellSize)
-  const queue: PriorityDistanceQueue = queueMode === 'dial'
-    ? new DialRadixQueue(distance, bucketWidth)
-    : new DistanceHeap(distance)
+  const queue = new DialRadixQueue(distance, bucketWidth)
   if (seedBoundary(grid, distance, queue) === 0) return null
   const stats = options?.stats
-  if (queueMode === 'heap' && !localSpacing) {
-    while (!queue.empty) {
-      const nextNode = queue.pop()
-      if (nextNode < 0) break
-      if (stats) stats.pops += 1
-      relaxFromLegacy(grid, distance, queue, nextNode)
-    }
-    return { ...grid, distance }
-  }
   const xySqTable = new Float64Array(16)
   for (let k = 0; k < 16; k += 1) {
     const xy = grid.cellSize * NEIGHBOR_XY_MULT[k]
