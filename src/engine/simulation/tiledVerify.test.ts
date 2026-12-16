@@ -48,12 +48,8 @@ import {
 import { buildModelTargetHeightfield, buildModelTargetHeights } from './modelTarget'
 import {
   MODEL_DEVIATION_CLASSIFY_KERNEL,
-  MODEL_DEVIATION_CLASSIFY_KERNEL_ID,
   MODEL_DEVIATION_REGIONS_KERNEL,
-  MODEL_DEVIATION_REGIONS_KERNEL_ID,
   MODEL_TARGET_STRIP_KERNEL,
-  MODEL_TARGET_STRIP_KERNEL_ID,
-  SIMULATION_TILED_MULTIPLEX_KERNEL,
   disposeSimulationPools,
   hasInFlightSimulationPoolBatch,
   releaseSimulationPoolContexts,
@@ -556,7 +552,7 @@ async function testTiedMaxDeviationParity(): Promise<void> {
 }
 
 function testVerifyKernelValidateResult(): void {
-  console.log('Testing Verify & multiplex kernel validateResult rejection of truncated payloads...')
+  console.log('Testing Verify kernel validateResult rejection of truncated payloads...')
   type SetupValidator<S, J, R> = {
     validateResult?(result: ComputeJobResult<R>, expectedJob: ComputeJob<J>, setup?: S): boolean
   }
@@ -564,11 +560,6 @@ function testVerifyKernelValidateResult(): void {
     jobIndex: 0,
     payload: { stripIndex: 0, rowStart: 0, rowEnd: 1 },
   }
-  const muxV = SIMULATION_TILED_MULTIPLEX_KERNEL as unknown as SetupValidator<
-    { subKernelId: string; subSetup: unknown },
-    typeof job.payload,
-    Record<string, unknown>
-  >
 
   const targetSetup = {
     originX: 0, originY: 0, cellSize: 1, cols: 4, rows: 4, stockBottomZ: 0, meshes: [],
@@ -580,8 +571,6 @@ function testVerifyKernelValidateResult(): void {
   assert.equal(targetV.validateResult!(okTarget, job, targetSetup), true)
   assert.equal(targetV.validateResult!(badTargetOdd, job), false)
   assert.equal(targetV.validateResult!(badTargetCols, job, targetSetup), false)
-  assert.equal(muxV.validateResult!(okTarget, job, { subKernelId: MODEL_TARGET_STRIP_KERNEL_ID, subSetup: targetSetup }), true)
-  assert.equal(muxV.validateResult!(badTargetCols, job, { subKernelId: MODEL_TARGET_STRIP_KERNEL_ID, subSetup: targetSetup }), false)
 
   const classifySetup = {
     cols: 4, rows: 4, cellSize: 1, lat: 1, vert: 0.1,
@@ -604,7 +593,6 @@ function testVerifyKernelValidateResult(): void {
   assert.equal(classifyV.validateResult!(okClassify, job, classifySetup), true)
   assert.equal(classifyV.validateResult!(badClassifyTrunc, job, classifySetup), false)
   assert.equal(classifyV.validateResult!(badClassifyMismatch, job), false)
-  assert.equal(muxV.validateResult!(badClassifyTrunc, job, { subKernelId: MODEL_DEVIATION_CLASSIFY_KERNEL_ID, subSetup: classifySetup }), false)
 
   const regionsSetup = {
     cols: 4, rows: 4, cellSize: 1,
@@ -633,9 +621,6 @@ function testVerifyKernelValidateResult(): void {
   assert.equal(regionsV.validateResult!(okRegions, job, regionsSetup), true)
   assert.equal(regionsV.validateResult!(badRegionsTrunc, job, regionsSetup), false)
   assert.equal(regionsV.validateResult!(badRegionsComp, job, regionsSetup), false)
-  assert.equal(muxV.validateResult!(okRegions, job), true)
-  assert.equal(muxV.validateResult!(badRegionsTrunc, job, { subKernelId: MODEL_DEVIATION_REGIONS_KERNEL_ID, subSetup: regionsSetup }), false)
-  assert.equal(muxV.validateResult!(okRegions, job, { subKernelId: MODEL_TARGET_STRIP_KERNEL_ID, subSetup: targetSetup }), false)
 }
 
 async function main(): Promise<void> {

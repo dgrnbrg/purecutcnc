@@ -23,27 +23,14 @@ import type { ComputeJob, ComputeJobResult, ComputeKernel, ComputePoolOptions, C
 import { registerComputeKernel } from '../computePool/protocol'
 import {
   MODEL_DEVIATION_CLASSIFY_KERNEL_ID, MODEL_DEVIATION_REGIONS_KERNEL_ID, MODEL_TARGET_STRIP_KERNEL_ID,
-  getDefaultSimulationWorkerSource, hashMixNumber, hashMixTypedArray, planStripPartitions, runSimulationTiledBatch,
-  type SimulationTiledResult, type SimulationTiledSetup,
+  dispatchSimulationStripKernel, getDefaultSimulationWorkerSource,
+  type SimulationTiledSubKernelId,
 } from './simulationPoolHost'
+import {
+  buildKernelContextKey, collectTypedArrayBuffers, planStripPartitions, resolveDefaultStripCount,
+  stitchRowStrips, validateStripEnvelope,
+} from './stripPartition'
 import type { SimulationGrid } from './types'
-
-function validStripMeta(
-  result: ComputeJobResult<{ stripIndex: number; rowStart: number; rowEnd: number }> | null | undefined,
-  expectedJob: ComputeJob<{ stripIndex: number; rowStart: number; rowEnd: number }> | null | undefined,
-): number {
-  if (!result || !expectedJob || result.jobIndex !== expectedJob.jobIndex) return -1
-  const p = expectedJob.payload
-  const r = result.payload
-  if (!p || !r || typeof r !== 'object') return -1
-  if (r.stripIndex !== p.stripIndex || r.rowStart !== p.rowStart || r.rowEnd !== p.rowEnd) return -1
-  const stripRows = p.rowEnd - p.rowStart + 1
-  return stripRows > 0 ? stripRows : -1
-}
-
-function matchesStripLength(len: number, stripRows: number, cols?: number): boolean {
-  return cols !== undefined ? len === stripRows * cols : (len > 0 && len % stripRows === 0)
-}
 
 // ── Tiled Model Target Rasterization (Pure Typed Arrays) ────────────────────
 
@@ -64,35 +51,31 @@ interface VerifyTiledDispatchOptions {
   readonly signal?: AbortSignal
 }
 
-async function runVerifyStripKernel<TSetup, TResult extends SimulationTiledResult>(
+async function runVerifyStripKernel<TSetup, TResult>(
   cols: number,
   rows: number,
-  kernel: ComputeKernel<TSetup, ModelTargetStripJob, TResult>,
-  tiledSetup: SimulationTiledSetup,
-  rawSetup: TSetup,
+  kernelId: SimulationTiledSubKernelId,
+  setup: TSetup,
   buildContextKey: (stripCount: number, explicitKey?: string) => string,
   options: VerifyTiledDispatchOptions,
 ): Promise<readonly ComputeJobResult<TResult>[]> {
   const source = options.workerSource !== undefined ? options.workerSource : getDefaultSimulationWorkerSource()
-  const parallelCeiling = source?.availableParallelism ? Math.max(1, Math.min(8, source.availableParallelism - 2)) : 1
-  const stripCount = options.stripCount ?? Math.max(1, Math.min(rows, parallelCeiling))
+  const stripCount = resolveDefaultStripCount(rows, options.stripCount, source)
   const partitions = planStripPartitions(cols, rows, 'rows', stripCount, 0)
   const jobs: ComputeJob<ModelTargetStripJob>[] = partitions.map((p, idx) => ({
     jobIndex: idx,
     payload: { stripIndex: p.stripIndex, rowStart: p.intRowStart, rowEnd: p.intRowEnd },
   }))
-  if (partitions.length <= 1 && !source) {
-    const instance = kernel.create(rawSetup)
-    try {
-      return instance.run(jobs)
-    } finally {
-      instance.dispose?.()
-    }
-  }
   const contextKey = buildContextKey(partitions.length, options.contextKey)
-  return runSimulationTiledBatch<ModelTargetStripJob, TResult>(
-    source, options.poolOptions, tiledSetup, jobs, { contextKey, signal: options.signal },
-  )
+  return (await dispatchSimulationStripKernel<TSetup, ModelTargetStripJob, TResult>({
+    kernelId,
+    setup,
+    jobs,
+    workerSource: source,
+    poolOptions: options.poolOptions,
+    contextKey,
+    signal: options.signal,
+  }))!
 }
 
 export function rasterTrianglesWindow(
@@ -143,6 +126,7 @@ export const MODEL_TARGET_STRIP_KERNEL: ComputeKernel<
   ModelTargetStripSetup, ModelTargetStripJob, ModelTargetStripResult
 > = {
   kernelId: MODEL_TARGET_STRIP_KERNEL_ID,
+  shareSetupViaSab: true,
 
   estimateSetupBytes(setup) {
     let total = 0
@@ -153,15 +137,14 @@ export const MODEL_TARGET_STRIP_KERNEL: ComputeKernel<
   },
 
   resultTransfer(results) {
-    return results.map((r) => r.payload.heights.buffer as ArrayBuffer)
+    return collectTypedArrayBuffers(results, (p) => [p.heights])
   },
 
   validateResult(result, expectedJob, setup?: ModelTargetStripSetup) {
-    const stripRows = validStripMeta(result, expectedJob)
-    if (stripRows <= 0) return false
-    const heights = result.payload.heights
-    return (heights instanceof Float32Array || Array.isArray(heights))
-      && matchesStripLength(heights.length, stripRows, setup?.cols)
+    const r = result?.payload as Partial<ModelTargetStripResult> | undefined
+    return validateStripEnvelope(result, expectedJob, 'rows', setup?.cols, (stripRows) => [
+      { value: r?.heights, Ctor: Float32Array, length: stripRows * (setup?.cols ?? 0) },
+    ])
   },
 
   create(setup) {
@@ -200,23 +183,15 @@ function modelTargetContextKey(
   stripCount: number,
   explicitKey?: string,
 ): string {
-  if (explicitKey !== undefined) return `${MODEL_TARGET_STRIP_KERNEL_ID}:${explicitKey}`
-  let h = 0x811c9dc5
-  h = hashMixNumber(h, setup.originX)
-  h = hashMixNumber(h, setup.originY)
-  h = hashMixNumber(h, setup.cellSize)
-  h = hashMixNumber(h, setup.cols)
-  h = hashMixNumber(h, setup.rows)
-  h = hashMixNumber(h, setup.stockBottomZ)
-  h = hashMixNumber(h, stripCount)
-  h = hashMixNumber(h, setup.meshes.length)
+  const scalars: number[] = [setup.originX, setup.originY, setup.cellSize, setup.stockBottomZ, setup.meshes.length]
+  const typedArrays: ArrayBufferView[] = []
   for (let i = 0; i < setup.meshes.length; i += 1) {
-    const m = setup.meshes[i]
-    h = hashMixNumber(h, m.stride)
-    h = hashMixTypedArray(h, m.positions)
-    h = hashMixTypedArray(h, m.index)
+    scalars.push(setup.meshes[i].stride)
+    typedArrays.push(setup.meshes[i].positions, setup.meshes[i].index)
   }
-  return `${MODEL_TARGET_STRIP_KERNEL_ID}:${setup.cols}x${setup.rows}:${stripCount}:${h.toString(16)}`
+  return buildKernelContextKey(
+    MODEL_TARGET_STRIP_KERNEL_ID, setup.cols, setup.rows, stripCount, scalars, typedArrays, undefined, explicitKey,
+  )
 }
 
 export async function rasterModelTargetMeshesTiledAsync(
@@ -228,16 +203,14 @@ export async function rasterModelTargetMeshesTiledAsync(
     originX: grid.originX, originY: grid.originY, cellSize: grid.cellSize,
     cols: grid.cols, rows: grid.rows, stockBottomZ: grid.stockBottomZ, meshes,
   }
-  const results = await runVerifyStripKernel(
-    grid.cols, grid.rows, MODEL_TARGET_STRIP_KERNEL,
-    { subKernelId: MODEL_TARGET_STRIP_KERNEL_ID, subSetup: setup }, setup,
+  const results = await runVerifyStripKernel<ModelTargetStripSetup, ModelTargetStripResult>(
+    grid.cols, grid.rows, MODEL_TARGET_STRIP_KERNEL_ID, setup,
     (stripCount, explicitKey) => modelTargetContextKey(setup, stripCount, explicitKey), options,
   )
   const heights = new Float32Array(grid.cols * grid.rows)
-  for (let i = 0; i < results.length; i += 1) {
-    const r = results[i].payload
-    heights.set(r.heights, r.rowStart * grid.cols)
-  }
+  stitchRowStrips(results, grid.cols, (r, dstOff) => {
+    heights.set(r.heights, dstOff)
+  })
   return heights
 }
 
@@ -534,6 +507,8 @@ export const MODEL_DEVIATION_CLASSIFY_KERNEL: ComputeKernel<
   ModelDeviationClassifySetup, ModelDeviationClassifyJob, ModelDeviationClassifyResult
 > = {
   kernelId: MODEL_DEVIATION_CLASSIFY_KERNEL_ID,
+  shareSetupViaSab: true,
+  mutableSetupBufferKeys: ['topZ', 'target', 'radialAllowance', 'axialAllowance', 'intendedCeilings'],
 
   estimateSetupBytes(setup) {
     return setup.topZ.byteLength + setup.target.byteLength + setup.radialAllowance.byteLength
@@ -541,21 +516,16 @@ export const MODEL_DEVIATION_CLASSIFY_KERNEL: ComputeKernel<
   },
 
   resultTransfer(results) {
-    const buffers: ArrayBuffer[] = []
-    for (let i = 0; i < results.length; i += 1) {
-      buffers.push(results[i].payload.cellClasses.buffer as ArrayBuffer, results[i].payload.deviation.buffer as ArrayBuffer)
-    }
-    return buffers
+    return collectTypedArrayBuffers(results, (p) => [p.cellClasses, p.deviation])
   },
 
   validateResult(result, expectedJob, setup?: ModelDeviationClassifySetup) {
-    const stripRows = validStripMeta(result, expectedJob)
-    if (stripRows <= 0) return false
-    const { cellClasses, deviation } = result.payload
-    const okClasses = cellClasses instanceof Uint8Array || Array.isArray(cellClasses)
-    const okDev = deviation instanceof Float32Array || Array.isArray(deviation)
-    return okClasses && okDev && cellClasses.length === deviation.length
-      && matchesStripLength(cellClasses.length, stripRows, setup?.cols)
+    const r = result?.payload as Partial<ModelDeviationClassifyResult> | undefined
+    const cols = setup?.cols
+    return validateStripEnvelope(result, expectedJob, 'rows', cols, (stripRows) => [
+      { value: r?.cellClasses, Ctor: Uint8Array, length: stripRows * (cols ?? 0) },
+      { value: r?.deviation, Ctor: Float32Array, length: stripRows * (cols ?? 0) },
+    ]) && r!.cellClasses!.length === r!.deviation!.length
   },
 
   create(setup) {
@@ -586,27 +556,6 @@ export const MODEL_DEVIATION_CLASSIFY_KERNEL: ComputeKernel<
 
 registerComputeKernel(MODEL_DEVIATION_CLASSIFY_KERNEL)
 
-function classifyContextKey(
-  setup: ModelDeviationClassifySetup,
-  stripCount: number,
-  explicitKey?: string,
-): string {
-  if (explicitKey !== undefined) return `${MODEL_DEVIATION_CLASSIFY_KERNEL_ID}:${explicitKey}`
-  let h = 0x811c9dc5
-  h = hashMixNumber(h, setup.cols)
-  h = hashMixNumber(h, setup.rows)
-  h = hashMixNumber(h, setup.cellSize)
-  h = hashMixNumber(h, setup.lat)
-  h = hashMixNumber(h, setup.vert)
-  h = hashMixNumber(h, stripCount)
-  h = hashMixTypedArray(h, setup.topZ)
-  h = hashMixTypedArray(h, setup.target)
-  h = hashMixTypedArray(h, setup.radialAllowance)
-  h = hashMixTypedArray(h, setup.axialAllowance)
-  if (setup.intendedCeilings) h = hashMixTypedArray(h, setup.intendedCeilings)
-  return `${MODEL_DEVIATION_CLASSIFY_KERNEL_ID}:${setup.cols}x${setup.rows}:${stripCount}:${h.toString(16)}`
-}
-
 export async function classifyModelDeviationTiledAsync(
   cols: number, rows: number, cellSize: number, lat: number, vert: number,
   topZ: Float32Array, target: Float32Array, radialAllowance: Float32Array, axialAllowance: Float32Array,
@@ -617,19 +566,26 @@ export async function classifyModelDeviationTiledAsync(
     cols, rows, cellSize, lat, vert, topZ, target, radialAllowance, axialAllowance,
     ...(intendedCeilings ? { intendedCeilings } : {}),
   }
-  const results = await runVerifyStripKernel(
-    cols, rows, MODEL_DEVIATION_CLASSIFY_KERNEL,
-    { subKernelId: MODEL_DEVIATION_CLASSIFY_KERNEL_ID, subSetup: setup }, setup,
-    (stripCount, explicitKey) => classifyContextKey(setup, stripCount, explicitKey), options,
+  const results = await runVerifyStripKernel<ModelDeviationClassifySetup, ModelDeviationClassifyResult>(
+    cols, rows, MODEL_DEVIATION_CLASSIFY_KERNEL_ID, setup,
+    (stripCount, explicitKey) => buildKernelContextKey(
+      MODEL_DEVIATION_CLASSIFY_KERNEL_ID,
+      setup.cols,
+      setup.rows,
+      stripCount,
+      [setup.cellSize, setup.lat, setup.vert],
+      [setup.topZ, setup.target, setup.radialAllowance, setup.axialAllowance, setup.intendedCeilings],
+      undefined,
+      explicitKey,
+    ),
+    options,
   )
   const cellClasses = new Uint8Array(cols * rows)
   const deviation = new Float32Array(cols * rows)
-  for (let i = 0; i < results.length; i += 1) {
-    const r = results[i].payload
-    const off = r.rowStart * cols
+  stitchRowStrips(results, cols, (r, off) => {
     cellClasses.set(r.cellClasses, off)
     deviation.set(r.deviation, off)
-  }
+  })
   return { cellClasses, deviation }
 }
 
@@ -810,6 +766,8 @@ export const MODEL_DEVIATION_REGIONS_KERNEL: ComputeKernel<
   ModelDeviationRegionsSetup, ModelDeviationRegionsJob, ModelDeviationRegionsResult
 > = {
   kernelId: MODEL_DEVIATION_REGIONS_KERNEL_ID,
+  shareSetupViaSab: true,
+  mutableSetupBufferKeys: ['topZ', 'target', 'cellClasses', 'deviation', 'cellOperation'],
 
   estimateSetupBytes(setup) {
     return setup.topZ.byteLength + setup.target.byteLength + setup.cellClasses.byteLength
@@ -817,17 +775,18 @@ export const MODEL_DEVIATION_REGIONS_KERNEL: ComputeKernel<
   },
 
   resultTransfer(results) {
-    return results.map((r) => r.payload.stripLabels.buffer as ArrayBuffer)
+    return collectTypedArrayBuffers(results, (p) => [p.stripLabels])
   },
 
   validateResult(result, expectedJob, setup?: ModelDeviationRegionsSetup) {
-    const stripRows = validStripMeta(result, expectedJob)
-    if (stripRows <= 0) return false
-    const { stripLabels, components } = result.payload
-    if (!(stripLabels instanceof Int32Array || Array.isArray(stripLabels))) return false
-    if (!matchesStripLength(stripLabels.length, stripRows, setup?.cols) || !Array.isArray(components)) return false
-    for (let i = 0; i < components.length; i += 1) {
-      const c = components[i]
+    const r = result?.payload as Partial<ModelDeviationRegionsResult> | undefined
+    const cols = setup?.cols
+    const okEnvelope = validateStripEnvelope(result, expectedJob, 'rows', cols, (stripRows) => [
+      { value: r?.stripLabels, Ctor: Int32Array, length: stripRows * (cols ?? 0) },
+    ])
+    if (!okEnvelope || !Array.isArray(r?.components)) return false
+    for (let i = 0; i < r.components.length; i += 1) {
+      const c = r.components[i]
       if (!c || typeof c !== 'object' || !Number.isFinite(c.code) || !Number.isFinite(c.cellCount) || c.cellCount <= 0) {
         return false
       }
@@ -860,33 +819,23 @@ export const MODEL_DEVIATION_REGIONS_KERNEL: ComputeKernel<
 
 registerComputeKernel(MODEL_DEVIATION_REGIONS_KERNEL)
 
-function regionsContextKey(
-  setup: ModelDeviationRegionsSetup,
-  stripCount: number,
-  explicitKey?: string,
-): string {
-  if (explicitKey !== undefined) return `${MODEL_DEVIATION_REGIONS_KERNEL_ID}:${explicitKey}`
-  let h = 0x811c9dc5
-  h = hashMixNumber(h, setup.cols)
-  h = hashMixNumber(h, setup.rows)
-  h = hashMixNumber(h, setup.cellSize)
-  h = hashMixNumber(h, stripCount)
-  h = hashMixTypedArray(h, setup.topZ)
-  h = hashMixTypedArray(h, setup.target)
-  h = hashMixTypedArray(h, setup.cellClasses)
-  h = hashMixTypedArray(h, setup.deviation)
-  h = hashMixTypedArray(h, setup.cellOperation)
-  return `${MODEL_DEVIATION_REGIONS_KERNEL_ID}:${setup.cols}x${setup.rows}:${stripCount}:${h.toString(16)}`
-}
-
 export async function extractDeviationStripComponentsAsync(
   setup: ModelDeviationRegionsSetup,
   options: VerifyTiledDispatchOptions = {},
 ): Promise<readonly ModelDeviationRegionsResult[]> {
-  const results = await runVerifyStripKernel(
-    setup.cols, setup.rows, MODEL_DEVIATION_REGIONS_KERNEL,
-    { subKernelId: MODEL_DEVIATION_REGIONS_KERNEL_ID, subSetup: setup }, setup,
-    (stripCount, explicitKey) => regionsContextKey(setup, stripCount, explicitKey), options,
+  const results = await runVerifyStripKernel<ModelDeviationRegionsSetup, ModelDeviationRegionsResult>(
+    setup.cols, setup.rows, MODEL_DEVIATION_REGIONS_KERNEL_ID, setup,
+    (stripCount, explicitKey) => buildKernelContextKey(
+      MODEL_DEVIATION_REGIONS_KERNEL_ID,
+      setup.cols,
+      setup.rows,
+      stripCount,
+      [setup.cellSize],
+      [setup.topZ, setup.target, setup.cellClasses, setup.deviation, setup.cellOperation],
+      undefined,
+      explicitKey,
+    ),
+    options,
   )
   return results.map((r) => r.payload)
 }

@@ -325,13 +325,13 @@ export function createComputePool<TSetup, TJob, TResult>(
   const shouldShareSetup = (): boolean => (
     source?.supportsSharedMemory === true
     && isSharedMemoryAvailable()
-    && (kernel.shareSetupViaSab ?? (kernel.kernelId.startsWith('surface:') || kernel.kernelId.startsWith('simulation:')))
+    && kernel.shareSetupViaSab === true
   )
 
   const prepareWorkerSetup = (setup: TSetup): TSetup => (
     shouldShareSetup()
       ? shareSetupTypedArrays(setup, {
-          immutableCache: kernel.immutableSharedSetupCache ?? kernel.kernelId.startsWith('surface:'),
+          immutableCache: kernel.immutableSharedSetupCache === true,
           ...(kernel.mutableSetupBufferKeys !== undefined
             ? { mutableBufferKeys: kernel.mutableSetupBufferKeys }
             : {}),

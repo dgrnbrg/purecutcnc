@@ -17,8 +17,7 @@
 /**
  * Dedicated ES module simulation sub-worker running `ComputePool` kernels
  * (`simulation:replayStrip`, `simulation:modelTargetStrip`,
- * `simulation:modelDeviationClassify`, `simulation:modelDeviationRegions`,
- * `simulation:tiled`).
+ * `simulation:modelDeviationClassify`, `simulation:modelDeviationRegions`).
  *
  * Delegates protocol handling, multi-context residency, Web-Lock parent-death
  * teardown, and lease-timer fallback to `src/engine/computePool/subWorkerRunner.ts`.

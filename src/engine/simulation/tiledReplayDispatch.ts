@@ -36,10 +36,13 @@ import {
   type PackedReplayMoveStream, type PackedReplayTool, type ReplayWindowBounds,
 } from './replayKernel'
 import {
-  DEFAULT_REPLAY_HALO_CELLS, TILED_REPLAY_KERNEL_ID, chooseStripSplitAxis, extractWindowSlice,
-  getDefaultSimulationWorkerSource, hashMixNumber, hashMixTypedArray, planStripPartitions,
-  runSimulationTiledBatch, sliceInterior, wrapGridIndex, type StripPartition, type StripSplitAxis,
+  TILED_REPLAY_KERNEL_ID, dispatchSimulationStripKernel, getDefaultSimulationWorkerSource,
 } from './simulationPoolHost'
+import {
+  DEFAULT_REPLAY_HALO_CELLS, buildKernelContextKey, chooseStripSplitAxis, collectTypedArrayBuffers,
+  extractWindowSlice, planStripPartitions, resolveDefaultStripCount, sliceInterior,
+  validateStripEnvelope, wrapGridIndex, type StripPartition, type StripSplitAxis,
+} from './stripPartition'
 import { replayMoveStreamOnWindow } from './replayDispatch'
 import { wrappedAcrossReachAngle } from './wrappedReplayKernel'
 import type { SimulationBuildOptions, SimulationGrid, SimulationReplayItem, SimulationResult } from './types'
@@ -349,16 +352,10 @@ export interface ReplayStripResult {
   readonly interiorLastItem?: Int32Array
 }
 
-function isSizedBuffer<T extends Float32Array | Uint32Array | Uint8Array | Int32Array>(
-  v: unknown,
-  Ctor: new (length: number) => T,
-  expectedLength: number,
-): boolean {
-  return (v instanceof Ctor || Array.isArray(v)) && v.length === expectedLength
-}
-
 export const REPLAY_STRIP_KERNEL: ComputeKernel<ReplayStripSetup, ReplayStripJob, ReplayStripResult> = {
   kernelId: TILED_REPLAY_KERNEL_ID,
+  shareSetupViaSab: true,
+  mutableSetupBufferKeys: ['moveTableData'],
 
   estimateSetupBytes(setup) {
     return setup.coords.byteLength + setup.toolSlots.byteLength + setup.winnerIndices.byteLength
@@ -366,37 +363,25 @@ export const REPLAY_STRIP_KERNEL: ComputeKernel<ReplayStripSetup, ReplayStripJob
   },
 
   resultTransfer(results) {
-    const buffers: ArrayBuffer[] = []
-    for (let i = 0; i < results.length; i += 1) {
-      const p = results[i].payload
-      buffers.push(p.interiorTopZ.buffer as ArrayBuffer)
-      if (p.interiorWinners) buffers.push(p.interiorWinners.buffer as ArrayBuffer)
-      if (p.interiorEdgeCrossings) buffers.push(p.interiorEdgeCrossings.buffer as ArrayBuffer)
-      if (p.interiorLastItem) buffers.push(p.interiorLastItem.buffer as ArrayBuffer)
-    }
-    return buffers
+    return collectTypedArrayBuffers(results, (p) => [
+      p.interiorTopZ, p.interiorWinners, p.interiorEdgeCrossings, p.interiorLastItem,
+    ])
   },
 
   validateResult(result, expectedJob, setup?: ReplayStripSetup) {
-    if (!result || !expectedJob || result.jobIndex !== expectedJob.jobIndex) return false
-    const p = expectedJob.payload
-    const r = result.payload
-    if (!p || !r || typeof r !== 'object') return false
-    if (
-      r.stripIndex !== p.stripIndex || r.intColStart !== p.intColStart || r.intColEnd !== p.intColEnd
-      || r.intRowStart !== p.intRowStart || r.intRowEnd !== p.intRowEnd
-    ) return false
-    const cols = p.intColEnd - p.intColStart + 1
-    const rows = p.intRowEnd - p.intRowStart + 1
-    if (cols <= 0 || rows <= 0) return false
-    const cells = cols * rows
-    if (!isSizedBuffer(r.interiorTopZ, Float32Array, cells)) return false
-    const checkOpt = <T extends Uint32Array | Uint8Array | Int32Array>(
-      flag: boolean | undefined, val: unknown, Ctor: new (len: number) => T, len: number,
-    ): boolean => (flag ? isSizedBuffer(val, Ctor, len) : (val === undefined || (!setup && isSizedBuffer(val, Ctor, len))))
-    return checkOpt(setup?.hasWinners, r.interiorWinners, Uint32Array, cells)
-      && checkOpt(setup?.hasEdgeCrossings, r.interiorEdgeCrossings, Uint8Array, cells * EDGE_CROSSING_STRIDE)
-      && checkOpt(setup?.hasAttribution, r.interiorLastItem, Int32Array, cells)
+    const r = result?.payload as Partial<ReplayStripResult> | undefined
+    return validateStripEnvelope(result, expectedJob, 'rect', undefined, (cells) => [
+      { value: r?.interiorTopZ, Ctor: Float32Array, length: cells },
+      { value: r?.interiorWinners, Ctor: Uint32Array, length: cells, optional: true, required: setup?.hasWinners },
+      {
+        value: r?.interiorEdgeCrossings,
+        Ctor: Uint8Array,
+        length: cells * EDGE_CROSSING_STRIDE,
+        optional: true,
+        required: setup?.hasEdgeCrossings,
+      },
+      { value: r?.interiorLastItem, Ctor: Int32Array, length: cells, optional: true, required: setup?.hasAttribution },
+    ])
   },
 
   create(setup) {
@@ -616,30 +601,30 @@ function replaySetupContextKey(
   stripCount: number,
   explicitKey?: string,
 ): string {
-  if (explicitKey !== undefined) return `${TILED_REPLAY_KERNEL_ID}:${explicitKey}`
-  let h = 0x811c9dc5
   const g = setup.gridSpec
-  h = hashMixNumber(h, g.originX)
-  h = hashMixNumber(h, g.originY)
-  h = hashMixNumber(h, g.cellSize)
-  h = hashMixNumber(h, g.cols)
-  h = hashMixNumber(h, g.rows)
-  h = hashMixNumber(h, g.stockBottomZ)
-  h = hashMixNumber(h, g.stockTopZ)
-  h = hashMixNumber(h, g.wrap ? g.wrap.period : 0)
-  h = hashMixNumber(h, g.wrap?.axis === 'x' ? 1 : g.wrap?.axis === 'y' ? 2 : 0)
-  h = hashMixNumber(h, setup.hasEdgeCrossings ? 1 : 0)
-  h = hashMixNumber(h, setup.hasWinners ? 1 : 0)
-  h = hashMixNumber(h, setup.hasAttribution ? 1 : 0)
-  h = hashMixNumber(h, splitAxis === 'rows' ? 1 : 2)
-  h = hashMixNumber(h, stripCount)
-  h = hashMixNumber(h, setup.tools.length)
-  h = hashMixTypedArray(h, setup.coords)
-  h = hashMixTypedArray(h, setup.toolSlots)
-  h = hashMixTypedArray(h, setup.winnerIndices)
-  if (setup.itemIndices) h = hashMixTypedArray(h, setup.itemIndices)
-  if (setup.moveTableData) h = hashMixTypedArray(h, setup.moveTableData)
-  return `${TILED_REPLAY_KERNEL_ID}:${g.cols}x${g.rows}:${setup.winnerIndices.length}:${stripCount}:${h.toString(16)}`
+  return buildKernelContextKey(
+    TILED_REPLAY_KERNEL_ID,
+    g.cols,
+    g.rows,
+    stripCount,
+    [
+      g.originX,
+      g.originY,
+      g.cellSize,
+      g.stockBottomZ,
+      g.stockTopZ,
+      g.wrap ? g.wrap.period : 0,
+      g.wrap?.axis === 'x' ? 1 : g.wrap?.axis === 'y' ? 2 : 0,
+      setup.hasEdgeCrossings ? 1 : 0,
+      setup.hasWinners ? 1 : 0,
+      setup.hasAttribution ? 1 : 0,
+      splitAxis === 'rows' ? 1 : 2,
+      setup.tools.length,
+    ],
+    [setup.coords, setup.toolSlots, setup.winnerIndices, setup.itemIndices, setup.moveTableData],
+    String(setup.winnerIndices.length),
+    explicitKey,
+  )
 }
 
 function buildReplayPlan(
@@ -821,8 +806,7 @@ export async function tiledReplayItemsIntoGridAsync(
   const source = options.workerSource !== undefined ? options.workerSource : getDefaultSimulationWorkerSource()
   const axis = options.splitAxis ?? chooseStripSplitAxis(items)
   const axisLen = axis === 'rows' ? grid.rows : grid.cols
-  const parallelCeiling = source?.availableParallelism ? Math.max(1, Math.min(8, source.availableParallelism - 2)) : 1
-  const autoStripCount = options.stripCount ?? Math.max(1, Math.min(axisLen, parallelCeiling))
+  const autoStripCount = resolveDefaultStripCount(axisLen, options.stripCount, source)
   const plan = buildReplayPlan(grid, items, { ...options, splitAxis: axis, stripCount: autoStripCount })
   const lastItem = options.trackAttribution ? new Int32Array(grid.cols * grid.rows).fill(-1) : undefined
 
@@ -832,17 +816,17 @@ export async function tiledReplayItemsIntoGridAsync(
   }
 
   const contextKey = replaySetupContextKey(plan.setup, plan.splitAxis, plan.stripCount, options.contextKey)
-  let results: readonly ComputeJobResult<ReplayStripResult>[]
-  try {
-    results = await runSimulationTiledBatch<ReplayStripJob, ReplayStripResult>(
-      source, options.poolOptions, { subKernelId: TILED_REPLAY_KERNEL_ID, subSetup: plan.setup },
-      plan.jobs, { contextKey, signal: options.signal },
-    )
-  } catch (error) {
-    if (options.signal?.aborted) return null
-    throw error
-  }
-  if (options.signal?.aborted) return null
+  const results = await dispatchSimulationStripKernel<ReplayStripSetup, ReplayStripJob, ReplayStripResult>({
+    kernelId: TILED_REPLAY_KERNEL_ID,
+    setup: plan.setup,
+    jobs: plan.jobs,
+    workerSource: source,
+    poolOptions: options.poolOptions,
+    contextKey,
+    signal: options.signal,
+    returnNullOnAbort: true,
+  })
+  if (results === null || options.signal?.aborted) return null
   stitchReplayResults(grid, results, lastItem)
   return makeReplayOutcome(plan.moveCount, plan.splitAxis, plan.stripCount, lastItem)
 }

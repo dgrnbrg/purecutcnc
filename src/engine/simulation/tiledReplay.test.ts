@@ -35,7 +35,11 @@ import {
 import type { AroundFrame } from '../aroundFrame'
 import { createNodeComputeWorkerSource } from '../computePool/nodeTransport'
 import type { ComputeJob, ComputeJobResult, ComputeWorkerSource } from '../computePool/pool'
-import { COMPUTE_POOL_PROTOCOL_VERSION } from '../computePool/protocol'
+import {
+  COMPUTE_POOL_PROTOCOL_VERSION,
+  createPortDeliveryChannel,
+  getRegisteredComputeKernel,
+} from '../computePool/protocol'
 import { AtomicsWorkQueue, isSharedMemoryAvailable } from '../computePool/sharedMemory'
 import type { ToolpathMove } from '../toolpaths/types'
 import { EDGE_CROSSING_STRIDE, SweptCutter, cutterProfileCode } from './edgeCrossings'
@@ -46,13 +50,10 @@ import { applyMoveToGrid, replayItemsIntoGrid } from './replay'
 import { attachSimulationSubWorker, SIMULATION_SUB_ECHO_KERNEL_ID } from './simulationSub.worker'
 import {
   MODEL_DEVIATION_CLASSIFY_KERNEL,
-  MODEL_DEVIATION_CLASSIFY_KERNEL_ID,
   MODEL_DEVIATION_REGIONS_KERNEL,
-  MODEL_DEVIATION_REGIONS_KERNEL_ID,
   MODEL_TARGET_STRIP_KERNEL,
   MODEL_TARGET_STRIP_KERNEL_ID,
   REPLAY_STRIP_KERNEL,
-  SIMULATION_TILED_MULTIPLEX_KERNEL,
   TILED_REPLAY_KERNEL_ID,
   binMovesToStrips,
   chooseStripSplitAxis,
@@ -63,6 +64,7 @@ import {
   planStripPartitions,
   readHaloCellHeight,
   releaseSimulationPoolContexts,
+  runSimulationTiledBatch,
   setDefaultSimulationWorkerSource,
   tiledReplayItemsIntoGridAsync,
   tiledReplayItemsIntoGridSync,
@@ -553,8 +555,13 @@ async function testWorkerPoolParityAndFallback(): Promise<void> {
   await disposeSimulationPools(failingSource)
 }
 
-function testMultiplexKernelDelegation(): void {
-  console.log('Testing SIMULATION_TILED_MULTIPLEX_KERNEL budget & Transferable delegation...')
+async function testSubKernelBudgetAndMultiplexerResidency(): Promise<void> {
+  console.log('Testing concrete simulation sub-kernel SAB flags, Transferables, validateResult, and multiplexer residency...')
+  assert.equal(REPLAY_STRIP_KERNEL.shareSetupViaSab, true)
+  assert.equal(MODEL_TARGET_STRIP_KERNEL.shareSetupViaSab, true)
+  assert.equal(MODEL_DEVIATION_CLASSIFY_KERNEL.shareSetupViaSab, true)
+  assert.equal(MODEL_DEVIATION_REGIONS_KERNEL.shareSetupViaSab, true)
+
   const replaySetup = {
     gridSpec: { originX: 0, originY: 0, cellSize: 1, cols: 4, rows: 4, stockBottomZ: 0, stockTopZ: 10 },
     hasEdgeCrossings: true,
@@ -567,23 +574,13 @@ function testMultiplexKernelDelegation(): void {
     tools: [],
     moveTableData: new Float32Array(16),
   }
-  assert.equal(
-    SIMULATION_TILED_MULTIPLEX_KERNEL.estimateSetupBytes!({ subKernelId: TILED_REPLAY_KERNEL_ID, subSetup: replaySetup }),
-    REPLAY_STRIP_KERNEL.estimateSetupBytes!(replaySetup),
-  )
-  assert.equal(
-    SIMULATION_TILED_MULTIPLEX_KERNEL.estimatePerWorkerBytes!({ subKernelId: TILED_REPLAY_KERNEL_ID, subSetup: replaySetup }),
-    REPLAY_STRIP_KERNEL.estimateSetupBytes!(replaySetup),
-  )
+  assert(REPLAY_STRIP_KERNEL.estimateSetupBytes!(replaySetup) > 0)
 
   const targetSetup = {
     originX: 0, originY: 0, cellSize: 1, cols: 4, rows: 4, stockBottomZ: 0,
     meshes: [{ positions: new Float32Array(9), stride: 3, index: new Uint32Array(3) }],
   }
-  assert.equal(
-    SIMULATION_TILED_MULTIPLEX_KERNEL.estimateSetupBytes!({ subKernelId: MODEL_TARGET_STRIP_KERNEL_ID, subSetup: targetSetup }),
-    MODEL_TARGET_STRIP_KERNEL.estimateSetupBytes!(targetSetup),
-  )
+  assert(MODEL_TARGET_STRIP_KERNEL.estimateSetupBytes!(targetSetup) > 0)
 
   const classifySetup = {
     cols: 4, rows: 4, cellSize: 1, lat: 1, vert: 0.1,
@@ -593,10 +590,7 @@ function testMultiplexKernelDelegation(): void {
     axialAllowance: new Float32Array(16),
     intendedCeilings: new Float32Array(16),
   }
-  assert.equal(
-    SIMULATION_TILED_MULTIPLEX_KERNEL.estimateSetupBytes!({ subKernelId: MODEL_DEVIATION_CLASSIFY_KERNEL_ID, subSetup: classifySetup }),
-    MODEL_DEVIATION_CLASSIFY_KERNEL.estimateSetupBytes!(classifySetup),
-  )
+  assert(MODEL_DEVIATION_CLASSIFY_KERNEL.estimateSetupBytes!(classifySetup) > 0)
 
   const regionsSetup = {
     cols: 4, rows: 4, cellSize: 1,
@@ -606,10 +600,7 @@ function testMultiplexKernelDelegation(): void {
     deviation: new Float32Array(16),
     cellOperation: new Int32Array(16),
   }
-  assert.equal(
-    SIMULATION_TILED_MULTIPLEX_KERNEL.estimateSetupBytes!({ subKernelId: MODEL_DEVIATION_REGIONS_KERNEL_ID, subSetup: regionsSetup }),
-    MODEL_DEVIATION_REGIONS_KERNEL.estimateSetupBytes!(regionsSetup),
-  )
+  assert(MODEL_DEVIATION_REGIONS_KERNEL.estimateSetupBytes!(regionsSetup) > 0)
 
   const replayRes = [{
     jobIndex: 0,
@@ -619,20 +610,12 @@ function testMultiplexKernelDelegation(): void {
       interiorWinners: new Uint32Array(4),
     },
   }]
-  assert.deepEqual(
-    SIMULATION_TILED_MULTIPLEX_KERNEL.resultTransfer!(replayRes),
-    REPLAY_STRIP_KERNEL.resultTransfer!(replayRes),
-  )
+  assert.equal(REPLAY_STRIP_KERNEL.resultTransfer!(replayRes).length, 2)
 
   type SetupValidator<S, J, R> = {
     validateResult?(result: ComputeJobResult<R>, expectedJob: ComputeJob<J>, setup?: S): boolean
   }
   const replayKernelV = REPLAY_STRIP_KERNEL as unknown as SetupValidator<typeof replaySetup, Record<string, unknown>, Record<string, unknown>>
-  const muxV = SIMULATION_TILED_MULTIPLEX_KERNEL as unknown as SetupValidator<
-    { subKernelId: string; subSetup: unknown },
-    Record<string, unknown>,
-    Record<string, unknown>
-  >
   const replayJob: ComputeJob<Record<string, unknown>> = {
     jobIndex: 0,
     payload: {
@@ -650,11 +633,8 @@ function testMultiplexKernelDelegation(): void {
       interiorLastItem: new Int32Array(4),
     },
   }
-  const muxReplaySetup = { subKernelId: TILED_REPLAY_KERNEL_ID, subSetup: replaySetup }
   assert.equal(replayKernelV.validateResult!(fullReplayResult, replayJob), true)
   assert.equal(replayKernelV.validateResult!(fullReplayResult, replayJob, replaySetup), true)
-  assert.equal(muxV.validateResult!(fullReplayResult, replayJob), true)
-  assert.equal(muxV.validateResult!(fullReplayResult, replayJob, muxReplaySetup), true)
 
   const truncatedTopZ = { jobIndex: 0, payload: { ...fullReplayResult.payload, interiorTopZ: new Float32Array(3) } }
   const truncatedWinners = { jobIndex: 0, payload: { ...fullReplayResult.payload, interiorWinners: new Uint32Array(2) } }
@@ -673,13 +653,66 @@ function testMultiplexKernelDelegation(): void {
     },
   }
   assert.equal(replayKernelV.validateResult!(truncatedTopZ, replayJob, replaySetup), false)
-  assert.equal(muxV.validateResult!(truncatedTopZ, replayJob, muxReplaySetup), false)
-  assert.equal(muxV.validateResult!(truncatedTopZ, replayJob), false)
   assert.equal(replayKernelV.validateResult!(truncatedWinners, replayJob, replaySetup), false)
   assert.equal(replayKernelV.validateResult!(truncatedEdges, replayJob, replaySetup), false)
   assert.equal(replayKernelV.validateResult!(truncatedLastItem, replayJob, replaySetup), false)
   assert.equal(replayKernelV.validateResult!(missingWinners, replayJob, replaySetup), false)
-  assert.equal(muxV.validateResult!(fullReplayResult, replayJob, { subKernelId: MODEL_TARGET_STRIP_KERNEL_ID, subSetup: targetSetup }), false)
+
+  // Verify `createComputeMultiplexer` keeps both `replayStrip` and `modelTargetStrip` contexts resident concurrently.
+  let muxWorkerSpawns = 0
+  let muxInstalls = 0
+  const muxSource: ComputeWorkerSource<unknown, unknown, unknown> = {
+    availableParallelism: 4,
+    supportsSharedMemory: false,
+    create() {
+      muxWorkerSpawns += 1
+      const delivery = createPortDeliveryChannel<unknown>()
+      const contexts = new Map<number, ReturnType<NonNullable<ReturnType<typeof getRegisteredComputeKernel>>['create']>>()
+      setTimeout(() => delivery.deliverReply({ kind: 'ready', protocolVersion: COMPUTE_POOL_PROTOCOL_VERSION }), 0)
+      return {
+        post(msg) {
+          if (msg.kind === 'install') {
+            muxInstalls += 1
+            const k = getRegisteredComputeKernel(msg.kernelId)
+            if (!k) throw new Error(`missing kernel ${msg.kernelId}`)
+            contexts.set(msg.epoch, k.create(msg.setup))
+            setTimeout(() => delivery.deliverReply({ kind: 'installed', protocolVersion: COMPUTE_POOL_PROTOCOL_VERSION, epoch: msg.epoch }), 0)
+          } else if (msg.kind === 'batch') {
+            const inst = contexts.get(msg.epoch)!
+            const results = inst.run(msg.jobs)
+            setTimeout(() => delivery.deliverReply({ kind: 'result', epoch: msg.epoch, batchId: msg.batchId, results }), 0)
+          } else if (msg.kind === 'releaseContext') {
+            contexts.get(msg.epoch)?.dispose?.()
+            contexts.delete(msg.epoch)
+          }
+        },
+        onReply: delivery.onReply,
+        onFailure: delivery.onFailure,
+        terminate() {
+          for (const inst of contexts.values()) inst.dispose?.()
+          contexts.clear()
+        },
+      }
+    },
+  }
+
+  const replayJobs = [
+    { jobIndex: 0, payload: { stripIndex: 0, intColStart: 0, intColEnd: 3, intRowStart: 0, intRowEnd: 1, winColStart: 0, winColEnd: 3, winRowStart: 0, winRowEnd: 1, moveIndices: new Uint32Array(0) } },
+    { jobIndex: 1, payload: { stripIndex: 1, intColStart: 0, intColEnd: 3, intRowStart: 2, intRowEnd: 3, winColStart: 0, winColEnd: 3, winRowStart: 2, winRowEnd: 3, moveIndices: new Uint32Array(0) } },
+  ]
+  const targetJobs = [
+    { jobIndex: 0, payload: { stripIndex: 0, rowStart: 0, rowEnd: 1 } },
+    { jobIndex: 1, payload: { stripIndex: 1, rowStart: 2, rowEnd: 3 } },
+  ]
+  await runSimulationTiledBatch(muxSource, { maxWorkers: 2 }, TILED_REPLAY_KERNEL_ID, replaySetup, replayJobs, { contextKey: 'replay-ctx-1' })
+  assert.equal(muxWorkerSpawns, 2)
+  assert.equal(muxInstalls, 2)
+  await runSimulationTiledBatch(muxSource, { maxWorkers: 2 }, MODEL_TARGET_STRIP_KERNEL_ID, targetSetup, targetJobs, { contextKey: 'target-ctx-1' })
+  assert.equal(muxWorkerSpawns, 2, 'sub-pools share physical workers under createComputeMultiplexer')
+  assert.equal(muxInstalls, 4)
+  await runSimulationTiledBatch(muxSource, { maxWorkers: 2 }, TILED_REPLAY_KERNEL_ID, replaySetup, replayJobs, { contextKey: 'replay-ctx-1' })
+  assert.equal(muxInstalls, 4, 'switching sub-kernels keeps prior replayStrip context warm without eviction')
+  await disposeSimulationPools(muxSource)
 }
 
 function testSimulationSubWorkerWorkQueueChunking(): void {
@@ -841,7 +874,7 @@ async function testWarmPoolReuseLockAndConcurrentAbort(): Promise<void> {
   let factoryCalls = 0
   let terminatedCount = 0
 
-  const lastSetupByWorker = new WeakMap<SimulationWorkerLike, unknown>()
+  const lastSetupByWorker = new WeakMap<SimulationWorkerLike, { readonly kernelId: string; readonly setup: unknown }>()
   const makeStatefulMockWorker = (onInstall?: (msg: { parentLockName?: string }) => void, onPing?: () => void): SimulationWorkerLike => {
     factoryCalls += 1
     const worker: SimulationWorkerLike = {
@@ -849,15 +882,17 @@ async function testWarmPoolReuseLockAndConcurrentAbort(): Promise<void> {
       onerror: null,
       onmessageerror: null,
       postMessage(raw: unknown) {
-        const msg = raw as { kind: string; epoch?: number; batchId?: number; parentLockName?: string; setup?: unknown; jobs?: Array<{ jobIndex: number; payload: unknown }> }
+        const msg = raw as { kind: string; kernelId?: string; epoch?: number; batchId?: number; parentLockName?: string; setup?: unknown; jobs?: Array<{ jobIndex: number; payload: unknown }> }
         if (msg.kind === 'install') {
-          lastSetupByWorker.set(worker, msg.setup)
+          lastSetupByWorker.set(worker, { kernelId: msg.kernelId ?? TILED_REPLAY_KERNEL_ID, setup: msg.setup })
           onInstall?.(msg)
           setTimeout(() => {
             worker.onmessage?.({ data: { kind: 'installed', protocolVersion: 1, epoch: msg.epoch } })
           }, 0)
         } else if (msg.kind === 'batch') {
-          const instance = SIMULATION_TILED_MULTIPLEX_KERNEL.create((lastSetupByWorker.get(worker) ?? {}) as never)
+          const installed = lastSetupByWorker.get(worker)
+          const kernel = getRegisteredComputeKernel(installed?.kernelId ?? TILED_REPLAY_KERNEL_ID)!
+          const instance = kernel.create(installed?.setup as never)
           const results = instance.run((msg.jobs ?? []) as never)
           setTimeout(() => {
             worker.onmessage?.({ data: { kind: 'result', epoch: msg.epoch, batchId: msg.batchId, results } })
@@ -945,7 +980,7 @@ async function testWarmPoolReuseLockAndConcurrentAbort(): Promise<void> {
 async function main(): Promise<void> {
   testTaperedBallCuttingLengthShoulder()
   testDominantAxisAndPeriodicWrapHelpers()
-  testMultiplexKernelDelegation()
+  await testSubKernelBudgetAndMultiplexerResidency()
   testSimulationSubWorkerWorkQueueChunking()
   testPlaybackControllerMaterializesDeferredGrid()
   testFlatBlockParityAcrossStrips()

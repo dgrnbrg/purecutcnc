@@ -20,7 +20,6 @@
  */
 
 import { registerComputeKernel } from '../computePool/protocol'
-import { SIMULATION_TILED_MULTIPLEX_KERNEL } from './simulationPoolHost'
 import { REPLAY_STRIP_KERNEL } from './tiledReplayDispatch'
 import { MODEL_DEVIATION_CLASSIFY_KERNEL, MODEL_DEVIATION_REGIONS_KERNEL, MODEL_TARGET_STRIP_KERNEL } from './tiledVerify'
 
@@ -29,7 +28,6 @@ export function registerAllSimulationKernels(): void {
   registerComputeKernel(MODEL_TARGET_STRIP_KERNEL)
   registerComputeKernel(MODEL_DEVIATION_CLASSIFY_KERNEL)
   registerComputeKernel(MODEL_DEVIATION_REGIONS_KERNEL)
-  registerComputeKernel(SIMULATION_TILED_MULTIPLEX_KERNEL)
 }
 
 export {
@@ -48,14 +46,21 @@ export {
 } from './wrappedReplayKernel'
 
 export {
-  DEFAULT_REPLAY_HALO_CELLS, MODEL_DEVIATION_CLASSIFY_KERNEL_ID, MODEL_DEVIATION_REGIONS_KERNEL_ID,
-  MODEL_TARGET_STRIP_KERNEL_ID, SIMULATION_TILED_KERNEL_ID, SIMULATION_TILED_MULTIPLEX_KERNEL,
-  TILED_REPLAY_KERNEL_ID, chooseStripSplitAxis, createSimulationWorkerSource, disposeSimulationPools,
-  getDefaultSimulationWorkerSource, hasInFlightSimulationPoolBatch, planRecommendedStripCount,
-  planStripPartitions, readHaloCellHeight, releaseSimulationPoolContexts, setDefaultSimulationWorkerSource,
-  wrapGridIndex, type SimulationLockManager, type SimulationTiledJob, type SimulationTiledResult,
-  type SimulationTiledSetup, type SimulationTiledSubKernelId, type SimulationWorkerLike,
-  type SimulationWorkerSourceOptions, type StripPartition, type StripSplitAxis,
+  DEFAULT_REPLAY_HALO_CELLS, buildKernelContextKey, chooseStripSplitAxis, collectTypedArrayBuffers,
+  extractWindowSlice, hashMixNumber, hashMixTypedArray, planStripPartitions, readHaloCellHeight,
+  resolveDefaultStripCount, sliceInterior, stitchRowStrips, validateStripEnvelope, wrapGridIndex,
+  type StripBufferCheck, type StripPartition, type StripSplitAxis, type TypedArraySliceable,
+} from './stripPartition'
+
+export {
+  MODEL_DEVIATION_CLASSIFY_KERNEL_ID, MODEL_DEVIATION_REGIONS_KERNEL_ID,
+  MODEL_TARGET_STRIP_KERNEL_ID, TILED_REPLAY_KERNEL_ID,
+  createSimulationWorkerSource, dispatchSimulationStripKernel, disposeSimulationPools,
+  getDefaultSimulationWorkerSource, hasInFlightSimulationPoolBatch,
+  releaseSimulationPoolContexts, runSimulationTiledBatch, setDefaultSimulationWorkerSource,
+  type DispatchSimulationStripKernelOptions, type SimulationBatchDispatchOptions,
+  type SimulationLockManager, type SimulationTiledSubKernelId, type SimulationWorkerLike,
+  type SimulationWorkerSourceOptions,
 } from './simulationPoolHost'
 
 export {
