@@ -576,6 +576,31 @@ export function applyMoveKernel(
   }
 }
 
+export function computeSimulationStatsFromBuffer(
+  topZ: Float32Array,
+  initialTopZ: Float32Array | undefined,
+  stockTopZ: number,
+  cellCount: number,
+  processedMoveCount: number,
+  stride = 1,
+  removalTolerance = 1e-9,
+): SimulationStats {
+  let removedCellCount = 0
+  let minTopZ = stockTopZ
+  let maxRemovedDepth = 0
+  for (let index = 0; index < cellCount; index += 1) {
+    const z = topZ[index * stride]
+    if (z < minTopZ) minTopZ = z
+    const start = initialTopZ ? initialTopZ[index] : stockTopZ
+    const depth = start - z
+    if (depth > removalTolerance) {
+      removedCellCount += 1
+      if (depth > maxRemovedDepth) maxRemovedDepth = depth
+    }
+  }
+  return { removedCellCount, minTopZ, maxRemovedDepth, processedMoveCount }
+}
+
 export function computeSimulationStats(grid: SimulationGrid, processedMoveCount: number): SimulationStats {
   if (grid.topZ.length === 0) {
     let minTopZ = grid.stockTopZ
@@ -586,35 +611,15 @@ export function computeSimulationStats(grid: SimulationGrid, processedMoveCount:
     }
     return { removedCellCount: 0, minTopZ, maxRemovedDepth: 0, processedMoveCount }
   }
-
-  const baseline = grid.initialTopZ
-  if (baseline) {
-    let removedCellCount = 0
-    let minTopZ = grid.stockTopZ
-    let maxRemovedDepth = 0
-    for (let index = 0; index < grid.topZ.length; index += 1) {
-      const z = grid.topZ[index]
-      if (z < minTopZ) minTopZ = z
-      if (z < baseline[index] - 1e-9) removedCellCount += 1
-      const depth = baseline[index] - z
-      if (depth > maxRemovedDepth) maxRemovedDepth = depth
-    }
-    return { removedCellCount, minTopZ, maxRemovedDepth, processedMoveCount }
-  }
-
-  let removedCellCount = 0
-  let minTopZ = grid.stockTopZ
-  for (let index = 0; index < grid.topZ.length; index += 1) {
-    const z = grid.topZ[index]
-    minTopZ = Math.min(minTopZ, z)
-    if (z < grid.stockTopZ - 1e-9) removedCellCount += 1
-  }
-  return {
-    removedCellCount,
-    minTopZ,
-    maxRemovedDepth: Math.max(0, grid.stockTopZ - minTopZ),
+  return computeSimulationStatsFromBuffer(
+    grid.topZ,
+    grid.initialTopZ,
+    grid.stockTopZ,
+    grid.topZ.length,
     processedMoveCount,
-  }
+    1,
+    1e-9,
+  )
 }
 
 const OUTLINE_TILE_CELLS = 16

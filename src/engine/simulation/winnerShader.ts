@@ -32,6 +32,8 @@
  * `cuttingLength` shank shoulder) profile.
  */
 
+/** The most tool slots one table holds (the shader's uniform array size). */
+export const MOVE_TABLE_MAX_TOOLS = 8
 /** Texels per row of the move table texture: WebGL2's guaranteed minimum size. */
 export const MOVE_TABLE_TEXTURE_WIDTH = 2048
 /** The most rows the table may use, for the same reason. */
@@ -41,14 +43,69 @@ export const MOVE_TABLE_MAX_MOVES = (MOVE_TABLE_TEXTURE_WIDTH * MOVE_TABLE_TEXTU
 /** A cutter height meaning "this move does not reach the point". */
 export const WINNER_NO_CUT = 1e30
 
+/** Shared fullscreen unit-quad vertex shader for GPU replay and zoom-tile depth seed passes. */
+export const FULLSCREEN_QUAD_VS_GLSL = /* glsl */ `#version 300 es
+  precision highp float;
+  in vec2 aCorner;
+  void main() {
+    gl_Position = vec4(aCorner * 2.0 - 1.0, 0.0, 1.0);
+  }
+`
+
 /**
  * Shared texel lookup into the `RGBA32F` `uMoveTable` texture (2 texels per
- * move). Shared identically between `#1209` surface shading and GPU replay.
+ * move). Shared identically between `#1209` surface shading, zoom tiles, and GPU replay.
  */
 export const MOVE_TABLE_LOOKUP_GLSL = /* glsl */ `
   vec4 moveTableTexel(int texel) {
     int row = texel / ${MOVE_TABLE_TEXTURE_WIDTH};
     return texelFetch(uMoveTable, ivec2(texel - row * ${MOVE_TABLE_TEXTURE_WIDTH}, row), 0);
+  }
+`
+
+/**
+ * Shared GLSL move-unpacking + tapered-ball `winnerCutZAux` evaluation helper
+ * for GPU replay passes and zoom-tile stamping.
+ */
+export const MOVE_CUT_UNPACK_GLSL = /* glsl */ `
+  float evalMoveCutAt(
+    int moveIdx,
+    vec2 p,
+    float bottomZ,
+    out vec4 from,
+    out vec4 to,
+    out vec4 tool,
+    out vec4 aux,
+    out float maxT
+  ) {
+    from = moveTableTexel(2 * moveIdx);
+    to = moveTableTexel(2 * moveIdx + 1);
+    int slot = clamp(int(from.w + 0.5), 0, ${MOVE_TABLE_MAX_TOOLS - 1});
+    tool = uMoveTools[slot];
+    aux = uMoveToolAux[slot];
+    maxT = moveIdx == uMoveCurrent ? uMoveElapsed : 1.0;
+    return winnerCutZAux(
+      from.x, from.y, from.z,
+      to.x, to.y, to.z,
+      tool.x, tool.y, tool.z, tool.w, aux.x, aux.y,
+      p.x, p.y, bottomZ, maxT
+    );
+  }
+`
+
+/**
+ * Lossless IEEE-754 mantissa bit-packing (`DEPTH_COMPONENT32F`) shared between
+ * Pass 2 seed and Pass 2 winner evaluation.
+ */
+export const ENCODE_WINNER_DEPTH_GLSL = /* glsl */ `
+  float encodeWinnerDepth(vec2 fromXY, vec2 toXY, float toolRadius, vec2 p, float maxT, float maxToolRadius, uint moveIdx) {
+    float txy = winnerMoveT(fromXY.x, fromXY.y, toXY.x, toXY.y, p.x, p.y, maxT);
+    vec2 closest = fromXY + (toXY - fromXY) * txy;
+    float reach = max(0.0, toolRadius - length(p - closest));
+    float normMargin = clamp(reach / max(maxToolRadius, 1e-6), 0.0, 1.0);
+    uint marginBand = uint(clamp(floor(normMargin * 7.9999), 0.0, 7.0));
+    uint packed = 0x3e800000u + ((7u - marginBand) << 21u) + (moveIdx & 0x1fffffu);
+    return uintBitsToFloat(packed);
   }
 `
 

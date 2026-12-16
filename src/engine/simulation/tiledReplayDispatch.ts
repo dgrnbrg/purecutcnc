@@ -20,7 +20,6 @@
  */
 
 import type { BowlTrayGeometry } from '../../bowlTrayGeometry'
-import type { TaperedBallProfile } from '../../taperedBallGeometry'
 import type { Project } from '../../types/project'
 import type { ComputeJob, ComputeJobResult, ComputeKernel, ComputePoolOptions, ComputeWorkerSource } from '../computePool/pool'
 import { registerComputeKernel } from '../computePool/protocol'
@@ -29,7 +28,7 @@ import { EDGE_CROSSING_STRIDE, type EdgeCrossingWindow } from './edgeCrossings'
 import { createSimulationGrid } from './grid'
 import {
   MOVE_TABLE_STRIDE, WINNER_NONE, appendMoveTableEntry, moveTableToolSlot, reserveMoveTable,
-  type MoveTableTool, type SimulationMoveTable,
+  sameMoveTableTool, type MoveTableTool, type SimulationMoveTable,
 } from './moveTable'
 import { createTileSegmentArena } from './tileSegmentArena'
 import {
@@ -45,13 +44,6 @@ import { replayMoveStreamOnWindow, wrappedAcrossReachAngle } from './wrappedRepl
 import type { SimulationBuildOptions, SimulationGrid, SimulationReplayItem, SimulationResult } from './types'
 
 // ── Move-Stream Packing & Strip Bbox Binning ────────────────────────────────
-
-function sameTaperedBall(a?: TaperedBallProfile, b?: TaperedBallProfile): boolean {
-  if (a === b) return true
-  if (!a || !b) return false
-  return a.outerRadius === b.outerRadius && a.tipRadius === b.tipRadius
-    && a.taperAngle === b.taperAngle && a.cuttingLength === b.cuttingLength
-}
 
 function sameBowlTray(a?: BowlTrayGeometry, b?: BowlTrayGeometry): boolean {
   if (a === b) return true
@@ -103,11 +95,8 @@ function packReplayItems(
     for (let idx = 0; idx < tools.length; idx += 1) {
       const existing = tools[idx]
       if (
-        existing.toolType === item.toolType
-        && existing.toolRadius === item.toolRadius
-        && existing.vBitAngle === item.vBitAngle
+        sameMoveTableTool(existing, item)
         && sameBowlTray(existing.bowlTray, item.bowlTray)
-        && sameTaperedBall(existing.taperedBall, item.taperedBall)
       ) {
         return idx
       }

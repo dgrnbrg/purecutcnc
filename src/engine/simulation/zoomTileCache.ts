@@ -39,11 +39,15 @@ import {
   getCachedZoomDepthFormat,
   setCachedZoomDepthFormat,
 } from './gpuProgramCache'
-import { MOVE_TABLE_MAX_TOOLS, MOVE_TABLE_STRIDE, WINNER_NONE } from './moveTable'
+import {
+  MOVE_TABLE_MAX_TOOLS,
+  WINNER_NONE,
+  packMoveTableTextureData,
+} from './moveTable'
 import type { TileSegmentArena } from './tileSegmentArena'
 import type { DirtyRegion, SimulationGrid } from './types'
 import { MOVE_TABLE_TEXTURE_MAX_ROWS, MOVE_TABLE_TEXTURE_WIDTH } from './winnerShader'
-import { moveToolAuxUniform, moveToolUniform, type WinnerShading } from './winnerShading'
+import { moveToolAuxUniform, moveToolUniform, packToolsFlat, type WinnerShading } from './winnerShading'
 import {
   ZOOM_TILE_CELLS,
   ZOOM_TILE_DEPTH_SEED_FRAGMENT_GLSL,
@@ -548,15 +552,7 @@ export function createZoomTileCache(
   const sharedMoveTableTex = options.winnerShading?.uniforms.uMoveTable?.value as THREE.Texture | undefined
   let tableData: Float32Array | null = null
   const getTableData = (): Float32Array => {
-    if (tableData) return tableData
-    const neededFloats = tableRows * MOVE_TABLE_TEXTURE_WIDTH * 4
-    if (table.data.length >= neededFloats) {
-      tableData = table.data.subarray(0, neededFloats)
-    } else {
-      const padded = new Float32Array(neededFloats)
-      padded.set(table.data.subarray(0, table.count * MOVE_TABLE_STRIDE))
-      tableData = padded
-    }
+    if (!tableData) tableData = packMoveTableTextureData(table, MOVE_TABLE_TEXTURE_WIDTH).data
     return tableData
   }
 
@@ -590,18 +586,7 @@ export function createZoomTileCache(
 
   const toolUniforms = Array.from({ length: MOVE_TABLE_MAX_TOOLS }, (_, slot) => moveToolUniform(table.tools[slot]))
   const toolAuxUniforms = Array.from({ length: MOVE_TABLE_MAX_TOOLS }, (_, slot) => moveToolAuxUniform(table.tools[slot]))
-  const toolFlatVec4 = new Float32Array(MOVE_TABLE_MAX_TOOLS * 4)
-  const toolAuxFlatVec4 = new Float32Array(MOVE_TABLE_MAX_TOOLS * 4)
-  for (let i = 0; i < MOVE_TABLE_MAX_TOOLS; i += 1) {
-    toolFlatVec4[i * 4] = toolUniforms[i].x
-    toolFlatVec4[i * 4 + 1] = toolUniforms[i].y
-    toolFlatVec4[i * 4 + 2] = toolUniforms[i].z
-    toolFlatVec4[i * 4 + 3] = toolUniforms[i].w
-    toolAuxFlatVec4[i * 4] = toolAuxUniforms[i].x
-    toolAuxFlatVec4[i * 4 + 1] = toolAuxUniforms[i].y
-    toolAuxFlatVec4[i * 4 + 2] = toolAuxUniforms[i].z
-    toolAuxFlatVec4[i * 4 + 3] = toolAuxUniforms[i].w
-  }
+  const { flat: toolFlatVec4, auxFlat: toolAuxFlatVec4 } = packToolsFlat(table.tools)
 
   // Probe FBO completeness with R32F + R32UI + DEPTH_COMPONENT32F (fallback DEPTH_COMPONENT24).
   const allocateTileTextures = (): { heightTex: WebGLTexture; winnerTex: WebGLTexture } | null => {

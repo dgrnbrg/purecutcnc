@@ -28,7 +28,7 @@
 
 import * as THREE from 'three'
 import { uploadTextureRegion } from './gpuMesh'
-import { MOVE_TABLE_MAX_TOOLS, MOVE_TABLE_STRIDE, type MoveTableTool } from './moveTable'
+import { MOVE_TABLE_MAX_TOOLS, packMoveTableTextureData, type MoveTableTool } from './moveTable'
 import type { DirtyRegion, SimulationGrid } from './types'
 import { MOVE_TABLE_TEXTURE_MAX_ROWS, MOVE_TABLE_TEXTURE_WIDTH } from './winnerShader'
 
@@ -91,6 +91,30 @@ export function packMoveToolAuxTuple(tool: MoveTableTool | undefined): [number, 
   return [1e30, tool.toolRadius, 0, 0]
 }
 
+export function packToolsFlat(tools: readonly MoveTableTool[]): {
+  flat: Float32Array
+  auxFlat: Float32Array
+  maxRadius: number
+} {
+  const flat = new Float32Array(MOVE_TABLE_MAX_TOOLS * 4)
+  const auxFlat = new Float32Array(MOVE_TABLE_MAX_TOOLS * 4)
+  let maxRadius = 0
+  for (let i = 0; i < MOVE_TABLE_MAX_TOOLS; i += 1) {
+    const [c, r, s, tip] = packMoveToolUniformTuple(tools[i])
+    flat[i * 4] = c
+    flat[i * 4 + 1] = r
+    flat[i * 4 + 2] = s
+    flat[i * 4 + 3] = tip
+    const [cutLen, fluteTop, z, w] = packMoveToolAuxTuple(tools[i])
+    auxFlat[i * 4] = cutLen
+    auxFlat[i * 4 + 1] = fluteTop
+    auxFlat[i * 4 + 2] = z
+    auxFlat[i * 4 + 3] = w
+    if (r > maxRadius) maxRadius = r
+  }
+  return { flat, auxFlat, maxRadius: Math.max(maxRadius, 1e-4) }
+}
+
 /**
  * The tool slot's shader profile:
  * (code, radius, V-bit/cone inverse slope, tapered-ball tip radius).
@@ -131,14 +155,7 @@ export function createWinnerShading(grid: SimulationGrid, options: CreateWinnerS
   let tableTexture: THREE.Texture | null = options.externalMoveTableTexture ?? null
   let ownsTableTexture = false
   if (!tableTexture) {
-    const needed = rows * MOVE_TABLE_TEXTURE_WIDTH * 4
-    let tableData: Float32Array
-    if (table.data.length >= needed) {
-      tableData = table.data.subarray(0, needed)
-    } else {
-      tableData = new Float32Array(needed)
-      tableData.set(table.data.subarray(0, table.count * MOVE_TABLE_STRIDE))
-    }
+    const { data: tableData } = packMoveTableTextureData(table, MOVE_TABLE_TEXTURE_WIDTH)
     const cpuTableTex = new THREE.DataTexture(tableData, MOVE_TABLE_TEXTURE_WIDTH, rows, THREE.RGBAFormat, THREE.FloatType)
     cpuTableTex.minFilter = THREE.NearestFilter
     cpuTableTex.magFilter = THREE.NearestFilter

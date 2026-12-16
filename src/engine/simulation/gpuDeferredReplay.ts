@@ -42,6 +42,7 @@ import {
   createMoveTable,
   moveTableToolSlot,
   reserveMoveTable,
+  sameMoveTableTool,
   type MoveTableTool,
 } from './moveTable'
 import { replayItemsIntoGrid } from './replay'
@@ -65,18 +66,6 @@ interface GpuDeferredMeta {
 
 const deferredMeta = new WeakMap<SimulationGrid, GpuDeferredMeta>()
 
-function sameToolDescriptor(a: MoveTableTool, b: SimulationReplayItem): boolean {
-  if (a.toolType !== b.toolType || a.toolRadius !== b.toolRadius || a.vBitAngle !== b.vBitAngle) {
-    return false
-  }
-  if (a.taperedBall === b.taperedBall) return true
-  if (!a.taperedBall || !b.taperedBall) return false
-  return a.taperedBall.outerRadius === b.taperedBall.outerRadius
-    && a.taperedBall.tipRadius === b.taperedBall.tipRadius
-    && a.taperedBall.taperAngle === b.taperedBall.taperAngle
-    && a.taperedBall.cuttingLength === b.taperedBall.cuttingLength
-}
-
 function collectEligibleMoveSummary(
   items: readonly SimulationReplayItem[],
 ): { moveCount: number; tools: MoveTableTool[] } | null {
@@ -88,7 +77,7 @@ function collectEligibleMoveSummary(
     if (item.toolType === 'bowl_tray' || item.toolType === 'point_roundover') {
       return null
     }
-    if (!tools.some((entry) => sameToolDescriptor(entry, item))) {
+    if (!tools.some((entry) => sameMoveTableTool(entry, item))) {
       tools.push({
         toolType: item.toolType,
         toolRadius: item.toolRadius,

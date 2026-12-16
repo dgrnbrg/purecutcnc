@@ -217,7 +217,7 @@ function flatRoundBarSurfaceZ(flatRoundBar: FlatRoundBarDescriptor, distance: nu
  */
 export function seedFlatRoundBarTopZ(
   topZ: Float32Array,
-  spec: SimulationGridSpec,
+  spec: Pick<SimulationGrid, 'cols' | 'rows' | 'originX' | 'originY' | 'cellSize' | 'stockBottomZ'>,
   flatRoundBar: FlatRoundBarDescriptor,
 ): void {
   const acrossOrigin = flatRoundBar.axis === 'x' ? spec.originY : spec.originX

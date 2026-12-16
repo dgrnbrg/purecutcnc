@@ -41,14 +41,16 @@
 import { effectiveFeed } from '../toolpaths/feed'
 import type { ToolpathMove } from '../toolpaths/types'
 import { EDGE_CROSSING_STRIDE } from './edgeCrossings'
+import { seedFlatRoundBarTopZ } from './grid'
 import {
   MOVE_TABLE_MAX_TOOLS,
-  MOVE_TABLE_STRIDE,
   WINNER_NONE,
   WINNER_UNKNOWN,
   appendMoveTableEntry,
   extendMoveTable,
   moveTableToolSlot,
+  packMoveTableTextureData,
+  sameMoveTableTool,
   type MoveTableTool,
   type SimulationMoveTable,
 } from './moveTable'
@@ -60,6 +62,7 @@ import {
   type PlaybackPose,
   type PlaybackToolInfo,
 } from './playback'
+import { computeSimulationStatsFromBuffer } from './replayKernel'
 import { SHALLOW_SLOPE_CELLS } from './stepThreshold'
 import type {
   FlatRoundBarDescriptor,
@@ -67,6 +70,9 @@ import type {
   SimulationStats,
 } from './types'
 import {
+  ENCODE_WINNER_DEPTH_GLSL,
+  FULLSCREEN_QUAD_VS_GLSL,
+  MOVE_CUT_UNPACK_GLSL,
   MOVE_TABLE_LOOKUP_GLSL,
   MOVE_TABLE_MAX_MOVES,
   MOVE_TABLE_TEXTURE_MAX_ROWS,
@@ -82,7 +88,7 @@ import {
   markVerifiedFboConfig,
   type CachedGlProgram,
 } from './gpuProgramCache'
-import { packMoveToolAuxTuple, packMoveToolUniformTuple } from './winnerShading'
+import { packMoveToolAuxTuple, packMoveToolUniformTuple, packToolsFlat } from './winnerShading'
 
 export {
   MOVE_TABLE_MAX_MOVES,
@@ -218,22 +224,7 @@ export function buildFlatRoundBarSeedTopZ(
   flatRoundBar: FlatRoundBarDescriptor,
 ): Float32Array {
   const out = new Float32Array(grid.cols * grid.rows)
-  const rSq = flatRoundBar.radius * flatRoundBar.radius
-  const acrossOrigin = flatRoundBar.axis === 'x' ? grid.originY : grid.originX
-  const acrossCount = flatRoundBar.axis === 'x' ? grid.rows : grid.cols
-  const acrossHeights = new Float32Array(acrossCount)
-  for (let across = 0; across < acrossCount; across += 1) {
-    const coord = acrossOrigin + (across + 0.5) * grid.cellSize
-    const d = coord - flatRoundBar.centre
-    const dSq = d * d
-    acrossHeights[across] = dSq >= rSq ? grid.stockBottomZ : flatRoundBar.pivot + Math.sqrt(rSq - dSq)
-  }
-  for (let row = 0; row < grid.rows; row += 1) {
-    for (let col = 0; col < grid.cols; col += 1) {
-      const across = flatRoundBar.axis === 'x' ? row : col
-      out[row * grid.cols + col] = acrossHeights[across]
-    }
-  }
+  seedFlatRoundBarTopZ(out, grid, flatRoundBar)
   return out
 }
 
@@ -253,18 +244,6 @@ export interface GpuSimulationEligibilityResult {
   readonly minExt: number
   readonly maxExt: number
   readonly renderer: string | null
-}
-
-function sameMoveTableTool(a: MoveTableTool, b: MoveTableTool): boolean {
-  if (a.toolType !== b.toolType || a.toolRadius !== b.toolRadius || a.vBitAngle !== b.vBitAngle) {
-    return false
-  }
-  if (a.taperedBall === b.taperedBall) return true
-  if (!a.taperedBall || !b.taperedBall) return false
-  return a.taperedBall.outerRadius === b.taperedBall.outerRadius
-    && a.taperedBall.tipRadius === b.taperedBall.tipRadius
-    && a.taperedBall.taperAngle === b.taperedBall.taperAngle
-    && a.taperedBall.cuttingLength === b.taperedBall.cuttingLength
 }
 
 function findToolSlotReadonly(tools: readonly MoveTableTool[], tool: MoveTableTool): number {
@@ -455,7 +434,7 @@ const MOVE_QUAD_VS_GLSL = /* glsl */ `#version 300 es
   }
 `
 
-const PASS1_CUT_BLEND_FS_GLSL = /* glsl */ `#version 300 es
+const GPU_REPLAY_MOVE_FS_PROLOGUE_GLSL = /* glsl */ `#version 300 es
   precision highp float;
   precision highp int;
 
@@ -470,40 +449,28 @@ const PASS1_CUT_BLEND_FS_GLSL = /* glsl */ `#version 300 es
   uniform float uStockBottomZ;
 
   flat in int vMoveIndex;
-  out float outTopZ;
 
   ${MOVE_TABLE_LOOKUP_GLSL}
   ${WINNER_CUT_GLSL}
+  ${MOVE_CUT_UNPACK_GLSL}
+`
+
+const PASS1_CUT_BLEND_FS_GLSL = /* glsl */ `${GPU_REPLAY_MOVE_FS_PROLOGUE_GLSL}
+  out float outTopZ;
 
   void main() {
     if (vMoveIndex < 0 || vMoveIndex > uMoveCurrent) discard;
     ivec2 cell = clamp(ivec2(floor(gl_FragCoord.xy)), ivec2(0), uGridSize - ivec2(1));
-    float px = uOrigin.x + (float(cell.x) + 0.5) * uCellSize;
-    float py = uOrigin.y + (float(cell.y) + 0.5) * uCellSize;
+    vec2 pos = uOrigin + (vec2(cell) + 0.5) * uCellSize;
 
-    vec4 from = moveTableTexel(2 * vMoveIndex);
-    vec4 to = moveTableTexel(2 * vMoveIndex + 1);
-    int slot = clamp(int(from.w + 0.5), 0, ${MOVE_TABLE_MAX_TOOLS - 1});
-    vec4 tool = uMoveTools[slot];
-    vec4 aux = uMoveToolAux[slot];
-    float maxT = vMoveIndex == uMoveCurrent ? uMoveElapsed : 1.0;
-
-    float cut = winnerCutZAux(
-      from.x, from.y, from.z,
-      to.x, to.y, to.z,
-      tool.x, tool.y, tool.z, tool.w, aux.x, aux.y,
-      px, py, uStockBottomZ, maxT
-    );
+    vec4 from;
+    vec4 to;
+    vec4 tool;
+    vec4 aux;
+    float maxT;
+    float cut = evalMoveCutAt(vMoveIndex, pos, uStockBottomZ, from, to, tool, aux, maxT);
     if (cut >= ${(WINNER_NO_CUT * 0.5).toExponential()}) discard;
     outTopZ = cut;
-  }
-`
-
-const FULLSCREEN_QUAD_VS_GLSL = /* glsl */ `#version 300 es
-  precision highp float;
-  in vec2 aCorner;
-  void main() {
-    gl_Position = vec4(aCorner * 2.0 - 1.0, 0.0, 1.0);
   }
 `
 
@@ -525,6 +492,7 @@ const PASS2_SEED_DEPTH_FS_GLSL = /* glsl */ `#version 300 es
 
   ${MOVE_TABLE_LOOKUP_GLSL}
   ${WINNER_CUT_GLSL}
+  ${ENCODE_WINNER_DEPTH_GLSL}
 
   void main() {
     ivec2 cell = clamp(ivec2(floor(gl_FragCoord.xy)), ivec2(0), uGridSize - ivec2(1));
@@ -540,44 +508,23 @@ const PASS2_SEED_DEPTH_FS_GLSL = /* glsl */ `#version 300 es
       return;
     }
     int entry = int(winner);
-    float px = uOrigin.x + (float(cell.x) + 0.5) * uCellSize;
-    float py = uOrigin.y + (float(cell.y) + 0.5) * uCellSize;
+    vec2 pos = uOrigin + (vec2(cell) + 0.5) * uCellSize;
     vec4 from = moveTableTexel(2 * entry);
     vec4 to = moveTableTexel(2 * entry + 1);
     vec4 tool = uMoveTools[clamp(int(from.w + 0.5), 0, ${MOVE_TABLE_MAX_TOOLS - 1})];
     float maxT = entry == uPrevMoveCurrent ? uPrevMoveElapsed : 1.0;
-    float txy = winnerMoveT(from.x, from.y, to.x, to.y, px, py, maxT);
-    vec2 closest = from.xy + (to.xy - from.xy) * txy;
-    float reach = max(0.0, tool.y - length(vec2(px, py) - closest));
-    float normMargin = clamp(reach / max(uMaxToolRadius, 1e-6), 0.0, 1.0);
-    uint marginBand = uint(clamp(floor(normMargin * 7.9999), 0.0, 7.0));
-    uint packed = 0x3e800000u + ((7u - marginBand) << 21u) + (winner & 0x1fffffu);
-    gl_FragDepth = uintBitsToFloat(packed);
+    gl_FragDepth = encodeWinnerDepth(from.xy, to.xy, tool.y, pos, maxT, uMaxToolRadius, winner);
   }
 `
 
-const PASS2_WINNERS_FS_GLSL = /* glsl */ `#version 300 es
-  precision highp float;
-  precision highp int;
-
+const PASS2_WINNERS_FS_GLSL = /* glsl */ `${GPU_REPLAY_MOVE_FS_PROLOGUE_GLSL}
   uniform highp sampler2D uTopZ;
   uniform highp sampler2D uInitialTopZ;
-  uniform highp sampler2D uMoveTable;
-  uniform vec4 uMoveTools[${MOVE_TABLE_MAX_TOOLS}];
-  uniform vec4 uMoveToolAux[${MOVE_TABLE_MAX_TOOLS}];
-  uniform int uMoveCurrent;
-  uniform float uMoveElapsed;
-  uniform vec2 uOrigin;
-  uniform float uCellSize;
-  uniform ivec2 uGridSize;
-  uniform float uStockBottomZ;
   uniform float uMaxToolRadius;
 
-  flat in int vMoveIndex;
   layout(location = 0) out uint outWinner;
 
-  ${MOVE_TABLE_LOOKUP_GLSL}
-  ${WINNER_CUT_GLSL}
+  ${ENCODE_WINNER_DEPTH_GLSL}
 
   void main() {
     if (vMoveIndex < 0 || vMoveIndex > uMoveCurrent) discard;
@@ -586,57 +533,26 @@ const PASS2_WINNERS_FS_GLSL = /* glsl */ `#version 300 es
     float finalZ = texelFetch(uTopZ, cell, 0).r;
     if (initZ <= uStockBottomZ || finalZ >= initZ - 1e-6) discard;
 
-    float px = uOrigin.x + (float(cell.x) + 0.5) * uCellSize;
-    float py = uOrigin.y + (float(cell.y) + 0.5) * uCellSize;
-
-    vec4 from = moveTableTexel(2 * vMoveIndex);
-    vec4 to = moveTableTexel(2 * vMoveIndex + 1);
-    int slot = clamp(int(from.w + 0.5), 0, ${MOVE_TABLE_MAX_TOOLS - 1});
-    vec4 tool = uMoveTools[slot];
-    vec4 aux = uMoveToolAux[slot];
-    float maxT = vMoveIndex == uMoveCurrent ? uMoveElapsed : 1.0;
-
-    float cut = winnerCutZAux(
-      from.x, from.y, from.z,
-      to.x, to.y, to.z,
-      tool.x, tool.y, tool.z, tool.w, aux.x, aux.y,
-      px, py, uStockBottomZ, maxT
-    );
+    vec2 pos = uOrigin + (vec2(cell) + 0.5) * uCellSize;
+    vec4 from;
+    vec4 to;
+    vec4 tool;
+    vec4 aux;
+    float maxT;
+    float cut = evalMoveCutAt(vMoveIndex, pos, uStockBottomZ, from, to, tool, aux, maxT);
     float tol = max(1e-5, abs(finalZ) * 1e-5);
     if (cut >= ${(WINNER_NO_CUT * 0.5).toExponential()} || cut > finalZ + tol) discard;
 
-    float txy = winnerMoveT(from.x, from.y, to.x, to.y, px, py, maxT);
-    vec2 closest = from.xy + (to.xy - from.xy) * txy;
-    float reach = max(0.0, tool.y - length(vec2(px, py) - closest));
-    float normMargin = clamp(reach / max(uMaxToolRadius, 1e-6), 0.0, 1.0);
-    uint marginBand = uint(clamp(floor(normMargin * 7.9999), 0.0, 7.0));
-    uint packed = 0x3e800000u + ((7u - marginBand) << 21u) + (uint(vMoveIndex) & 0x1fffffu);
-    gl_FragDepth = uintBitsToFloat(packed);
+    gl_FragDepth = encodeWinnerDepth(from.xy, to.xy, tool.y, pos, maxT, uMaxToolRadius, uint(vMoveIndex));
     outWinner = uint(vMoveIndex);
   }
 `
 
-const PASS3_CROSSINGS_FS_GLSL = /* glsl */ `#version 300 es
-  precision highp float;
-  precision highp int;
-
+const PASS3_CROSSINGS_FS_GLSL = /* glsl */ `${GPU_REPLAY_MOVE_FS_PROLOGUE_GLSL}
   uniform highp sampler2D uTopZ;
-  uniform highp sampler2D uMoveTable;
-  uniform vec4 uMoveTools[${MOVE_TABLE_MAX_TOOLS}];
-  uniform vec4 uMoveToolAux[${MOVE_TABLE_MAX_TOOLS}];
-  uniform int uMoveCurrent;
-  uniform float uMoveElapsed;
-  uniform vec2 uOrigin;
-  uniform float uCellSize;
-  uniform ivec2 uGridSize;
-  uniform float uStockBottomZ;
   uniform int uAxis;
 
-  flat in int vMoveIndex;
   layout(location = 0) out vec4 outCrossings;
-
-  ${MOVE_TABLE_LOOKUP_GLSL}
-  ${WINNER_CUT_GLSL}
 
   void main() {
     if (vMoveIndex < 0 || vMoveIndex > uMoveCurrent) discard;
@@ -660,19 +576,12 @@ const PASS3_CROSSINGS_FS_GLSL = /* glsl */ `#version 300 es
     vec2 posA = uOrigin + (vec2(cellA) + 0.5) * uCellSize;
     vec2 posN = uOrigin + (vec2(cellN) + 0.5) * uCellSize;
 
-    vec4 from = moveTableTexel(2 * vMoveIndex);
-    vec4 to = moveTableTexel(2 * vMoveIndex + 1);
-    int slot = clamp(int(from.w + 0.5), 0, ${MOVE_TABLE_MAX_TOOLS - 1});
-    vec4 tool = uMoveTools[slot];
-    vec4 aux = uMoveToolAux[slot];
-    float maxT = vMoveIndex == uMoveCurrent ? uMoveElapsed : 1.0;
-
-    float cutA = winnerCutZAux(
-      from.x, from.y, from.z,
-      to.x, to.y, to.z,
-      tool.x, tool.y, tool.z, tool.w, aux.x, aux.y,
-      posA.x, posA.y, uStockBottomZ, maxT
-    );
+    vec4 from;
+    vec4 to;
+    vec4 tool;
+    vec4 aux;
+    float maxT;
+    float cutA = evalMoveCutAt(vMoveIndex, posA, uStockBottomZ, from, to, tool, aux, maxT);
     float tol = max(1e-5, abs(hLow) * 1e-5);
     if (cutA >= ${(WINNER_NO_CUT * 0.5).toExponential()} || cutA > hLow + tol) discard;
 
@@ -922,41 +831,6 @@ function restoreDefaultGlState(gl: WebGL2RenderingContext, onResetGlState?: () =
   onResetGlState?.()
 }
 
-function buildMoveTableUploadData(table: SimulationMoveTable): { data: Float32Array; rows: number } {
-  const rows = Math.max(1, Math.ceil((table.count * 2) / MOVE_TABLE_TEXTURE_WIDTH))
-  const needed = rows * MOVE_TABLE_TEXTURE_WIDTH * 4
-  if (table.data.length >= needed) {
-    return { data: table.data.subarray(0, needed), rows }
-  }
-  const data = new Float32Array(needed)
-  data.set(table.data.subarray(0, table.count * MOVE_TABLE_STRIDE))
-  return { data, rows }
-}
-
-function packToolsFlat(tools: readonly MoveTableTool[]): {
-  flat: Float32Array
-  auxFlat: Float32Array
-  maxRadius: number
-} {
-  const flat = new Float32Array(MOVE_TABLE_MAX_TOOLS * 4)
-  const auxFlat = new Float32Array(MOVE_TABLE_MAX_TOOLS * 4)
-  let maxRadius = 0
-  for (let i = 0; i < MOVE_TABLE_MAX_TOOLS; i += 1) {
-    const [c, r, s, tip] = encodeMoveToolVec4(tools[i])
-    flat[i * 4] = c
-    flat[i * 4 + 1] = r
-    flat[i * 4 + 2] = s
-    flat[i * 4 + 3] = tip
-    const [cutLen, fluteTop, z, w] = encodeMoveToolAuxVec4(tools[i])
-    auxFlat[i * 4] = cutLen
-    auxFlat[i * 4 + 1] = fluteTop
-    auxFlat[i * 4 + 2] = z
-    auxFlat[i * 4 + 3] = w
-    if (r > maxRadius) maxRadius = r
-  }
-  return { flat, auxFlat, maxRadius: Math.max(maxRadius, 1e-4) }
-}
-
 /**
  * Create a self-contained WebGL2 GPU simulation replay session for `grid` + `moveTable`.
  * Returns `null` cleanly if WebGL2 capabilities or FBO completeness fail.
@@ -1076,7 +950,7 @@ export function createGpuReplaySession(
       ? res.createTexture2D(gl, cols + 1, rows + 1, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, null)
       : null
 
-    const tableUpload = buildMoveTableUploadData(table)
+    const tableUpload = packMoveTableTextureData(table, MOVE_TABLE_TEXTURE_WIDTH)
     let moveTableRows = tableUpload.rows
     const moveTableTex = res.createTexture2D(
       gl,
@@ -1125,37 +999,30 @@ export function createGpuReplaySession(
 
     const fboConfigKey = `${hasWinners}:${Boolean(outlineProgram)}`
     const needFboCheck = !hasVerifiedFboConfig(gl, fboConfigKey)
-    const isFboComplete = (): boolean =>
-      !needFboCheck || gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE
-
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fboPass1)
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, topZTex, 0)
-    if (!isFboComplete()) return abortSetup()
-
-    if (fboDepthSeed) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, fboDepthSeed)
-      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRbo)
-      gl.drawBuffers([gl.NONE])
-      if (!isFboComplete()) return abortSetup()
+    const bindAndVerifyFbo = (
+      fbo: WebGLFramebuffer,
+      colorTex: WebGLTexture | null,
+      depthAttachment: WebGLRenderbuffer | null = null,
+      drawNone = false,
+    ): boolean => {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
+      if (colorTex) {
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, colorTex, 0)
+      }
+      if (depthAttachment) {
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthAttachment)
+      }
+      if (drawNone) {
+        gl.drawBuffers([gl.NONE])
+      }
+      return !needFboCheck || gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE
     }
 
-    if (fboPass2 && winnersTex) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, fboPass2)
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, winnersTex, 0)
-      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRbo)
-      if (!isFboComplete()) return abortSetup()
-    }
-
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fboPass3)
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, edgeCrossingsTex, 0)
-    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRbo)
-    if (!isFboComplete()) return abortSetup()
-
-    if (fboOutline && outlineCornersTex) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, fboOutline)
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, outlineCornersTex, 0)
-      if (!isFboComplete()) return abortSetup()
-    }
+    if (!bindAndVerifyFbo(fboPass1, topZTex)) return abortSetup()
+    if (fboDepthSeed && !bindAndVerifyFbo(fboDepthSeed, null, depthRbo, true)) return abortSetup()
+    if (fboPass2 && winnersTex && !bindAndVerifyFbo(fboPass2, winnersTex, depthRbo)) return abortSetup()
+    if (!bindAndVerifyFbo(fboPass3, edgeCrossingsTex, depthRbo)) return abortSetup()
+    if (fboOutline && outlineCornersTex && !bindAndVerifyFbo(fboOutline, outlineCornersTex)) return abortSetup()
 
     if (needFboCheck) {
       markVerifiedFboConfig(gl, fboConfigKey)
@@ -1166,30 +1033,29 @@ export function createGpuReplaySession(
       gl.bindFramebuffer(gl.FRAMEBUFFER, fboCopy)
       gl.disable(gl.SCISSOR_TEST)
       gl.colorMask(true, true, true, true)
+      const clearTextureColor = (tex: WebGLTexture, clearFn: () => void): void => {
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0)
+        clearFn()
+      }
       if (!initialUpload || !seedUpload) {
         const stockTopVec = new Float32Array([grid.stockTopZ, 0, 0, 1])
-        const clearFloatTex = (tex: WebGLTexture): void => {
-          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0)
-          gl.clearBufferfv(gl.COLOR, 0, stockTopVec)
-        }
-        if (!initialUpload) clearFloatTex(initialTopZTex)
+        const clearStockTop = () => gl.clearBufferfv(gl.COLOR, 0, stockTopVec)
+        if (!initialUpload) clearTextureColor(initialTopZTex, clearStockTop)
         if (!seedUpload) {
-          clearFloatTex(baseTopZTex)
-          clearFloatTex(topZTex)
-          clearFloatTex(prevTopZTex)
+          clearTextureColor(baseTopZTex, clearStockTop)
+          clearTextureColor(topZTex, clearStockTop)
+          clearTextureColor(prevTopZTex, clearStockTop)
         }
       }
       if (hasWinners && !initialWinnerUpload && baseWinnersTex && winnersTex) {
-        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, baseWinnersTex, 0)
-        gl.clearBufferuiv(gl.COLOR, 0, CLEAR_WINNER_NONE)
-        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, winnersTex, 0)
-        gl.clearBufferuiv(gl.COLOR, 0, CLEAR_WINNER_NONE)
+        const clearWinner = () => gl.clearBufferuiv(gl.COLOR, 0, CLEAR_WINNER_NONE)
+        clearTextureColor(baseWinnersTex, clearWinner)
+        clearTextureColor(winnersTex, clearWinner)
       }
       if (!seedCrossings) {
-        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, baseCrossingsTex, 0)
-        gl.clearBufferfv(gl.COLOR, 0, CLEAR_ZERO_VEC4)
-        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, edgeCrossingsTex, 0)
-        gl.clearBufferfv(gl.COLOR, 0, CLEAR_ZERO_VEC4)
+        const clearZero = () => gl.clearBufferfv(gl.COLOR, 0, CLEAR_ZERO_VEC4)
+        clearTextureColor(baseCrossingsTex, clearZero)
+        clearTextureColor(edgeCrossingsTex, clearZero)
       }
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0)
     }
@@ -1300,6 +1166,25 @@ export function createGpuReplaySession(
       gl.bindVertexArray(null)
     }
 
+    const bindTextureUnit = (
+      unit: number,
+      tex: WebGLTexture,
+      prog?: CachedGlProgram,
+      uniformName?: string,
+    ): void => {
+      gl.activeTexture(gl.TEXTURE0 + unit)
+      gl.bindTexture(gl.TEXTURE_2D, tex)
+      if (prog && uniformName) {
+        gl.uniform1i(prog.getUniformLocation(uniformName), unit)
+      }
+    }
+
+    const drawFullscreenQuad = (): void => {
+      gl.bindVertexArray(vao)
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+      gl.bindVertexArray(null)
+    }
+
     const updateOutlineCorners = (): void => {
       if (disposed || !outlineProgram || !fboOutline) return
       gl.bindFramebuffer(gl.FRAMEBUFFER, fboOutline)
@@ -1309,17 +1194,11 @@ export function createGpuReplaySession(
       gl.disable(gl.SCISSOR_TEST)
       gl.colorMask(true, true, true, true)
       gl.useProgram(outlineProgram.program)
-      gl.activeTexture(gl.TEXTURE0)
-      gl.bindTexture(gl.TEXTURE_2D, topZTex)
-      gl.uniform1i(outlineProgram.getUniformLocation('uHeightfield'), 0)
-      gl.activeTexture(gl.TEXTURE1)
-      gl.bindTexture(gl.TEXTURE_2D, edgeCrossingsTex)
-      gl.uniform1i(outlineProgram.getUniformLocation('uEdgeCrossings'), 1)
+      bindTextureUnit(0, topZTex, outlineProgram, 'uHeightfield')
+      bindTextureUnit(1, edgeCrossingsTex, outlineProgram, 'uEdgeCrossings')
       gl.uniform1f(outlineProgram.getUniformLocation('uStockBottomZ'), grid.stockBottomZ)
       gl.uniform1f(outlineProgram.getUniformLocation('uCellSize'), grid.cellSize)
-      gl.bindVertexArray(vao)
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
-      gl.bindVertexArray(null)
+      drawFullscreenQuad()
       restoreDefaultGlState(gl, options.onResetGlState)
     }
 
@@ -1373,8 +1252,7 @@ export function createGpuReplaySession(
       gl.blendFunc(gl.ONE, gl.ONE)
 
       gl.useProgram(pass1Program.program)
-      gl.activeTexture(gl.TEXTURE0)
-      gl.bindTexture(gl.TEXTURE_2D, moveTableTex)
+      bindTextureUnit(0, moveTableTex)
       gl.uniform1f(pass1Program.getUniformLocation('uStockBottomZ'), grid.stockBottomZ)
       drawMoveRange(pass1Program, startIdx, clampedTarget, clampedTarget, clampedFrac, 1)
 
@@ -1389,18 +1267,10 @@ export function createGpuReplaySession(
           gl.colorMask(false, false, false, false)
           gl.depthFunc(gl.ALWAYS)
           gl.useProgram(pass2SeedProgram.program)
-          gl.activeTexture(gl.TEXTURE0)
-          gl.bindTexture(gl.TEXTURE_2D, prevTopZTex)
-          gl.uniform1i(pass2SeedProgram.getUniformLocation('uPrevTopZ'), 0)
-          gl.activeTexture(gl.TEXTURE1)
-          gl.bindTexture(gl.TEXTURE_2D, topZTex)
-          gl.uniform1i(pass2SeedProgram.getUniformLocation('uTopZ'), 1)
-          gl.activeTexture(gl.TEXTURE2)
-          gl.bindTexture(gl.TEXTURE_2D, winnersTex)
-          gl.uniform1i(pass2SeedProgram.getUniformLocation('uWinners'), 2)
-          gl.activeTexture(gl.TEXTURE3)
-          gl.bindTexture(gl.TEXTURE_2D, moveTableTex)
-          gl.uniform1i(pass2SeedProgram.getUniformLocation('uMoveTable'), 3)
+          bindTextureUnit(0, prevTopZTex, pass2SeedProgram, 'uPrevTopZ')
+          bindTextureUnit(1, topZTex, pass2SeedProgram, 'uTopZ')
+          bindTextureUnit(2, winnersTex, pass2SeedProgram, 'uWinners')
+          bindTextureUnit(3, moveTableTex, pass2SeedProgram, 'uMoveTable')
           gl.uniform4fv(pass2SeedProgram.getUniformLocation('uMoveTools'), toolsState.flat)
           gl.uniform1i(pass2SeedProgram.getUniformLocation('uPrevMoveCurrent'), currentMoveIndex)
           gl.uniform1f(pass2SeedProgram.getUniformLocation('uPrevMoveElapsed'), currentMoveFraction)
@@ -1408,9 +1278,7 @@ export function createGpuReplaySession(
           gl.uniform1f(pass2SeedProgram.getUniformLocation('uCellSize'), grid.cellSize)
           gl.uniform2i(pass2SeedProgram.getUniformLocation('uGridSize'), cols, rows)
           gl.uniform1f(pass2SeedProgram.getUniformLocation('uMaxToolRadius'), toolsState.maxRadius)
-          gl.bindVertexArray(vao)
-          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
-          gl.bindVertexArray(null)
+          drawFullscreenQuad()
           for (let unit = 3; unit >= 0; unit -= 1) {
             gl.activeTexture(gl.TEXTURE0 + unit)
             gl.bindTexture(gl.TEXTURE_2D, null)
@@ -1424,14 +1292,9 @@ export function createGpuReplaySession(
 
         gl.depthFunc(gl.LESS)
         gl.useProgram(pass2Program.program)
-        gl.activeTexture(gl.TEXTURE0)
-        gl.bindTexture(gl.TEXTURE_2D, moveTableTex)
-        gl.activeTexture(gl.TEXTURE1)
-        gl.bindTexture(gl.TEXTURE_2D, topZTex)
-        gl.uniform1i(pass2Program.getUniformLocation('uTopZ'), 1)
-        gl.activeTexture(gl.TEXTURE2)
-        gl.bindTexture(gl.TEXTURE_2D, initialTopZTex)
-        gl.uniform1i(pass2Program.getUniformLocation('uInitialTopZ'), 2)
+        bindTextureUnit(0, moveTableTex)
+        bindTextureUnit(1, topZTex, pass2Program, 'uTopZ')
+        bindTextureUnit(2, initialTopZTex, pass2Program, 'uInitialTopZ')
         gl.uniform1f(pass2Program.getUniformLocation('uStockBottomZ'), grid.stockBottomZ)
         gl.uniform1f(pass2Program.getUniformLocation('uMaxToolRadius'), toolsState.maxRadius)
         drawMoveRange(pass2Program, startIdx, clampedTarget, clampedTarget, clampedFrac, 1)
@@ -1450,11 +1313,8 @@ export function createGpuReplaySession(
       }
 
       gl.useProgram(pass3Program.program)
-      gl.activeTexture(gl.TEXTURE0)
-      gl.bindTexture(gl.TEXTURE_2D, moveTableTex)
-      gl.activeTexture(gl.TEXTURE1)
-      gl.bindTexture(gl.TEXTURE_2D, topZTex)
-      gl.uniform1i(pass3Program.getUniformLocation('uTopZ'), 1)
+      bindTextureUnit(0, moveTableTex)
+      bindTextureUnit(1, topZTex, pass3Program, 'uTopZ')
       gl.uniform1f(pass3Program.getUniformLocation('uStockBottomZ'), grid.stockBottomZ)
 
       // East edges (R, G)
@@ -1758,7 +1618,7 @@ export function createGpuReplaySession(
         inFlightStats = null
         activeTable = nextTable
         toolsState = packToolsFlat(activeTable.tools)
-        const nextUpload = buildMoveTableUploadData(nextTable)
+        const nextUpload = packMoveTableTextureData(nextTable, MOVE_TABLE_TEXTURE_WIDTH)
         gl.activeTexture(gl.TEXTURE0)
         gl.bindTexture(gl.TEXTURE_2D, moveTableTex)
         gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
@@ -1825,21 +1685,15 @@ export function createGpuReplaySession(
           )
           if (!ok) return null
 
-          const baseline = statGrid.initialTopZ
-          let removedCellCount = 0
-          let minTopZ = statGrid.stockTopZ
-          let maxRemovedDepth = 0
-          for (let i = 0; i < count; i += 1) {
-            const z = readBuf[i * stride]
-            const start = baseline ? baseline[i] : statGrid.stockTopZ
-            const removed = start - z
-            if (removed > 1e-6) {
-              removedCellCount += 1
-              if (removed > maxRemovedDepth) maxRemovedDepth = removed
-            }
-            if (z < minTopZ) minTopZ = z
-          }
-          return { removedCellCount, minTopZ, maxRemovedDepth, processedMoveCount }
+          return computeSimulationStatsFromBuffer(
+            readBuf,
+            statGrid.initialTopZ,
+            statGrid.stockTopZ,
+            count,
+            processedMoveCount,
+            stride,
+            1e-6,
+          )
         })().finally(() => {
           if (inFlightStats?.version === versionAtStart) inFlightStats = null
         })

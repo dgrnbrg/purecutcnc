@@ -27,6 +27,9 @@
 import type { TaperedBallProfile } from '../../taperedBallGeometry'
 import type { ToolpathMove } from '../toolpaths/types'
 import type { SimulationReplayItem } from './types'
+import { MOVE_TABLE_MAX_TOOLS, MOVE_TABLE_TEXTURE_WIDTH } from './winnerShader'
+
+export { MOVE_TABLE_MAX_TOOLS }
 
 /** A cell no move has cut: the shader takes the stock top there. */
 export const WINNER_NONE = 0xffffffff
@@ -38,8 +41,6 @@ export const WINNER_NONE = 0xffffffff
 export const WINNER_UNKNOWN = 0xfffffffe
 /** Floats per move in `data`, and two RGBA texels on the GPU. */
 export const MOVE_TABLE_STRIDE = 8
-/** The most tool slots one table holds (the shader's uniform array size). */
-export const MOVE_TABLE_MAX_TOOLS = 8
 
 export interface MoveTableTool {
   toolType: SimulationReplayItem['toolType']
@@ -55,6 +56,27 @@ function sameTaperedBall(a?: TaperedBallProfile, b?: TaperedBallProfile): boolea
     && a.tipRadius === b.tipRadius
     && a.taperAngle === b.taperAngle
     && a.cuttingLength === b.cuttingLength
+}
+
+export function sameMoveTableTool(a: MoveTableTool, b: MoveTableTool): boolean {
+  return a.toolType === b.toolType
+    && a.toolRadius === b.toolRadius
+    && a.vBitAngle === b.vBitAngle
+    && sameTaperedBall(a.taperedBall, b.taperedBall)
+}
+
+export function packMoveTableTextureData(
+  table: SimulationMoveTable,
+  textureWidth = MOVE_TABLE_TEXTURE_WIDTH,
+): { data: Float32Array; rows: number } {
+  const rows = Math.max(1, Math.ceil((table.count * 2) / textureWidth))
+  const needed = rows * textureWidth * 4
+  if (table.data.length >= needed) {
+    return { data: table.data.subarray(0, needed), rows }
+  }
+  const data = new Float32Array(needed)
+  data.set(table.data.subarray(0, table.count * MOVE_TABLE_STRIDE))
+  return { data, rows }
 }
 
 export interface SimulationMoveTable {
@@ -89,11 +111,7 @@ export function extendMoveTable(source: SimulationMoveTable | undefined, extra: 
  * `MOVE_TABLE_MAX_TOOLS` other cutters; the caller then records no winners.
  */
 export function moveTableToolSlot(table: SimulationMoveTable, tool: MoveTableTool): number {
-  const found = table.tools.findIndex((entry) =>
-    entry.toolType === tool.toolType
-    && entry.toolRadius === tool.toolRadius
-    && entry.vBitAngle === tool.vBitAngle
-    && sameTaperedBall(entry.taperedBall, tool.taperedBall))
+  const found = table.tools.findIndex((entry) => sameMoveTableTool(entry, tool))
   if (found >= 0) return found
   if (table.tools.length >= MOVE_TABLE_MAX_TOOLS) return -1
   table.tools.push({
