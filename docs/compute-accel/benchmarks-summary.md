@@ -16,7 +16,7 @@ Equal-weighted averages (geometric mean in parentheses) across `ONLAY_10`, `JOIN
 | **`v2 04`** (+ Tiled CPU Sim & GPU Replay) | `7.30x` (`6.05x`) | `9.88x` (`7.43x`) | `3.90x` / `4.17x` |
 | **`v3 04`** (Pre-`v4` Clipper2 + peel lift) | `6.28x` (`5.67x`) | `8.58x` (`7.08x`) | `4.30x` / `4.70x` |
 | **`v4 04`** (Surgical regression & serial-wall pass) | `11.09x` (`10.82x`) | `15.77x` (`14.85x`) | `10.13x` / `12.40x` |
-| **`v5 04`** (Deferred ball-contact offload, parallel SAB heightmap & shared SoA; `ed1e0dbd` / Tier A+B `0597026b`) | **`12.07x`** (`11.69x`) | **`17.34x`** (`16.42x`) | **`11.10x` / `14.24x`** |
+| **`v5 04`** (Deferred ball-contact offload, parallel SAB heightmap & shared SoA; `ed1e0dbd` / Tier A+B `0597026b` / Tiers 1–4 `197a281f`) | **`12.07x`** (`11.69x`) | **`17.34x`** (`16.42x`) | **`11.10x` / `14.24x`** |
 | **`v5 04` vs. `v4 04`** *(Incremental delta)* | **`1.08x`** (`1.08x`) | **`1.11x`** (`1.11x`) | **`1.10x` / `1.15x`** |
 
 ---
@@ -41,22 +41,19 @@ Equal-weighted averages (geometric mean in parentheses) across `ONLAY_10`, `JOIN
 | **`ONLAY_01`** (`750k`) | **`15.15x` / `22.71x`** | `1.11x` / `1.14x` | Exact (`100%`) |
 | **Equal-Weighted Avg (Geom)** | **`12.07x` (`11.69x`) / `17.34x` (`16.42x`)** | **`1.08x` (`1.08x`) / `1.11x` (`1.11x`)** | **Exact (`100%`)** |
 
-### 3.1 Tier A + Tier B (`B1`–`B4`) Final `n = 5` Verification (`0597026b` vs. `73979309` & `00a068b6`, Apple M4 Max)
+### 3.1 Tiers 1–4 Final `n = 5` Verification (`197a281f` vs. `0597026b` & `73979309`, Apple M4 Max)
 
-Sequential uncontended `n = 5` verification of final Stream `04` (`0597026b`) against pre-simplification `73979309` and pre-Tier-A/B `00a068b6` confirmed **`100%` exact move-count parity** across all 4 CAM STLs and all `B1`–`B8` matrix workloads, **`100%` exact `gpuMinTopZ` parity**, and slightly faster overall CAM wall-time (`-2.44%` Cold / `-1.04%` Warm vs. `73979309`; `-1.37%` Cold / `-0.99%` Warm vs. `00a068b6`):
+Sequential uncontended `n = 5` verification of final Stream `04` (`197a281f`) against Tier A+B `0597026b` and pre-simplification `73979309` confirmed **`100%` exact move-count parity** across all 4 CAM STLs and all `B1`–`B8` matrix workloads, **`100%` exact `gpuMinTopZ` parity**, faster overall 4-STL CAM wall-time (`-2.08%` Cold / `-2.52%` Warm vs. `0597026b`; `-4.47%` Cold / `-3.54%` Warm vs. `73979309`), and faster WebGL2 GPU Replay (`-7.0%` to `-15.6%` vs. `0597026b`):
 
-| Workload (`n = 5`, M4 Max) | `0597026b` Median | Delta vs. `73979309` | Delta vs. `00a068b6` | Parity |
+| Workload (`n = 5`, M4 Max) | `197a281f` Median | Delta vs. `0597026b` | Delta vs. `73979309` | Parity |
 | :--- | :---: | :---: | :---: | :---: |
-| **`ONLAY_10`** (Cold / Warm) | `875.27 ms` / `525.27 ms` | `-6.88%` / `-0.18%` | `+2.46%` / `+1.31%` | Exact (`1,811 / 3,550 / 32,085`) |
-| **`JOIN_04+05`** (Cold / Warm) | `5,779.83 ms` / `5,016.34 ms` | `-2.36%` / `-1.37%` | `-2.80%` / `-1.12%` | Exact (`10,996 / 47,231 / 423,075`) |
-| **`JOIN_29+30`** (Cold / Warm) | `5,693.62 ms` / `4,687.04 ms` | `-1.18%` / `-0.71%` | `-0.66%` / `-1.31%` | Exact (`9,745 / 26,869 / 553,196`) |
-| **`ONLAY_01`** (Cold / Warm) | `1,982.06 ms` / `1,243.54 ms` | `-4.14%` / `-1.35%` | `-0.84%` / `-0.24%` | Exact (`2,826 / 10,956 / 79,713`) |
-| **4-STL CAM Avg (Wall Sum)** | `14,330.8 ms` / `11,472.2 ms` | **`1.04x` / `1.01x`** (`-2.44%` / `-1.04%`) | **`1.01x` / `1.00x`** (`-1.37%` / `-0.99%`) | **Exact (`100%`)** |
-| **`B1`–`B5`, `B7`–`B8` Matrix** | `38.55`–`741.37 ms` | `-0.10%` to `-13.69%` | `-5.93%` to `+0.74%` | Exact (`B1`–`B8`) |
-| **`B6` Sim Replay D1200** | `451.17 ms` (`256.59` / `256.04 ms` steady) | `+58.93%` median (`~-9.8%` steady) | `+58.53%` median (`~-10.0%` steady) | Exact (`58,973` moves) |
-| **GPU Replay (`0597026b` vs. local CPU)** | `29.28x` render / `28.19x` readback avg | Within Metal `n=5` variance (`29.50x` / `29.27x`) | Within Metal `n=5` variance (`31.04x` / `31.02x`) | Exact `gpuMinTopZ` (`4/4`) |
-
-*(Note: `B6_53k_sim_replay_d1200` showed cold-pool bimodal warmup over its 5 sequential samples `[535.53, 483.91, 451.17, 256.59, 256.04] ms`, settling at `256.59` / `256.04 ms` once workers were warm vs. `283.88 ms` on `73979309` and `284.60 ms` on `00a068b6`.)*
+| **`ONLAY_10`** (Cold / Warm) | `880.36 ms` / `524.32 ms` | `+0.58%` / `-0.18%` | `-6.34%` / `-0.36%` | Exact (`1,811 / 3,550 / 32,085`) |
+| **`JOIN_04+05`** (Cold / Warm) | `5,676.27 ms` / `4,863.71 ms` | `-1.79%` / `-3.04%` | `-4.11%` / `-4.37%` | Exact (`10,996 / 47,231 / 423,075`) |
+| **`JOIN_29+30`** (Cold / Warm) | `5,634.14 ms` / `4,586.96 ms` | `-1.04%` / `-2.14%` | `-2.21%` / `-2.83%` | Exact (`9,745 / 26,869 / 553,196`) |
+| **`ONLAY_01`** (Cold / Warm) | `1,841.48 ms` / `1,207.90 ms` | `-7.09%` / `-2.87%` | `-10.94%` / `-4.18%` | Exact (`2,826 / 10,956 / 79,713`) |
+| **4-STL CAM Avg (Wall Sum)** | `14,032.2 ms` / `11,182.9 ms` | **`1.02x` / `1.03x`** (`-2.08%` / `-2.52%`) | **`1.05x` / `1.04x`** (`-4.47%` / `-3.54%`) | **Exact (`100%`)** |
+| **`B1`–`B8` Matrix** | `39.17`–`716.30 ms` | `-38.39%` (`B6`) to `+1.69%` (`B8`) | `-24.01%` (`B5`) to `+1.24%` (`B1`) | Exact (`B1`–`B8`) |
+| **GPU Replay (`197a281f` vs. local CPU)** | `32.59x` render / `33.35x` readback avg | `-7.00%` to `-15.56%` faster | `-4.37%` to `-16.85%` faster | Exact `gpuMinTopZ` (`4/4`) |
 
 ---
 
