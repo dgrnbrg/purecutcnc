@@ -140,7 +140,7 @@ export function profileRadius(tool: NormalizedTool, tipZ: number, z: number): nu
 }
 
 /** Dual-32-bit FNV-1a hash folded into an exact 53-bit safe integer key. */
-export function hashClipperPath(path: ClipperPath): number {
+function hashClipperPath(path: ClipperPath): number {
   let h1 = 0x811c9dc5 | 0
   let h2 = 0x811c9dc5 | 0
   const len = path.length
@@ -439,6 +439,112 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
   }
 }
 
+function isPromiseLike<T>(value: T | Promise<T>): value is Promise<T> {
+  return value !== null && typeof value === 'object' && 'then' in value && typeof value.then === 'function'
+}
+
+function runLinkedRestPipeline(
+  project: Project,
+  operation: Operation,
+  prefix: readonly Operation[],
+  generatePass: RestPathGenerator | AsyncRestPathGenerator,
+  options?: LinkedRestAsyncOptions,
+): ToolpathResult | Promise<ToolpathResult> {
+  throwIfAborted(options?.signal)
+  const root = prefix[0]
+  const invalid = (name: string) => blocked(operation, { code: 'restChainInvalidPass', params: { operation: name } })
+  if (!root || !isRestSource(root) || (root.kind !== 'pocket' && root.kind !== 'finish_surface' && root.edgeStrategy === 'trochoidal')) {
+    return invalid(root?.name ?? operation.name)
+  }
+
+  const isSurfaceChain = root.kind === 'finish_surface'
+  const priorSurfacePasses: SurfaceStockSourcePass[] = []
+  const precedingOps = isSurfaceChain ? precedingSurfaceStockOperations(project, operation) : []
+  const previous: CutCoverage[] = []
+  let previousTipRadius: number | undefined
+  let previousSurfacePass: { operation: Operation; tool: NormalizedTool } | undefined
+  const passes = [...prefix, operation]
+
+  const runPassesFrom = (startIdx: number): ToolpathResult | Promise<ToolpathResult> => {
+    for (let idx = startIdx; idx < passes.length; idx += 1) {
+      throwIfAborted(options?.signal)
+      const pass = passes[idx]
+      const toolRecord = findOperationTool(project, pass)
+      if (!toolRecord) return pass === operation ? blocked(operation, { code: 'noToolAssigned' }) : invalid(pass.name)
+      const tool = normalizeToolForProject(toolRecord, project)
+      const tipRadius = effectiveToolTipRadius(tool)
+      if (!Number.isFinite(tool.radius) || tool.radius <= GRID || !Number.isFinite(tipRadius) || tipRadius <= GRID || tool.type === 'drill') {
+        return invalid(pass.name)
+      }
+      if (pass !== root && (pass.chainLink?.role !== 'rest' || pass.kind !== root.kind)) return invalid(pass.name)
+      if (previousTipRadius !== undefined && tipRadius >= previousTipRadius) {
+        return blocked(operation, { code: 'restChainSmallerTool', params: { operation: pass.name } })
+      }
+      const settings = pass === root ? pass : linkedRestSettings(root, pass)
+      const cachedResult = pass !== operation ? options?.getCachedOperationResult?.(settings) : undefined
+      const levels = new Map<number, ClipperPath[]>()
+
+      const executePass = (): ToolpathResult | Promise<ToolpathResult> | null => {
+        const domain: LinkedRestDomain | undefined = pass === root || cachedResult
+          ? undefined
+          : isSurfaceChain
+            ? { area: () => [], curves: () => [], surfaceRest: { priorPasses: [...priorSurfacePasses], previousPass: previousSurfacePass! } }
+            : remainingAreas(previous, tool.bowlTray?.flatRadius ?? tool.radius, levels)
+        const raw = cachedResult ?? generatePass(settings, domain)
+        const accept = (result: ToolpathResult | null): ToolpathResult | null => {
+          if (!result || (pass === root && !hasCut(result))) return invalid(pass.name)
+          if (pass !== operation && result.collidingMoveIndices?.length) return invalid(pass.name)
+          if (result.warnings.some((w) => warningSeverity(w.code) === 'error' || w.code === 'noToolAssigned'
+            || w.code === 'stepdownPositive' || w.code === 'operationStepoverRatioRange' || w.code === 'toolDiameterPositive')) {
+            return pass === operation ? result : invalid(pass.name)
+          }
+          if (pass === operation) return isSurfaceChain ? result : { ...result, generatedRestRegions: generatedRegions(levels) }
+          previousTipRadius = tipRadius
+          if (isSurfaceChain) {
+            priorSurfacePasses.push({ tool, moves: result.moves })
+            previousSurfacePass = { operation: settings, tool }
+          } else {
+            previous.push(coverageFor(result, tool))
+          }
+          return null
+        }
+        return isPromiseLike(raw) ? raw.then((r) => accept(r) ?? runPassesFrom(idx + 1)) : accept(raw)
+      }
+
+      if (!cachedResult && !isSurfaceChain && pass !== root && options?.surfaceBatchPool && previous.length > 0) {
+        const sweepKey = options.contextKey ? `${options.contextKey}:linked-sweep:${operation.id}:${settings.id}:${previous.length}` : undefined
+        return warmLinkedRestCoverageAsync(
+          previous, collectWarmSweepDepths(project, settings, previous), options.surfaceBatchPool, { contextKey: sweepKey, signal: options.signal },
+        ).then(() => executePass() ?? runPassesFrom(idx + 1))
+      }
+      const outcome = executePass()
+      if (outcome !== null) return outcome
+    }
+    return invalid(operation.name)
+  }
+
+  const runPrecedingFrom = (startIdx: number): ToolpathResult | Promise<ToolpathResult> => {
+    for (let idx = startIdx; idx < precedingOps.length; idx += 1) {
+      throwIfAborted(options?.signal)
+      const op = precedingOps[idx]
+      const toolRecord = findOperationTool(project, op)
+      if (!toolRecord) continue
+      const tool = normalizeToolForProject(toolRecord, project)
+      const raw = options?.getCachedOperationResult?.(op) ?? generatePass(op)
+      if (isPromiseLike(raw)) {
+        return raw.then((r) => {
+          if (r && r.moves.length > 0) priorSurfacePasses.push({ tool, moves: r.moves })
+          return runPrecedingFrom(idx + 1)
+        })
+      }
+      if (raw && raw.moves.length > 0) priorSurfacePasses.push({ tool, moves: raw.moves })
+    }
+    return runPassesFrom(0)
+  }
+
+  return runPrecedingFrom(0)
+}
+
 /** Resolve the prefix once in the same top-down setup frame as the requested pass. */
 export function generateLinkedRest(
   project: Project,
@@ -446,80 +552,7 @@ export function generateLinkedRest(
   prefix: readonly Operation[],
   generate: RestPathGenerator,
 ): ToolpathResult {
-  const root = prefix[0]
-  const invalid = (name: string) => blocked(operation, {
-    code: 'restChainInvalidPass',
-    params: { operation: name },
-  })
-  if (!root || !isRestSource(root)
-    || (root.kind !== 'pocket' && root.kind !== 'finish_surface' && root.edgeStrategy === 'trochoidal')) {
-    return invalid(root?.name ?? operation.name)
-  }
-
-  const isSurfaceChain = root.kind === 'finish_surface'
-  const priorSurfacePasses: SurfaceStockSourcePass[] = []
-  if (isSurfaceChain) {
-    for (const precedingOp of precedingSurfaceStockOperations(project, operation)) {
-      const precedingToolRecord = findOperationTool(project, precedingOp)
-      if (!precedingToolRecord) continue
-      const precedingTool = normalizeToolForProject(precedingToolRecord, project)
-      const precedingResult = generate(precedingOp)
-      if (precedingResult && precedingResult.moves.length > 0) {
-        priorSurfacePasses.push({ tool: precedingTool, moves: precedingResult.moves })
-      }
-    }
-  }
-
-  const previous: CutCoverage[] = []
-  let previousTipRadius: number | undefined
-  let previousSurfacePass: { operation: Operation; tool: NormalizedTool } | undefined
-  for (const pass of [...prefix, operation]) {
-    const toolRecord = findOperationTool(project, pass)
-    if (!toolRecord) return pass === operation ? blocked(operation, { code: 'noToolAssigned' }) : invalid(pass.name)
-    const tool = normalizeToolForProject(toolRecord, project)
-    const tipRadius = effectiveToolTipRadius(tool)
-    if (!Number.isFinite(tool.radius) || tool.radius <= GRID
-      || !Number.isFinite(tipRadius) || tipRadius <= GRID || tool.type === 'drill') {
-      return invalid(pass.name)
-    }
-    if (pass !== root && (pass.chainLink?.role !== 'rest' || pass.kind !== root.kind)) return invalid(pass.name)
-    if (previousTipRadius !== undefined && tipRadius >= previousTipRadius) {
-      return blocked(operation, { code: 'restChainSmallerTool', params: { operation: pass.name } })
-    }
-    const settings = pass === root ? pass : linkedRestSettings(root, pass)
-    const levels = new Map<number, ClipperPath[]>()
-    const domain: LinkedRestDomain | undefined = pass === root
-      ? undefined
-      : isSurfaceChain
-        ? {
-            area: () => [],
-            curves: () => [],
-            surfaceRest: {
-              priorPasses: [...priorSurfacePasses],
-              previousPass: previousSurfacePass!,
-            },
-          }
-        : remainingAreas(previous, tool.bowlTray?.flatRadius ?? tool.radius, levels)
-    const result = generate(settings, domain)
-    if (!result || (pass === root && !hasCut(result))) return invalid(pass.name)
-    if (pass !== operation && result.collidingMoveIndices?.length) return invalid(pass.name)
-    if (result.warnings.some((warning) => warningSeverity(warning.code) === 'error'
-      || warning.code === 'noToolAssigned' || warning.code === 'stepdownPositive'
-      || warning.code === 'operationStepoverRatioRange' || warning.code === 'toolDiameterPositive')) {
-      return pass === operation ? result : invalid(pass.name)
-    }
-    if (pass === operation) {
-      return isSurfaceChain ? result : { ...result, generatedRestRegions: generatedRegions(levels) }
-    }
-    previousTipRadius = tipRadius
-    if (isSurfaceChain) {
-      priorSurfacePasses.push({ tool, moves: result.moves })
-      previousSurfacePass = { operation: settings, tool }
-    } else {
-      previous.push(coverageFor(result, tool))
-    }
-  }
-  return invalid(operation.name)
+  return runLinkedRestPipeline(project, operation, prefix, generate) as ToolpathResult
 }
 
 export async function generateLinkedRestAsync(
@@ -529,94 +562,5 @@ export async function generateLinkedRestAsync(
   generateAsync: AsyncRestPathGenerator,
   options?: LinkedRestAsyncOptions,
 ): Promise<ToolpathResult> {
-  throwIfAborted(options?.signal)
-  const root = prefix[0]
-  const invalid = (name: string) => blocked(operation, {
-    code: 'restChainInvalidPass',
-    params: { operation: name },
-  })
-  if (!root || !isRestSource(root)
-    || (root.kind !== 'pocket' && root.kind !== 'finish_surface' && root.edgeStrategy === 'trochoidal')) {
-    return invalid(root?.name ?? operation.name)
-  }
-
-  const isSurfaceChain = root.kind === 'finish_surface'
-  const priorSurfacePasses: SurfaceStockSourcePass[] = []
-  if (isSurfaceChain) {
-    for (const precedingOp of precedingSurfaceStockOperations(project, operation)) {
-      throwIfAborted(options?.signal)
-      const precedingToolRecord = findOperationTool(project, precedingOp)
-      if (!precedingToolRecord) continue
-      const precedingTool = normalizeToolForProject(precedingToolRecord, project)
-      const cachedPreceding = options?.getCachedOperationResult?.(precedingOp)
-      const precedingResult = cachedPreceding ?? await generateAsync(precedingOp)
-      if (precedingResult && precedingResult.moves.length > 0) {
-        priorSurfacePasses.push({ tool: precedingTool, moves: precedingResult.moves })
-      }
-    }
-  }
-
-  const previous: CutCoverage[] = []
-  let previousTipRadius: number | undefined
-  let previousSurfacePass: { operation: Operation; tool: NormalizedTool } | undefined
-  for (const pass of [...prefix, operation]) {
-    throwIfAborted(options?.signal)
-    const toolRecord = findOperationTool(project, pass)
-    if (!toolRecord) return pass === operation ? blocked(operation, { code: 'noToolAssigned' }) : invalid(pass.name)
-    const tool = normalizeToolForProject(toolRecord, project)
-    const tipRadius = effectiveToolTipRadius(tool)
-    if (!Number.isFinite(tool.radius) || tool.radius <= GRID
-      || !Number.isFinite(tipRadius) || tipRadius <= GRID || tool.type === 'drill') {
-      return invalid(pass.name)
-    }
-    if (pass !== root && (pass.chainLink?.role !== 'rest' || pass.kind !== root.kind)) return invalid(pass.name)
-    if (previousTipRadius !== undefined && tipRadius >= previousTipRadius) {
-      return blocked(operation, { code: 'restChainSmallerTool', params: { operation: pass.name } })
-    }
-    const settings = pass === root ? pass : linkedRestSettings(root, pass)
-    const cachedResult = pass !== operation ? options?.getCachedOperationResult?.(settings) : undefined
-    const levels = new Map<number, ClipperPath[]>()
-    if (!cachedResult && !isSurfaceChain && pass !== root && options?.surfaceBatchPool && previous.length > 0) {
-      const sweepKey = options.contextKey
-        ? `${options.contextKey}:linked-sweep:${operation.id}:${settings.id}:${previous.length}`
-        : undefined
-      await warmLinkedRestCoverageAsync(
-        previous,
-        collectWarmSweepDepths(project, settings, previous),
-        options.surfaceBatchPool,
-        { contextKey: sweepKey, signal: options.signal },
-      )
-    }
-    const domain: LinkedRestDomain | undefined = pass === root || cachedResult
-      ? undefined
-      : isSurfaceChain
-        ? {
-            area: () => [],
-            curves: () => [],
-            surfaceRest: {
-              priorPasses: [...priorSurfacePasses],
-              previousPass: previousSurfacePass!,
-            },
-          }
-        : remainingAreas(previous, tool.bowlTray?.flatRadius ?? tool.radius, levels)
-    const result = cachedResult ?? await generateAsync(settings, domain)
-    if (!result || (pass === root && !hasCut(result))) return invalid(pass.name)
-    if (pass !== operation && result.collidingMoveIndices?.length) return invalid(pass.name)
-    if (result.warnings.some((warning) => warningSeverity(warning.code) === 'error'
-      || warning.code === 'noToolAssigned' || warning.code === 'stepdownPositive'
-      || warning.code === 'operationStepoverRatioRange' || warning.code === 'toolDiameterPositive')) {
-      return pass === operation ? result : invalid(pass.name)
-    }
-    if (pass === operation) {
-      return isSurfaceChain ? result : { ...result, generatedRestRegions: generatedRegions(levels) }
-    }
-    previousTipRadius = tipRadius
-    if (isSurfaceChain) {
-      priorSurfacePasses.push({ tool, moves: result.moves })
-      previousSurfacePass = { operation: settings, tool }
-    } else {
-      previous.push(coverageFor(result, tool))
-    }
-  }
-  return invalid(operation.name)
+  return await runLinkedRestPipeline(project, operation, prefix, generateAsync, options)
 }
