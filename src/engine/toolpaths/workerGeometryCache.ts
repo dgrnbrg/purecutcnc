@@ -238,26 +238,11 @@ function invokeEntryEvict(entry: CacheEntry | undefined): void {
   }
 }
 
-/**
- * Return a cached derived artifact or build, freeze, and insert it under the
- * 128 MiB LRU budget. Entries exceeding 128 MiB are returned directly without
- * retaining or evicting smaller entries.
- */
-export function getOrBuildCachedArtifact<T>(
+export function insertCachedArtifact<T>(
   key: string,
-  build: () => T,
+  built: T,
   options?: GetOrBuildCachedArtifactOptions<T>,
 ): Readonly<T> {
-  const existing = entries.get(key)
-  if (existing) {
-    entries.delete(key)
-    entries.set(key, existing)
-    hits += 1
-    return existing.value as Readonly<T>
-  }
-
-  misses += 1
-  const built = build()
   const shouldFreeze = options?.freeze ?? true
   const value = shouldFreeze ? freezeCachedArtifact(built) : (built as Readonly<T>)
   const rawBytes = options?.estimateBytes ? options.estimateBytes(built) : estimateDerivedArtifactBytes(built)
@@ -287,6 +272,28 @@ export function getOrBuildCachedArtifact<T>(
   entries.set(key, { bytes, value, ...(onEvict ? { onEvict } : {}) })
   residentBytes += bytes
   return value
+}
+
+/**
+ * Return a cached derived artifact or build, freeze, and insert it under the
+ * 128 MiB LRU budget. Entries exceeding 128 MiB are returned directly without
+ * retaining or evicting smaller entries.
+ */
+export function getOrBuildCachedArtifact<T>(
+  key: string,
+  build: () => T,
+  options?: GetOrBuildCachedArtifactOptions<T>,
+): Readonly<T> {
+  const existing = entries.get(key)
+  if (existing) {
+    entries.delete(key)
+    entries.set(key, existing)
+    hits += 1
+    return existing.value as Readonly<T>
+  }
+
+  misses += 1
+  return insertCachedArtifact(key, build(), options)
 }
 
 /** Clear all cached worker geometry artifacts and reset `residentBytes` to 0. */

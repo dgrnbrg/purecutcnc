@@ -35,6 +35,7 @@ import {
   getOrBuildCachedArtifact,
 } from './workerGeometryCache'
 import { differenceClipperPaths, offsetClipperPaths, unionClipperPaths, unionClipperPathsEvenOdd } from './modelProtection'
+import { rasterOutlinePaths, type MarkedRaster, type RasterFrame } from './rasterOutline'
 import { significantSilhouettePaths } from './silhouette'
 
 export { exactMeshBufferFingerprint }
@@ -634,21 +635,11 @@ function rasterCellCentres(
   return inside
 }
 
-export interface ActiveTileMarkedRaster {
-  marked: Uint8Array
-  cols: number
-  rows: number
-  rowFirst: Int32Array
-  rowLast: Int32Array
+export interface ActiveTileMarkedRaster extends MarkedRaster {
   activeTiles: Uint32Array
   tileCols: number
   tileRows: number
 }
-
-const OUTLINE_EAST = 0
-const OUTLINE_NORTH = 1
-const OUTLINE_WEST = 2
-const OUTLINE_SOUTH = 3
 
 /**
  * Byte-identical to `rasterOutlinePaths`, skipping empty 64x64 tiles via
@@ -656,91 +647,9 @@ const OUTLINE_SOUTH = 3
  */
 export function rasterOutlineActiveTilePaths(
   raster: ActiveTileMarkedRaster,
-  frame: { originX: number; originY: number; cell: number; scale: number },
+  frame: RasterFrame,
 ): ClipperPath[] {
-  const { marked, cols, rows, rowFirst, rowLast, activeTiles, tileCols, tileRows } = raster
-  const { originX, originY, cell, scale } = frame
-  const isMarked = (row: number, col: number): boolean =>
-    row >= 0 && row < rows && col >= 0 && col < cols && marked[row * cols + col] !== 0
-
-  const leaving = (x: number, y: number, incoming: number): number => {
-    const upperRight = isMarked(y, x)
-    const upperLeft = isMarked(y, x - 1)
-    const lowerRight = isMarked(y - 1, x)
-    const lowerLeft = isMarked(y - 1, x - 1)
-    const east = upperRight && !lowerRight
-    const north = upperLeft && !upperRight
-    const west = lowerLeft && !upperLeft
-    const south = lowerRight && !lowerLeft
-    if ((east && west) || (north && south)) return (incoming + 1) % 4
-    if (east) return OUTLINE_EAST
-    if (north) return OUTLINE_NORTH
-    if (west) return OUTLINE_WEST
-    return OUTLINE_SOUTH
-  }
-
-  const tracedEast = new Set<number>()
-  const paths: ClipperPath[] = []
-
-  const traceRing = (startX: number, startY: number): ClipperPath => {
-    const ring: ClipperPath = []
-    let x = startX
-    let y = startY
-    let direction = OUTLINE_EAST
-    do {
-      if (direction === OUTLINE_EAST) tracedEast.add(y * cols + x)
-      if (direction === OUTLINE_EAST) x += 1
-      else if (direction === OUTLINE_NORTH) y += 1
-      else if (direction === OUTLINE_WEST) x -= 1
-      else y -= 1
-      const next = leaving(x, y, direction)
-      if (next !== direction) {
-        const vertical = direction === OUTLINE_NORTH || direction === OUTLINE_SOUTH ? direction : next
-        const horizontal = direction === OUTLINE_EAST || direction === OUTLINE_WEST ? direction : next
-        const gridX = (originX + x * cell) * scale
-        const gridY = (originY + y * cell) * scale
-        ring.push({
-          X: vertical === OUTLINE_NORTH ? Math.ceil(gridX) : Math.floor(gridX),
-          Y: horizontal === OUTLINE_EAST ? Math.floor(gridY) : Math.ceil(gridY),
-        })
-      }
-      direction = next
-    } while (x !== startX || y !== startY || direction !== OUTLINE_EAST)
-    return ring
-  }
-
-  for (let tileRow = 0; tileRow < tileRows; tileRow += 1) {
-    const tileRowBase = tileRow * tileCols
-    let tileRowHasActive = false
-    for (let tc = 0; tc < tileCols; tc += 1) {
-      const bitIdx = tileRowBase + tc
-      if ((activeTiles[bitIdx >>> 5] & (1 << (bitIdx & 31))) !== 0) {
-        tileRowHasActive = true
-        break
-      }
-    }
-    if (!tileRowHasActive) continue
-    const rowStart = tileRow << 6
-    const rowEnd = Math.min(rows - 1, rowStart + 63)
-    for (let row = rowStart; row <= rowEnd; row += 1) {
-      const rf = rowFirst[row]
-      const rl = rowLast[row]
-      if (rf > rl) continue
-      const firstTileCol = rf >> 6
-      const lastTileCol = rl >> 6
-      for (let tileCol = firstTileCol; tileCol <= lastTileCol; tileCol += 1) {
-        const bitIdx = tileRowBase + tileCol
-        if ((activeTiles[bitIdx >>> 5] & (1 << (bitIdx & 31))) === 0) continue
-        const colStart = Math.max(rf, tileCol << 6)
-        const colEnd = Math.min(rl, (tileCol << 6) + 63)
-        for (let col = colStart; col <= colEnd; col += 1) {
-          if (!isMarked(row, col) || isMarked(row - 1, col) || tracedEast.has(row * cols + col)) continue
-          paths.push(traceRing(col, row))
-        }
-      }
-    }
-  }
-  return paths
+  return rasterOutlinePaths(raster, frame)
 }
 
 /**

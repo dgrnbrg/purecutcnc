@@ -27,15 +27,20 @@
 import type { Point } from '../../types/project'
 import type { ExactCutterSupport } from './exactCutterSupport'
 import {
+  cutterOuterRadius,
   getCachedCircularRowChords,
   getCachedHeightBlockPyramid,
   safeToolTipZAtWithPyramid,
+  taperedBallMinOffset,
   type BlockSummaryPyramid,
   type PyramidCutterProfile,
   type PyramidHeightGrid,
   type PyramidQueryStats as BlockQueryStats,
+  type SmoothContactResult,
 } from './surfacePyramid'
 import type { NormalizedTool, ToolpathPoint } from './types'
+
+export type { SmoothContactResult }
 
 export interface HeightMapPyramidLevel {
   readonly cols: number
@@ -56,14 +61,6 @@ export interface PyramidQueryStats {
   visitedNodes: number
   visitedCells: number
   prunedNodes: number
-}
-
-export interface SmoothContactResult {
-  direct: number
-  contactCol: number
-  contactRow: number
-  bestFluteDirect: number
-  bestShankDirect: number
 }
 
 export interface BuildCutterLocationGridOptions {
@@ -260,23 +257,6 @@ export function minDistToNodeBoxXY(
   const dx = x < xLo ? xLo - x : x > xHi ? x - xHi : 0
   const dy = y < yLo ? yLo - y : y > yHi ? y - yHi : 0
   return Math.sqrt(dx * dx + dy * dy)
-}
-
-function cutterOuterRadius(cutter: PyramidCutterProfile): number {
-  return cutter.kind === 'tapered_ball' ? cutter.shankRadius : cutter.radius
-}
-
-function taperedBallMinOffset(
-  reach: number,
-  cutter: Extract<PyramidCutterProfile, { kind: 'tapered_ball' }>,
-): number {
-  if (reach <= cutter.tanRadius) {
-    return cutter.tipRadius - Math.sqrt(Math.max(0, cutter.tipRadius * cutter.tipRadius - reach * reach))
-  }
-  if (reach <= cutter.fluteTopRadius) {
-    return cutter.coneOffset + cutter.cotTaperAngle * reach
-  }
-  return cutter.cuttingLength
 }
 
 function cutterMinOffset(reach: number, cutter: PyramidCutterProfile): number {
@@ -1212,6 +1192,24 @@ function ensureDimScratch(maxDim: number): {
   }
 }
 
+function runVanHerk2D(
+  src: Float64Array,
+  width: number,
+  height: number,
+  k: number,
+  prefix: Float64Array,
+  suffix: Float64Array,
+  tmp: Float64Array,
+  dst: Float64Array,
+): void {
+  for (let r = 0; r < height; r += 1) {
+    vanHerk1D(src, r * width, 1, width, k, prefix, suffix, tmp, r * width, 1)
+  }
+  for (let c = 0; c < width; c += 1) {
+    vanHerk1D(tmp, c, width, height, k, prefix, suffix, dst, c, width)
+  }
+}
+
 function fillInscribedSquareFlatMax(
   data: Float32Array,
   width: number,
@@ -1231,12 +1229,7 @@ function fillInscribedSquareFlatMax(
   }
   const tmpGrid = getPooledGridBuffer('tmp', cellCount)
   const { prefix, suffix } = ensureDimScratch(width > height ? width : height)
-  for (let r = 0; r < height; r += 1) {
-    vanHerk1D(srcF64, r * width, 1, width, k, prefix, suffix, tmpGrid, r * width, 1)
-  }
-  for (let c = 0; c < width; c += 1) {
-    vanHerk1D(tmpGrid, c, width, height, k, prefix, suffix, dst, c, width)
-  }
+  runVanHerk2D(srcF64, width, height, k, prefix, suffix, tmpGrid, dst)
 }
 
 function computeSeparableLowerBoundSeed(
@@ -1266,12 +1259,7 @@ function computeSeparableLowerBoundSeed(
   const { qIdx, qKey, leftOut, prefix, suffix } = ensureDimScratch(maxDim)
 
   if (cutter.kind === 'flat') {
-    for (let r = 0; r < height; r += 1) {
-      vanHerk1D(srcF64, r * width, 1, width, k, prefix, suffix, tmpGrid, r * width, 1)
-    }
-    for (let c = 0; c < width; c += 1) {
-      vanHerk1D(tmpGrid, c, width, height, k, prefix, suffix, seedTipZ, c, width)
-    }
+    runVanHerk2D(srcF64, width, height, k, prefix, suffix, tmpGrid, seedTipZ)
     return seedTipZ
   }
 
@@ -1309,12 +1297,7 @@ function computeSeparableLowerBoundSeed(
   if (cutter.fluteTopRadius < cutter.shankRadius - 1e-12) {
     const flatTmp = getPooledGridBuffer('flatTmp', cellCount)
     const flatMax = getPooledGridBuffer('flatMax', cellCount)
-    for (let r = 0; r < height; r += 1) {
-      vanHerk1D(srcF64, r * width, 1, width, k, prefix, suffix, flatTmp, r * width, 1)
-    }
-    for (let c = 0; c < width; c += 1) {
-      vanHerk1D(flatTmp, c, width, height, k, prefix, suffix, flatMax, c, width)
-    }
+    runVanHerk2D(srcF64, width, height, k, prefix, suffix, flatTmp, flatMax)
     for (let i = 0; i < cellCount; i += 1) {
       const f = flatMax[i]
       if (Number.isFinite(f)) {
@@ -1676,9 +1659,7 @@ export function segmentClearsPyramid(
     }
   }
 
-  const outerRadius = tool.type === 'tapered_ball_endmill' && tool.taperedBall
-    ? tool.taperedBall.outerRadius
-    : tool.radius
+  const outerRadius = cutterOuterRadius(toPyramidCutterProfile(tool))
   const padXY = outerRadius + 1.5 * cellSize
   const xLo = (from.x < to.x ? from.x : to.x) - padXY
   const xHi = (from.x > to.x ? from.x : to.x) + padXY
@@ -1724,14 +1705,12 @@ export function segmentClearsPyramid(
         const prevShift = prevLevel.shift
         const stepShift = level.shift - prevShift
         const spanMask = (1 << stepShift) - 1
-        const crMin = minR >> prevShift
-        const crMax = maxR >> prevShift
-        const ccMin = minC >> prevShift
-        const ccMax = maxC >> prevShift
-        const cr0 = (nr << stepShift) > crMin ? (nr << stepShift) : crMin
-        const cr1 = (nr << stepShift) + spanMask < crMax ? (nr << stepShift) + spanMask : crMax
-        const cc0 = (nc << stepShift) > ccMin ? (nc << stepShift) : ccMin
-        const cc1 = (nc << stepShift) + spanMask < ccMax ? (nc << stepShift) + spanMask : ccMax
+        const rBase = nr << stepShift
+        const cBase = nc << stepShift
+        const cr0 = Math.max(rBase, minR >> prevShift)
+        const cr1 = Math.min(rBase + spanMask, maxR >> prevShift)
+        const cc0 = Math.max(cBase, minC >> prevShift)
+        const cc1 = Math.min(cBase + spanMask, maxC >> prevShift)
         for (let cr = cr0; cr <= cr1; cr += 1) {
           for (let cc = cc0; cc <= cc1; cc += 1) {
             stackLevel[sp] = lvl - 1

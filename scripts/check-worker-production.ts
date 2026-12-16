@@ -32,7 +32,7 @@ import { createServer } from 'node:http'
 import { readFileSync, readdirSync, existsSync } from 'node:fs'
 import { extname, join, normalize } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { chromium } from '@playwright/test'
+import { chromium, type Page } from '@playwright/test'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const DIST = join(ROOT, 'dist')
@@ -74,6 +74,45 @@ function check(name: string, condition: boolean, detail: string): void {
   }
   failed += 1
   console.log(`   ✗ ${name}: ${detail}`)
+}
+
+async function probeWasmAsset(
+  page: Page,
+  label: string,
+  wasmFile: string,
+  requiredExports: readonly string[],
+): Promise<void> {
+  const probe = await page.evaluate(
+    async ({ fileName, exportNames }: { fileName: string; exportNames: readonly string[] }) => {
+      const url = new URL(`./assets/${fileName}`, location.href)
+      const response = await fetch(url)
+      const contentType = response.headers.get('content-type') ?? ''
+      const bytes = new Uint8Array(await response.arrayBuffer())
+      const valid = WebAssembly.validate(bytes)
+      let instantiated = false
+      if (valid) {
+        const compiled = await WebAssembly.instantiate(bytes, {})
+        instantiated = exportNames.every((name) => typeof compiled.instance.exports[name] === 'function')
+      }
+      return {
+        status: response.status,
+        contentType,
+        byteLength: bytes.byteLength,
+        valid,
+        instantiated,
+      }
+    },
+    { fileName: wasmFile, exportNames: requiredExports },
+  )
+
+  check(
+    `${label} loads under nested path with 200 application/wasm (${probe.byteLength} bytes)`,
+    probe.status === 200
+      && probe.contentType.includes('application/wasm')
+      && probe.valid
+      && probe.instantiated,
+    JSON.stringify(probe),
+  )
 }
 
 async function main(): Promise<void> {
@@ -271,39 +310,12 @@ async function main(): Promise<void> {
       angleHandshake.detail,
     )
 
-    for (const [label, wasmFile] of [
-      ['mesh_kernel_simd128.wasm', meshSimdChunks[0]],
-    ] as const) {
-      const meshWasmProbe = await page.evaluate(async (fileName: string) => {
-        const url = new URL(`./assets/${fileName}`, location.href)
-        const response = await fetch(url)
-        const contentType = response.headers.get('content-type') ?? ''
-        const bytes = new Uint8Array(await response.arrayBuffer())
-        const valid = WebAssembly.validate(bytes)
-        let instantiated = false
-        if (valid) {
-          const compiled = await WebAssembly.instantiate(bytes, {})
-          instantiated = typeof compiled.instance.exports.wasm_slice_mesh_batch === 'function'
-            && typeof compiled.instance.exports.wasm_support_query_batch === 'function'
-        }
-        return {
-          status: response.status,
-          contentType,
-          byteLength: bytes.byteLength,
-          valid,
-          instantiated,
-        }
-      }, wasmFile)
-
-      check(
-        `${label} loads under nested path with 200 application/wasm (${meshWasmProbe.byteLength} bytes)`,
-        meshWasmProbe.status === 200
-          && meshWasmProbe.contentType.includes('application/wasm')
-          && meshWasmProbe.valid
-          && meshWasmProbe.instantiated,
-        JSON.stringify(meshWasmProbe),
-      )
-    }
+    await probeWasmAsset(
+      page,
+      'mesh_kernel_simd128.wasm',
+      meshSimdChunks[0],
+      ['wasm_slice_mesh_batch', 'wasm_support_query_batch'],
+    )
 
     check(
       'no nested worker request failed or returned 4xx/5xx under the nested path',
