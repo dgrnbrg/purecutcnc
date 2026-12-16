@@ -179,10 +179,6 @@ export async function initMeshSimdWasm(source?: WasmSource): Promise<MeshSimdTie
   return ok ? getMeshSimdTier() : 'ts'
 }
 
-export function initMeshSimdWasmSync(bytes: Uint8Array | ArrayBuffer): MeshSimdTier {
-  return wasmController.initSync(bytes) ? getMeshSimdTier() : 'ts'
-}
-
 export function setMeshSimdTierForTest(tier: MeshSimdTier | null): void {
   tierOverrideForTest = tier
   if (tier === 'simd128' && wasmController.peekExports() === null && validateSimd128()) {
@@ -441,7 +437,7 @@ export function sliceMeshBatchAtZsWasm(
 }
 
 /* -------------------------------------------------------------------------- */
-/* 4-Wide SIMD ExactCutterSupport Query (`queryExactCutterSupportBatchWasm`)  */
+/* 4-Wide SIMD ExactCutterSupport Query (`queryExactCutterSupportBatchIntoWasm`) */
 /* -------------------------------------------------------------------------- */
 
 interface PackedToolArgs {
@@ -692,17 +688,6 @@ export function queryExactCutterSupportOneIntoWasm(
   return true
 }
 
-export function queryExactCutterSupportOneWasm(
-  handle: MeshSimdHandle,
-  x: number,
-  y: number,
-  atLeast: number,
-  tool: ExactSupportToolSpec,
-): { tipZ: number; shankHit: boolean } | null {
-  const out = { tipZ: 0, shankHit: false }
-  return queryExactCutterSupportOneIntoWasm(handle, x, y, atLeast, tool, out) ? out : null
-}
-
 function copyF64Slice(dst: Float64Array, src: ArrayLike<number>, count: number): void {
   if (src instanceof Float64Array) {
     if (src.length === count) {
@@ -798,23 +783,4 @@ export function queryExactCutterSupportBatchIntoWasm(
     }
   }
   return true
-}
-
-export function queryExactCutterSupportBatchWasm(
-  handle: MeshSimdHandle,
-  xs: ArrayLike<number>,
-  ys: ArrayLike<number>,
-  atLeasts: ArrayLike<number>,
-  tool: ExactSupportToolSpec,
-): ExactSupportBatchResult | null {
-  const count = xs.length
-  if (count === 0) {
-    return { tipZs: new Float64Array(0), shankHits: new Uint8Array(0) }
-  }
-  const tipZs = new Float64Array(count)
-  const shankHits = new Uint8Array(count)
-  if (!queryExactCutterSupportBatchIntoWasm(handle, xs, ys, atLeasts, count, tool, tipZs, shankHits, null)) {
-    return null
-  }
-  return { tipZs, shankHits }
 }

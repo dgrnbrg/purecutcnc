@@ -129,7 +129,7 @@ export function instantiateWasmSync<TExports>(
   }
 }
 
-export async function instantiateWasmAsync<TExports>(
+async function instantiateWasmAsync<TExports>(
   source: WasmSource,
   baseUrl: string | URL,
   validateExports: (raw: WebAssembly.Exports) => TExports | null,

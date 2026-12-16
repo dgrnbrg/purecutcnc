@@ -31,7 +31,7 @@ import {
   initMeshSimdWasm,
   isMeshSimdWasmReady,
   isSoaMeshHandleValid,
-  queryExactCutterSupportBatchWasm,
+  queryExactCutterSupportBatchIntoWasm,
   selectPreferredMeshSimdTier,
   setMeshSimdTierForTest,
   sliceMeshBatchAtZsWasm,
@@ -180,14 +180,20 @@ test('SIMD128 WASM binary validates, stays under 150 KB, and supports TS fallbac
     assert.equal(isSoaMeshHandleValid(handle), true)
     const sliceRes = sliceMeshBatchAtZsWasm(handle, [1.5])
     assert.ok(sliceRes !== null && sliceRes.length === 1)
-    const batchRes = queryExactCutterSupportBatchWasm(
+    const batchTipZs = new Float64Array(1)
+    const batchShankHits = new Uint8Array(1)
+    const batchOk = queryExactCutterSupportBatchIntoWasm(
       handle,
       new Float64Array([5.99]),
       new Float64Array([3]),
       new Float64Array([-Infinity]),
+      1,
       { type: 'ball_endmill', radius: 1 },
+      batchTipZs,
+      batchShankHits,
+      null,
     )
-    assert.ok(batchRes !== null)
+    assert.equal(batchOk, true)
     const map = buildHeightMap(mesh.positions, mesh.index, { minX: 0, maxX: 10, minY: 0, maxY: 6 }, 0.2)
     const support = buildExactCutterSupport(mesh, map, ball(1))!
     assert.ok(support !== null)
@@ -321,7 +327,7 @@ test('10,000-query batch parity across cliff, edge, vertex, roof-crest, and tape
       assert.equal(shankMismatches, 0, `tool=${tool.type} tier=${tier} shank mismatches: ${shankMismatches}`)
       assert.ok(maxDiff <= MAX_TOLERANCE_MM)
 
-      // Direct queryExactCutterSupportBatchWasm parity on first 256 cliff points
+      // Direct queryExactCutterSupportBatchIntoWasm parity on first 256 cliff points
       const handle = uploadSoaMeshHandle(mesh.positions, mesh.index, { supportBucketRadius: tool.radius })
       const spec: ExactSupportToolSpec = {
         type: tool.type as ExactSupportToolSpec['type'],
@@ -330,16 +336,25 @@ test('10,000-query batch parity across cliff, edge, vertex, roof-crest, and tape
         taperedBall: tool.taperedBall,
       }
       const negInfs = new Float64Array(256).fill(Number.NEGATIVE_INFINITY)
-      const directRes = queryExactCutterSupportBatchWasm(
-        handle,
-        xs.subarray(0, 256),
-        ys.subarray(0, 256),
-        negInfs,
-        spec,
-      )!
+      const directTipZs = new Float64Array(256)
+      const directShankHits = new Uint8Array(256)
+      assert.equal(
+        queryExactCutterSupportBatchIntoWasm(
+          handle,
+          xs.subarray(0, 256),
+          ys.subarray(0, 256),
+          negInfs,
+          256,
+          spec,
+          directTipZs,
+          directShankHits,
+          null,
+        ),
+        true,
+      )
       for (let i = 0; i < 256; i += 1) {
         const tsVal = tsSupport.tipZAt(xs[i], ys[i], Number.NEGATIVE_INFINITY)
-        assert.ok(Math.abs(directRes.tipZs[i] - tsVal) <= MAX_TOLERANCE_MM)
+        assert.ok(Math.abs(directTipZs[i] - tsVal) <= MAX_TOLERANCE_MM)
       }
       freeSoaMeshHandle(handle)
     }
@@ -674,13 +689,18 @@ test('simd128 batch staging growth, direct Float64Array fast path, and extreme-s
       }
 
       setMeshSimdTierForTest('simd128')
-      const simdBatch = queryExactCutterSupportBatchWasm(hSimd, xs, ys, als, spec)!
+      const simdTipZs = new Float64Array(count)
+      const simdShankHits = new Uint8Array(count)
+      assert.equal(
+        queryExactCutterSupportBatchIntoWasm(hSimd, xs, ys, als, count, spec, simdTipZs, simdShankHits, null),
+        true,
+      )
 
       for (let i = 0; i < count; i += 1) {
         const expected = tsSupport.tipZAt(xs[i], ys[i], als[i])
         const expectedShank = tsSupport.lastTipHitShank!() ? 1 : 0
-        assert.ok(Math.abs(simdBatch.tipZs[i] - expected) <= MAX_TOLERANCE_MM)
-        assert.equal(simdBatch.shankHits[i], expectedShank)
+        assert.ok(Math.abs(simdTipZs[i] - expected) <= MAX_TOLERANCE_MM)
+        assert.equal(simdShankHits[i], expectedShank)
       }
     }
 
