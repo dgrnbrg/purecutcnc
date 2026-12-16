@@ -115,6 +115,84 @@ async function probeWasmAsset(
   )
 }
 
+async function runComputeSubWorkerHandshake(
+  page: Page,
+  workerFile: string,
+  echoKernelId: string,
+): Promise<{ ok: boolean; detail: string }> {
+  return await page.evaluate(async ({ file, kernelId }) => {
+    // No named function expressions here: this script runs through `tsx`,
+    // whose esbuild transform injects `__name(...)` helpers that do not exist
+    // in the page, and Playwright serialises the function source verbatim.
+    return await new Promise<{ ok: boolean; detail: string }>((settle) => {
+      let worker: Worker
+      try {
+        worker = new Worker(new URL(`./assets/${file}`, location.href), { type: 'module' })
+      } catch (error) {
+        settle({ ok: false, detail: `construction threw: ${String(error)}` })
+        return
+      }
+      const timer = setTimeout(() => {
+        worker.terminate()
+        settle({ ok: false, detail: 'no reply within 20s' })
+      }, 20_000)
+      let protoVersion = 0
+      worker.onerror = (event) => {
+        clearTimeout(timer)
+        worker.terminate()
+        settle({ ok: false, detail: `worker error: ${(event as ErrorEvent).message ?? 'unknown'}` })
+      }
+      worker.onmessage = (event: MessageEvent<unknown>) => {
+        const reply = event.data as {
+          kind?: string
+          protocolVersion?: number
+          results?: Array<{ jobIndex?: number; payload?: unknown }>
+          phase?: string
+          message?: string
+        }
+        if (!reply || typeof reply.kind !== 'string') return
+        if (reply.kind === 'ready') {
+          protoVersion = Number(reply.protocolVersion ?? 0)
+          worker.postMessage({
+            kind: 'install',
+            kernelId,
+            protocolVersion: protoVersion,
+            epoch: 1,
+            setup: null,
+          })
+          return
+        }
+        if (reply.kind === 'installed') {
+          worker.postMessage({
+            kind: 'batch',
+            epoch: 1,
+            batchId: 1,
+            jobs: [{ jobIndex: 0, payload: 'ping' }],
+          })
+          return
+        }
+        if (reply.kind === 'result') {
+          clearTimeout(timer)
+          worker.postMessage({ kind: 'dispose' })
+          worker.terminate()
+          const first = reply.results?.[0]
+          if (first && first.jobIndex === 0 && first.payload === 'ping') {
+            settle({ ok: true, detail: `protocol v${String(protoVersion)}` })
+          } else {
+            settle({ ok: false, detail: `unexpected result: ${JSON.stringify(reply).slice(0, 160)}` })
+          }
+          return
+        }
+        if (reply.kind === 'error') {
+          clearTimeout(timer)
+          worker.terminate()
+          settle({ ok: false, detail: `error (${String(reply.phase)}): ${String(reply.message).slice(0, 120)}` })
+        }
+      }
+    })
+  }, { file: workerFile, kernelId: echoKernelId })
+}
+
 async function main(): Promise<void> {
   console.log('\nProduction worker startup')
 
@@ -325,74 +403,7 @@ async function main(): Promise<void> {
     )
 
     // The compute sub-worker: ready handshake + echo install + batch round-trip.
-    const subHandshake = await page.evaluate(async (workerFile: string) => {
-      return await new Promise<{ ok: boolean; detail: string }>((settle) => {
-        let worker: Worker
-        try {
-          worker = new Worker(new URL(`./assets/${workerFile}`, location.href), { type: 'module' })
-        } catch (error) {
-          settle({ ok: false, detail: `construction threw: ${String(error)}` })
-          return
-        }
-        const timer = setTimeout(() => {
-          worker.terminate()
-          settle({ ok: false, detail: 'no reply within 20s' })
-        }, 20_000)
-        let protoVersion = 0
-        worker.onerror = (event) => {
-          clearTimeout(timer)
-          worker.terminate()
-          settle({ ok: false, detail: `worker error: ${(event as ErrorEvent).message ?? 'unknown'}` })
-        }
-        worker.onmessage = (event: MessageEvent<unknown>) => {
-          const reply = event.data as {
-            kind?: string
-            protocolVersion?: number
-            results?: Array<{ jobIndex?: number; payload?: unknown }>
-            phase?: string
-            message?: string
-          }
-          if (!reply || typeof reply.kind !== 'string') return
-          if (reply.kind === 'ready') {
-            protoVersion = Number(reply.protocolVersion ?? 0)
-            worker.postMessage({
-              kind: 'install',
-              kernelId: 'compute-pool:echo',
-              protocolVersion: protoVersion,
-              epoch: 1,
-              setup: null,
-            })
-            return
-          }
-          if (reply.kind === 'installed') {
-            worker.postMessage({
-              kind: 'batch',
-              epoch: 1,
-              batchId: 1,
-              jobs: [{ jobIndex: 0, payload: 'ping' }],
-            })
-            return
-          }
-          if (reply.kind === 'result') {
-            clearTimeout(timer)
-            worker.postMessage({ kind: 'dispose' })
-            worker.terminate()
-            const first = reply.results?.[0]
-            if (first && first.jobIndex === 0 && first.payload === 'ping') {
-              settle({ ok: true, detail: `protocol v${String(protoVersion)}` })
-            } else {
-              settle({ ok: false, detail: `unexpected result: ${JSON.stringify(reply).slice(0, 160)}` })
-            }
-            return
-          }
-          if (reply.kind === 'error') {
-            clearTimeout(timer)
-            worker.terminate()
-            settle({ ok: false, detail: `error (${String(reply.phase)}): ${String(reply.message).slice(0, 120)}` })
-          }
-        }
-      })
-    }, subChunks[0])
+    const subHandshake = await runComputeSubWorkerHandshake(page, subChunks[0], 'compute-pool:echo')
 
     check(
       `the production compute sub-worker chunk starts and completes install/batch (${subHandshake.detail})`,

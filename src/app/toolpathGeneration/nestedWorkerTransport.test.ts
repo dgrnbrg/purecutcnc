@@ -21,7 +21,7 @@
  *   fallback to ping loop when `locks.request` rejects.
  * - Lease-timeout fallback when `navigator.locks` is unavailable, refreshed by parent `ping`.
  * - `clearWorkerGeometryCache()` on `releaseContext` and `dispose`.
- * - Generation `AbortSignal` cancellation via `setActiveSignal`.
+ * - Batch `AbortSignal` cancellation via `pool.runBatch(..., { signal })`.
  * - Graceful serial fallback when `Worker` throws on construction.
  *
  * Run with: npx tsx src/app/toolpathGeneration/nestedWorkerTransport.test.ts
@@ -392,7 +392,7 @@ async function runTests(): Promise<void> {
     await transport.dispose()
   }
 
-  // 5. Generation AbortSignal via transport.setActiveSignal aborts batch without degrading.
+  // 5. Batch AbortSignal cancels batch without degrading pool.
   {
     const locks = new FakeLockManager()
     const transport = createNestedWorkerTransport({
@@ -402,13 +402,14 @@ async function runTests(): Promise<void> {
     })
     const pool = transport.getOrCreatePool(DOUBLE_KERNEL, { maxWorkers: 2 })
     const ac = new AbortController()
-    transport.setActiveSignal(ac.signal)
     ac.abort()
     await assert.rejects(
-      () => pool.runBatch([{ jobIndex: 0, payload: 1 }, { jobIndex: 1, payload: 2 }], { setup: 3 }),
+      () => pool.runBatch(
+        [{ jobIndex: 0, payload: 1 }, { jobIndex: 1, payload: 2 }],
+        { setup: 3, signal: ac.signal },
+      ),
       (err: Error) => err.name === 'AbortError',
     )
-    transport.setActiveSignal(null)
     const ok = await pool.runBatch([{ jobIndex: 0, payload: 1 }, { jobIndex: 1, payload: 2 }], { setup: 3 })
     assert.deepEqual(ok.map((r) => r.payload), [3, 6])
     assert.equal(pool.stats().mode, 'parallel')

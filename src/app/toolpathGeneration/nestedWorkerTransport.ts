@@ -33,9 +33,12 @@ import type {
   ComputeWorkerPort,
 } from '../../engine/computePool/protocol'
 import { createComputeMultiplexer, createComputePool } from '../../engine/computePool/pool'
-import type { ComputeBatchContext, ComputePool } from '../../engine/computePool/pool'
+import type { ComputePool } from '../../engine/computePool/pool'
 import { isSharedMemoryAvailable } from '../../engine/computePool/sharedMemory'
-import type { ComputeSubWorkerLockManager } from '../../engine/computePool/subWorkerRunner'
+import {
+  createEchoComputeKernel,
+  type ComputeSubWorkerLockManager,
+} from '../../engine/computePool/subWorkerRunner'
 import {
   createWebLockPoolHost,
   type PoolHostWorkerLike,
@@ -68,7 +71,6 @@ export interface NestedWorkerTransport {
   readonly supported: boolean
   readonly parentLockName: string
   setAvailableParallelism(value: number | undefined): void
-  setActiveSignal(signal: AbortSignal | null): void
   getOrCreatePool<TSetup, TJob, TResult>(
     kernel: ComputeKernel<TSetup, TJob, TResult>,
     options?: ComputePoolOptions,
@@ -79,34 +81,13 @@ export interface NestedWorkerTransport {
   dispose(): Promise<void>
 }
 
+const PROBE_ECHO_KERNEL = createEchoComputeKernel('compute-pool:echo')
+
 function defaultWorkerFactory(): NestedWorkerLike {
   return new Worker(
     new URL('./computeSub.worker.ts', import.meta.url),
     { type: 'module' },
   ) as unknown as NestedWorkerLike
-}
-
-function combineSignals(
-  a: AbortSignal | null,
-  b: AbortSignal | undefined,
-): { readonly signal?: AbortSignal; readonly cleanup: () => void } {
-  if (a === null) return { signal: b, cleanup: () => {} }
-  if (b === undefined) return { signal: a, cleanup: () => {} }
-  const controller = new AbortController()
-  const onAbort = (): void => { controller.abort() }
-  if (a.aborted || b.aborted) {
-    controller.abort()
-    return { signal: controller.signal, cleanup: () => {} }
-  }
-  a.addEventListener('abort', onAbort, { once: true })
-  b.addEventListener('abort', onAbort, { once: true })
-  return {
-    signal: controller.signal,
-    cleanup: () => {
-      a.removeEventListener('abort', onAbort)
-      b.removeEventListener('abort', onAbort)
-    },
-  }
 }
 
 export function createNestedWorkerTransport(
@@ -118,7 +99,6 @@ export function createNestedWorkerTransport(
   const maxBudgetBytes = Math.max(0, options.maxBufferBytes ?? COMPUTE_POOL_BUDGET_BYTES)
 
   let parallelism = options.availableParallelism
-  let activeSignal: AbortSignal | null = null
   let disposed = false
 
   const poolsByKernel = new Map<string, ComputePool<unknown, unknown, unknown>>()
@@ -159,10 +139,6 @@ export function createNestedWorkerTransport(
       parallelism = value
     },
 
-    setActiveSignal(signal) {
-      activeSignal = signal
-    },
-
     getOrCreatePool<TSetup, TJob, TResult>(
       kernel: ComputeKernel<TSetup, TJob, TResult>,
       poolOptions?: ComputePoolOptions,
@@ -176,29 +152,13 @@ export function createNestedWorkerTransport(
         Math.min(MAX_NESTED_COMPUTE_WORKERS, Math.floor(poolOptions?.maxWorkers ?? MAX_NESTED_COMPUTE_WORKERS)),
       )
       const logicalSource = supported ? mux.createLogicalSource(kernel) : null
-      const basePool = createComputePool(kernel, logicalSource, {
+      const pool = createComputePool(kernel, logicalSource, {
         ...poolOptions,
         maxWorkers: cappedMax,
         maxBufferBytes: poolOptions?.maxBufferBytes ?? maxBudgetBytes,
       })
-      const wrappedPool: ComputePool<TSetup, TJob, TResult> = {
-        installContext: (setup, contextKey, jobCountHint) => basePool.installContext(setup, contextKey, jobCountHint),
-        runBatch(jobs, context) {
-          const merged = combineSignals(activeSignal, context?.signal)
-          if (merged.signal === undefined) {
-            return basePool.runBatch(jobs, context)
-          }
-          const nextContext = context !== undefined
-            ? { ...context, signal: merged.signal }
-            : ({ signal: merged.signal } as unknown as ComputeBatchContext<TSetup>)
-          return basePool.runBatch(jobs, nextContext).finally(merged.cleanup)
-        },
-        releaseContext: () => basePool.releaseContext(),
-        stats: () => basePool.stats(),
-        dispose: () => basePool.dispose(),
-      }
-      poolsByKernel.set(kernel.kernelId, wrappedPool as ComputePool<unknown, unknown, unknown>)
-      return wrappedPool
+      poolsByKernel.set(kernel.kernelId, pool as ComputePool<unknown, unknown, unknown>)
+      return pool
     },
 
     evictContext() {
@@ -219,10 +179,11 @@ export function createNestedWorkerTransport(
       if (!supported) return { ok: false, detail: 'Worker is unavailable' }
       let port: ComputeWorkerPort<unknown, unknown, unknown>
       try {
-        port = mux.createAdHocPort()
+        port = mux.createLogicalSource(PROBE_ECHO_KERNEL).create(0)
       } catch (error) {
         return { ok: false, detail: `create failed: ${error instanceof Error ? error.message : String(error)}` }
       }
+      const ac = new AbortController()
       return await new Promise<{ readonly ok: boolean; readonly detail: string }>((resolve) => {
         let settled = false
         let installSent = false
@@ -230,6 +191,7 @@ export function createNestedWorkerTransport(
           if (settled) return
           settled = true
           clearTimeout(timer)
+          ac.signal.removeEventListener('abort', onTimeout)
           try {
             port.post({ kind: 'releaseContext', epoch: 1 }, [])
           } catch {
@@ -238,17 +200,22 @@ export function createNestedWorkerTransport(
           void port.terminate()
           resolve({ ok, detail })
         }
-        const timer = setTimeout(() => finish(false, `nested sub-worker probe timed out after ${timeoutMs}ms`), timeoutMs)
+        const onTimeout = (): void => {
+          finish(false, `nested sub-worker probe timed out after ${timeoutMs}ms`)
+        }
+        ac.signal.addEventListener('abort', onTimeout, { once: true })
+        const timer = setTimeout(() => ac.abort(), timeoutMs)
         ;(timer as unknown as { unref?: () => void }).unref?.()
 
         port.onFailure((error) => finish(false, error.message))
         port.onReply((reply) => {
+          if (ac.signal.aborted) return
           if (reply.kind === 'ready' && !installSent) {
             installSent = true
             try {
               port.post({
                 kind: 'install',
-                kernelId: 'compute-pool:echo',
+                kernelId: PROBE_ECHO_KERNEL.kernelId,
                 protocolVersion: COMPUTE_POOL_PROTOCOL_VERSION,
                 epoch: 1,
                 setup: null,

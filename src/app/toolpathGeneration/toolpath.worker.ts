@@ -135,14 +135,6 @@ interface GenerationResources {
 
 let current: GenerationResources | null = null
 let nestedTransport: NestedWorkerTransport | null = null
-let activeBatchAbort: AbortController | null = null
-
-function resetBatchAbort(next: AbortController | null = null): void {
-  if (activeBatchAbort !== null) {
-    activeBatchAbort.abort()
-  }
-  activeBatchAbort = next
-}
 
 function resolveParallelism(explicit: number | undefined): number | undefined {
   if (explicit !== undefined) return explicit
@@ -214,9 +206,7 @@ function handleLoadSnapshot(message: MainToWorker & { kind: 'loadSnapshot' }): v
   // A new snapshot ends whatever the old one was computing: the pool's operation
   // data describes the previous project and must not be sampled again.
   generation += 1
-  resetBatchAbort(null)
   void releaseResources(takeCurrent())
-  nestedTransport?.setActiveSignal(null)
   nestedTransport?.evictContext()
   // Model assets decode into a module-level cache in this realm. The main
   // thread's `clearProjectMemoryCaches()` cannot see it — different realm — so
@@ -365,8 +355,6 @@ async function handleGenerate(identity: RequestIdentity, availableParallelism: n
 
   generation += 1
   const seq = generation
-  const batchAbort = new AbortController()
-  resetBatchAbort(batchAbort)
   // A request that arrives while the previous one is waiting on angle workers
   // ends it here: the pool is disposed, which rejects its batch, and the late
   // result is dropped by the counter rather than posted.
@@ -380,9 +368,6 @@ async function handleGenerate(identity: RequestIdentity, availableParallelism: n
     await generateRotary(seq, identity, installed, operation, availableParallelism)
     return
   }
-
-  const transport = ensureNestedTransport(availableParallelism)
-  transport.setActiveSignal(batchAbort.signal)
 
   let envelope
   try {
@@ -398,11 +383,6 @@ async function handleGenerate(identity: RequestIdentity, availableParallelism: n
       detail: error instanceof Error ? error.stack : undefined,
     })
     return
-  } finally {
-    if (activeBatchAbort === batchAbort) {
-      activeBatchAbort = null
-      transport.setActiveSignal(null)
-    }
   }
 
   if (seq !== generation) return
