@@ -251,16 +251,17 @@ export const DEV_UNINTENDED = 3
 const MAX_DEV_NEIGHBOURHOOD = 64
 const DEV_WALL_SLOPE = Math.tan((60 * Math.PI) / 180)
 
-function dilateWindowMask(
+/** `mask` grown by `radius` cells in a square neighbourhood (separable running counts). */
+export function dilateCells(
   mask: Uint8Array,
   cols: number,
-  rowCount: number,
+  rows: number,
   radius: number,
 ): Uint8Array {
   if (radius <= 0) return mask
-  const count = cols * rowCount
+  const count = cols * rows
   const across = new Uint8Array(count)
-  for (let row = 0; row < rowCount; row += 1) {
+  for (let row = 0; row < rows; row += 1) {
     let inWindow = 0
     const base = row * cols
     for (let col = 0; col < Math.min(cols, radius); col += 1) inWindow += mask[base + col]
@@ -273,9 +274,9 @@ function dilateWindowMask(
   const near = new Uint8Array(count)
   for (let col = 0; col < cols; col += 1) {
     let inWindow = 0
-    for (let row = 0; row < Math.min(rowCount, radius); row += 1) inWindow += across[row * cols + col]
-    for (let row = 0; row < rowCount; row += 1) {
-      if (row + radius < rowCount) inWindow += across[(row + radius) * cols + col]
+    for (let row = 0; row < Math.min(rows, radius); row += 1) inWindow += across[row * cols + col]
+    for (let row = 0; row < rows; row += 1) {
+      if (row + radius < rows) inWindow += across[(row + radius) * cols + col]
       if (row - radius - 1 >= 0) inWindow -= across[(row - radius - 1) * cols + col]
       near[row * cols + col] = inWindow > 0 ? 1 : 0
     }
@@ -283,24 +284,25 @@ function dilateWindowMask(
   return near
 }
 
-function windowWallReach(
-  surfaces: readonly Float32Array[],
+export function windowWallReach(
+  surfaces: Float32Array | readonly Float32Array[],
   cols: number,
   fullRows: number,
   cellSize: number,
   reach: number,
-  extStart: number,
-  extEnd: number,
-  rWall: number,
+  extStart = 0,
+  extEnd = fullRows - 1,
+  rWall = 0,
 ): Uint8Array {
   const dilateStart = Math.max(0, extStart - rWall)
   const dilateEnd = Math.min(fullRows - 1, extEnd + rWall)
-  const rowCount = dilateEnd - dilateStart + 1
+  const rowCount = Math.max(0, dilateEnd - dilateStart + 1)
   const wall = new Uint8Array(cols * rowCount)
   const step = cellSize * DEV_WALL_SLOPE
+  const surfaceList = surfaces instanceof Float32Array ? [surfaces] : surfaces
 
-  for (let s = 0; s < surfaces.length; s += 1) {
-    const heights = surfaces[s]
+  for (let s = 0; s < surfaceList.length; s += 1) {
+    const heights = surfaceList[s]
     for (let row = dilateStart; row <= dilateEnd; row += 1) {
       const localBase = (row - dilateStart) * cols
       const fullBase = row * cols
@@ -323,13 +325,18 @@ function windowWallReach(
   }
 
   const radius = Math.min(MAX_DEV_NEIGHBOURHOOD, Math.ceil(reach / cellSize))
-  const dilated = dilateWindowMask(wall, cols, rowCount, radius)
-  const extRows = extEnd - extStart + 1
+  const dilated = dilateCells(wall, cols, rowCount, radius)
+  if (extStart === dilateStart && extEnd === dilateEnd) return dilated
+  const extRows = Math.max(0, extEnd - extStart + 1)
   const startOff = (extStart - dilateStart) * cols
   return dilated.subarray(startOff, startOff + extRows * cols)
 }
 
-function devOffsetAbove(
+/**
+ * The model surface offset outward by an ellipsoid of `radial` × `axial` at
+ * one cell: the highest point of the offset surface over the cell centre.
+ */
+function offsetAbove(
   target: Float32Array, cols: number, rows: number, cellSize: number,
   col: number, row: number, radial: number, axial: number,
 ): number {
@@ -351,7 +358,11 @@ function devOffsetAbove(
   return best
 }
 
-function devModelReachesDownTo(
+/**
+ * Whether the model, within `sideways` of the cell (in plan), comes down to
+ * the simulated height `s` (within `vert`).
+ */
+function modelReachesDownTo(
   target: Float32Array, cols: number, rows: number, cellSize: number,
   col: number, row: number, sideways: number, s: number, vert: number,
 ): boolean {
@@ -370,7 +381,11 @@ function devModelReachesDownTo(
   return false
 }
 
-function devMatchesNearbyModelLevel(
+/**
+ * Whether a model height within `sideways` of the cell (in plan), on another
+ * level than the cell's own model height `t`, matches the simulated height `s`.
+ */
+function matchesNearbyModelLevel(
   target: Float32Array, cols: number, rows: number, cellSize: number,
   col: number, row: number, sideways: number, s: number, t: number, vert: number,
 ): boolean {
@@ -396,11 +411,11 @@ export function classifyModelDeviationWindow(
   cols: number, rows: number, cellSize: number, lat: number, vert: number,
   topZ: Float32Array, target: Float32Array, radialAllowance: Float32Array, axialAllowance: Float32Array,
   intendedCeilings: Float32Array | undefined, rowStart: number, rowEnd: number,
-): { readonly cellClasses: Uint8Array; readonly deviation: Float32Array } {
+): { cellClasses: Uint8Array; deviation: Float32Array } {
   const rWall = Math.min(MAX_DEV_NEIGHBOURHOOD, Math.ceil(lat / cellSize))
   const extStart = Math.max(0, rowStart - rWall)
   const extEnd = Math.min(rows - 1, rowEnd + rWall)
-  const extRows = extEnd - extStart + 1
+  const extRows = Math.max(0, extEnd - extStart + 1)
   const extCount = cols * extRows
 
   const nearWall = windowWallReach([target, topZ], cols, rows, cellSize, lat, extStart, extEnd, rWall)
@@ -408,7 +423,7 @@ export function classifyModelDeviationWindow(
   const shifted = new Uint8Array(extCount)
   const extClasses = new Uint8Array(extCount)
 
-  const stripRows = rowEnd - rowStart + 1
+  const stripRows = Math.max(0, rowEnd - rowStart + 1)
   const stripDeviation = new Float32Array(cols * stripRows)
 
   for (let row = extStart; row <= extEnd; row += 1) {
@@ -427,7 +442,7 @@ export function classifyModelDeviationWindow(
       const radial = radialAllowance[cell]
       const axial = axialAllowance[cell]
       if (s < t - vert) {
-        if (nearModelWall[extCell] && devModelReachesDownTo(target, cols, rows, cellSize, col, row, lat, s, vert)) {
+        if (nearModelWall[extCell] && modelReachesDownTo(target, cols, rows, cellSize, col, row, lat, s, vert)) {
           shifted[extCell] = 1
         } else {
           extClasses[extCell] = DEV_GOUGE
@@ -437,9 +452,9 @@ export function classifyModelDeviationWindow(
       if (intendedCeilings && s <= intendedCeilings[cell] + vert) {
         extClasses[extCell] = DEV_INTENDED
       } else if ((radial > 0 || axial > 0)
-        && s <= devOffsetAbove(target, cols, rows, cellSize, col, row, radial + sideways, axial + vert)) {
+        && s <= offsetAbove(target, cols, rows, cellSize, col, row, radial + sideways, axial + vert)) {
         extClasses[extCell] = DEV_INTENDED
-      } else if (sideways > 0 && devMatchesNearbyModelLevel(target, cols, rows, cellSize, col, row, sideways, s, t, vert)) {
+      } else if (sideways > 0 && matchesNearbyModelLevel(target, cols, rows, cellSize, col, row, sideways, s, t, vert)) {
         shifted[extCell] = 1
       } else {
         extClasses[extCell] = DEV_UNINTENDED
@@ -482,7 +497,9 @@ export function classifyModelDeviationWindow(
   }
 
   const startOff = (rowStart - extStart) * cols
-  const cellClasses = extClasses.slice(startOff, startOff + cols * stripRows)
+  const cellClasses = startOff === 0 && stripRows === extRows
+    ? extClasses
+    : extClasses.slice(startOff, startOff + cols * stripRows)
   return { cellClasses, deviation: stripDeviation }
 }
 
@@ -660,7 +677,12 @@ export interface ModelDeviationRegionsResult {
   readonly components: readonly StripDeviationComponent[]
 }
 
-function devGougeDepth(
+/**
+ * How far a gouged cell's cut is into the model: the shorter of its depth
+ * below the model straight down and the plan distance to the nearest cell
+ * centre where the model is at or below the cut (issue #1269).
+ */
+export function gougeDepth(
   target: Float32Array, topZ: Float32Array, cols: number, rows: number,
   cellSize: number, col: number, row: number,
 ): number {
@@ -691,7 +713,7 @@ export function extractStripDeviationComponents(
   rowEnd: number,
 ): { readonly stripLabels: Int32Array; readonly components: readonly StripDeviationComponent[] } {
   const { cols, rows, cellSize, topZ, target, cellClasses, deviation, cellOperation } = setup
-  const stripRows = rowEnd - rowStart + 1
+  const stripRows = Math.max(0, rowEnd - rowStart + 1)
   const stripLabels = new Int32Array(cols * stripRows).fill(-1)
   const components: StripDeviationComponent[] = []
   const stack: number[] = []
@@ -757,7 +779,7 @@ export function extractStripDeviationComponents(
       if (row > maxRow) maxRow = row
 
       const size = code === DEV_GOUGE
-        ? devGougeDepth(target, topZ, cols, rows, cellSize, col, row)
+        ? gougeDepth(target, topZ, cols, rows, cellSize, col, row)
         : Math.abs(deviation[cell])
       if (size > maxDeviation || (size === maxDeviation && cell < maxCell)) {
         maxDeviation = size
