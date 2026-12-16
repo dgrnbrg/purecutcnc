@@ -23,7 +23,7 @@
  * (`nodeTransport.ts`), and future LAN/SAB transports.
  */
 
-import { isSharedBuffer, isSharedBufferView } from './sharedMemory'
+import { cloneToNonShared, isSharedBuffer, isSharedBufferView } from './sharedMemory'
 
 export const COMPUTE_POOL_PROTOCOL_VERSION = 1
 export const MAX_COMPUTE_POOL_WORKERS = 8
@@ -48,7 +48,7 @@ export interface ComputeKernelInstance<TJob, TResult> {
   dispose?(): void
 }
 
-export interface ComputeKernelWorkStealing {
+interface ComputeKernelWorkStealing {
   readonly enabled: boolean
   readonly chunkSize?: number
 }
@@ -76,89 +76,67 @@ export interface ComputeKernel<TSetup, TJob, TResult> {
   readonly validateResult?: (result: ComputeJobResult<TResult>, job: ComputeJob<TJob>, setup?: TSetup) => boolean
 }
 
-export interface ComputeInstallRequest<TSetup = unknown> {
-  readonly kind: 'install'
-  readonly kernelId: string
-  readonly protocolVersion: number
-  readonly epoch: number
-  readonly setup: TSetup
-  readonly leaseToken?: string
-  readonly parentLockName?: string
-}
-
-export interface ComputeWorkQueueDescriptor {
-  readonly buffer: ArrayBufferLike
-  readonly totalJobs: number
-  readonly chunkSize?: number
-}
-
-export interface ComputeBatchRequest<TJob = unknown> {
-  readonly kind: 'batch'
-  readonly epoch: number
-  readonly batchId: number
-  readonly jobs: readonly ComputeJob<TJob>[]
-  readonly workQueue?: ComputeWorkQueueDescriptor
-}
-
-export interface ComputeReleaseContextRequest {
-  readonly kind: 'releaseContext'
-  readonly epoch: number
-}
-
-export interface ComputePingRequest {
-  readonly kind: 'ping'
-  readonly epoch: number
-  readonly leaseToken?: string
-}
-
-export interface ComputeDisposeRequest {
-  readonly kind: 'dispose'
-}
-
 export type ComputeWorkerRequest<TSetup = unknown, TJob = unknown> =
-  | ComputeInstallRequest<TSetup>
-  | ComputeBatchRequest<TJob>
-  | ComputeReleaseContextRequest
-  | ComputePingRequest
-  | ComputeDisposeRequest
-
-export interface ComputeReadyReply {
-  readonly kind: 'ready'
-  readonly protocolVersion: number
-}
-
-export interface ComputeInstalledReply {
-  readonly kind: 'installed'
-  readonly protocolVersion: number
-  readonly epoch?: number
-}
-
-export interface ComputeResultReply<TResult = unknown> {
-  readonly kind: 'result'
-  readonly epoch: number
-  readonly batchId: number
-  readonly results: readonly ComputeJobResult<TResult>[]
-}
-
-export interface ComputeErrorReply {
-  readonly kind: 'error'
-  readonly epoch: number
-  readonly batchId: number
-  readonly phase: ComputeErrorPhase
-  readonly message: string
-}
-
-export interface ComputeEvictedReply {
-  readonly kind: 'evicted'
-  readonly epoch: number
-}
+  | {
+      readonly kind: 'install'
+      readonly kernelId: string
+      readonly protocolVersion: number
+      readonly epoch: number
+      readonly setup: TSetup
+      readonly leaseToken?: string
+      readonly parentLockName?: string
+    }
+  | {
+      readonly kind: 'batch'
+      readonly epoch: number
+      readonly batchId: number
+      readonly jobs: readonly ComputeJob<TJob>[]
+      readonly workQueue?: {
+        readonly buffer: ArrayBufferLike
+        readonly totalJobs: number
+        readonly chunkSize?: number
+      }
+    }
+  | {
+      readonly kind: 'releaseContext'
+      readonly epoch: number
+    }
+  | {
+      readonly kind: 'ping'
+      readonly epoch: number
+      readonly leaseToken?: string
+    }
+  | {
+      readonly kind: 'dispose'
+    }
 
 export type ComputeWorkerReply<TResult = unknown> =
-  | ComputeReadyReply
-  | ComputeInstalledReply
-  | ComputeResultReply<TResult>
-  | ComputeErrorReply
-  | ComputeEvictedReply
+  | {
+      readonly kind: 'ready'
+      readonly protocolVersion: number
+    }
+  | {
+      readonly kind: 'installed'
+      readonly protocolVersion: number
+      readonly epoch?: number
+    }
+  | {
+      readonly kind: 'result'
+      readonly epoch: number
+      readonly batchId: number
+      readonly results: readonly ComputeJobResult<TResult>[]
+    }
+  | {
+      readonly kind: 'error'
+      readonly epoch: number
+      readonly batchId: number
+      readonly phase: ComputeErrorPhase
+      readonly message: string
+    }
+  | {
+      readonly kind: 'evicted'
+      readonly epoch: number
+    }
 
 export interface ComputeWorkerPort<TSetup = unknown, TJob = unknown, TResult = unknown> {
   post(message: ComputeWorkerRequest<TSetup, TJob>, transfer: readonly ArrayBuffer[]): void
@@ -211,12 +189,8 @@ export interface ComputePoolWorkerPlan {
 
 const COMPUTE_SETUP_FAILURE_PREFIX = 'compute pool: setup failure:'
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
-
 export function computeSetupFailure(error: unknown): Error {
-  return new Error(`${COMPUTE_SETUP_FAILURE_PREFIX} ${errorMessage(error)}`)
+  return new Error(`${COMPUTE_SETUP_FAILURE_PREFIX} ${error instanceof Error ? error.message : String(error)}`)
 }
 
 export function isComputeSetupFailure(error: unknown): boolean {
@@ -259,24 +233,7 @@ function isArrayBufferInstance(value: unknown): value is ArrayBuffer {
   return typeof ArrayBuffer !== 'undefined' && value instanceof ArrayBuffer
 }
 
-function cloneArrayBufferView(view: ArrayBufferView): ArrayBufferView {
-  if (view instanceof Int8Array) return view.slice()
-  if (view instanceof Uint8Array) return view.slice()
-  if (view instanceof Uint8ClampedArray) return view.slice()
-  if (view instanceof Int16Array) return view.slice()
-  if (view instanceof Uint16Array) return view.slice()
-  if (view instanceof Int32Array) return view.slice()
-  if (view instanceof Uint32Array) return view.slice()
-  if (view instanceof Float32Array) return view.slice()
-  if (view instanceof Float64Array) return view.slice()
-  if (view instanceof BigInt64Array) return view.slice()
-  if (view instanceof BigUint64Array) return view.slice()
-  const copy = new Uint8Array(view.byteLength)
-  copy.set(new Uint8Array(view.buffer, view.byteOffset, view.byteLength))
-  return new DataView(copy.buffer)
-}
-
-export interface SetupByteBreakdown {
+interface SetupByteBreakdown {
   readonly totalBytes: number
   readonly sharedBytes: number
   readonly privateBytes: number
@@ -359,7 +316,7 @@ function cloneSetupValue<T>(value: T, cloned: WeakMap<object, unknown>): T {
     if (isSharedBufferView(value)) {
       return value
     }
-    return cloneArrayBufferView(value) as unknown as T
+    return cloneToNonShared(value) as unknown as T
   }
   const existing = cloned.get(value)
   if (existing !== undefined) return existing as T

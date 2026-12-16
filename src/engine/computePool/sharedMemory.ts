@@ -25,7 +25,7 @@
  *   cross-origin isolation is unavailable (e.g. embedded iframes).
  */
 
-export interface SharedMemoryAvailabilityOptions {
+interface SharedMemoryAvailabilityOptions {
   readonly crossOriginIsolated?: boolean
 }
 
@@ -65,38 +65,24 @@ export function isSharedArrayBufferView(view: ArrayBufferView): boolean {
 export const isSharedBuffer = isSharedArrayBufferLike
 export const isSharedBufferView = isSharedArrayBufferView
 
-export type SharedCopyableTypedArray =
-  | Float32Array
-  | Float64Array
-  | Int32Array
-  | Uint32Array
-  | Int16Array
-  | Uint16Array
-  | Int8Array
-  | Uint8Array
-  | Uint8ClampedArray
-  | BigInt64Array
-  | BigUint64Array
-  | DataView
-
-function copyViewToSharedBuffer(view: ArrayBufferView, sab: SharedArrayBuffer): void {
+function copyViewToBuffer(view: ArrayBufferView, buffer: ArrayBufferLike): void {
   if (view.byteLength === 0) return
-  new Uint8Array(sab).set(new Uint8Array(view.buffer, view.byteOffset, view.byteLength))
+  new Uint8Array(buffer).set(new Uint8Array(view.buffer, view.byteOffset, view.byteLength))
 }
 
-function wrapViewWithSharedBuffer<T extends ArrayBufferView>(view: T, sab: SharedArrayBuffer): T {
-  if (view instanceof Float32Array) return new Float32Array(sab) as unknown as T
-  if (view instanceof Float64Array) return new Float64Array(sab) as unknown as T
-  if (view instanceof Int32Array) return new Int32Array(sab) as unknown as T
-  if (view instanceof Uint32Array) return new Uint32Array(sab) as unknown as T
-  if (view instanceof Int16Array) return new Int16Array(sab) as unknown as T
-  if (view instanceof Uint16Array) return new Uint16Array(sab) as unknown as T
-  if (view instanceof Int8Array) return new Int8Array(sab) as unknown as T
-  if (view instanceof Uint8ClampedArray) return new Uint8ClampedArray(sab) as unknown as T
-  if (view instanceof Uint8Array) return new Uint8Array(sab) as unknown as T
-  if (view instanceof BigInt64Array) return new BigInt64Array(sab) as unknown as T
-  if (view instanceof BigUint64Array) return new BigUint64Array(sab) as unknown as T
-  return new DataView(sab) as unknown as T
+function wrapViewWithBuffer<T extends ArrayBufferView>(view: T, buffer: ArrayBufferLike): T {
+  if (view instanceof Float32Array) return new Float32Array(buffer) as unknown as T
+  if (view instanceof Float64Array) return new Float64Array(buffer) as unknown as T
+  if (view instanceof Int32Array) return new Int32Array(buffer) as unknown as T
+  if (view instanceof Uint32Array) return new Uint32Array(buffer) as unknown as T
+  if (view instanceof Int16Array) return new Int16Array(buffer) as unknown as T
+  if (view instanceof Uint16Array) return new Uint16Array(buffer) as unknown as T
+  if (view instanceof Int8Array) return new Int8Array(buffer) as unknown as T
+  if (view instanceof Uint8ClampedArray) return new Uint8ClampedArray(buffer) as unknown as T
+  if (view instanceof Uint8Array) return new Uint8Array(buffer) as unknown as T
+  if (view instanceof BigInt64Array) return new BigInt64Array(buffer) as unknown as T
+  if (view instanceof BigUint64Array) return new BigUint64Array(buffer) as unknown as T
+  return new DataView(buffer) as unknown as T
 }
 
 export interface ShareSetupTypedArraysOptions extends SharedMemoryAvailabilityOptions {
@@ -170,12 +156,12 @@ function shareSetupValue<T>(
     }
     if (sab === undefined) {
       sab = new SharedArrayBuffer(value.byteLength)
-      copyViewToSharedBuffer(value, sab)
+      copyViewToBuffer(value, sab)
       if (canCache) {
         immutableSharedBufferCache.set(value.buffer, sab)
       }
     }
-    const wrapped = wrapViewWithSharedBuffer(value, sab)
+    const wrapped = wrapViewWithBuffer(value, sab)
     cloned.set(value, wrapped)
     return wrapped as unknown as T
   }
@@ -247,28 +233,17 @@ export function shareSetupTypedArrays<T>(
  * typed array (safe for WebGL `texSubImage2D` / `texImage2D`).
  */
 export function cloneToNonShared<T extends ArrayBufferView>(view: T): T {
-  if (view instanceof Float32Array) return new Float32Array(view) as unknown as T
-  if (view instanceof Float64Array) return new Float64Array(view) as unknown as T
-  if (view instanceof Int32Array) return new Int32Array(view) as unknown as T
-  if (view instanceof Uint32Array) return new Uint32Array(view) as unknown as T
-  if (view instanceof Uint16Array) return new Uint16Array(view) as unknown as T
-  if (view instanceof Int16Array) return new Int16Array(view) as unknown as T
-  if (view instanceof Int8Array) return new Int8Array(view) as unknown as T
-  if (view instanceof Uint8ClampedArray) return new Uint8ClampedArray(view) as unknown as T
-  if (view instanceof Uint8Array) return new Uint8Array(view) as unknown as T
-  if (view instanceof BigInt64Array) return new BigInt64Array(view) as unknown as T
-  if (view instanceof BigUint64Array) return new BigUint64Array(view) as unknown as T
-  const copy = new Uint8Array(view.byteLength)
-  copy.set(new Uint8Array(view.buffer, view.byteOffset, view.byteLength))
-  return new DataView(copy.buffer) as unknown as T
+  const buffer = new ArrayBuffer(view.byteLength)
+  copyViewToBuffer(view, buffer)
+  return wrapViewWithBuffer(view, buffer)
 }
 
 const NEXT_SLOT = 0
 const ABORT_SLOT = 1
 const TOTAL_SLOT = 2
 const COMPLETED_SLOT = 3
-export const ATOMICS_WORK_QUEUE_SLOTS = 4
-export const ATOMICS_WORK_QUEUE_BYTES = ATOMICS_WORK_QUEUE_SLOTS * Int32Array.BYTES_PER_ELEMENT
+const ATOMICS_WORK_QUEUE_SLOTS = 4
+const ATOMICS_WORK_QUEUE_BYTES = ATOMICS_WORK_QUEUE_SLOTS * Int32Array.BYTES_PER_ELEMENT
 
 /**
  * Lock-free dynamic work-stealing cursor & instant abort flag backed by

@@ -67,8 +67,6 @@ export type {
   ComputeKernel,
   ComputeKernelInstance,
   ComputePoolOptions,
-  ComputePoolStats,
-  ComputePoolWorkerPlan,
   ComputeWorkerPort,
   ComputeWorkerSource,
 }
@@ -895,21 +893,32 @@ export function createComputePool<TSetup, TJob, TResult>(
     return true
   }
 
+  const recordSerialMetrics = (setup: TSetup, serialPlan = planForSetup(setup, 1)): void => {
+    mode = 'serial'
+    setupBytes = measureSetupBytes(setup)
+    sharedSetupBytes = serialPlan.sharedSetupBytes
+    inflightBytes = serialPlan.inflightBytes
+  }
+
+  const setSerialInstalledContext = (
+    setup: TSetup,
+    contextKey: string | undefined,
+    serialPlan?: ComputePoolWorkerPlan,
+  ): void => {
+    invalidateWorkerContext()
+    installedSetup = setup
+    installedSharedSetup = null
+    installedContextKey = contextKey ?? null
+    recordSerialMetrics(setup, serialPlan)
+  }
+
   return {
     installContext(setup, contextKey, jobCountHint = maxWorkers) {
       if (disposed) return Promise.reject(new Error('compute pool: disposed before installContext'))
       return enqueue(async () => {
         if (disposed) throw new Error('compute pool: disposed before installContext')
         if (serialMode || !source) {
-          invalidateWorkerContext()
-          installedSetup = setup
-          installedSharedSetup = null
-          installedContextKey = contextKey ?? null
-          setupBytes = measureSetupBytes(setup)
-          const serialPlan = planForSetup(setup, 1)
-          sharedSetupBytes = serialPlan.sharedSetupBytes
-          inflightBytes = serialPlan.inflightBytes
-          mode = 'serial'
+          setSerialInstalledContext(setup, contextKey)
           return
         }
         const cachedMatch = matchesInstalledContext(setup, contextKey)
@@ -918,15 +927,7 @@ export function createComputePool<TSetup, TJob, TResult>(
           : (jobCountHint > 1 ? prepareWorkerSetup(setup) : setup)
         const workerPlan = planForSetup(workerSetup, jobCountHint)
         if (workerPlan.workers <= 1) {
-          invalidateWorkerContext()
-          installedSetup = setup
-          installedSharedSetup = null
-          installedContextKey = contextKey ?? null
-          setupBytes = measureSetupBytes(setup)
-          const serialPlan = workerSetup === setup ? workerPlan : planForSetup(setup, 1)
-          sharedSetupBytes = serialPlan.sharedSetupBytes
-          inflightBytes = serialPlan.inflightBytes
-          mode = 'serial'
+          setSerialInstalledContext(setup, contextKey, workerSetup === setup ? workerPlan : undefined)
           return
         }
         if (cachedMatch && allWorkersInstalled(workerPlan.workers)) {
@@ -984,11 +985,7 @@ export function createComputePool<TSetup, TJob, TResult>(
         }
 
         if (serialMode || !source) {
-          mode = 'serial'
-          setupBytes = measureSetupBytes(setup)
-          const serialPlan = planForSetup(setup, 1)
-          sharedSetupBytes = serialPlan.sharedSetupBytes
-          inflightBytes = serialPlan.inflightBytes
+          recordSerialMetrics(setup)
           return runSerial(setup, contextKey, jobs)
         }
 
@@ -1003,11 +1000,7 @@ export function createComputePool<TSetup, TJob, TResult>(
               : (jobs.length >= 2 ? prepareWorkerSetup(setup) : setup)
             const workerPlan = planForSetup(workerSetup, jobs.length)
             if (workerPlan.workers <= 1) {
-              mode = 'serial'
-              setupBytes = measureSetupBytes(setup)
-              const serialPlan = workerSetup === setup ? workerPlan : planForSetup(setup, 1)
-              sharedSetupBytes = serialPlan.sharedSetupBytes
-              inflightBytes = serialPlan.inflightBytes
+              recordSerialMetrics(setup, workerSetup === setup ? workerPlan : undefined)
               return runSerial(setup, contextKey, jobs)
             }
             const needsInstall = !cachedMatch || !allWorkersInstalled(workerPlan.workers)
@@ -1016,11 +1009,7 @@ export function createComputePool<TSetup, TJob, TResult>(
             }
             const workers = Math.min(ports.length, workerPlan.workers, jobs.length)
             if (workers <= 1) {
-              mode = 'serial'
-              setupBytes = measureSetupBytes(setup)
-              const serialPlan = planForSetup(setup, 1)
-              sharedSetupBytes = serialPlan.sharedSetupBytes
-              inflightBytes = serialPlan.inflightBytes
+              recordSerialMetrics(setup)
               return runSerial(setup, contextKey, jobs)
             }
             mode = 'parallel'
@@ -1038,10 +1027,7 @@ export function createComputePool<TSetup, TJob, TResult>(
               installedSharedSetup = null
               installedContextKey = priorContextKey
             }
-            setupBytes = measureSetupBytes(setup)
-            const serialPlan = planForSetup(setup, 1)
-            sharedSetupBytes = serialPlan.sharedSetupBytes
-            inflightBytes = serialPlan.inflightBytes
+            recordSerialMetrics(setup)
             return runSerial(setup, contextKey, jobs)
           }
         }
