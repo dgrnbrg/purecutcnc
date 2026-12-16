@@ -76,12 +76,6 @@ import {
   type RoughLevelWorkerSetup,
 } from './roughSurface'
 import {
-  createLinkedRestSweepKernelInstance,
-  type LinkedRestSweepJob,
-  type LinkedRestSweepResult,
-  type LinkedRestSweepSetup,
-} from './linkedRest'
-import {
   createRestPlanDropKernelInstance,
   type RestPlanDropJob,
   type RestPlanDropResult,
@@ -115,7 +109,6 @@ export const SURFACE_KERNEL_IDS = {
   stepdownSlices: 'surface:stepdown-slices',
   stepdownLevels: 'surface:stepdown-levels',
   roughLevelClear: 'surface:rough-level-clear',
-  linkedRestSweep: 'surface:linked-rest-sweep',
   restPlanDrops: 'surface:rest-plan-drops',
   restPeelScanlines: 'surface:rest-peel-scanlines',
   stockMapBands: 'surface:stock-map-bands',
@@ -479,14 +472,6 @@ export function registerAllSurfaceParallelKernels(): void {
       }
       return true
     },
-  )
-
-  registerSurfaceKernel<LinkedRestSweepSetup, LinkedRestSweepJob, LinkedRestSweepResult>(
-    SURFACE_KERNEL_IDS.linkedRestSweep,
-    createLinkedRestSweepKernelInstance,
-    (s) => s.priorPasses.reduce((acc, pass) => acc + 64 + pass.moves.length * 96, 256),
-    (s) => s.priorPasses.reduce((acc, pass) => acc + pass.moves.length * 96, MIB_2),
-    (p, job) => p.priorPassIndex === job.payload.priorPassIndex && p.z === job.payload.z && Array.isArray(p.swept),
   )
 
   registerSurfaceKernel<RestPlanDropSetup, RestPlanDropJob, RestPlanDropResult>(

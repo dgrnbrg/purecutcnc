@@ -24,7 +24,7 @@
  *
  * Covers every pooled surface/rest/analysis kernel (`parallelScanlines`,
  * `constantScallopContours`, `waterlineSlices`/`Offsets`/`Bands`, `stepdownSlices`/
- * `Levels`, `roughLevels`, `linkedRestSweep`, `restPlanDrops`,
+ * `Levels`, `roughLevels`, `restPlanDrops`,
  * `restPeelScanlines`, `stockMapBands`, `ballContactChunks`), shallow roughing
  * local WASM slicing, `tapered_ball` `parallelCliffOracle`, and `linkedRest`
  * snapshot cache reuse.

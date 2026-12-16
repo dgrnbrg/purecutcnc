@@ -23,19 +23,12 @@ import { cutterSurfaceZ } from '../simulation/tools'
 import { isRestSource, linkedRestSettings } from '../operations/operationChains'
 import { appendAll } from './appendAll'
 import type { SurfaceRestInput } from './finishSurface'
-import { resolvedFeatureMap } from '../../store/helpers/resolveFeatures'
-import type { ComputeJob, ComputeKernelInstance } from '../computePool/protocol'
-import { DEFAULT_CLIPPER_SCALE, fromClipperPath, normalizeToolForProject, resolveFeatureZSpan, toClipperPath } from './geometry'
+import { DEFAULT_CLIPPER_SCALE, fromClipperPath, normalizeToolForProject, toClipperPath } from './geometry'
 import type { ClosedGuideFragment } from './guideFragments'
 import { differenceClipperPaths, intersectClipperPaths, unionClipperPaths } from './modelProtection'
-import { generateStepLevels } from './pocket'
 import { buildMaskFromClipperPaths } from './regions'
 import { resolveRegionDomainCurve } from './regionDomain'
-import {
-  SURFACE_KERNEL_IDS,
-  runSurfaceKernelBatch,
-  type SurfaceComputePoolProvider,
-} from './surfaceParallelKernels'
+import type { SurfaceComputePoolProvider } from './surfaceParallelKernels'
 import { precedingSurfaceStockOperations, type SurfaceStockSourcePass } from './surfaceStockMap'
 import type { ClipperPath, GeneratedRestRegion, NormalizedTool, ToolpathMove, ToolpathResult } from './types'
 import type { ToolpathWarning } from './warningCodes'
@@ -56,42 +49,6 @@ interface CutCoverage {
   readonly moves: readonly ToolpathMove[]
   readonly tool: NormalizedTool
   atDepth(z: number): ClipperPath[]
-}
-
-export interface LinkedRestSweepSetup {
-  readonly priorPasses: ReadonlyArray<{
-    readonly moves: readonly ToolpathMove[]
-    readonly tool: NormalizedTool
-  }>
-}
-
-export interface LinkedRestSweepJob {
-  readonly priorPassIndex: number
-  readonly z: number
-}
-
-export interface LinkedRestSweepResult {
-  readonly priorPassIndex: number
-  readonly z: number
-  readonly swept: ClipperPath[]
-}
-
-export function createLinkedRestSweepKernelInstance(
-  setup: LinkedRestSweepSetup,
-): ComputeKernelInstance<LinkedRestSweepJob, LinkedRestSweepResult> {
-  return {
-    run(jobs) {
-      return jobs.map((job) => {
-        const { priorPassIndex, z } = job.payload
-        const pass = setup.priorPasses[priorPassIndex]
-        const swept = pass ? sweptMovesAtDepth(pass.moves, pass.tool, z) : []
-        return {
-          jobIndex: job.jobIndex,
-          payload: { priorPassIndex, z, swept },
-        }
-      })
-    },
-  }
 }
 
 function offset(paths: ClipperPath[], radius: number, end: number): ClipperPath[] {
@@ -285,73 +242,6 @@ function coverageFor(result: ToolpathResult, tool: NormalizedTool): CutCoverage 
   }
 }
 
-function collectWarmSweepDepths(
-  project: Project,
-  settings: Operation,
-  priorCoverages: readonly CutCoverage[],
-): number[] {
-  const zSet = new Set<number>()
-  const featuresById = resolvedFeatureMap(project)
-  if (settings.target.source === 'features' && settings.stepdown > 0) {
-    for (const id of settings.target.featureIds) {
-      const feature = featuresById.get(id)
-      if (!feature) continue
-      const span = resolveFeatureZSpan(project, feature)
-      if (span.max > span.min) {
-        for (const z of generateStepLevels(span.max, span.min, settings.stepdown)) {
-          zSet.add(z)
-        }
-      }
-    }
-  }
-  for (const cov of priorCoverages) {
-    for (const m of cov.moves) {
-      if (m.kind === 'cut') {
-        zSet.add(m.to.z)
-      }
-    }
-  }
-  return [...zSet]
-}
-
-export async function warmLinkedRestCoverageAsync(
-  coverages: readonly CutCoverage[],
-  zLevels: readonly number[],
-  surfaceBatchPool?: SurfaceComputePoolProvider,
-  options?: { readonly contextKey?: string; readonly signal?: AbortSignal },
-): Promise<void> {
-  if (options?.signal?.aborted) {
-    const abortError = new Error('linked rest coverage warm aborted')
-    abortError.name = 'AbortError'
-    throw abortError
-  }
-  if (!surfaceBatchPool || coverages.length === 0 || zLevels.length === 0) return
-  const setup: LinkedRestSweepSetup = {
-    priorPasses: coverages.map((cov) => ({ moves: cov.moves, tool: cov.tool })),
-  }
-  const jobs: ComputeJob<LinkedRestSweepJob>[] = []
-  for (let priorPassIndex = 0; priorPassIndex < coverages.length; priorPassIndex += 1) {
-    const cov = coverages[priorPassIndex]
-    for (const z of zLevels) {
-      if (cov.byDepth.has(z)) continue
-      jobs.push({ jobIndex: jobs.length, payload: { priorPassIndex, z } })
-    }
-  }
-  if (jobs.length < 2) return
-  const results = await runSurfaceKernelBatch(
-    surfaceBatchPool,
-    SURFACE_KERNEL_IDS.linkedRestSweep,
-    setup,
-    jobs,
-    createLinkedRestSweepKernelInstance,
-    { contextKey: options?.contextKey, signal: options?.signal },
-  )
-  for (let i = 0; i < results.length; i += 1) {
-    const { priorPassIndex, z, swept } = results[i].payload
-    coverages[priorPassIndex]?.byDepth.set(z, swept)
-  }
-}
-
 export interface LinkedRestDomain {
   area(z: number, eligible: ClipperPath[], centres: ClipperPath[]): ClipperPath[]
   curves(z: number, fragments: ClosedGuideFragment[]): ClosedGuideFragment[]
@@ -511,12 +401,6 @@ function runLinkedRestPipeline(
         return isPromiseLike(raw) ? raw.then((r) => accept(r) ?? runPassesFrom(idx + 1)) : accept(raw)
       }
 
-      if (!cachedResult && !isSurfaceChain && pass !== root && options?.surfaceBatchPool && previous.length > 0) {
-        const sweepKey = options.contextKey ? `${options.contextKey}:linked-sweep:${operation.id}:${settings.id}:${previous.length}` : undefined
-        return warmLinkedRestCoverageAsync(
-          previous, collectWarmSweepDepths(project, settings, previous), options.surfaceBatchPool, { contextKey: sweepKey, signal: options.signal },
-        ).then(() => executePass() ?? runPassesFrom(idx + 1))
-      }
       const outcome = executePass()
       if (outcome !== null) return outcome
     }
