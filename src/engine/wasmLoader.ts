@@ -26,6 +26,8 @@ export interface WasmHeapExports {
   readonly memory: WebAssembly.Memory
   readonly wasm_heap_base: () => number
   readonly wasm_allocated_bytes: () => number
+  readonly wasm_alloc: (bytes: number) => number
+  readonly wasm_free: (ptr: number) => void
 }
 
 export interface WasmBaseMemoryStats {
@@ -196,7 +198,180 @@ export interface SimdWasmController<TExports extends WasmHeapExports> {
   tryAutoInitNodeSync(): boolean
   getExports(disabled?: boolean): TExports | null
   peekExports(): TExports | null
+  setDisabledForTest(disabled: boolean): void
+  onReset(listener: (exports: TExports) => void): void
   reset(): void
+}
+
+export interface WasmScratchRegion<TView = unknown> {
+  ptr: number
+  capacityBytes: number
+  buffer: ArrayBuffer | null
+  view: TView | null
+  readonly ephemeral: boolean
+}
+
+export interface WasmScratchArenaOptions {
+  readonly retainMaxBytes?: number
+  readonly minCapacityBytes?: number
+}
+
+export interface WasmScratchArena<
+  TExports extends WasmHeapExports = WasmHeapExports,
+  TView = unknown,
+> {
+  acquire(byteSize: number): WasmScratchRegion<TView> | null
+  release(region: WasmScratchRegion<TView>): void
+  refreshView(
+    region: WasmScratchRegion<TView>,
+    build: (buffer: ArrayBuffer, ptr: number, capacityBytes: number) => TView,
+  ): TView
+  freeRetained(exports?: TExports | null): void
+}
+
+export function withWasmScratch<TExports extends WasmHeapExports, TResult>(
+  exports: TExports,
+  byteSize: number,
+  fn: (ptr: number) => TResult,
+): TResult | null {
+  const allocBytes = byteSize > 0 ? byteSize : 16
+  const ptr = exports.wasm_alloc(allocBytes)
+  if (ptr === 0) return null
+  try {
+    return fn(ptr)
+  } finally {
+    exports.wasm_free(ptr)
+  }
+}
+
+export function createWasmScratchArena<
+  TExports extends WasmHeapExports,
+  TView = unknown,
+>(
+  getExports: () => TExports | null,
+  options?: WasmScratchArenaOptions,
+): WasmScratchArena<TExports, TView> {
+  const retainMaxBytes = options?.retainMaxBytes ?? 256 * 1024
+  const minCapacityBytes = options?.minCapacityBytes ?? 16
+  interface ArenaSlot {
+    region: WasmScratchRegion<TView>
+    inUse: boolean
+  }
+  const slots = new WeakMap<TExports, ArenaSlot>()
+
+  const getSlot = (wasm: TExports): ArenaSlot => {
+    let slot = slots.get(wasm)
+    if (!slot) {
+      slot = {
+        region: {
+          ptr: 0,
+          capacityBytes: 0,
+          buffer: null,
+          view: null,
+          ephemeral: false,
+        },
+        inUse: false,
+      }
+      slots.set(wasm, slot)
+    }
+    return slot
+  }
+
+  return {
+    acquire(byteSize: number): WasmScratchRegion<TView> | null {
+      const wasm = getExports()
+      if (!wasm) return null
+      const needed = byteSize > 0 ? byteSize : 16
+      const slot = getSlot(wasm)
+      if (needed > retainMaxBytes || slot.inUse) {
+        const ptr = wasm.wasm_alloc(needed)
+        if (ptr === 0) return null
+        return {
+          ptr,
+          capacityBytes: needed,
+          buffer: null,
+          view: null,
+          ephemeral: true,
+        }
+      }
+      const retained = slot.region
+      if (retained.ptr === 0 || needed > retained.capacityBytes) {
+        const prevCap = retained.capacityBytes
+        if (retained.ptr !== 0) {
+          wasm.wasm_free(retained.ptr)
+          retained.ptr = 0
+          retained.capacityBytes = 0
+          retained.buffer = null
+          retained.view = null
+        }
+        let nextCap = Math.min(retainMaxBytes, Math.max(needed, prevCap * 2, minCapacityBytes))
+        let ptr = wasm.wasm_alloc(nextCap)
+        if (ptr === 0 && nextCap > needed) {
+          nextCap = needed
+          ptr = wasm.wasm_alloc(nextCap)
+        }
+        if (ptr === 0) return null
+        retained.ptr = ptr
+        retained.capacityBytes = nextCap
+        retained.buffer = null
+        retained.view = null
+      }
+      slot.inUse = true
+      return retained
+    },
+
+    release(region: WasmScratchRegion<TView>): void {
+      const wasm = getExports()
+      if (region.ephemeral) {
+        if (region.ptr !== 0 && wasm) {
+          wasm.wasm_free(region.ptr)
+        }
+        region.ptr = 0
+        region.capacityBytes = 0
+        region.buffer = null
+        region.view = null
+        return
+      }
+      if (wasm) {
+        const slot = slots.get(wasm)
+        if (slot && slot.region === region) {
+          slot.inUse = false
+        }
+      }
+    },
+
+    refreshView(
+      region: WasmScratchRegion<TView>,
+      build: (buffer: ArrayBuffer, ptr: number, capacityBytes: number) => TView,
+    ): TView {
+      const wasm = getExports()
+      if (!wasm) {
+        throw new Error('WasmScratchArena: WASM exports unavailable during refreshView')
+      }
+      const buf = wasm.memory.buffer
+      if (region.buffer !== buf || region.view === null) {
+        region.buffer = buf
+        region.view = build(buf, region.ptr, region.capacityBytes)
+      }
+      return region.view
+    },
+
+    freeRetained(exports?: TExports | null): void {
+      const wasm = exports ?? getExports()
+      if (!wasm) return
+      const slot = slots.get(wasm)
+      if (!slot) return
+      const retained = slot.region
+      if (retained.ptr !== 0) {
+        wasm.wasm_free(retained.ptr)
+        retained.ptr = 0
+        retained.capacityBytes = 0
+        retained.buffer = null
+        retained.view = null
+      }
+      slot.inUse = false
+    },
+  }
 }
 
 export function createSimdWasmController<TExports extends WasmHeapExports>(config: {
@@ -204,6 +379,7 @@ export function createSimdWasmController<TExports extends WasmHeapExports>(confi
   readonly baseUrl: string | URL
   readonly label: string
   readonly requiredExports: readonly string[]
+  readonly onReset?: (exports: TExports) => void
 }): SimdWasmController<TExports> {
   const validateExports = (raw: WebAssembly.Exports): TExports | null =>
     hasWasmExports(raw, config.requiredExports) ? (raw as unknown as TExports) : null
@@ -211,11 +387,16 @@ export function createSimdWasmController<TExports extends WasmHeapExports>(confi
   let wasmExports: TExports | null = null
   let initPromise: Promise<boolean> | null = null
   let autoInitDisabled = false
+  let disabledForTest = false
   let generation = 0
+  const resetListeners: Array<(exports: TExports) => void> = []
+  if (config.onReset) {
+    resetListeners.push(config.onReset)
+  }
 
   const tryAutoInitNodeSync = (): boolean => {
     if (wasmExports !== null) return true
-    if (autoInitDisabled) return false
+    if (autoInitDisabled || disabledForTest) return false
     const bytes = readNodeFileSync(config.defaultUrl)
     if (bytes === null) return false
     const valid = instantiateWasmSync(bytes, validateExports)
@@ -226,6 +407,7 @@ export function createSimdWasmController<TExports extends WasmHeapExports>(confi
 
   return {
     async initAsync(source?: WasmSource, disabled = false): Promise<boolean> {
+      const isDisabled = disabled || disabledForTest
       if (source !== undefined) {
         const myGen = ++generation
         initPromise = null
@@ -233,9 +415,9 @@ export function createSimdWasmController<TExports extends WasmHeapExports>(confi
         if (!valid || myGen !== generation) return false
         wasmExports = valid
         autoInitDisabled = false
-        return !disabled
+        return !isDisabled
       }
-      if (disabled) return false
+      if (isDisabled) return false
       if (wasmExports !== null) return true
       if (initPromise !== null) return await initPromise
 
@@ -274,7 +456,7 @@ export function createSimdWasmController<TExports extends WasmHeapExports>(confi
     tryAutoInitNodeSync,
 
     getExports(disabled = false): TExports | null {
-      if (disabled) return null
+      if (disabled || disabledForTest) return null
       if (wasmExports === null && !autoInitDisabled) {
         tryAutoInitNodeSync()
       }
@@ -285,11 +467,26 @@ export function createSimdWasmController<TExports extends WasmHeapExports>(confi
       return wasmExports
     },
 
+    setDisabledForTest(disabled: boolean): void {
+      disabledForTest = disabled
+    },
+
+    onReset(listener: (exports: TExports) => void): void {
+      resetListeners.push(listener)
+    },
+
     reset(): void {
+      const current = wasmExports
+      if (current !== null) {
+        for (let i = 0; i < resetListeners.length; i += 1) {
+          resetListeners[i](current)
+        }
+      }
       generation += 1
       wasmExports = null
       initPromise = null
       autoInitDisabled = true
+      disabledForTest = false
     },
   }
 }

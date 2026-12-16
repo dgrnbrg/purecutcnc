@@ -28,8 +28,10 @@ import type { TaperedBallProfile } from '../../taperedBallGeometry'
 import type { MeshSliceResult } from '../toolpaths/meshSlicing'
 import {
   createSimdWasmController,
+  createWasmScratchArena,
   getWasmBaseMemoryStats,
   validateSimd128,
+  withWasmScratch,
   type WasmSource,
 } from '../wasmLoader'
 
@@ -170,22 +172,23 @@ const liveWasmHandles = new Map<number, { handle: MeshSimdHandle; state: HandleS
 const handleStateMap = new WeakMap<MeshSimdHandle, HandleState>()
 
 export async function initMeshSimdWasm(source?: WasmSource): Promise<MeshSimdTier> {
-  const ok = await wasmController.initAsync(source, tierOverrideForTest === 'ts')
+  const ok = await wasmController.initAsync(source)
   return ok ? getMeshSimdTier() : 'ts'
 }
 
 export function setMeshSimdTierForTest(tier: MeshSimdTier | null): void {
   tierOverrideForTest = tier
+  wasmController.setDisabledForTest(tier === 'ts')
   if (tier === 'simd128' && wasmController.peekExports() === null && validateSimd128()) {
     wasmController.tryAutoInitNodeSync()
   }
 }
 
 function resolveActiveExports(): { tier: MeshSimdTier; wasm: MeshSimdWasmExports | null } {
-  if (tierOverrideForTest === 'ts' || !validateSimd128()) {
+  if (!validateSimd128()) {
     return { tier: 'ts', wasm: null }
   }
-  const wasm = wasmController.getExports(false)
+  const wasm = wasmController.getExports()
   return wasm !== null ? { tier: 'simd128', wasm } : { tier: 'ts', wasm: null }
 }
 
@@ -242,30 +245,23 @@ export function uploadSoaMeshHandle(
   }
 
   const posBytes = Math.max(16, positions.byteLength)
+  const alignedPosBytes = (posBytes + 15) & ~15
   const idxBytes = Math.max(16, index.byteLength)
-  const posPtr = wasm.wasm_alloc(posBytes)
-  const idxPtr = wasm.wasm_alloc(idxBytes)
-  if (posPtr === 0 || idxPtr === 0) {
-    if (posPtr !== 0) wasm.wasm_free(posPtr)
-    if (idxPtr !== 0) wasm.wasm_free(idxPtr)
-    throw new Error('meshSimdWasm: failed to allocate staging buffers')
-  }
-
-  let handlePtr = 0
-  try {
+  const handlePtr = withWasmScratch(wasm, alignedPosBytes + idxBytes, (posPtr) => {
+    const idxPtr = posPtr + alignedPosBytes
     if (positions.length > 0) {
       new Float32Array(wasm.memory.buffer, posPtr, positions.length).set(positions)
     }
     if (index.length > 0) {
       new Uint32Array(wasm.memory.buffer, idxPtr, index.length).set(index)
     }
-    handlePtr = wasm.wasm_mesh_create(posPtr, positions.length, idxPtr, triCount)
-    if (handlePtr === 0) {
-      throw new Error('meshSimdWasm: wasm_mesh_create failed')
-    }
-  } finally {
-    wasm.wasm_free(idxPtr)
-    wasm.wasm_free(posPtr)
+    return wasm.wasm_mesh_create(posPtr, positions.length, idxPtr, triCount)
+  })
+  if (handlePtr === null) {
+    throw new Error('meshSimdWasm: failed to allocate staging buffers')
+  }
+  if (handlePtr === 0) {
+    throw new Error('meshSimdWasm: wasm_mesh_create failed')
   }
 
   let supportRadius: number | null = null
@@ -329,7 +325,7 @@ export function freeSoaMeshHandle(handle: MeshSimdHandle | null | undefined): vo
     if (state.wasmPtr !== 0 && wasmController.peekExports() === state.wasm) {
       state.wasm.wasm_mesh_free(state.wasmPtr)
       if (state.wasm.wasm_active_handles() === 0) {
-        freeWasmQueryScratch(state.wasm)
+        freeAllQueryScratch(state.wasm)
       }
     }
   }
@@ -366,60 +362,57 @@ export function sliceMeshBatchAtZsWasm(
   const count = zLevels.length
   if (count === 0) return []
   const resolved = exportsForHandle(handle)
-  if (!resolved || getMeshSimdTier() !== 'simd128') {
+  if (!resolved || tierOverrideForTest === 'ts') {
     return null
   }
   const { wasm, state } = resolved
 
-  const zsPtr = wasm.wasm_alloc(count * 8)
-  if (zsPtr === 0) return null
-  let hdrPtr = 0
-  let metaPtr = 0
-  let coordsPtr = 0
-  try {
+  return withWasmScratch(wasm, count * 8, (zsPtr) => {
     const zsView = new Float64Array(wasm.memory.buffer, zsPtr, count)
     for (let i = 0; i < count; i += 1) {
       zsView[i] = zLevels[i]
     }
-    hdrPtr = wasm.wasm_slice_mesh_batch(state.wasmPtr, zsPtr, count)
+    const hdrPtr = wasm.wasm_slice_mesh_batch(state.wasmPtr, zsPtr, count)
     if (hdrPtr === 0) return null
+    let metaPtr = 0
+    let coordsPtr = 0
+    try {
+      const hdrView = new Int32Array(wasm.memory.buffer, hdrPtr, 4)
+      const metaLen = hdrView[0]
+      const coordsLen = hdrView[1]
+      metaPtr = hdrView[2]
+      coordsPtr = hdrView[3]
 
-    const hdrView = new Int32Array(wasm.memory.buffer, hdrPtr, 4)
-    const metaLen = hdrView[0]
-    const coordsLen = hdrView[1]
-    metaPtr = hdrView[2]
-    coordsPtr = hdrView[3]
+      const meta = metaLen > 0 ? new Int32Array(wasm.memory.buffer, metaPtr, metaLen) : new Int32Array(0)
+      const coords = coordsLen > 0 ? new Float64Array(wasm.memory.buffer, coordsPtr, coordsLen) : new Float64Array(0)
 
-    const meta = metaLen > 0 ? new Int32Array(wasm.memory.buffer, metaPtr, metaLen) : new Int32Array(0)
-    const coords = coordsLen > 0 ? new Float64Array(wasm.memory.buffer, coordsPtr, coordsLen) : new Float64Array(0)
-
-    const results: MeshSliceResult[] = new Array(count)
-    let mIdx = 0
-    let cIdx = 0
-    for (let i = 0; i < count; i += 1) {
-      const segmentCount = meta[mIdx++]
-      const openChainCount = meta[mIdx++]
-      const polyCount = meta[mIdx++]
-      const polygons: Array<Array<[number, number]>> = new Array(polyCount)
-      for (let p = 0; p < polyCount; p += 1) {
-        const ptCount = meta[mIdx++]
-        const ring: Array<[number, number]> = new Array(ptCount)
-        for (let k = 0; k < ptCount; k += 1) {
-          const x = coords[cIdx++]
-          const y = coords[cIdx++]
-          ring[k] = [x, y]
+      const results: MeshSliceResult[] = new Array(count)
+      let mIdx = 0
+      let cIdx = 0
+      for (let i = 0; i < count; i += 1) {
+        const segmentCount = meta[mIdx++]
+        const openChainCount = meta[mIdx++]
+        const polyCount = meta[mIdx++]
+        const polygons: Array<Array<[number, number]>> = new Array(polyCount)
+        for (let p = 0; p < polyCount; p += 1) {
+          const ptCount = meta[mIdx++]
+          const ring: Array<[number, number]> = new Array(ptCount)
+          for (let k = 0; k < ptCount; k += 1) {
+            const x = coords[cIdx++]
+            const y = coords[cIdx++]
+            ring[k] = [x, y]
+          }
+          polygons[p] = ring
         }
-        polygons[p] = ring
+        results[i] = { polygons, segmentCount, openChainCount }
       }
-      results[i] = { polygons, segmentCount, openChainCount }
+      return results
+    } finally {
+      if (coordsPtr !== 0) wasm.wasm_free(coordsPtr)
+      if (metaPtr !== 0) wasm.wasm_free(metaPtr)
+      wasm.wasm_free(hdrPtr)
     }
-    return results
-  } finally {
-    if (coordsPtr !== 0) wasm.wasm_free(coordsPtr)
-    if (metaPtr !== 0) wasm.wasm_free(metaPtr)
-    if (hdrPtr !== 0) wasm.wasm_free(hdrPtr)
-    wasm.wasm_free(zsPtr)
-  }
+  })
 }
 
 /* -------------------------------------------------------------------------- */
@@ -440,121 +433,44 @@ interface PackedToolArgs {
 
 const packedToolArgsCache = new WeakMap<ExactSupportToolSpec, PackedToolArgs>()
 
-interface WasmQueryScratch {
-  shankPtr: number
-  shankBuffer: ArrayBuffer | null
-  shankView: Int32Array | null
-
-  batchBasePtr: number
-  batchCap: number
-  batchBuffer: ArrayBuffer | null
-  xsView: Float64Array | null
-  ysView: Float64Array | null
-  atLeastsView: Float64Array | null
-  outZsView: Float64Array | null
-  outShanksView: Uint8Array | null
+interface BatchStagingViews {
+  readonly cap: number
+  readonly xs: Float64Array
+  readonly ys: Float64Array
+  readonly atLeasts: Float64Array
+  readonly outZs: Float64Array
+  readonly outShanks: Uint8Array
 }
 
-const wasmQueryScratchMap = new WeakMap<MeshSimdWasmExports, WasmQueryScratch>()
+const BATCH_SCRATCH_RETAIN_MAX_BYTES = 256 * 1024
 
-function getWasmQueryScratch(wasm: MeshSimdWasmExports): WasmQueryScratch {
-  let scratch = wasmQueryScratchMap.get(wasm)
-  if (!scratch) {
-    scratch = {
-      shankPtr: 0,
-      shankBuffer: null,
-      shankView: null,
-      batchBasePtr: 0,
-      batchCap: 0,
-      batchBuffer: null,
-      xsView: null,
-      ysView: null,
-      atLeastsView: null,
-      outZsView: null,
-      outShanksView: null,
-    }
-    wasmQueryScratchMap.set(wasm, scratch)
-  }
-  return scratch
+const shankSlotArena = createWasmScratchArena<MeshSimdWasmExports, Int32Array>(
+  () => wasmController.peekExports(),
+  { retainMaxBytes: 64, minCapacityBytes: 16 },
+)
+
+const batchStagingArena = createWasmScratchArena<MeshSimdWasmExports, BatchStagingViews>(
+  () => wasmController.peekExports(),
+  { retainMaxBytes: BATCH_SCRATCH_RETAIN_MAX_BYTES, minCapacityBytes: 256 * 33 },
+)
+
+function freeAllQueryScratch(wasm: MeshSimdWasmExports): void {
+  shankSlotArena.freeRetained(wasm)
+  batchStagingArena.freeRetained(wasm)
 }
 
-function freeWasmQueryScratch(wasm: MeshSimdWasmExports): void {
-  const scratch = wasmQueryScratchMap.get(wasm)
-  if (!scratch) return
-  if (scratch.shankPtr !== 0) {
-    wasm.wasm_free(scratch.shankPtr)
-    scratch.shankPtr = 0
-    scratch.shankBuffer = null
-    scratch.shankView = null
-  }
-  if (scratch.batchBasePtr !== 0) {
-    wasm.wasm_free(scratch.batchBasePtr)
-    scratch.batchBasePtr = 0
-    scratch.batchCap = 0
-    scratch.batchBuffer = null
-    scratch.xsView = null
-    scratch.ysView = null
-    scratch.atLeastsView = null
-    scratch.outZsView = null
-    scratch.outShanksView = null
-  }
-}
+wasmController.onReset(freeAllQueryScratch)
 
-function ensureShankSlot(wasm: MeshSimdWasmExports): WasmQueryScratch | null {
-  const scratch = getWasmQueryScratch(wasm)
-  if (scratch.shankPtr === 0) {
-    const ptr = wasm.wasm_alloc(4)
-    if (ptr === 0) return null
-    scratch.shankPtr = ptr
-    scratch.shankBuffer = null
-    scratch.shankView = null
+function buildBatchStagingViews(buf: ArrayBuffer, base: number, capacityBytes: number): BatchStagingViews {
+  const cap = Math.floor(capacityBytes / 33)
+  return {
+    cap,
+    xs: new Float64Array(buf, base, cap),
+    ys: new Float64Array(buf, base + cap * 8, cap),
+    atLeasts: new Float64Array(buf, base + cap * 16, cap),
+    outZs: new Float64Array(buf, base + cap * 24, cap),
+    outShanks: new Uint8Array(buf, base + cap * 32, cap),
   }
-  const buf = wasm.memory.buffer
-  if (scratch.shankBuffer !== buf || scratch.shankView === null) {
-    scratch.shankBuffer = buf
-    scratch.shankView = new Int32Array(buf, scratch.shankPtr, 1)
-  }
-  return scratch
-}
-
-function ensureBatchStaging(wasm: MeshSimdWasmExports, count: number): WasmQueryScratch | null {
-  const scratch = getWasmQueryScratch(wasm)
-  if (count > scratch.batchCap) {
-    const prevCap = scratch.batchCap
-    if (scratch.batchBasePtr !== 0) {
-      wasm.wasm_free(scratch.batchBasePtr)
-      scratch.batchBasePtr = 0
-      scratch.batchCap = 0
-      scratch.batchBuffer = null
-      scratch.xsView = null
-      scratch.ysView = null
-      scratch.atLeastsView = null
-      scratch.outZsView = null
-      scratch.outShanksView = null
-    }
-    let nextCap = Math.max(count, prevCap * 2, 256)
-    let ptr = wasm.wasm_alloc(nextCap * 32 + Math.max(16, nextCap))
-    if (ptr === 0 && nextCap > count) {
-      nextCap = count
-      ptr = wasm.wasm_alloc(nextCap * 32 + Math.max(16, nextCap))
-    }
-    if (ptr === 0) return null
-    scratch.batchBasePtr = ptr
-    scratch.batchCap = nextCap
-    scratch.batchBuffer = null
-  }
-  const buf = wasm.memory.buffer
-  if (scratch.batchBuffer !== buf || scratch.xsView === null) {
-    const base = scratch.batchBasePtr
-    const cap = scratch.batchCap
-    scratch.batchBuffer = buf
-    scratch.xsView = new Float64Array(buf, base, cap)
-    scratch.ysView = new Float64Array(buf, base + cap * 8, cap)
-    scratch.atLeastsView = new Float64Array(buf, base + cap * 16, cap)
-    scratch.outZsView = new Float64Array(buf, base + cap * 24, cap)
-    scratch.outShanksView = new Uint8Array(buf, base + cap * 32, cap)
-  }
-  return scratch
 }
 
 function getPackedToolArgs(tool: ExactSupportToolSpec): PackedToolArgs | null {
@@ -637,7 +553,7 @@ export function queryExactCutterSupportOneIntoWasm(
   out: { tipZ: number; shankHit: boolean },
 ): boolean {
   const resolved = exportsForHandle(handle)
-  if (!resolved || getMeshSimdTier() !== 'simd128') return false
+  if (!resolved || tierOverrideForTest === 'ts') return false
   const { wasm, state } = resolved
   const packed = getPackedToolArgs(tool)
   if (!packed) return false
@@ -645,33 +561,33 @@ export function queryExactCutterSupportOneIntoWasm(
     if (!ensureSoaMeshSupportBuckets(handle, packed.radius)) return false
   }
 
-  const scratch = ensureShankSlot(wasm)
-  if (!scratch) return false
+  const region = shankSlotArena.acquire(4)
+  if (!region) return false
 
-  const tipZ = wasm.wasm_support_query_one(
-    state.wasmPtr,
-    x,
-    y,
-    atLeast,
-    packed.toolTypeId,
-    packed.radius,
-    packed.vbitInvSlope,
-    packed.tbTipRadius,
-    packed.tbTanRadius,
-    packed.tbCotBeta,
-    packed.tbApexOffset,
-    packed.tbFluteTopRadius,
-    packed.tbCuttingLength,
-    scratch.shankPtr,
-  )
-  const buf = wasm.memory.buffer
-  if (scratch.shankBuffer !== buf || scratch.shankView === null) {
-    scratch.shankBuffer = buf
-    scratch.shankView = new Int32Array(buf, scratch.shankPtr, 1)
+  try {
+    const tipZ = wasm.wasm_support_query_one(
+      state.wasmPtr,
+      x,
+      y,
+      atLeast,
+      packed.toolTypeId,
+      packed.radius,
+      packed.vbitInvSlope,
+      packed.tbTipRadius,
+      packed.tbTanRadius,
+      packed.tbCotBeta,
+      packed.tbApexOffset,
+      packed.tbFluteTopRadius,
+      packed.tbCuttingLength,
+      region.ptr,
+    )
+    const shankView = shankSlotArena.refreshView(region, (buf, ptr) => new Int32Array(buf, ptr, 1))
+    out.tipZ = tipZ
+    out.shankHit = shankView[0] !== 0
+    return true
+  } finally {
+    shankSlotArena.release(region)
   }
-  out.tipZ = tipZ
-  out.shankHit = scratch.shankView[0] !== 0
-  return true
 }
 
 function copyF64Slice(dst: Float64Array, src: ArrayLike<number>, count: number): void {
@@ -703,7 +619,7 @@ export function queryExactCutterSupportBatchIntoWasm(
 ): boolean {
   if (count === 0) return true
   const resolved = exportsForHandle(handle)
-  if (!resolved || getMeshSimdTier() !== 'simd128') return false
+  if (!resolved || tierOverrideForTest === 'ts') return false
   const { wasm, state } = resolved
   const packed = getPackedToolArgs(tool)
   if (!packed) return false
@@ -711,62 +627,58 @@ export function queryExactCutterSupportBatchIntoWasm(
     if (!ensureSoaMeshSupportBuckets(handle, packed.radius)) return false
   }
 
-  const scratch = ensureBatchStaging(wasm, count)
-  if (!scratch) return false
+  const region = batchStagingArena.acquire(count * 32 + Math.max(16, count))
+  if (!region) return false
 
-  copyF64Slice(scratch.xsView!, xs, count)
-  copyF64Slice(scratch.ysView!, ys, count)
-  copyF64Slice(scratch.atLeastsView!, atLeasts, count)
+  try {
+    const inViews = batchStagingArena.refreshView(region, buildBatchStagingViews)
+    copyF64Slice(inViews.xs, xs, count)
+    copyF64Slice(inViews.ys, ys, count)
+    copyF64Slice(inViews.atLeasts, atLeasts, count)
 
-  const base = scratch.batchBasePtr
-  const cap = scratch.batchCap
-  wasm.wasm_support_query_batch(
-    state.wasmPtr,
-    count,
-    base,
-    base + cap * 8,
-    base + cap * 16,
-    base + cap * 24,
-    base + cap * 32,
-    packed.toolTypeId,
-    packed.radius,
-    packed.vbitInvSlope,
-    packed.tbTipRadius,
-    packed.tbTanRadius,
-    packed.tbCotBeta,
-    packed.tbApexOffset,
-    packed.tbFluteTopRadius,
-    packed.tbCuttingLength,
-  )
+    const base = region.ptr
+    const cap = inViews.cap
+    wasm.wasm_support_query_batch(
+      state.wasmPtr,
+      count,
+      base,
+      base + cap * 8,
+      base + cap * 16,
+      base + cap * 24,
+      base + cap * 32,
+      packed.toolTypeId,
+      packed.radius,
+      packed.vbitInvSlope,
+      packed.tbTipRadius,
+      packed.tbTanRadius,
+      packed.tbCotBeta,
+      packed.tbApexOffset,
+      packed.tbFluteTopRadius,
+      packed.tbCuttingLength,
+    )
 
-  const outBuf = wasm.memory.buffer
-  if (scratch.batchBuffer !== outBuf || scratch.outZsView === null || scratch.outShanksView === null) {
-    scratch.batchBuffer = outBuf
-    scratch.xsView = new Float64Array(outBuf, base, cap)
-    scratch.ysView = new Float64Array(outBuf, base + cap * 8, cap)
-    scratch.atLeastsView = new Float64Array(outBuf, base + cap * 16, cap)
-    scratch.outZsView = new Float64Array(outBuf, base + cap * 24, cap)
-    scratch.outShanksView = new Uint8Array(outBuf, base + cap * 32, cap)
-  }
-
-  const srcZs = scratch.outZsView
-  const srcShanks = scratch.outShanksView
-  if (activeIndices === null) {
-    if (count >= 64) {
-      outTipZs.set(count === cap ? srcZs : srcZs.subarray(0, count), 0)
-      outShankHits.set(count === cap ? srcShanks : srcShanks.subarray(0, count), 0)
+    const outViews = batchStagingArena.refreshView(region, buildBatchStagingViews)
+    const srcZs = outViews.outZs
+    const srcShanks = outViews.outShanks
+    if (activeIndices === null) {
+      if (count >= 64) {
+        outTipZs.set(count === cap ? srcZs : srcZs.subarray(0, count), 0)
+        outShankHits.set(count === cap ? srcShanks : srcShanks.subarray(0, count), 0)
+      } else {
+        for (let i = 0; i < count; i += 1) {
+          outTipZs[i] = srcZs[i]
+          outShankHits[i] = srcShanks[i]
+        }
+      }
     } else {
-      for (let i = 0; i < count; i += 1) {
-        outTipZs[i] = srcZs[i]
-        outShankHits[i] = srcShanks[i]
+      for (let k = 0; k < count; k += 1) {
+        const idx = activeIndices[k]
+        outTipZs[idx] = srcZs[k]
+        outShankHits[idx] = srcShanks[k]
       }
     }
-  } else {
-    for (let k = 0; k < count; k += 1) {
-      const idx = activeIndices[k]
-      outTipZs[idx] = srcZs[k]
-      outShankHits[idx] = srcShanks[k]
-    }
+    return true
+  } finally {
+    batchStagingArena.release(region)
   }
-  return true
 }

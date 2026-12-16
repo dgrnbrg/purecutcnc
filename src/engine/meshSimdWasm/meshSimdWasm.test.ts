@@ -702,6 +702,24 @@ test('simd128 batch staging growth, direct Float64Array fast path, and extreme-s
       }
     }
 
+    // Oversized batch (> 256 KiB) must release ephemeral staging immediately instead of retaining it.
+    const bytesAfterRetained = getMeshSimdMemoryStats().allocatedBytes
+    const bigCount = 10_000
+    const bigXs = new Float64Array(bigCount).fill(5.0)
+    const bigYs = new Float64Array(bigCount).fill(5.0)
+    const bigAls = new Float64Array(bigCount).fill(Number.NEGATIVE_INFINITY)
+    const bigTipZs = new Float64Array(bigCount)
+    const bigShanks = new Uint8Array(bigCount)
+    assert.equal(
+      queryExactCutterSupportBatchIntoWasm(hSimd, bigXs, bigYs, bigAls, bigCount, spec, bigTipZs, bigShanks, null),
+      true,
+    )
+    assert.equal(
+      getMeshSimdMemoryStats().allocatedBytes,
+      bytesAfterRetained,
+      'oversized > 256 KiB batch staging must not remain pinned in arena',
+    )
+
     // Exercise ExactCutterSupport.tipZBatch all-near Float64Array fast path (all -Infinity atLeast)
     setMeshSimdTierForTest('simd128')
     clearWorkerGeometryCache()

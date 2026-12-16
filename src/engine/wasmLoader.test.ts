@@ -20,18 +20,27 @@ import test from 'node:test'
 
 import {
   createSimdWasmController,
+  createWasmScratchArena,
   getWasmBaseMemoryStats,
   hasWasmExports,
   instantiateWasmSync,
   loadWasmBytes,
   validateSimd128,
+  withWasmScratch,
   type WasmHeapExports,
 } from './wasmLoader'
 
 const MESH_WASM_URL = new URL('./meshSimdWasm/mesh_kernel_simd128.wasm', import.meta.url)
 const MESH_WASM_BYTES = readFileSync(MESH_WASM_URL)
 
-function makeController(requiredExports: readonly string[] = ['wasm_heap_base', 'wasm_allocated_bytes']) {
+function makeController(
+  requiredExports: readonly string[] = [
+    'wasm_heap_base',
+    'wasm_allocated_bytes',
+    'wasm_alloc',
+    'wasm_free',
+  ],
+) {
   return createSimdWasmController<WasmHeapExports>({
     defaultUrl: MESH_WASM_URL,
     baseUrl: import.meta.url,
@@ -122,4 +131,60 @@ test('loadWasmBytes / instantiateWasmSync handle sub-views, invalid bytes, missi
   assert.equal(activeStats.simd128Supported, true)
   assert.ok(activeStats.byteLength > 0)
   assert.ok(activeStats.heapBase > 0)
+})
+
+test('withWasmScratch, createWasmScratchArena, setDisabledForTest, and onReset manage scratch lifecycle cleanly', async () => {
+  let resetCalls = 0
+  const ctrl = makeController()
+  const arena = createWasmScratchArena<WasmHeapExports, Int32Array>(() => ctrl.peekExports(), {
+    retainMaxBytes: 1024,
+    minCapacityBytes: 64,
+  })
+  ctrl.onReset((exports) => {
+    resetCalls += 1
+    arena.freeRetained(exports)
+  })
+
+  ctrl.setDisabledForTest(true)
+  assert.equal(ctrl.getExports(), null)
+  assert.equal(await ctrl.initAsync(), false)
+
+  ctrl.setDisabledForTest(false)
+  assert.equal(await ctrl.initAsync(), true)
+  const wasm = ctrl.getExports()!
+  const baseline = wasm.wasm_allocated_bytes()
+
+  const sum = withWasmScratch(wasm, 16, (ptr) => {
+    const view = new Int32Array(wasm.memory.buffer, ptr, 4)
+    view.set([10, 20, 30, 40])
+    return view[0] + view[1] + view[2] + view[3]
+  })
+  assert.equal(sum, 100)
+  assert.equal(wasm.wasm_allocated_bytes(), baseline)
+
+  // Retained region stays within retainMaxBytes and refreshes views across memory.grow().
+  const r1 = arena.acquire(64)!
+  assert.equal(r1.ephemeral, false)
+  const v1 = arena.refreshView(r1, (buf, ptr) => new Int32Array(buf, ptr, 4))
+  v1[0] = 42
+  const oldBuf = wasm.memory.buffer
+  wasm.memory.grow(1)
+  assert.notEqual(wasm.memory.buffer, oldBuf)
+  const v2 = arena.refreshView(r1, (buf, ptr) => new Int32Array(buf, ptr, 4))
+  assert.notEqual(v2, v1)
+  assert.equal(v2[0], 42)
+  arena.release(r1)
+  const afterRetained = wasm.wasm_allocated_bytes()
+  assert.ok(afterRetained > baseline)
+
+  // Oversized allocation above retainMaxBytes is ephemeral and freed on release().
+  const rBig = arena.acquire(2048)!
+  assert.equal(rBig.ephemeral, true)
+  assert.ok(wasm.wasm_allocated_bytes() > afterRetained)
+  arena.release(rBig)
+  assert.equal(wasm.wasm_allocated_bytes(), afterRetained)
+
+  ctrl.reset()
+  assert.equal(resetCalls, 1)
+  assert.equal(wasm.wasm_allocated_bytes(), baseline)
 })

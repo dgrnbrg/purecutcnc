@@ -62,8 +62,8 @@ Pure-logic CAM core. No React, no DOM. Everything here is testable in isolation.
 - `setupReach.test.ts` — multi-target attribution regression from generated Top/Bottom paths, legitimate reach, geometry and unit/instance checks
 - `setupTargets.test.ts` — the three modules above: through-feature tolerance, same-face / cross-face / rejected verdicts, the generation block, the Move plan (dropped, kept, blocked), cut ranges with their cutter footprint, and coverage both from hand-built paths and from real generated ones; plus the square blank's Around-only, model-only reach and generation block, and its refusal of every target source (a stock target and a missing `kind` included) for a non-rotary square Around kind (#1016 C2-S4)
 
-- `wasmLoader.ts` — shared WebAssembly SIMD128 capability probe (`validateSimd128`), byte loader, streaming/sync instantiation, Node `file:` auto-init, and memory-stats controller (`createSimdWasmController`) shared by `meshSimdWasm/` and `clipper2Wasm/`.
-- `wasmLoader.test.ts` — unit tests for `wasmLoader.ts` (generation-guarded `reset()` / `initSync()` / `initAsync()` concurrency races, sub-view loading, export validation, and base memory stats).
+- `wasmLoader.ts` — shared WebAssembly SIMD128 capability probe (`validateSimd128`), byte loader, streaming/sync instantiation, Node `file:` auto-init, bounded scratch arena (`createWasmScratchArena`, `withWasmScratch`), and memory-stats controller (`createSimdWasmController` with `onReset`/`setDisabledForTest`) shared by `meshSimdWasm/` and `clipper2Wasm/`.
+- `wasmLoader.test.ts` — unit tests for `wasmLoader.ts` (generation-guarded `reset()` / `initSync()` / `initAsync()` concurrency races, scratch arena retention/growth/ephemeral release, `setDisabledForTest`/`onReset`, sub-view loading, export validation, and base memory stats).
 
 ## Subfolders
 - [meshSimdWasm/](meshSimdWasm/INDEX.md) — WebAssembly `simd128` mesh kernel (`mesh_kernel_simd128.wasm`) for resident SoA cutter-drop support (`ball`, `flat`, `v_bit`, `tapered_ball_endmill`), single-sweep multi-Z slicing, `#689` bidirectional `O(E)` stitching, and automatic TS fallback.
