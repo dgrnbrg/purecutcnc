@@ -10,37 +10,37 @@ All performance figures below are **relative multiples** against `agentco/comput
 
 ## 1. PR-by-PR Plan & Value Summary
 
-### PR 1 — Stream 01: WASM SIMD Mesh Kernel & Unified Pyramid (`PR #47`, `e0a66dfc`)
-- **What it does:** Adds the hardened WebAssembly `simd128` mesh drop/slice kernel (`meshSimdWasm`, built via Clang `wasm32` + `wasm-ld`, using shared `wasmLoader.ts` with automatic `simd128` → JS fallback), unifies four duplicate heightmap pyramids into one `reach >= 8` Max-Z pyramid (with deduplicated branch-and-bound traversal), adds WeakMap mesh fingerprinting, and upgrades `ConstantScallop` to Dial bucketing.
+### PR 1 — Stream 01: WASM SIMD Mesh Kernel & Unified Pyramid (`PR #47`, `2d75af65`)
+- **What it does:** Adds the hardened WebAssembly `simd128` mesh drop/slice kernel (`meshSimdWasm`, built via Clang `wasm32` + `wasm-ld`, using shared `wasmLoader.ts` with automatic `simd128` → JS fallback), unifies four duplicate heightmap pyramids into one `reach >= 8` Max-Z pyramid (with deduplicated branch-and-bound traversal), adds WeakMap mesh fingerprinting, and upgrades `ConstantScallop` to Dial-only radix bucketing (`DialRadixQueue`).
 - **Why it is valuable:** Delivers an immediate **`1.64x` Cold / `1.71x` Warm** 4-STL CAM speedup on a single thread with zero worker-pool complexity, establishing the fast inner loop that every downstream worker multiplies.
 
-### PR 2 — Stream 02: Multiplexed `<=6`-Worker `ComputePool` & SAB (`PR #48`, `c79ee77e`)
+### PR 2 — Stream 02: Multiplexed `<=6`-Worker `ComputePool` & SAB (`PR #48`, `2bf14cc8`)
 - **What it does:** Introduces one shared, memory-governed (`512 MiB` LRU) multiplexed `ComputePool` capped at `<= 6` workers (`min(6, max(1, cores - 2))`), shared `subWorkerRunner.ts` + `webLockPoolHost.ts` transport helpers, `SharedArrayBuffer` backing for `HeightMap.data`, chunked `AtomicsWorkQueue` claims, and `COOP`/`COEP` headers.
 - **Why it is valuable:** Pure infrastructure (`1.00x–1.01x` incremental on its own), designed to prevent the `v1` 80-worker explosion and per-batch clone overhead so Streams `03` and `04` scale cleanly within browser/tablet memory budgets.
 
-### PR 3 — Stream 03 (`v5`): Parallel 3D CAM, Clipper2 WASM SIMD, Post-Processing Offload & Cold-Start Accel (`PR #52`, `b35ef756`)
-- **What it does:** Builds on `v4` (parallel roughing/finishing/rest planning/peeling/pass-linking, `O(1)` 2-bit raster peel mask, snapshot `linkedRest` cache, Boost-1.0 Clipper2 WASM SIMD built against pinned `wasi-sdk-35.0` + `wasm-ld` with zero WASI imports and `O(1)` free-list via shared `wasmLoader.ts`, zero-alloc JS PIP + 128-bit fallback, exact 64-bit cache signatures) with `v5` local Amdahl reductions: deferred single-pass `analyzeBallContactAsync` after `optimizeLinearMovesAsync` + `applyClampWarnings`, chunked multi-worker `optimizeLinearMovesAsync` and `applyFinishSurfaceChipLoadFeedAsync`, inline warm `< 2,048`-cell `fringeJobs`, parallel SAB `buildHeightMapAsync` (`surface:heightmap-bands` with non-SAB fallback), and shared mesh-level `SoaMeshHandle` + `bucketTopZ` reuse across tools with matching `supportBucketRadius`.
+### PR 3 — Stream 03 (`v5`): Parallel 3D CAM, Clipper2 WASM SIMD, Deferred Ball-Contact & Cold-Start Accel (`PR #52`, `adc3d344`)
+- **What it does:** Builds on `v4` (parallel roughing/finishing/rest planning/peeling/pass-linking across `15` pooled `ComputePool` kernels, `O(1)` 2-bit raster peel mask, snapshot `linkedRest` cache, Boost-1.0 Clipper2 WASM SIMD built against pinned `wasi-sdk-35.0` + `wasm-ld` with zero WASI imports and `O(1)` free-list via shared `wasmLoader.ts`, zero-alloc JS PIP + 128-bit fallback, exact 64-bit cache signatures) with `v5` local Amdahl reductions: deferred single-pass `analyzeBallContactAsync` after synchronous `optimizeLinearMoves` + `applyClampWarnings` (plus synchronous `applyFinishSurfaceChipLoadFeed` and sequential `computeCleanupLevelFloorPlan` floor planning after Tier B `B1`/`B2`/`B4` ablation), inline warm `< 2,048`-cell `fringeJobs`, parallel SAB `buildHeightMapAsync` (`surface:heightmap-bands` with non-SAB fallback), and shared mesh-level `SoaMeshHandle` + `bucketTopZ` reuse across tools with matching `supportBucketRadius`.
 - **Why it is valuable:** Delivers **`1.08x` Cold / `1.11x` Warm** 4-STL avg (**`1.10x` Cold / `1.15x` Warm** wall-time; **`1.25x` Warm** on `JOIN_29+30`) incremental over `v4`, reaching **`12.07x` Cold / `17.34x` Warm** 4-STL avg (**`11.10x` Cold / `14.24x` Warm** wall-time) cumulative vs. `base` on Apple M4 Max with 100% exact move parity.
 
-### PR 4 — Stream 04 (`v5`): Tiled CPU Sim/Verify & WebGL2 GPU Heightfield Replay (`PR #53`, `00a068b6`)
-- **What it does:** Adds modular tiled multi-worker CPU Simulation/Verify (`B6`: `4.35x`, `B7`: `3.36x` on M4 Max), full WebGL2 GPU heightfield material removal (`gpuReplay.ts`) with order-independent depth-packed winner IDs, persistent `gl.RED` PBO async readback, idle ANGLE D3D11 shader prewarm, `MessageChannel` fast PBO polling, and `P0` tapered-ball shank/9th-tool fixes.
+### PR 4 — Stream 04 (`v5`): Tiled CPU Sim/Verify & WebGL2 GPU Heightfield Replay (`PR #53`, `0597026b`)
+- **What it does:** Adds modular tiled multi-worker CPU Simulation/Verify (`B6`: `4.35x`, `B7`: `3.36x` on M4 Max), full WebGL2 GPU heightfield material removal (`gpuReplay.ts`, sharing `playback.ts` `subdivideMoves`/`moveLength`/`interpolatePoint`) with order-independent depth-packed winner IDs, `DEPTH_COMPONENT32F` `!hasFloatBlend` compatibility fallback, persistent `gl.RED` PBO async readback, `MessageChannel` fast PBO polling, and `P0` tapered-ball shank/9th-tool fixes.
 - **Why it is valuable:** Turns Detail-1200 simulation playback from seconds into interactive frames—**`33.40x` render / `34.03x` readback** on Apple M4 Max (ANGLE Metal) and **`84.85x` render / `88.00x` readback** on NVIDIA RTX 2070 SUPER (ANGLE D3D11)—with `100%` exact `minTopZ` parity and clean CPU fallback.
 
 ---
 
 ## 2. Line-of-Code (LoC) Impact Across Streams 01–04
 
-Measured directly via `git diff --numstat` across `9128cbc2` → `e0a66dfc` → `c79ee77e` → `b35ef756` → `00a068b6` (after `wasi-sdk-35.0` + `wasm-ld`, shared `wasmLoader.ts` + single `simd128` tier, shared sub-worker/Web-Lock/Node transport, pyramid traversal deduplication, CAM worker marshaling cleanup, simulation pool/kernel cleanup, and evidence-gated Phase 1 structural deduplication / dead-export pruning). Vendored unaltered upstream Boost-1.0 Clipper2 C++ (`12` files, `+8,636`), docs/meta (`16` files, `+226 / -35`, net `+191`), and `2` `.wasm` binaries are separated from authored production and test code.
+Measured directly via `git diff --numstat` across `9128cbc2` → `2d75af65` → `2bf14cc8` → `adc3d344` → `0597026b` (after `wasi-sdk-35.0` + `wasm-ld`, shared `wasmLoader.ts` + single `simd128` tier, shared sub-worker/Web-Lock/Node transport, pyramid traversal deduplication, CAM worker marshaling cleanup, simulation pool/kernel cleanup, Phase 1 structural deduplication / dead-export pruning to `00a068b6`, and Tier A + Recommended Tier B `B1`–`B4` simplification to `0597026b`). Vendored unaltered upstream Boost-1.0 Clipper2 C++ (`12` files, `+8,636`), docs/meta (`12` files across `docs/`, `planning/`, `INDEX.md`, `vite.config.ts`, `+155 / -36`, net `+119`), and `2` `.wasm` binaries are separated from authored production and test code.
 
-| Stream (PR) | Total Diff (`+Add / -Del`) | Authored Prod (`+Add / -Del`, Net, Delta vs. `9128cbc2..73979309` & Pre-Refactor `v5`) | Tests / E2E (Net) | Vendored Upstream |
+| Stream (PR) | Total Diff (`+Add / -Del`) | Authored Prod (`+Add / -Del`, Net, Delta vs. `00a068b6` / `73979309` / Pre-Refactor `v5`) | Tests / E2E (Net) | Vendored Upstream |
 | :--- | :---: | :---: | :---: | :---: |
-| **01** (`#47`, `e0a66dfc`) vs. `base` | `37f` (`+11,080 / -616`) | `21f` (`+7,981 / -600`, net `+7,381`; **`-34`** vs. `67150b1b` `+7,415`, **`-1,105`** vs. pre-refactor `v5` `+8,486`) | `10f` (`+3,048`) | `0` |
-| **02** (`#48`, `c79ee77e`) vs. `01` | `30f` (`+6,589 / -1,428`) | `17f` (`+4,002 / -636`, net `+3,366`; **`-82`** vs. `04c5eb49` `+3,448`) | `6f` (`+1,768`) | `0` |
-| **03** (`#52`, `b35ef756`) vs. `02` | `64f` (`+28,482 / -3,556`) | `33f` (`+15,896 / -3,523`, net `+12,373`; **`-1,337`** vs. `d77cde10` `+13,710`, **`-4,495`** vs. pre-refactor `v5` `+16,868`) | `10f` (`+3,849`) | `12f` (`+8,636`) |
-| **04** (`#53`, `00a068b6`) vs. `03` | `44f` (`+13,316 / -2,582`) | `31f` (`+9,197 / -2,564`, net `+6,633`; **`-413`** vs. `73979309` `+7,046`, **`-1,134`** vs. pre-refactor `v5` `+7,767`) | `7f` (`+4,040`) | `0` |
-| **Total `01`–`04` (`v5`)** vs. `base` | **`148f`** (`+59,211 / -7,926`) | **`87f`** distinct (`+36,825 / -7,072`, net **`+29,753`**; **`-1,866`** vs. `9128cbc2..73979309` `+31,619`, **`-6,799`** vs. pre-refactor `v5` `+36,552`) | **`31f`** (`+12,705`) | **`12f`** (`+8,636`) |
+| **01** (`#47`, `2d75af65`) vs. `base` | `38f` (`+11,281 / -753`) | `22f` (`+7,978 / -716`, net `+7,262`; **`-134`** vs. `e0a66dfc`, **`-1,224`** vs. pre-refactor `v5` `+8,486`) | `11f` (`+3,246`) | `0` |
+| **02** (`#48`, `2bf14cc8`) vs. `01` | `30f` (`+6,589 / -1,428`) | `18f` (`+4,003 / -640`, net `+3,363`; **`-85`** vs. `04c5eb49` `+3,448`) | `7f` (`+1,769`) | `0` |
+| **03** (`#52`, `adc3d344`) vs. `02` | `63f` (`+26,894 / -3,560`) | `35f` (`+14,710 / -3,524`, net `+11,186`; **`-1,236`** vs. `b35ef756`, **`-2,524`** vs. `d77cde10`, **`-5,682`** vs. pre-refactor `v5` `+16,868`) | `10f` (`+3,493`) | `12f` (`+8,636`) |
+| **04** (`#53`, `0597026b`) vs. `03` | `44f` (`+12,919 / -2,591`) | `32f` (`+8,955 / -2,572`, net `+6,383`; **`-259`** vs. `00a068b6`, **`-663`** vs. `73979309`, **`-1,384`** vs. pre-refactor `v5` `+7,767`) | `8f` (`+3,894`) | `0` |
+| **Total `01`–`04` (`v5`)** vs. `base` | **`148f`** (`+57,427 / -8,076`) | **`89f`** distinct (`+35,395 / -7,201`, net **`+28,194`**; **`-1,559`** vs. `00a068b6` `+29,753`, **`-3,425`** vs. `9128cbc2..73979309` `+31,619`, **`-8,358`** vs. pre-refactor `v5` `+36,552`) | **`33f`** (`+12,402`) | **`12f`** (`+8,636`) |
 
-*Matched `n = 5` re-verification (`081590bd` vs. `73979309`, Apple M4 Max):* preserved **100% exact move-count and `gpuMinTopZ` parity**, **`1.02x` Cold / `0.99x` Warm** 4-STL CAM avg, and faster WebGL2 GPU Replay on **9/12** cells (see [architecture-and-tradeoffs.md §6](architecture-and-tradeoffs.md#6-evidence-gated-simplification--ab-ablation-log--1866-authored-prod-loc)).
+*Matched `n = 5` re-verification (`0597026b` vs. `73979309` and `00a068b6`, Apple M4 Max):* preserved **100% exact CAM & `B1`–`B8` move-count parity and `gpuMinTopZ` parity**, improved overall 4-STL CAM wall-time (`-2.44%` Cold / `-1.04%` Warm vs. `73979309`; `-1.37%` Cold / `-0.99%` Warm vs. `00a068b6`), and stayed within Metal `n = 5` variance on WebGL2 GPU Replay (see [architecture-and-tradeoffs.md §6](architecture-and-tradeoffs.md#6-evidence-gated-simplification--ab-ablation-log--3425-authored-prod-loc)).
 
 ---
 
@@ -100,7 +100,7 @@ Measured directly via `git diff --numstat` across `9128cbc2` → `e0a66dfc` → 
 
 ## 5. Post-Shipping Next Steps (Post-`v5` & LAN Validation)
 
-With `v5` post-processing offload (`1.25x` Warm on `JOIN_29+30`), parallel SAB `buildHeightMapAsync`, shared `SoaMeshHandle` reuse, and bidirectional physical Gigabit LAN validation complete, the remaining follow-ups on top of `v5` Streams `01`–`04` are strictly **incremental**:
+With `v5` deferred single-pass ball-contact telemetry (`1.25x` Warm on `JOIN_29+30`), parallel SAB `buildHeightMapAsync`, shared `SoaMeshHandle` reuse, and bidirectional physical Gigabit LAN validation complete, the remaining follow-ups on top of `v5` Streams `01`–`04` (`0597026b`) are strictly **incremental**:
 
 | Follow-Up Opportunity | Realistic Incremental `6w` Gain (M4 Max) | Scope & Effort |
 | :--- | :---: | :--- |

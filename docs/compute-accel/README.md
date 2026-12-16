@@ -19,7 +19,7 @@ We reached `v5` through five distinct iterations—each driven by profiling real
 | **`v2` (`01`–`05`)** | Pruned ~half of `v1` LoC; unified pyramid, shared `<=6w` pool, `O(1)` peel mask, snapshot cache, WebGL2 GPU replay | `7.4x` geom / `9.9x` avg | [v2-benchmarks.md](plans/v2-benchmarks.md) |
 | **`v3` (`03`–`05`)** | Vendored upstream Boost-1.0 Clipper2 WASM SIMD; calibrated LAN router fixing reverse offload | `7.1x` geom / `8.6x` avg | [v4-benchmark-and-pr-report.md](plans/v4-benchmark-and-pr-report.md) |
 | **`v4` (`03`–`05`)** | Zero-alloc JS PIP, `CLIPPER2_HI_PRECISION=0`, parallel rough emission, zero-mesh peel setup, packed peel pass linking, async ball-contact, LAN sub-batching | `12.4x` wall / `15.8x` avg | [v4-surgical-fix-plan.md](plans/v4-surgical-fix-plan.md) |
-| **`v5` (`03`–`05`)** | Deferred single-pass ball-contact telemetry, parallel `optimizeLinearMoves` & `applyFinishSurfaceChipLoadFeed`, inline warm `< 2,048`-cell `fringeJobs`, parallel SAB `buildHeightMapAsync`, shared `SoaMeshHandle` + `bucketTopZ` reuse | **`14.2x` wall / `17.3x` avg** | [benchmarks-summary.md](benchmarks-summary.md) |
+| **`v5` (`03`–`05`)** | Deferred single-pass ball-contact telemetry, inline warm `< 2,048`-cell `fringeJobs`, parallel SAB `buildHeightMapAsync`, shared `SoaMeshHandle` + `bucketTopZ` reuse (with synchronous `optimizeLinearMoves`, `chipLoadFeed`, and `cleanupLevels` after Tier A/B pruning) | **`14.2x` wall / `17.3x` avg** | [benchmarks-summary.md](benchmarks-summary.md) |
 
 | Subsystem (`v5` vs. Baseline) | Relative Multiple | Hardware Architecture |
 | :--- | :---: | :--- |
@@ -60,7 +60,7 @@ We did **not** introduce run-to-run nondeterminism or a nondeterminism toggle. A
 
 ## 5. Next Steps & Lower-Hanging Fruit
 
-`v5` captured both local Amdahl follow-ups identified after `v4` (coordinator post-processing offload reaching **`1.25x` Warm** on `JOIN_29+30` and **`14.24x` Warm wall-time** overall, plus parallel SAB `buildHeightMapAsync` and shared `SoaMeshHandle` reuse). Remaining opportunities carry modest local Amdahl ceilings compared to the **`14.2x` Warm wall-time** already captured:
+`v5` captured the primary local Amdahl follow-ups identified after `v4` (deferred single-pass ball-contact telemetry reaching **`1.25x` Warm** on `JOIN_29+30` and **`14.24x` Warm wall-time** overall, plus parallel SAB `buildHeightMapAsync` and shared `SoaMeshHandle` reuse; Tier A/B ablation later pruned the marginal `optimizeLinearMovesAsync`, `applyFinishSurfaceChipLoadFeedAsync`, and `cleanupLevels` worker paths with `100%` parity and no regression). Remaining opportunities carry modest local Amdahl ceilings compared to the **`14.2x` Warm wall-time** already captured:
 
 | Next-Step Opportunity | Measured Target Share (M4 Max, `v5`) | Realistic `6w` Gain | Notes |
 | :--- | :---: | :---: | :--- |
@@ -68,7 +68,7 @@ We did **not** introduce run-to-run nondeterminism or a nondeterminism toggle. A
 | **Opt-in `Stream 05` LAN (`#54`, post-1.0)** | `1–2w` tablets & slow clients | `1.10x+` Warm (`2w` client) | Tighter remote wire-cost weights for `4w+` desktop clients; `surface:heightmap-bands` & SAB jobs strictly local-only |
 | **Future WebGPU dense grid sweeps** | `restPlanDrops` dense grids | TBD once WebGPU is baseline | Blocked by current WebGL2 browser/iPadOS target |
 
-1. **Ship `Streams 01–04` first (Road-to-1.0 clean; physical LAN validation complete):** Local WASM SIMD + `<=6w` pool + `v5` post-processing offload + WebGL2 GPU replay already deliver `11x–17x` CAM (`14.2x` Warm wall-time) and `33x–88x` GPU replay across both ARM64 and x64 with zero network overhead; keep `Stream 05` LAN opt-in/post-1.0 for `1–2w` tablets or tighter break-even thresholds (see [shipping-recommendation.md](shipping-recommendation.md)).
+1. **Ship `Streams 01–04` first (Road-to-1.0 clean; physical LAN validation complete):** Local WASM SIMD + `<=6w` pool + `v5` deferred ball-contact / SAB heightmap / shared SoA reuse + WebGL2 GPU replay already deliver `11x–17x` CAM (`14.2x` Warm wall-time) and `33x–88x` GPU replay across both ARM64 and x64 with zero network overhead; keep `Stream 05` LAN opt-in/post-1.0 for `1–2w` tablets or tighter break-even thresholds (see [shipping-recommendation.md](shipping-recommendation.md)).
 2. **SAB-backed mesh triangles for remaining cold setup:** On `ONLAY_01` Cold (`1.11x` over `v4 04`), remaining cold setup sits in `buildHeightMap` and `buildMeshSliceIndex` / base64 decode; migrating decoded mesh buffers to persistent `SharedArrayBuffer` backing avoids cold worker clone copies without regressing Warm or light STLs.
 3. **Future WebGPU grid sweeps:** Revisit GPU offload only for dense unpruned grid sweeps (`restPlanDrops`) if WebGPU becomes a baseline browser/Tauri requirement.
 
