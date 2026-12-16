@@ -73,7 +73,7 @@ export function buildSurfaceFloorPredicates(ctx: SurfaceFloorConstraintContext):
   return { subtractFloorAtPoint, minCutZAtPoint, hasMachinableSurface }
 }
 
-export function reconstructRetainedMaterial(
+function reconstructRetainedMaterial(
   bands: readonly RetainedMaterialBand[] | null | undefined,
 ): RetainedMaterial | null {
   if (!bands || bands.length === 0) return null

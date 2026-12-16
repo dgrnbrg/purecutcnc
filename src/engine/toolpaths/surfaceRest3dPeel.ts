@@ -30,17 +30,17 @@ import {
   EMPTY_SURFACE_FLOOR_CONTEXT,
   SURFACE_KERNEL_IDS,
   formatSurfaceToolSignature,
-  runOrderedPoolKernelBatch,
   runSurfaceKernelBatch,
   type SurfaceComputePoolProvider,
 } from './surfaceParallelKernels'
-import type {
-  PeelRegionRasterMask,
-  RestFloorConstraintContext,
-  RestPlanDropJob,
-  RestPlanDropResult,
-  RestPlanDropSetup,
-  RestRetainedBand,
+import {
+  createRestPlanDropKernelInstance,
+  type PeelRegionRasterMask,
+  type RestFloorConstraintContext,
+  type RestPlanDropJob,
+  type RestPlanDropResult,
+  type RestPlanDropSetup,
+  type RestRetainedBand,
 } from './surfaceRest3d'
 import type { NormalizedTool, ToolpathMove, ToolpathPoint } from './types'
 
@@ -2662,7 +2662,7 @@ export async function generateSurfaceRest3dPeelMovesAsync(
       }
     })
 
-    const orderedLink = await runOrderedPoolKernelBatch<
+    const orderedLink = await runSurfaceKernelBatch<
       RestPeelScanlineSetup,
       RestPeelScanlineJob,
       RestPeelScanlineResult
@@ -2671,21 +2671,20 @@ export async function generateSurfaceRest3dPeelMovesAsync(
       SURFACE_KERNEL_IDS.restPeelScanlines,
       peelSetup,
       linkJobs,
+      createRestPeelScanlineKernelInstance,
       { contextKey: peelContextKey, signal: asyncOptions?.signal },
     )
 
-    if (orderedLink !== null) {
-      linkedMovesByPass = passes.map(() => null)
-      for (let j = 0; j < orderedLink.length; j += 1) {
-        const res = orderedLink[j].payload
-        if (res.mode !== 'linkPass') continue
-        const pass = passes[res.passArrayIndex]
-        const unpacked = unpackToolpathMoves6(res.packedKinds, res.packedCoords, pass.sourceTag)
-        for (let si = 0; si < res.stepLevelsArr.length; si += 1) {
-          stepLevels.add(res.stepLevelsArr[si])
-        }
-        linkedMovesByPass[res.passArrayIndex] = unpacked
+    linkedMovesByPass = passes.map(() => null)
+    for (let j = 0; j < orderedLink.length; j += 1) {
+      const res = orderedLink[j].payload
+      if (res.mode !== 'linkPass') continue
+      const pass = passes[res.passArrayIndex]
+      const unpacked = unpackToolpathMoves6(res.packedKinds, res.packedCoords, pass.sourceTag)
+      for (let si = 0; si < res.stepLevelsArr.length; si += 1) {
+        stepLevels.add(res.stepLevelsArr[si])
       }
+      linkedMovesByPass[res.passArrayIndex] = unpacked
     }
   }
 
@@ -2765,7 +2764,7 @@ export async function generateSurfaceRest3dPeelMovesAsync(
           })
         }
 
-        const orderedLift = await runOrderedPoolKernelBatch<
+        const orderedLift = await runSurfaceKernelBatch<
           RestPlanDropSetup,
           RestPlanDropJob,
           RestPlanDropResult
@@ -2774,18 +2773,17 @@ export async function generateSurfaceRest3dPeelMovesAsync(
           SURFACE_KERNEL_IDS.restPlanDrops,
           dropSetupForLift,
           liftJobs,
+          createRestPlanDropKernelInstance,
           { contextKey: restDropContextKey, signal: asyncOptions?.signal },
         )
 
-        if (orderedLift !== null) {
-          combinedTipZs = new Float64Array(uniqueCount)
-          let writeOffset = 0
-          for (let j = 0; j < orderedLift.length; j += 1) {
-            const res = orderedLift[j].payload
-            if (res.mode !== 'liftEndpoints') continue
-            combinedTipZs.set(res.tipZs, writeOffset)
-            writeOffset += res.tipZs.length
-          }
+        combinedTipZs = new Float64Array(uniqueCount)
+        let writeOffset = 0
+        for (let j = 0; j < orderedLift.length; j += 1) {
+          const res = orderedLift[j].payload
+          if (res.mode !== 'liftEndpoints') continue
+          combinedTipZs.set(res.tipZs, writeOffset)
+          writeOffset += res.tipZs.length
         }
       }
 

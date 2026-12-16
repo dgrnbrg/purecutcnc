@@ -104,9 +104,7 @@ function getClipperPathBBox(path: ClipperPath): ClipperPathBBox {
 function pointInPolygonPath(
   point: { readonly X: number; readonly Y: number },
   path: ClipperPath,
-  options?: CurveClipperOptions,
 ): number {
-  void options
   if (path.length < 3) return 0
   const px = Math.round(point.X)
   const py = Math.round(point.Y)
@@ -420,9 +418,7 @@ function pointInClipperPathsScalar(
 export function pointInClipperPaths(
   paths: ClipperPath[],
   point: Point,
-  options?: CurveClipperOptions,
 ): boolean {
-  void options
   if (paths.length === 0) return false
   return pointInClipperPathsScalar(
     paths,
@@ -443,9 +439,7 @@ export function segmentInsideClipperPaths(
   from: Point,
   to: Point,
   sampleSpacing: number,
-  options?: CurveClipperOptions,
 ): boolean {
-  void options
   if (paths.length === 0) return false
   const fx = Math.round(from.x * DEFAULT_CLIPPER_SCALE)
   const fy = Math.round(from.y * DEFAULT_CLIPPER_SCALE)

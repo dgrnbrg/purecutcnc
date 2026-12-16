@@ -295,7 +295,7 @@ function prepareRoughLevelContext(
   const safeLinkSampleSpacing = Math.max(toolRadius * 0.5, effectiveStepover * 0.25)
   const safeLinkCheck = safeLinkPaths.length > 0
     ? (from: ToolpathPoint, to: ToolpathPoint): boolean =>
-        segmentInsideClipperPaths(safeLinkPaths, from, to, safeLinkSampleSpacing, ROUGH_CLIPPER_OPTIONS)
+        segmentInsideClipperPaths(safeLinkPaths, from, to, safeLinkSampleSpacing)
     : undefined
   const regionIndexByRef = new Map<ResolvedPocketRegion, number>()
   for (let ri = 0; ri < insetRegions.length; ri += 1) regionIndexByRef.set(insetRegions[ri], ri)

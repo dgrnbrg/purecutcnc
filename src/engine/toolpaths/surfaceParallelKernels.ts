@@ -19,7 +19,6 @@ import { registerComputeKernel } from '../computePool/protocol'
 import type { RetainedMaterialBand } from './retainedMaterial'
 import {
   buildSurfaceFloorPredicates,
-  reconstructRetainedMaterial,
   reconstructRetainedMaterialCheck,
   type ExpandedTabFootprint,
   type RelatedSubtractFloorSpan,
@@ -113,7 +112,6 @@ export const SURFACE_KERNEL_IDS = {
   waterlineBands: 'surface:waterline-bands',
   stepdownSlices: 'surface:stepdown-slices',
   stepdownLevels: 'surface:stepdown-levels',
-  roughLevels: 'surface:rough-levels',
   roughLevelClear: 'surface:rough-level-clear',
   linkedRestSweep: 'surface:linked-rest-sweep',
   restPlanDrops: 'surface:rest-plan-drops',
@@ -218,21 +216,8 @@ export function createChunkedSurfaceJobs<TItem, TJob>(
   return jobs
 }
 
-export async function runOrderedPoolKernelBatch<TSetup, TJob, TResult>(
-  pool: SurfaceComputePoolProvider,
-  kernelId: string,
-  setup: TSetup,
-  jobs: readonly ComputeJob<TJob>[],
-  options?: SurfaceComputeBatchOptions,
-): Promise<readonly ComputeJobResult<TResult>[] | null> {
-  const raw = await pool.runKernelBatch<TSetup, TJob, TResult>(kernelId, setup, jobs, options)
-  if (raw === null) return null
-  return raw.slice().sort((a, b) => a.jobIndex - b.jobIndex)
-}
-
 export {
   buildSurfaceFloorPredicates,
-  reconstructRetainedMaterial,
   reconstructRetainedMaterialCheck,
   type ExpandedTabFootprint,
   type RelatedSubtractFloorSpan,
@@ -337,6 +322,8 @@ function registerSurfaceKernel<TSetup, TJob, TResult>(
 ): void {
   registerComputeKernel<TSetup, TJob, TResult>({
     kernelId,
+    shareSetupViaSab: true,
+    immutableSharedSetupCache: true,
     ...(workStealing ? { workStealing } : {}),
     estimateSetupBytes: typeof estimateSetup === 'number' ? () => estimateSetup : estimateSetup,
     estimatePerWorkerBytes: typeof estimatePerWorker === 'number' ? () => estimatePerWorker : estimatePerWorker,
@@ -434,14 +421,6 @@ export function registerAllSurfaceParallelKernels(): void {
     SURFACE_KERNEL_IDS.stepdownLevels,
     createStepdownLevelKernelInstance,
     256,
-    MIB_4,
-    (p, job) => Array.isArray(p.items) && p.items.length === job.payload.items.length,
-  )
-
-  registerSurfaceKernel<RoughLevelWorkerSetup, RoughLevelWorkerJob, RoughLevelWorkerResult>(
-    SURFACE_KERNEL_IDS.roughLevels,
-    createRoughLevelKernelInstance,
-    512,
     MIB_4,
     (p, job) => Array.isArray(p.items) && p.items.length === job.payload.items.length,
   )
