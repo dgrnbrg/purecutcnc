@@ -451,7 +451,7 @@ test('SimulationViewport UI runs WebGL2 GPU engine and leaks 0 textures/FBOs/RBO
   expect(cachedAfterDispose).toBe(0)
 })
 
-test('GPU replay supports tapered_ball_endmill, backward/partial scrub, and DEPTH_COMPONENT32F fallback without EXT_float_blend', async ({ app }) => {
+test('GPU replay supports tapered_ball_endmill, backward/partial scrub, and CPU fallback without EXT_float_blend', async ({ app }) => {
   test.setTimeout(120_000)
   const { page } = app
   await enableForceGpuCompute(page)
@@ -503,34 +503,42 @@ test('GPU replay supports tapered_ball_endmill, backward/partial scrub, and DEPT
       toolpath: { moves, warnings: [] },
     }
 
-    const runParity = (ctx: WebGL2RenderingContext) => {
-      const cpuGrid = gpuMesh.gpuTestCreateSimulationGrid(proj, { targetLongAxisCells: 120 })
-      const gpuGrid = gpuMesh.gpuTestCreateSimulationGrid(proj, { targetLongAxisCells: 120 })
-      replayMod.replayItemsIntoGrid(cpuGrid, [item])
-      while (gl.getError() !== gl.NO_ERROR) { /* drain */ }
-      const sess = gpuMesh.createGpuReplaySession(ctx, gpuGrid, {
-        moveTable: cpuGrid.moveTable,
-        recordWinners: true,
-        forceSoftwareGpu: true,
-      })
-      if (!sess) throw new Error('createGpuReplaySession returned null')
-      try {
-        sess.executeTo(cpuGrid.moveTable!.count - 1, 1)
-        const glErr = gl.getError()
-        sess.readbackIntoGridSync(gpuGrid, true, true)
-        let maxDiff = 0
-        for (let i = 0; i < cpuGrid.topZ.length; i += 1) {
-          const d = Math.abs(gpuGrid.topZ[i] - cpuGrid.topZ[i])
-          if (d > maxDiff) maxDiff = d
-        }
-        return { maxDiff, glErr }
-      } finally {
-        sess.dispose()
+    const cpuGrid = gpuMesh.gpuTestCreateSimulationGrid(proj, { targetLongAxisCells: 120 })
+    const gpuGrid = gpuMesh.gpuTestCreateSimulationGrid(proj, { targetLongAxisCells: 120 })
+    replayMod.replayItemsIntoGrid(cpuGrid, [item])
+    while (gl.getError() !== gl.NO_ERROR) { /* drain */ }
+    const sess = gpuMesh.createGpuReplaySession(gl, gpuGrid, {
+      moveTable: cpuGrid.moveTable,
+      recordWinners: true,
+      forceSoftwareGpu: true,
+    })
+    if (!sess) throw new Error('createGpuReplaySession returned null')
+    let tbBlend: { maxDiff: number; glErr: number }
+    try {
+      sess.executeTo(cpuGrid.moveTable!.count - 1, 1)
+      const glErr = gl.getError()
+      sess.readbackIntoGridSync(gpuGrid, true, true)
+      let maxDiff = 0
+      for (let i = 0; i < cpuGrid.topZ.length; i += 1) {
+        const d = Math.abs(gpuGrid.topZ[i] - cpuGrid.topZ[i])
+        if (d > maxDiff) maxDiff = d
       }
+      tbBlend = { maxDiff, glErr }
+    } finally {
+      sess.dispose()
     }
 
-    const tbBlend = runParity(gl)
-    const tbDepthFallback = runParity(noFloatBlendGl)
+    const noFloatBlendGrid = gpuMesh.gpuTestCreateSimulationGrid(proj, { targetLongAxisCells: 120 })
+    const noFloatBlendEligible = gpuMesh.canUseGpuSimulation(noFloatBlendGl, noFloatBlendGrid, {
+      moveCount: moves.length,
+      tools: [item],
+      forceSoftwareGpu: true,
+    })
+    const noFloatBlendSession = gpuMesh.createGpuReplaySession(noFloatBlendGl, noFloatBlendGrid, {
+      moveTable: cpuGrid.moveTable,
+      recordWinners: true,
+      forceSoftwareGpu: true,
+    })
 
     // Backward + partial-move scrub parity on tapered_ball_endmill
     const frac = 0.37
@@ -578,15 +586,15 @@ test('GPU replay supports tapered_ball_endmill, backward/partial scrub, and DEPT
       scrubSess.dispose()
     }
 
-    return { tbBlend, tbDepthFallback, backScrubMaxDiff }
+    return { tbBlend, noFloatBlendEligible, noFloatBlendSessionNull: noFloatBlendSession === null, backScrubMaxDiff }
   })
 
   expect(report.tbBlend.maxDiff).toBeLessThanOrEqual(1e-4)
   expect(report.tbBlend.glErr).toBe(0)
   expect(report.backScrubMaxDiff).toBeLessThanOrEqual(1e-4)
-  // Regression check: DEPTH_COMPONENT32F fallback when EXT_float_blend is absent must not hit feedback loop GL_INVALID_OPERATION
-  expect(report.tbDepthFallback.glErr).toBe(0)
-  expect(report.tbDepthFallback.maxDiff).toBeLessThanOrEqual(1e-4)
+  // Clean CPU fallback when EXT_float_blend is absent
+  expect(report.noFloatBlendEligible).toBe(false)
+  expect(report.noFloatBlendSessionNull).toBe(true)
 })
 
 test('SimulationViewport recovers GPU simulation cleanly after webglcontextlost/webglcontextrestored', async ({ app, ui }) => {

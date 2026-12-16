@@ -22,8 +22,7 @@
  * - Pass 1: Chunked (`65,536` moves/draw) instanced move-bbox quads reading
  *   `SimulationMoveTable` (`RGBA32F`) + `uniform vec4 uMoveTools[8]` +
  *   `uniform vec4 uMoveToolAux[8]` and evaluating `WINNER_CUT_GLSL`
- *   (`winnerShader.ts`, Seam 3) into `R32F` `topZ` via `MIN_EXT` blending
- *   (with `DEPTH_COMPONENT32F` `GL_LESS` fallback when `EXT_float_blend` is absent).
+ *   (`winnerShader.ts`, Seam 3) into `R32F` `topZ` via `MIN_EXT` blending.
  * - Pass 2: Order-independent `#1209` `winners` (`R32UI`) gated by
  *   `DEPTH_COMPONENT32F` `GL_LESS` with lossless IEEE-754 mantissa bit-packing
  *   `0x3e800000u | ((7u - marginBand) << 21u) | (moveIndex & 0x1fffffu)`.
@@ -251,7 +250,6 @@ export interface GpuSimulationEligibilityOptions {
 export interface GpuSimulationEligibilityResult {
   readonly eligible: boolean
   readonly reason?: string
-  readonly hasFloatBlend: boolean
   readonly minExt: number
   readonly maxExt: number
   readonly renderer: string | null
@@ -290,7 +288,7 @@ function readWebgl2RendererName(gl: WebGL2RenderingContext): string | null {
 function probeGlCapabilities(
   gl: WebGL2RenderingContext | null | undefined,
   forceSoftwareGpu?: boolean,
-): { ok: true; hasFloatBlend: boolean; minExt: number; maxExt: number; renderer: string | null }
+): { ok: true; minExt: number; maxExt: number; renderer: string | null }
   | { ok: false; reason: string; renderer: string | null } {
   if (!gl) return { ok: false, reason: 'WebGL2 context unavailable', renderer: null }
   if (typeof WebGL2RenderingContext !== 'undefined' && !(gl instanceof WebGL2RenderingContext)) {
@@ -308,6 +306,9 @@ function probeGlCapabilities(
   if (!gl.getExtension('EXT_color_buffer_float')) {
     return { ok: false, reason: 'EXT_color_buffer_float unsupported', renderer }
   }
+  if (!gl.getExtension('EXT_float_blend')) {
+    return { ok: false, reason: 'EXT_float_blend unsupported', renderer }
+  }
 
   const blendExt = gl.getExtension('EXT_blend_minmax') as { MIN_EXT: number; MAX_EXT: number } | null
   const hasCoreMinMax = typeof gl.MIN === 'number' && typeof gl.MAX === 'number'
@@ -316,7 +317,6 @@ function probeGlCapabilities(
   }
   return {
     ok: true,
-    hasFloatBlend: gl.getExtension('EXT_float_blend') !== null,
     minExt: blendExt?.MIN_EXT ?? gl.MIN,
     maxExt: blendExt?.MAX_EXT ?? gl.MAX,
     renderer,
@@ -329,7 +329,7 @@ function probeGlCapabilities(
  *   square blank, and profiled cutters `bowl_tray`/`point_roundover`)
  * - Move count `<= MOVE_TABLE_MAX_MOVES` (`2,097,152`) and `<= 8` tool slots
  *   (including optional `playbackTool`)
- * - Live WebGL2 context with `EXT_color_buffer_float` + `EXT_blend_minmax`
+ * - Live WebGL2 context with `EXT_color_buffer_float` + `EXT_float_blend` + `EXT_blend_minmax`
  * - Non-blacklisted GPU (or explicit test force `__pcForceGpuCompute` / `forceSoftwareGpu`)
  */
 export function evaluateGpuSimulationEligibility(
@@ -340,7 +340,6 @@ export function evaluateGpuSimulationEligibility(
   const denied = (reason: string, renderer: string | null = null): GpuSimulationEligibilityResult => ({
     eligible: false,
     reason,
-    hasFloatBlend: false,
     minExt: 0,
     maxExt: 0,
     renderer,
@@ -389,7 +388,6 @@ export function evaluateGpuSimulationEligibility(
 
   return {
     eligible: true,
-    hasFloatBlend: cap.hasFloatBlend,
     minExt: cap.minExt,
     maxExt: cap.maxExt,
     renderer: cap.renderer,
@@ -501,72 +499,11 @@ const PASS1_CUT_BLEND_FS_GLSL = /* glsl */ `#version 300 es
   }
 `
 
-const PASS1_CUT_DEPTH_FS_GLSL = /* glsl */ `#version 300 es
-  precision highp float;
-  precision highp int;
-
-  uniform highp sampler2D uMoveTable;
-  uniform vec4 uMoveTools[${MOVE_TABLE_MAX_TOOLS}];
-  uniform vec4 uMoveToolAux[${MOVE_TABLE_MAX_TOOLS}];
-  uniform int uMoveCurrent;
-  uniform float uMoveElapsed;
-  uniform vec2 uOrigin;
-  uniform float uCellSize;
-  uniform ivec2 uGridSize;
-  uniform float uStockBottomZ;
-  uniform float uZMin;
-  uniform float uInvZSpan;
-
-  flat in int vMoveIndex;
-  out float outTopZ;
-
-  ${MOVE_TABLE_LOOKUP_GLSL}
-  ${WINNER_CUT_GLSL}
-
-  void main() {
-    if (vMoveIndex < 0 || vMoveIndex > uMoveCurrent) discard;
-    ivec2 cell = clamp(ivec2(floor(gl_FragCoord.xy)), ivec2(0), uGridSize - ivec2(1));
-    float px = uOrigin.x + (float(cell.x) + 0.5) * uCellSize;
-    float py = uOrigin.y + (float(cell.y) + 0.5) * uCellSize;
-
-    vec4 from = moveTableTexel(2 * vMoveIndex);
-    vec4 to = moveTableTexel(2 * vMoveIndex + 1);
-    int slot = clamp(int(from.w + 0.5), 0, ${MOVE_TABLE_MAX_TOOLS - 1});
-    vec4 tool = uMoveTools[slot];
-    vec4 aux = uMoveToolAux[slot];
-    float maxT = vMoveIndex == uMoveCurrent ? uMoveElapsed : 1.0;
-
-    float cut = winnerCutZAux(
-      from.x, from.y, from.z,
-      to.x, to.y, to.z,
-      tool.x, tool.y, tool.z, tool.w, aux.x, aux.y,
-      px, py, uStockBottomZ, maxT
-    );
-    if (cut >= ${(WINNER_NO_CUT * 0.5).toExponential()}) discard;
-    gl_FragDepth = clamp((cut - uZMin) * uInvZSpan, 0.0, 1.0);
-    outTopZ = cut;
-  }
-`
-
 const FULLSCREEN_QUAD_VS_GLSL = /* glsl */ `#version 300 es
   precision highp float;
   in vec2 aCorner;
   void main() {
     gl_Position = vec4(aCorner * 2.0 - 1.0, 0.0, 1.0);
-  }
-`
-
-const PASS1_DEPTH_SEED_FS_GLSL = /* glsl */ `#version 300 es
-  precision highp float;
-  precision highp int;
-  uniform highp sampler2D uTopZ;
-  uniform ivec2 uGridSize;
-  uniform float uZMin;
-  uniform float uInvZSpan;
-  void main() {
-    ivec2 cell = clamp(ivec2(floor(gl_FragCoord.xy)), ivec2(0), uGridSize - ivec2(1));
-    float h = texelFetch(uTopZ, cell, 0).r;
-    gl_FragDepth = clamp((h - uZMin) * uInvZSpan, 0.0, 1.0);
   }
 `
 
@@ -1020,26 +957,6 @@ function packToolsFlat(tools: readonly MoveTableTool[]): {
   return { flat, auxFlat, maxRadius: Math.max(maxRadius, 1e-4) }
 }
 
-export function computeZBounds(
-  grid: Pick<SimulationGrid, 'stockBottomZ' | 'stockTopZ'>,
-  table: SimulationMoveTable,
-): { zMin: number; invZSpan: number } {
-  let zMin = grid.stockBottomZ
-  let zMax = grid.stockTopZ
-  for (let i = 0; i < table.count; i += 1) {
-    const o = i * MOVE_TABLE_STRIDE
-    const z0 = table.data[o + 2]
-    const z1 = table.data[o + 6]
-    if (z0 < zMin) zMin = z0
-    if (z1 < zMin) zMin = z1
-    if (z0 > zMax) zMax = z0
-    if (z1 > zMax) zMax = z1
-  }
-  const span = Math.max(1e-4, zMax - zMin)
-  const pad = Math.max(span * 0.01, Math.abs(zMin) * 1e-5, Math.abs(zMax) * 1e-5, 1e-4)
-  return { zMin: zMin - pad, invZSpan: 1 / (span + 2 * pad) }
-}
-
 /**
  * Create a self-contained WebGL2 GPU simulation replay session for `grid` + `moveTable`.
  * Returns `null` cleanly if WebGL2 capabilities or FBO completeness fail.
@@ -1066,14 +983,7 @@ export function createGpuReplaySession(
   const { cols, rows } = grid
 
   try {
-    const pass1Program = acquireCachedGlProgram(
-      gl,
-      MOVE_QUAD_VS_GLSL,
-      elig.hasFloatBlend ? PASS1_CUT_BLEND_FS_GLSL : PASS1_CUT_DEPTH_FS_GLSL,
-    )
-    const pass1DepthSeedProgram = elig.hasFloatBlend
-      ? null
-      : acquireCachedGlProgram(gl, FULLSCREEN_QUAD_VS_GLSL, PASS1_DEPTH_SEED_FS_GLSL)
+    const pass1Program = acquireCachedGlProgram(gl, MOVE_QUAD_VS_GLSL, PASS1_CUT_BLEND_FS_GLSL)
     const pass2Program = hasWinners ? acquireCachedGlProgram(gl, MOVE_QUAD_VS_GLSL, PASS2_WINNERS_FS_GLSL) : null
     const pass2SeedProgram = hasWinners ? acquireCachedGlProgram(gl, FULLSCREEN_QUAD_VS_GLSL, PASS2_SEED_DEPTH_FS_GLSL) : null
     const pass3Program = acquireCachedGlProgram(gl, MOVE_QUAD_VS_GLSL, PASS3_CROSSINGS_FS_GLSL)
@@ -1087,7 +997,6 @@ export function createGpuReplaySession(
 
     if (
       !pass1Program
-      || (!elig.hasFloatBlend && !pass1DepthSeedProgram)
       || (hasWinners && (!pass2Program || !pass2SeedProgram))
       || !pass3Program
       || (options.outlinePassFragmentGlsl && !outlineProgram)
@@ -1180,7 +1089,7 @@ export function createGpuReplaySession(
     )
 
     const fboPass1 = res.createFramebuffer(gl)
-    const fboDepthSeed = res.createFramebuffer(gl)
+    const fboDepthSeed = hasWinners ? res.createFramebuffer(gl) : null
     const fboPass2 = hasWinners ? res.createFramebuffer(gl) : null
     const fboPass3 = res.createFramebuffer(gl)
     const fboOutline = outlineProgram ? res.createFramebuffer(gl) : null
@@ -1204,7 +1113,7 @@ export function createGpuReplaySession(
       || !baseCrossingsTex || !edgeCrossingsTex
       || (outlineProgram && !outlineCornersTex)
       || !moveTableTex
-      || !fboPass1 || !fboDepthSeed || (hasWinners && !fboPass2) || !fboPass3 || (outlineProgram && !fboOutline) || !fboCopy
+      || !fboPass1 || (hasWinners && (!fboDepthSeed || !fboPass2)) || !fboPass3 || (outlineProgram && !fboOutline) || !fboCopy
       || !depthRbo || !quadVbo || !vao || !pboFloat || (hasWinners && !pboUint) || !pboBytes
     ) {
       return abortSetup()
@@ -1214,22 +1123,21 @@ export function createGpuReplaySession(
     gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT32F, cols, rows)
     gl.bindRenderbuffer(gl.RENDERBUFFER, null)
 
-    const fboConfigKey = `${elig.hasFloatBlend}:${hasWinners}:${Boolean(outlineProgram)}`
+    const fboConfigKey = `${hasWinners}:${Boolean(outlineProgram)}`
     const needFboCheck = !hasVerifiedFboConfig(gl, fboConfigKey)
     const isFboComplete = (): boolean =>
       !needFboCheck || gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, fboPass1)
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, topZTex, 0)
-    if (!elig.hasFloatBlend) {
-      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRbo)
-    }
     if (!isFboComplete()) return abortSetup()
 
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fboDepthSeed)
-    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRbo)
-    gl.drawBuffers([gl.NONE])
-    if (!isFboComplete()) return abortSetup()
+    if (fboDepthSeed) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fboDepthSeed)
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRbo)
+      gl.drawBuffers([gl.NONE])
+      if (!isFboComplete()) return abortSetup()
+    }
 
     if (fboPass2 && winnersTex) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, fboPass2)
@@ -1299,7 +1207,6 @@ export function createGpuReplaySession(
 
     let activeTable = table
     let toolsState = packToolsFlat(activeTable.tools)
-    let zBounds = computeZBounds(grid, activeTable)
     let currentMoveIndex = -1
     let currentMoveFraction = 1
     let stateVersion = 0
@@ -1458,46 +1365,17 @@ export function createGpuReplaySession(
       gl.disable(gl.SCISSOR_TEST)
       gl.colorMask(true, true, true, true)
 
-      // ── Pass 1: MIN_EXT (or depth-tested fallback) Material Removal ────────
-      if (elig.hasFloatBlend) {
-        gl.bindFramebuffer(gl.FRAMEBUFFER, fboPass1)
-        gl.disable(gl.DEPTH_TEST)
-        gl.enable(gl.BLEND)
-        gl.blendEquation(elig.minExt)
-        gl.blendFunc(gl.ONE, gl.ONE)
-      } else {
-        // Depth-only seed FBO avoids sampling `topZTex` while bound as COLOR_ATTACHMENT0 (WebGL2 feedback loop).
-        gl.bindFramebuffer(gl.FRAMEBUFFER, fboDepthSeed)
-        gl.disable(gl.BLEND)
-        gl.enable(gl.DEPTH_TEST)
-        gl.depthMask(true)
-        gl.depthFunc(gl.ALWAYS)
-        gl.colorMask(false, false, false, false)
-        gl.useProgram(pass1DepthSeedProgram!.program)
-        gl.activeTexture(gl.TEXTURE0)
-        gl.bindTexture(gl.TEXTURE_2D, topZTex)
-        gl.uniform1i(pass1DepthSeedProgram!.getUniformLocation('uTopZ'), 0)
-        gl.uniform2i(pass1DepthSeedProgram!.getUniformLocation('uGridSize'), cols, rows)
-        gl.uniform1f(pass1DepthSeedProgram!.getUniformLocation('uZMin'), zBounds.zMin)
-        gl.uniform1f(pass1DepthSeedProgram!.getUniformLocation('uInvZSpan'), zBounds.invZSpan)
-        gl.bindVertexArray(vao)
-        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
-        gl.bindVertexArray(null)
-        gl.bindTexture(gl.TEXTURE_2D, null)
-
-        gl.bindFramebuffer(gl.FRAMEBUFFER, fboPass1)
-        gl.colorMask(true, true, true, true)
-        gl.depthFunc(gl.LESS)
-      }
+      // ── Pass 1: MIN_EXT Material Removal ───────────────────────────────────
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fboPass1)
+      gl.disable(gl.DEPTH_TEST)
+      gl.enable(gl.BLEND)
+      gl.blendEquation(elig.minExt)
+      gl.blendFunc(gl.ONE, gl.ONE)
 
       gl.useProgram(pass1Program.program)
       gl.activeTexture(gl.TEXTURE0)
       gl.bindTexture(gl.TEXTURE_2D, moveTableTex)
       gl.uniform1f(pass1Program.getUniformLocation('uStockBottomZ'), grid.stockBottomZ)
-      if (!elig.hasFloatBlend) {
-        gl.uniform1f(pass1Program.getUniformLocation('uZMin'), zBounds.zMin)
-        gl.uniform1f(pass1Program.getUniformLocation('uInvZSpan'), zBounds.invZSpan)
-      }
       drawMoveRange(pass1Program, startIdx, clampedTarget, clampedTarget, clampedFrac, 1)
 
       // ── Pass 2: Order-Independent #1209 Winners (R32UI + DEPTH_COMPONENT32F) ─
@@ -1880,7 +1758,6 @@ export function createGpuReplaySession(
         inFlightStats = null
         activeTable = nextTable
         toolsState = packToolsFlat(activeTable.tools)
-        zBounds = computeZBounds(grid, activeTable)
         const nextUpload = buildMoveTableUploadData(nextTable)
         gl.activeTexture(gl.TEXTURE0)
         gl.bindTexture(gl.TEXTURE_2D, moveTableTex)

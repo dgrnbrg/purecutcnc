@@ -21,7 +21,6 @@
  * - `encodeMoveToolVec4` & `encodeMoveToolAuxVec4` parity across flat, ball, V-bit half-angle, plasma, and tapered ball nose
  * - `P0-1` Tapered-ball `cuttingLength` shank shoulder differential parity (`winnerCutZAux`/`winnerCutSlopeAux` vs CPU `applyMoveKernel`)
  * - `P0-3` 9th playback tool & subdivided move-count early guard in `canUseGpuSimulation` and `createGpuPlaybackDriver`
- * - `P0-4` Float32 depth-fallback `computeZBounds` padding for small spans & large `|Z|` offsets
  * - `computeMoveCellBBox` clamping and footprint bounds
  * - `#1049` flat-round-bar seed parity against `createSimulationGrid`
  * - `P1-6` / `P2-1` `gpuDeferredReplay` `deferCpuBuffers: true` + `flatRoundBar` `moveTable` preservation
@@ -34,7 +33,6 @@ import {
   buildFlatRoundBarSeedTopZ,
   canUseGpuSimulation,
   computeMoveCellBBox,
-  computeZBounds,
   createGpuPlaybackDriver,
   createGpuReplaySession,
   disposeCachedGpuReplayResources,
@@ -284,21 +282,6 @@ function mockWebgl2Context(options: {
   assert.equal(offGrid.empty, true)
 }
 
-// 3b. `P0-4` Float32 depth-fallback `computeZBounds` padding for large `|Z|` offsets (`|Z| > 1000 * span`).
-{
-  const dummyTable = createMoveTable(4)
-  for (const offset of [-20000, 20000]) {
-    const zMinStock = offset
-    const zMaxStock = offset + 5
-    const bounds = computeZBounds({ stockBottomZ: zMinStock, stockTopZ: zMaxStock }, dummyTable)
-    const u0 = Math.fround((zMinStock - bounds.zMin) * bounds.invZSpan)
-    const u1 = Math.fround((zMinStock + 0.01 - bounds.zMin) * bounds.invZSpan)
-    const uMax = Math.fround((zMaxStock - bounds.zMin) * bounds.invZSpan)
-    assert.ok(u0 > 0 && u0 < u1, `offset ${offset}: u0 (${u0}) must stay > 0 and < u1 (${u1})`)
-    assert.ok(uMax < 1, `offset ${offset}: uMax (${uMax}) must stay strictly < 1`)
-  }
-}
-
 // 4. `#1049` flat-round-bar seed parity on both axes against `createSimulationGrid`.
 {
   for (const axis of ['x', 'y'] as const) {
@@ -332,13 +315,13 @@ function mockWebgl2Context(options: {
   assert.equal(canUseGpuSimulation(hardwareGl, flatGrid), true)
   const hardwareRes = evaluateGpuSimulationEligibility(hardwareGl, flatGrid, { moveCount: 100, toolCount: 2 })
   assert.equal(hardwareRes.eligible, true)
-  assert.equal(hardwareRes.hasFloatBlend, true)
 
-  // Missing `EXT_float_blend` stays eligible using DEPTH_COMPONENT32F fallback
+  // Missing `EXT_float_blend` rejects cleanly and falls back to CPU replay
   const noFloatBlendGl = mockWebgl2Context({ floatBlend: false })
   const noFloatBlendRes = evaluateGpuSimulationEligibility(noFloatBlendGl, flatGrid)
-  assert.equal(noFloatBlendRes.eligible, true)
-  assert.equal(noFloatBlendRes.hasFloatBlend, false)
+  assert.equal(noFloatBlendRes.eligible, false)
+  assert.ok(noFloatBlendRes.reason?.includes('EXT_float_blend'))
+  assert.equal(canUseGpuSimulation(noFloatBlendGl, flatGrid), false)
 
   // Missing required extensions rejects cleanly
   assert.equal(canUseGpuSimulation(mockWebgl2Context({ colorBufferFloat: false }), flatGrid), false)
@@ -702,10 +685,10 @@ function createMockGl(options: CreateMockGlOptions = {}) {
     s2!.dispose()
 
     // Different fboConfigKey (`recordWinners: false`) runs FBO completeness verification for that config once
-    assert.equal(hasVerifiedFboConfig(gl, 'true:false:false'), false)
+    assert.equal(hasVerifiedFboConfig(gl, 'false:false'), false)
     const s3 = createGpuReplaySession(gl, grid, { moveTable: table, recordWinners: false })
     assert.ok(s3 !== null)
-    assert.equal(hasVerifiedFboConfig(gl, 'true:false:false'), true)
+    assert.equal(hasVerifiedFboConfig(gl, 'false:false'), true)
     assert.ok(mock.counters.checkFramebufferStatus > afterFirstFboChecks)
     s3!.dispose()
     markVerifiedFboConfig(gl, 'custom-key')
