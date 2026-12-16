@@ -78,3 +78,34 @@ Measured on Apple M4 Max (`v4 04` Cold vs. Warm deltas and `v4 05` `2w` vs. `6w`
 3. **Optimize Coordinator Post-Processing (`500k+` moves):** On `JOIN_29+30` Warm, `56.1%` of `6w` runtime remains in the coordinator serial floor (`optimizeLinearMoves`, `applyFinishSurfaceChipLoadFeed`, `buildRestRegionsAndMask`, IPC stitching, and JS GC). Offloading `40%–65%` of that serial share yields a realistic `1.23x–1.44x` local `6w` gain—and matters most for `12w+` LAN scaling (`1.74x–2.24x` vs. current `6w`).
 4. **Eliminate Tiny `fringeJobs` Round-Trips:** Inline small `< 2,048`-cell fringes in `planSurfaceRest3dAsync` when coordinator support is already warm.
 5. **Re-Evaluate WebGPU Compute Later:** Once WebGPU is universally stable across Safari/iPadOS, Chromium, and Tauri WebViews, dense grid sweeps (`restPlanDrops`) are the cleanest candidate for a future GPU CAM kernel.
+
+---
+
+## 6. Evidence-Gated Simplification & A/B Ablation Log (`-1,866` Authored Prod LoC)
+
+Every optimization candidate on `9128cbc2..73979309` was empirically A/B-tested (`n = 3` / `n = 5` on Apple M4 Max) before pruning; only zero-regression structural deduplications, dead-export cleanups, and cache-key hardening fixes were committed (`e0a66dfc`, `c79ee77e`, `b35ef756`, `00a068b6`).
+
+### 6.1 Empirically Verified Optimizations Retained (Failed `<= 2%` Regression or Gate/Test Criteria)
+
+| Probe | Candidate Evaluated | Measured Ablation Impact / Gate Constraint | Decision |
+| :--- | :--- | :--- | :--- |
+| **A1** | `heightMapPyramid.ts`: `computeSeparableLowerBoundSeed` | Disabling regressed `B2_53k_scallop` by **`+15.79%`** (`53.00 -> 61.37 ms`) | **KEEP** |
+| **A1b** | `heightMapPyramid.ts`: flat-cutter `fillInscribedSquareFlatMax` + `verifyFlatCornersAt` | Disabling regressed flat `buildCutterLocationGrid` (`256x256`, `r=3.175`) by **`+58.6%`** (`17.48 -> 27.73 ms`) | **KEEP** |
+| **A2** | `pool.ts` / `sharedMemory.ts`: `AtomicsWorkQueue` work-stealing | Disabling regressed `B3` **`+3.08%`**, `B4` **`+7.45%`**, and `B8` **`+11.43%`** | **KEEP** |
+| **A3** | `linearMoveOptimization.ts`: `optimizeLinearMovesAsync` | Disabling regressed all 4 Warm CAM runs (`JOIN_29+30` **`+2.23%`**) | **KEEP** |
+| **A4** | `ballContactAnalyzer.ts`: `analyzeBallContactAsync` | Disabling regressed Warm CAM **`+35.7%` to `+69.1%`** and `B8` **`+131.6%`** | **KEEP** (deduplicated `<128` scalar fallback instead) |
+| **A5** | `finishSurfaceParallel.ts`: `buildHeightMapAsync` | Disabling regressed `ONLAY_01` Cold **`+4.36%`**, `JOIN_29+30` Cold **`+4.86%`**, `B8` **`+8.35%`** | **KEEP** |
+| **A6** | `surfaceStockMap.ts`: `buildSurfaceInProcessStockMapAsync` | Disabling regressed Warm CAM **`+5.84%` to `+8.49%`**, `ONLAY_01` Cold **`+11.45%`**, `B8` **`+11.41%`** | **KEEP** (unified duplicated rasterizers instead) |
+| **A7** | `finishSurfaceConstantScallop.ts`: `generateFinishSurfaceConstantScallopAsync` | Disabling regressed `B2_53k_scallop` **`+27.15%`** and `B8` **`+6.31%`** | **KEEP** |
+| **A8** | `SimulationViewport.tsx`: `prewarmGpuReplayPrograms` / `scheduleGpuReplayProgramPrewarm` | Metal `n=3` GPU variance (`5–15%`) exceeded `2%`, and idle prewarm protects Windows D3D11 cold-link stalls not exercised by headless `OffscreenCanvas` | **KEEP** |
+| **Micro A** | `chipLoadFeed.ts`: `applyFinishSurfaceChipLoadFeedAsync` | Async path ran **`2.10x` faster** (`41.90 ms` vs. `88.12 ms` sync on 500k moves) | **KEEP** |
+| **Micro B** | `constantScallopField.ts`: `DistanceHeap` (`124 LoC`) | Below `150` LoC drop threshold and required by `constantScallopAdaptive.test.ts` as its `< 1e-9` parity & `runPerfGate` oracle | **KEEP** |
+| **Gate ABI** | `clipper2_wasm.cpp`: `wasm_clipper_point_in_polygon`, `wasm_clipper_area` | Required on `clipper2_simd128.wasm` by `scripts/check-worker-production.ts` | **KEEP** |
+
+### 6.2 Structural Deduplications & Dead-Code Pruning Committed (`-1,866` Net Authored Prod LoC)
+
+- **Stream `01` (`e0a66dfc`, `-34` authored prod LoC):** Pruned dead `initMeshSimdWasmSync`, `queryExactCutterSupportOneWasm`, `queryExactCutterSupportBatchWasm`, and unused `instantiateWasmAsync` export; migrated test caller to `*IntoWasm` and synced `src/engine/meshSimdWasm/INDEX.md`.
+- **Stream `02` (`c79ee77e`, `-82` authored prod LoC):** Pruned unused `protocol.ts` / `pool.ts` / `sharedMemory.ts` exports while preserving `createComputePool`, `createComputeMultiplexer`, `AtomicsWorkQueue`, `isSharedBuffer`/`isSharedBufferView`, and all Stream `05` imports; deduplicated view cloning and serial metrics, and synced `src/engine/computePool/INDEX.md`.
+- **Stream `03` (`b35ef756`, `-1,337` authored prod LoC):** Unified `surfaceStockMap.ts` full-grid and band rasterizers onto one parameterized band kernel; routed `ballContactAnalyzer.ts` `<128`-move fallback through packed evaluation; shared the `linkedRest.ts` sync/async level loop; pruned dead `initClipper2WasmSync` and unused `roughSurface.ts` / `surfaceRest3dPeel.ts` exports; and hardened `|sm:` / `|bc:` `contextKey` suffixes (`36263b0f` + `b35ef756` regression tests) with full-buffer `exactTypedViewSignature(priorStockMap)` (replacing 32-stride sampling), `tool.cuttingLength` and `computeRemainingStockRatio` in `|bc:`, and `tool.cuttingLength` + `tool.bowlTray` fields in `|sm:`.
+- **Stream `04` (`00a068b6`, `-413` authored prod LoC):** Shared deviation helpers, window classification, and component extraction across `tiledVerify.ts` and `modelDeviation.ts`; deduplicated `gpuReplay.ts` / `gpuMesh.ts` PBO readback and staging loops; removed dead `tiledSimulateReplayItemsSync` and `bindGpuSimulationTextures` exports.
+- **Matched `n = 5` Verification (`081590bd` vs. `73979309`, Apple M4 Max):** **100% exact move-count and `gpuMinTopZ` parity** across all CAM, `B1`–`B8` matrix, and WebGL2 GPU benchmarks, **`1.02x` Cold / `0.99x` Warm** 4-STL CAM average, and faster GPU Replay on **9/12** cells.
