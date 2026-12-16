@@ -50,6 +50,7 @@ import {
   collectTransferables,
   computeSetupFailure,
   copyComputeSetup,
+  createPortDeliveryChannel,
   estimateSetupByteBreakdown,
   isComputeSetupFailure,
 } from './protocol'
@@ -1299,10 +1300,7 @@ export function createComputeMultiplexer(options: ComputeMultiplexerOptions): Co
     index: number,
   ): ComputeWorkerPort<TSetup, TJob, TResult> => {
     const slot = ensurePhysicalSlot(index)
-    let replyHandler: ((reply: ComputeWorkerReply<TResult>) => void) | null = null
-    let failureHandler: ((error: Error) => void) | null = null
-    const bufferedReplies: ComputeWorkerReply<TResult>[] = []
-    let bufferedFailure: Error | null = null
+    const channel = createPortDeliveryChannel<TResult>()
 
     const binding: MuxLogicalPort = {
       workerIndex: index,
@@ -1310,15 +1308,13 @@ export function createComputeMultiplexer(options: ComputeMultiplexerOptions): Co
       closed: false,
       deliverReply(reply) {
         if (binding.closed) return
-        if (replyHandler !== null) replyHandler(reply as ComputeWorkerReply<TResult>)
-        else bufferedReplies.push(reply as ComputeWorkerReply<TResult>)
+        channel.deliverReply(reply as ComputeWorkerReply<TResult>)
       },
       triggerFailure(error) {
         if (binding.closed) return
         binding.closed = true
         slot.attachments.delete(binding)
-        if (failureHandler !== null) failureHandler(error)
-        else bufferedFailure = error
+        channel.deliverFailure(error)
       },
     }
 
@@ -1431,18 +1427,8 @@ export function createComputeMultiplexer(options: ComputeMultiplexerOptions): Co
             return
         }
       },
-      onReply(handler) {
-        replyHandler = handler
-        while (bufferedReplies.length > 0) handler(bufferedReplies.shift()!)
-      },
-      onFailure(handler) {
-        failureHandler = handler
-        if (bufferedFailure !== null) {
-          const err = bufferedFailure
-          bufferedFailure = null
-          handler(err)
-        }
-      },
+      onReply: channel.onReply,
+      onFailure: channel.onFailure,
       terminate() {
         if (binding.closed) return
         binding.closed = true

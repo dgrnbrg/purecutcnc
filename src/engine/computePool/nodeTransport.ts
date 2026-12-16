@@ -41,7 +41,7 @@ import type {
   ComputeWorkerRequest,
   ComputeWorkerSource,
 } from './protocol'
-import { isComputeWorkerReply } from './protocol'
+import { createPortDeliveryChannel, isComputeWorkerReply } from './protocol'
 import { isSharedMemoryAvailable } from './sharedMemory'
 
 const RUNNER_URL = new URL('./subWorkerRunner.ts', import.meta.url).href
@@ -122,10 +122,7 @@ export function requestTokenFor(message: ComputeWorkerRequest<unknown, unknown>)
 
 class NodeComputeWorkerPort<TSetup, TJob, TResult> implements ComputeWorkerPort<TSetup, TJob, TResult> {
   private readonly worker: Worker
-  private replyHandler: ((reply: ComputeWorkerReply<TResult>) => void) | null = null
-  private failureHandler: ((error: Error) => void) | null = null
-  private readonly bufferedReplies: ComputeWorkerReply<TResult>[] = []
-  private bufferedFailure: Error | null = null
+  private readonly channel = createPortDeliveryChannel<TResult>()
   private terminated = false
   private readonly activeRequestTokens = new Set<string>()
 
@@ -141,9 +138,12 @@ class NodeComputeWorkerPort<TSetup, TJob, TResult> implements ComputeWorkerPort<
     })
     this.worker.unref()
     this.worker.on('message', (data: unknown) => {
-      if (isComputeWorkerReply(data)) {
-        this.deliver(data as ComputeWorkerReply<TResult>)
+      if (!isComputeWorkerReply(data)) {
+        void this.worker.terminate()
+        this.fail(new Error('compute pool node worker sent malformed reply'))
+        return
       }
+      this.deliver(data as ComputeWorkerReply<TResult>)
     })
     this.worker.on('error', (error: Error) => {
       this.fail(error)
@@ -188,8 +188,7 @@ class NodeComputeWorkerPort<TSetup, TJob, TResult> implements ComputeWorkerPort<
     } else if (reply.kind === 'ready') {
       if (this.activeRequestTokens.size === 0) this.worker.unref()
     }
-    if (this.replyHandler === null) this.bufferedReplies.push(reply)
-    else this.replyHandler(reply)
+    this.channel.deliverReply(reply)
   }
 
   private fail(error: Error): void {
@@ -197,8 +196,7 @@ class NodeComputeWorkerPort<TSetup, TJob, TResult> implements ComputeWorkerPort<
     this.terminated = true
     this.activeRequestTokens.clear()
     this.worker.unref()
-    if (this.failureHandler === null) this.bufferedFailure = error
-    else this.failureHandler(error)
+    this.channel.deliverFailure(error)
   }
 
   post(message: ComputeWorkerRequest<TSetup, TJob>, transfer: readonly ArrayBuffer[]): void {
@@ -224,19 +222,11 @@ class NodeComputeWorkerPort<TSetup, TJob, TResult> implements ComputeWorkerPort<
   }
 
   onReply(handler: (reply: ComputeWorkerReply<TResult>) => void): void {
-    this.replyHandler = handler
-    while (this.bufferedReplies.length > 0) {
-      handler(this.bufferedReplies.shift()!)
-    }
+    this.channel.onReply(handler)
   }
 
   onFailure(handler: (error: Error) => void): void {
-    this.failureHandler = handler
-    if (this.bufferedFailure !== null) {
-      const error = this.bufferedFailure
-      this.bufferedFailure = null
-      handler(error)
-    }
+    this.channel.onFailure(handler)
   }
 
   async terminate(): Promise<void> {

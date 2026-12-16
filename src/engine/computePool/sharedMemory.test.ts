@@ -33,7 +33,7 @@ import type {
   ComputeWorkerRequest,
   ComputeWorkerSource,
 } from './protocol'
-import { COMPUTE_POOL_PROTOCOL_VERSION, registerComputeKernel } from './protocol'
+import { COMPUTE_POOL_PROTOCOL_VERSION, copyComputeSetup, registerComputeKernel } from './protocol'
 import { createComputePool, estimateTotalPoolBytes, planComputePool } from './pool'
 import { createNodeComputeWorkerSource } from './nodeTransport'
 import {
@@ -576,6 +576,20 @@ async function runTests(): Promise<void> {
 
     await sabPool.dispose()
     await nonSabPool.dispose()
+  }
+
+  // 9. copyComputeSetup preserves non-plain objects (Date/Map/Set) and deduplicates shared ArrayBuffer identity.
+  {
+    const sharedBacking = new ArrayBuffer(16)
+    const viewA = new Float32Array(sharedBacking)
+    const viewB = new Uint8Array(sharedBacking)
+    viewA[0] = 42.5
+    const createdAt = new Date(1700000000000)
+    const cloned = copyComputeSetup({ createdAt, viewA, viewB })
+    assert.equal(cloned.createdAt, createdAt, 'Date must be preserved by identity, not turned into {}')
+    assert.notEqual(cloned.viewA.buffer, sharedBacking)
+    assert.equal(cloned.viewA.buffer, cloned.viewB.buffer, 'views sharing an ArrayBuffer must share the cloned buffer')
+    assert.equal(cloned.viewA[0], 42.5)
   }
 
   console.log('src/engine/computePool/sharedMemory.test.ts: all assertions passed')

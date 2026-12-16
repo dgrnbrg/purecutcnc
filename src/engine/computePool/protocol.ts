@@ -23,7 +23,12 @@
  * (`nodeTransport.ts`), and future LAN/SAB transports.
  */
 
-import { cloneToNonShared, isSharedBuffer, isSharedBufferView } from './sharedMemory'
+import {
+  clonePayloadTypedArrays,
+  collectPayloadTransferables,
+  isSharedBuffer,
+  measurePayloadBytes,
+} from './sharedMemory'
 
 export const COMPUTE_POOL_PROTOCOL_VERSION = 1
 export const MAX_COMPUTE_POOL_WORKERS = 8
@@ -224,8 +229,44 @@ export function listRegisteredComputeKernels(): readonly string[] {
   return [...getKernelRegistry().keys()]
 }
 
-function isArrayBufferInstance(value: unknown): value is ArrayBuffer {
-  return typeof ArrayBuffer !== 'undefined' && value instanceof ArrayBuffer
+export interface PortDeliveryChannel<TResult> {
+  deliverReply(reply: ComputeWorkerReply<TResult>): void
+  deliverFailure(error: Error): void
+  onReply(handler: (reply: ComputeWorkerReply<TResult>) => void): void
+  onFailure(handler: (error: Error) => void): void
+}
+
+/**
+ * Buffers early worker replies and transport failures until handlers attach,
+ * draining queued items in FIFO order on registration.
+ */
+export function createPortDeliveryChannel<TResult>(): PortDeliveryChannel<TResult> {
+  let replyHandler: ((reply: ComputeWorkerReply<TResult>) => void) | null = null
+  let failureHandler: ((error: Error) => void) | null = null
+  const bufferedReplies: ComputeWorkerReply<TResult>[] = []
+  let bufferedFailure: Error | null = null
+  return {
+    deliverReply(reply) {
+      if (replyHandler !== null) replyHandler(reply)
+      else bufferedReplies.push(reply)
+    },
+    deliverFailure(error) {
+      if (failureHandler !== null) failureHandler(error)
+      else bufferedFailure = error
+    },
+    onReply(handler) {
+      replyHandler = handler
+      while (bufferedReplies.length > 0) handler(bufferedReplies.shift()!)
+    },
+    onFailure(handler) {
+      failureHandler = handler
+      if (bufferedFailure !== null) {
+        const error = bufferedFailure
+        bufferedFailure = null
+        handler(error)
+      }
+    },
+  }
 }
 
 interface SetupByteBreakdown {
@@ -234,61 +275,16 @@ interface SetupByteBreakdown {
   readonly privateBytes: number
 }
 
-function walkSetupByteBreakdown(
-  value: unknown,
-  visited: Set<object>,
-  seenBuffers: Set<ArrayBufferLike>,
-  counts: { sharedBytes: number; privateBytes: number },
-): void {
-  if (value === null || typeof value !== 'object') return
-  if (isSharedBuffer(value)) {
-    if (seenBuffers.has(value)) return
-    seenBuffers.add(value)
-    counts.sharedBytes += value.byteLength
-    return
-  }
-  if (isArrayBufferInstance(value)) {
-    if (seenBuffers.has(value)) return
-    seenBuffers.add(value)
-    counts.privateBytes += value.byteLength
-    return
-  }
-  if (ArrayBuffer.isView(value)) {
-    if (seenBuffers.has(value.buffer)) return
-    seenBuffers.add(value.buffer)
-    if (isSharedBufferView(value)) {
-      counts.sharedBytes += value.buffer.byteLength
-    } else {
-      counts.privateBytes += value.byteLength
-    }
-    return
-  }
-  if (visited.has(value)) return
-  visited.add(value)
-
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i += 1) {
-      walkSetupByteBreakdown(value[i], visited, seenBuffers, counts)
-    }
-    return
-  }
-  const record = value as Record<string, unknown>
-  for (const key of Object.keys(record)) {
-    walkSetupByteBreakdown(record[key], visited, seenBuffers, counts)
-  }
-}
-
 /**
  * Measure total, shared, and private typed-array / buffer bytes reachable
  * from `setup`. Shared buffers are counted once for their backing length.
  */
 export function estimateSetupByteBreakdown(setup: unknown): SetupByteBreakdown {
-  const counts = { sharedBytes: 0, privateBytes: 0 }
-  walkSetupByteBreakdown(setup, new Set<object>(), new Set<ArrayBufferLike>(), counts)
+  const { sharedBytes, privateBytes } = measurePayloadBytes(setup)
   return {
-    totalBytes: counts.sharedBytes + counts.privateBytes,
-    sharedBytes: counts.sharedBytes,
-    privateBytes: counts.privateBytes,
+    totalBytes: sharedBytes + privateBytes,
+    sharedBytes,
+    privateBytes,
   }
 }
 
@@ -299,92 +295,20 @@ export function estimateSetupBytes(setup: unknown): number {
   return estimateSetupByteBreakdown(setup).totalBytes
 }
 
-function cloneSetupValue<T>(value: T, cloned: WeakMap<object, unknown>): T {
-  if (value === null || typeof value !== 'object') return value
-  if (isSharedBuffer(value)) {
-    return value
-  }
-  if (isArrayBufferInstance(value)) {
-    return value.slice(0) as unknown as T
-  }
-  if (ArrayBuffer.isView(value)) {
-    if (isSharedBufferView(value)) {
-      return value
-    }
-    return cloneToNonShared(value) as unknown as T
-  }
-  const existing = cloned.get(value)
-  if (existing !== undefined) return existing as T
-
-  if (Array.isArray(value)) {
-    const out: unknown[] = new Array(value.length)
-    cloned.set(value, out)
-    for (let i = 0; i < value.length; i += 1) {
-      out[i] = cloneSetupValue(value[i], cloned)
-    }
-    return out as unknown as T
-  }
-
-  const record = value as Record<string, unknown>
-  const out: Record<string, unknown> = {}
-  cloned.set(value, out)
-  for (const key of Object.keys(record)) {
-    out[key] = cloneSetupValue(record[key], cloned)
-  }
-  return out as T
-}
-
 /**
  * Deep-clone all `ArrayBuffer` and typed-array buffers inside `setup` so
  * transferring one worker's setup never detaches the caller's buffers or
  * sibling workers' copies.
  */
 export function copyComputeSetup<TSetup>(setup: TSetup): TSetup {
-  return cloneSetupValue(setup, new WeakMap<object, unknown>())
-}
-
-function collectBuffersFromValue(
-  value: unknown,
-  visited: Set<object>,
-  buffers: Set<ArrayBuffer>,
-): void {
-  if (value === null || typeof value !== 'object') return
-  if (isArrayBufferInstance(value)) {
-    buffers.add(value)
-    return
-  }
-  if (ArrayBuffer.isView(value)) {
-    if (
-      isArrayBufferInstance(value.buffer)
-      && value.byteOffset === 0
-      && value.byteLength === value.buffer.byteLength
-    ) {
-      buffers.add(value.buffer)
-    }
-    return
-  }
-  if (visited.has(value)) return
-  visited.add(value)
-
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i += 1) {
-      collectBuffersFromValue(value[i], visited, buffers)
-    }
-    return
-  }
-  const record = value as Record<string, unknown>
-  for (const key of Object.keys(record)) {
-    collectBuffersFromValue(record[key], visited, buffers)
-  }
+  return clonePayloadTypedArrays(setup)
 }
 
 /**
  * Collect every full-buffer `ArrayBuffer` transferable from an arbitrary payload.
  */
 export function collectTransferables(value: unknown): ArrayBuffer[] {
-  const buffers = new Set<ArrayBuffer>()
-  collectBuffersFromValue(value, new Set<object>(), buffers)
-  return [...buffers]
+  return collectPayloadTransferables(value)
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

@@ -26,6 +26,7 @@
 
 import {
   COMPUTE_LEASE_PING_INTERVAL_MS,
+  createPortDeliveryChannel,
   isComputeWorkerReply,
 } from './protocol'
 import type {
@@ -190,10 +191,7 @@ export function createWebLockPoolHost(options: WebLockPoolHostOptions = {}): Web
       index?: number,
     ): ComputeWorkerPort<TSetup, TJob, TResult> {
       const tag = index !== undefined ? `${workerLabel} ${index}` : workerLabel
-      let replyHandler: ((reply: ComputeWorkerReply<TResult>) => void) | null = null
-      let failureHandler: ((error: Error) => void) | null = null
-      const bufferedReplies: ComputeWorkerReply<TResult>[] = []
-      let bufferedFailure: Error | null = null
+      const channel = createPortDeliveryChannel<TResult>()
       let closed = false
       let sawReady = false
       let outboundPending = false
@@ -246,8 +244,7 @@ export function createWebLockPoolHost(options: WebLockPoolHostOptions = {}): Web
       const shutdown = (error: Error): void => {
         if (closed) return
         managed.terminate()
-        if (failureHandler !== null) failureHandler(error)
-        else bufferedFailure = error
+        channel.deliverFailure(error)
       }
 
       livePorts.add(managed)
@@ -265,9 +262,7 @@ export function createWebLockPoolHost(options: WebLockPoolHostOptions = {}): Web
           sawReady = true
           clearStartupTimer()
         }
-        const reply = data as ComputeWorkerReply<TResult>
-        if (replyHandler !== null) replyHandler(reply)
-        else bufferedReplies.push(reply)
+        channel.deliverReply(data as ComputeWorkerReply<TResult>)
       }
 
       worker.onerror = (event: unknown) => {
@@ -309,18 +304,8 @@ export function createWebLockPoolHost(options: WebLockPoolHostOptions = {}): Web
           })
           outboundChain = nextChain
         },
-        onReply(handler) {
-          replyHandler = handler
-          while (bufferedReplies.length > 0) handler(bufferedReplies.shift()!)
-        },
-        onFailure(handler) {
-          failureHandler = handler
-          if (bufferedFailure !== null) {
-            const err = bufferedFailure
-            bufferedFailure = null
-            handler(err)
-          }
-        },
+        onReply: channel.onReply,
+        onFailure: channel.onFailure,
         terminate() {
           managed.terminate()
         },

@@ -93,6 +93,11 @@ export interface ShareSetupTypedArraysOptions extends SharedMemoryAvailabilityOp
   readonly mutableBufferKeys?: readonly string[]
 }
 
+export interface PayloadByteBreakdown {
+  readonly sharedBytes: number
+  readonly privateBytes: number
+}
+
 const immutableSharedBufferCache = new WeakMap<ArrayBufferLike, SharedArrayBuffer>()
 
 function isPlainShareableObject(value: object): boolean {
@@ -103,93 +108,210 @@ function isPlainShareableObject(value: object): boolean {
   return proto === Object.prototype || proto === null
 }
 
-function shareSetupValue<T>(
-  value: T,
-  propKey: string,
-  immutableCache: boolean,
-  mutableKeys: ReadonlySet<string> | null,
-  cloned: WeakMap<object, unknown>,
-  ancestors: Set<object>,
-): T {
-  if (value === null || typeof value !== 'object') return value
-  if (isSharedArrayBufferLike(value)) return value
+type PayloadWalkContext =
+  | {
+      readonly mode: 'measure'
+      readonly seenObjects: Set<object>
+      readonly seenBuffers: Set<ArrayBufferLike>
+      sharedBytes: number
+      privateBytes: number
+    }
+  | {
+      readonly mode: 'collect'
+      readonly seenObjects: Set<object>
+      readonly seenBuffers: Set<ArrayBufferLike>
+      readonly buffers: Set<ArrayBuffer>
+    }
+  | {
+      readonly mode: 'transform'
+      readonly share: boolean
+      readonly immutableCache: boolean
+      readonly mutableKeys: ReadonlySet<string> | null
+      readonly cloned: WeakMap<object, unknown>
+      readonly seenBuffers: WeakMap<ArrayBuffer, ArrayBufferLike>
+      readonly ancestors: Set<object>
+    }
 
-  if (value instanceof ArrayBuffer) {
-    const canCache = immutableCache && !(mutableKeys !== null && mutableKeys.has(propKey))
-    if (canCache) {
-      const cached = immutableSharedBufferCache.get(value)
-      if (cached !== undefined) return cached as unknown as T
+function transformArrayBuffer(
+  source: ArrayBuffer,
+  canCache: boolean,
+  ctx: Extract<PayloadWalkContext, { readonly mode: 'transform' }>,
+): ArrayBufferLike {
+  const existing = ctx.seenBuffers.get(source)
+  if (existing !== undefined) return existing
+  if (canCache) {
+    const cached = immutableSharedBufferCache.get(source)
+    if (cached !== undefined) {
+      ctx.seenBuffers.set(source, cached)
+      return cached
     }
-    const sab = new SharedArrayBuffer(value.byteLength)
-    if (value.byteLength > 0) {
-      new Uint8Array(sab).set(new Uint8Array(value))
-    }
-    if (canCache) {
-      immutableSharedBufferCache.set(value, sab)
-    }
-    return sab as unknown as T
   }
+  const next: ArrayBufferLike = ctx.share
+    ? new SharedArrayBuffer(source.byteLength)
+    : source.slice(0)
+  if (ctx.share && source.byteLength > 0) {
+    new Uint8Array(next).set(new Uint8Array(source))
+  }
+  ctx.seenBuffers.set(source, next)
+  if (canCache && isSharedArrayBufferLike(next)) {
+    immutableSharedBufferCache.set(source, next)
+  }
+  return next
+}
 
+function walkPayloadNode<T>(value: T, propKey: string, ctx: PayloadWalkContext): T {
+  if (value === null || typeof value !== 'object') return value
+  if (isSharedArrayBufferLike(value)) {
+    if (ctx.mode === 'measure' && !ctx.seenBuffers.has(value)) {
+      ctx.seenBuffers.add(value)
+      ctx.sharedBytes += value.byteLength
+    }
+    return value
+  }
+  if (value instanceof ArrayBuffer) {
+    if (ctx.mode === 'measure') {
+      if (!ctx.seenBuffers.has(value)) {
+        ctx.seenBuffers.add(value)
+        ctx.privateBytes += value.byteLength
+      }
+      return value
+    }
+    if (ctx.mode === 'collect') {
+      if (!ctx.seenBuffers.has(value)) {
+        ctx.seenBuffers.add(value)
+        ctx.buffers.add(value)
+      }
+      return value
+    }
+    const canCache = ctx.share && ctx.immutableCache && !(ctx.mutableKeys !== null && ctx.mutableKeys.has(propKey))
+    return transformArrayBuffer(value, canCache, ctx) as unknown as T
+  }
   if (ArrayBuffer.isView(value)) {
+    if (ctx.mode === 'measure') {
+      if (!ctx.seenBuffers.has(value.buffer)) {
+        ctx.seenBuffers.add(value.buffer)
+        if (isSharedArrayBufferView(value)) ctx.sharedBytes += value.buffer.byteLength
+        else ctx.privateBytes += value.byteLength
+      }
+      return value
+    }
+    if (ctx.mode === 'collect') {
+      if (
+        value.buffer instanceof ArrayBuffer
+        && value.byteOffset === 0
+        && value.byteLength === value.buffer.byteLength
+        && !ctx.seenBuffers.has(value.buffer)
+      ) {
+        ctx.seenBuffers.add(value.buffer)
+        ctx.buffers.add(value.buffer)
+      }
+      return value
+    }
     if (isSharedArrayBufferView(value)) return value
-    const existing = cloned.get(value)
+    const existing = ctx.cloned.get(value)
     if (existing !== undefined) return existing as T
     const isFullBuffer = value.byteOffset === 0 && value.byteLength === value.buffer.byteLength
-    const canCache = immutableCache && isFullBuffer && !(mutableKeys !== null && mutableKeys.has(propKey))
-    let sab: SharedArrayBuffer | undefined
-    if (canCache) {
-      sab = immutableSharedBufferCache.get(value.buffer)
+    const canCache = ctx.share
+      && ctx.immutableCache
+      && isFullBuffer
+      && !(ctx.mutableKeys !== null && ctx.mutableKeys.has(propKey))
+    let nextBuffer: ArrayBufferLike | undefined
+    if (isFullBuffer && value.buffer instanceof ArrayBuffer) {
+      nextBuffer = transformArrayBuffer(value.buffer, canCache, ctx)
+    } else {
+      nextBuffer = ctx.share
+        ? new SharedArrayBuffer(value.byteLength)
+        : new ArrayBuffer(value.byteLength)
+      copyViewToBuffer(value, nextBuffer)
     }
-    if (sab === undefined) {
-      sab = new SharedArrayBuffer(value.byteLength)
-      copyViewToBuffer(value, sab)
-      if (canCache) {
-        immutableSharedBufferCache.set(value.buffer, sab)
-      }
-    }
-    const wrapped = wrapViewWithBuffer(value, sab)
-    cloned.set(value, wrapped)
+    const wrapped = wrapViewWithBuffer(value, nextBuffer)
+    ctx.cloned.set(value, wrapped)
     return wrapped as unknown as T
   }
 
-  const existing = cloned.get(value)
-  if (existing !== undefined) return existing as T
-  if (ancestors.has(value)) return value
-
-  if (Array.isArray(value)) {
-    ancestors.add(value)
-    let changed = false
-    const out: unknown[] = new Array(value.length)
-    for (let i = 0; i < value.length; i += 1) {
-      const child = value[i]
-      const next = shareSetupValue(child, propKey, immutableCache, mutableKeys, cloned, ancestors)
-      if (next !== child) changed = true
-      out[i] = next
+  if (ctx.mode !== 'transform') {
+    if (ctx.seenObjects.has(value)) return value
+    ctx.seenObjects.add(value)
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i += 1) {
+        walkPayloadNode(value[i], propKey, ctx)
+      }
+      return value
     }
-    ancestors.delete(value)
-    const result = (changed ? out : value) as unknown as T
-    cloned.set(value, result)
-    return result
-  }
-
-  if (!isPlainShareableObject(value)) {
+    if (!isPlainShareableObject(value)) return value
+    const record = value as Record<string, unknown>
+    for (const key of Object.keys(record)) {
+      walkPayloadNode(record[key], key, ctx)
+    }
     return value
   }
 
-  ancestors.add(value)
+  const existing = ctx.cloned.get(value)
+  if (existing !== undefined) return existing as T
+  if (ctx.ancestors.has(value)) return value
+  if (!Array.isArray(value) && !isPlainShareableObject(value)) return value
+
+  ctx.ancestors.add(value)
   let changed = false
-  const record = value as Record<string, unknown>
-  const out: Record<string, unknown> = {}
-  for (const key of Object.keys(record)) {
-    const child = record[key]
-    const next = shareSetupValue(child, key, immutableCache, mutableKeys, cloned, ancestors)
-    if (next !== child) changed = true
-    out[key] = next
+  let result: unknown
+  if (Array.isArray(value)) {
+    const out: unknown[] = new Array(value.length)
+    for (let i = 0; i < value.length; i += 1) {
+      const child = value[i]
+      const next = walkPayloadNode(child, propKey, ctx)
+      if (next !== child) changed = true
+      out[i] = next
+    }
+    result = changed ? out : value
+  } else {
+    const record = value as Record<string, unknown>
+    const out: Record<string, unknown> = {}
+    for (const key of Object.keys(record)) {
+      const child = record[key]
+      const next = walkPayloadNode(child, key, ctx)
+      if (next !== child) changed = true
+      out[key] = next
+    }
+    result = changed ? out : value
   }
-  ancestors.delete(value)
-  const result = (changed ? out : value) as T
-  cloned.set(value, result)
-  return result
+  ctx.ancestors.delete(value)
+  ctx.cloned.set(value, result)
+  return result as T
+}
+
+export function measurePayloadBytes(value: unknown): PayloadByteBreakdown {
+  const ctx: Extract<PayloadWalkContext, { readonly mode: 'measure' }> = {
+    mode: 'measure',
+    seenObjects: new Set<object>(),
+    seenBuffers: new Set<ArrayBufferLike>(),
+    sharedBytes: 0,
+    privateBytes: 0,
+  }
+  walkPayloadNode(value, '', ctx)
+  return { sharedBytes: ctx.sharedBytes, privateBytes: ctx.privateBytes }
+}
+
+export function collectPayloadTransferables(value: unknown): ArrayBuffer[] {
+  const ctx: Extract<PayloadWalkContext, { readonly mode: 'collect' }> = {
+    mode: 'collect',
+    seenObjects: new Set<object>(),
+    seenBuffers: new Set<ArrayBufferLike>(),
+    buffers: new Set<ArrayBuffer>(),
+  }
+  walkPayloadNode(value, '', ctx)
+  return [...ctx.buffers]
+}
+
+export function clonePayloadTypedArrays<T>(value: T): T {
+  return walkPayloadNode(value, '', {
+    mode: 'transform',
+    share: false,
+    immutableCache: false,
+    mutableKeys: null,
+    cloned: new WeakMap<object, unknown>(),
+    seenBuffers: new WeakMap<ArrayBuffer, ArrayBufferLike>(),
+    ancestors: new Set<object>(),
+  })
 }
 
 /**
@@ -208,14 +330,15 @@ export function shareSetupTypedArrays<T>(
   const mutableKeys = options?.mutableBufferKeys && options.mutableBufferKeys.length > 0
     ? new Set(options.mutableBufferKeys)
     : null
-  return shareSetupValue(
-    setup,
-    '',
-    options?.immutableCache === true,
+  return walkPayloadNode(setup, '', {
+    mode: 'transform',
+    share: true,
+    immutableCache: options?.immutableCache === true,
     mutableKeys,
-    new WeakMap<object, unknown>(),
-    new Set<object>(),
-  )
+    cloned: new WeakMap<object, unknown>(),
+    seenBuffers: new WeakMap<ArrayBuffer, ArrayBufferLike>(),
+    ancestors: new Set<object>(),
+  })
 }
 
 /**
