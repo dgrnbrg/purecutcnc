@@ -89,14 +89,14 @@ export function cloneSimulationGrid(source: SimulationGrid): SimulationGrid {
   }
 }
 
-function moveLength(move: ToolpathMove): number {
+export function moveLength(move: ToolpathMove): number {
   const dx = move.to.x - move.from.x
   const dy = move.to.y - move.from.y
   const dz = move.to.z - move.from.z
   return Math.hypot(dx, dy, dz)
 }
 
-function interpolatePoint(move: ToolpathMove, fraction: number): { x: number; y: number; z: number; a?: number } {
+export function interpolatePoint(move: ToolpathMove, fraction: number): { x: number; y: number; z: number; a?: number } {
   const point: { x: number; y: number; z: number; a?: number } = {
     x: move.from.x + (move.to.x - move.from.x) * fraction,
     y: move.from.y + (move.to.y - move.from.y) * fraction,

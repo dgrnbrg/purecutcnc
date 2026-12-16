@@ -53,7 +53,14 @@ import {
   type MoveTableTool,
   type SimulationMoveTable,
 } from './moveTable'
-import type { PlaybackOptions, PlaybackPose, PlaybackToolInfo } from './playback'
+import {
+  interpolatePoint,
+  moveLength,
+  subdivideMoves,
+  type PlaybackOptions,
+  type PlaybackPose,
+  type PlaybackToolInfo,
+} from './playback'
 import { SHALLOW_SLOPE_CELLS } from './stepThreshold'
 import type {
   FlatRoundBarDescriptor,
@@ -2171,51 +2178,8 @@ export function createGpuReplaySession(
 
 // ── GPU Timeline Playback Driver (Zero CPU Cutting / Zero Texture Upload) ───
 
-function moveLen(move: ToolpathMove): number {
-  const dx = move.to.x - move.from.x
-  const dy = move.to.y - move.from.y
-  const dz = move.to.z - move.from.z
-  return Math.hypot(dx, dy, dz)
-}
-
-function interpolateMovePoint(move: ToolpathMove, fraction: number): { x: number; y: number; z: number; a?: number } {
-  const point: { x: number; y: number; z: number; a?: number } = {
-    x: move.from.x + (move.to.x - move.from.x) * fraction,
-    y: move.from.y + (move.to.y - move.from.y) * fraction,
-    z: move.from.z + (move.to.z - move.from.z) * fraction,
-  }
-  if (move.from.a !== undefined && move.to.a !== undefined) {
-    point.a = move.from.a + (move.to.a - move.from.a) * fraction
-  }
-  return point
-}
-
 function isMaterialCuttingMove(move: ToolpathMove): boolean {
   return move.kind === 'cut' || move.kind === 'plunge' || move.kind === 'lead_in' || move.kind === 'lead_out'
-}
-
-function subdividePlaybackMoves(moves: ToolpathMove[], maxSegmentLength: number): ToolpathMove[] {
-  if (!(maxSegmentLength > 0) || moves.length === 0) return moves.slice()
-  const out: ToolpathMove[] = []
-  for (let i = 0; i < moves.length; i += 1) {
-    const move = moves[i]
-    const len = moveLen(move)
-    if (len <= maxSegmentLength + 1e-9) {
-      out.push(move)
-      continue
-    }
-    const subdivisions = Math.ceil(len / maxSegmentLength)
-    for (let s = 0; s < subdivisions; s += 1) {
-      const t0 = s / subdivisions
-      const t1 = (s + 1) / subdivisions
-      out.push({
-        ...move,
-        from: interpolateMovePoint(move, t0),
-        to: interpolateMovePoint(move, t1),
-      })
-    }
-  }
-  return out
 }
 
 export interface GpuPlaybackDriver {
@@ -2255,7 +2219,7 @@ export function createGpuPlaybackDriver(
     return null
   }
   const maxSegmentLength = options.maxSegmentLength ?? Math.max(tool.toolRadius * 1.5, 0.5)
-  const moves = subdividePlaybackMoves(rawMoves, maxSegmentLength)
+  const moves = subdivideMoves(rawMoves, maxSegmentLength)
   const cuttingCount = moves.reduce((acc, m) => acc + (isMaterialCuttingMove(m) ? 1 : 0), 0)
   const baseCount = baseGrid.moveTable?.count ?? 0
   if (baseCount + cuttingCount > MOVE_TABLE_MAX_MOVES) {
@@ -2303,7 +2267,7 @@ export function createGpuPlaybackDriver(
     session.snapshotBase()
   }
 
-  const totalPathLength = moves.reduce((sum, m) => sum + moveLen(m), 0)
+  const totalPathLength = moves.reduce((sum, m) => sum + moveLength(m), 0)
   const referenceFeed = options.referenceFeedPerSecond && options.referenceFeedPerSecond > 0
     ? options.referenceFeedPerSecond
     : 0
@@ -2369,7 +2333,7 @@ export function createGpuPlaybackDriver(
 
     while (remaining > 0 && !finished) {
       const move = moves[moveIndex]
-      const length = moveLen(move)
+      const length = moveLength(move)
       if (length <= 1e-9) {
         if (isMaterialCuttingMove(move)) changed = true
         advanceToNextMove()
@@ -2453,7 +2417,7 @@ export function createGpuPlaybackDriver(
         }
       }
       const move = moves[moveIndex]
-      const p = interpolateMovePoint(move, moveFraction)
+      const p = interpolatePoint(move, moveFraction)
       return {
         x: p.x,
         y: p.y,
