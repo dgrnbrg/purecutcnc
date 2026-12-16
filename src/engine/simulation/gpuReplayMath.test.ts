@@ -30,7 +30,6 @@
  */
 
 import assert from 'node:assert/strict'
-import { OUTLINE_PASS_FRAGMENT_GLSL } from './outlineCorners'
 import {
   buildFlatRoundBarSeedTopZ,
   canUseGpuSimulation,
@@ -47,8 +46,6 @@ import {
   getCachedGpuReplayProgramCount,
   GPU_REPLAY_MAX_MOVE_INDEX,
   MOVE_TABLE_MAX_MOVES,
-  prewarmGpuReplayPrograms,
-  scheduleGpuReplayProgramPrewarm,
 } from './gpuReplay'
 import {
   acquireCachedGlProgram,
@@ -915,157 +912,13 @@ function createMockGl(options: CreateMockGlOptions = {}) {
   }
 }
 
-// 8. Stream A3: `prewarmGpuReplayPrograms`, `scheduleGpuReplayProgramPrewarm`, `MessageChannel` fast PBO polling, and `session.dispose()` port cleanup.
+// 8. Stream A3: `MessageChannel` fast PBO polling and `session.dispose()` port cleanup.
 {
   const proj = newProject('a3-prewarm-test', 'mm')
   const grid = createSimulationGrid(proj, { targetLongAxisCells: 40 })
   const table = createMoveTable(4)
   const slot = moveTableToolSlot(table, { toolType: 'flat_endmill', toolRadius: 3, vBitAngle: null })
   appendMoveTableEntry(table, { kind: 'cut', from: { x: 5, y: 5, z: 8 }, to: { x: 20, y: 5, z: 8 } }, slot)
-
-  // 8a. `prewarmGpuReplayPrograms` compiles & caches exact replay shaders for both float-blend and depth fallback paths.
-  {
-    const mockBlend = createMockGl({ floatBlend: true })
-    const glBlend = mockBlend as unknown as WebGL2RenderingContext
-    const count = prewarmGpuReplayPrograms(glBlend, { outlinePassFragmentGlsl: OUTLINE_PASS_FRAGMENT_GLSL })
-    assert.equal(count, 5)
-    assert.equal(getCachedGpuReplayProgramCount(glBlend), 5)
-
-    const compiledBeforeSession = mockBlend.counters.compileShader
-    const linkedBeforeSession = mockBlend.counters.linkProgram
-    const session = createGpuReplaySession(glBlend, grid, {
-      moveTable: table,
-      recordWinners: true,
-      outlinePassFragmentGlsl: OUTLINE_PASS_FRAGMENT_GLSL,
-    })
-    assert.ok(session !== null)
-    assert.equal(mockBlend.counters.compileShader, compiledBeforeSession, 'session must reuse prewarmed shaders')
-    assert.equal(mockBlend.counters.linkProgram, linkedBeforeSession, 'session must reuse prewarmed programs')
-    session!.dispose()
-    disposeCachedGpuReplayResources(glBlend)
-
-    const mockDepth = createMockGl({ floatBlend: false })
-    const glDepth = mockDepth as unknown as WebGL2RenderingContext
-    const depthCount = prewarmGpuReplayPrograms(glDepth)
-    assert.equal(depthCount, 5)
-    assert.equal(getCachedGpuReplayProgramCount(glDepth), 5)
-    const depthCompileBefore = mockDepth.counters.compileShader
-    const depthSession = createGpuReplaySession(glDepth, grid, {
-      moveTable: table,
-      recordWinners: true,
-    })
-    assert.ok(depthSession !== null)
-    assert.equal(mockDepth.counters.compileShader, depthCompileBefore, 'depth-fallback session must reuse prewarmed shaders')
-    depthSession!.dispose()
-    disposeCachedGpuReplayResources(glDepth)
-
-    // Gating checks: context lost, missing extensions, software GPU, disabled flag
-    const lostMock = createMockGl()
-    lostMock.setContextLost(true)
-    assert.equal(prewarmGpuReplayPrograms(lostMock as unknown as WebGL2RenderingContext), 0)
-    assert.equal(prewarmGpuReplayPrograms(createMockGl({ colorBufferFloat: false }) as unknown as WebGL2RenderingContext), 0)
-    assert.equal(prewarmGpuReplayPrograms(createMockGl({ blendMinmax: false }) as unknown as WebGL2RenderingContext), 0)
-    const swiftMock = createMockGl({ renderer: 'SwiftShader Device (Subzero)' })
-    assert.equal(prewarmGpuReplayPrograms(swiftMock as unknown as WebGL2RenderingContext), 0)
-    assert.equal(
-      prewarmGpuReplayPrograms(swiftMock as unknown as WebGL2RenderingContext, { forceSoftwareGpu: true }),
-      4,
-    )
-    disposeCachedGpuReplayResources(swiftMock as unknown as WebGL2RenderingContext)
-
-    const g = globalThis as Record<string, unknown>
-    const prevDisable = g.__pcDisableGpuCompute
-    try {
-      g.__pcDisableGpuCompute = true
-      assert.equal(prewarmGpuReplayPrograms(glBlend), 0)
-    } finally {
-      if (prevDisable === undefined) delete g.__pcDisableGpuCompute
-      else g.__pcDisableGpuCompute = prevDisable
-    }
-  }
-
-  // 8b. `scheduleGpuReplayProgramPrewarm` incremental idle compilation & immediate cancellation.
-  {
-    const g = globalThis as Record<string, unknown>
-    const prevRequestIdle = g.requestIdleCallback
-    const prevCancelIdle = g.cancelIdleCallback
-    let nextIdleId = 1
-    const idleQueue = new Map<number, (deadline: { timeRemaining: () => number }) => void>()
-    const cancelledIdleIds: number[] = []
-
-    g.requestIdleCallback = (cb: (deadline: { timeRemaining: () => number }) => void) => {
-      const id = nextIdleId++
-      idleQueue.set(id, cb)
-      return id
-    }
-    g.cancelIdleCallback = (id: number) => {
-      cancelledIdleIds.push(id)
-      idleQueue.delete(id)
-    }
-
-    try {
-      const mock = createMockGl({ floatBlend: true })
-      const gl = mock as unknown as WebGL2RenderingContext
-      const cancel = scheduleGpuReplayProgramPrewarm(gl, { outlinePassFragmentGlsl: OUTLINE_PASS_FRAGMENT_GLSL })
-      assert.equal(getCachedGpuReplayProgramCount(gl), 0, 'prewarm must defer compilation to idle slices')
-      assert.equal(idleQueue.size, 1)
-
-      // Slice 1 with 0 ms remaining compiles 1 program and queues next slice
-      const [id1, cb1] = Array.from(idleQueue.entries())[0]
-      idleQueue.delete(id1)
-      cb1({ timeRemaining: () => 0 })
-      assert.equal(getCachedGpuReplayProgramCount(gl), 1)
-      assert.equal(idleQueue.size, 1)
-
-      // Cancel immediately cancels pending idle callback and stops further compilation
-      const [id2] = Array.from(idleQueue.entries())[0]
-      cancel()
-      assert.deepEqual(cancelledIdleIds, [id2])
-      assert.equal(idleQueue.size, 0)
-      assert.equal(getCachedGpuReplayProgramCount(gl), 1)
-
-      // Slice with >= 4 ms remaining completes all remaining programs
-      const mockFull = createMockGl({ floatBlend: true })
-      const glFull = mockFull as unknown as WebGL2RenderingContext
-      scheduleGpuReplayProgramPrewarm(glFull, { outlinePassFragmentGlsl: OUTLINE_PASS_FRAGMENT_GLSL })
-      const [idFull, cbFull] = Array.from(idleQueue.entries())[0]
-      idleQueue.delete(idFull)
-      cbFull({ timeRemaining: () => 20 })
-      assert.equal(getCachedGpuReplayProgramCount(glFull), 5)
-      assert.equal(idleQueue.size, 0)
-      disposeCachedGpuReplayResources(glFull)
-
-      // Context loss stops remaining slices cleanly
-      const mockLoss = createMockGl({ floatBlend: true })
-      const glLoss = mockLoss as unknown as WebGL2RenderingContext
-      scheduleGpuReplayProgramPrewarm(glLoss)
-      const [idLoss, cbLoss] = Array.from(idleQueue.entries())[0]
-      idleQueue.delete(idLoss)
-      mockLoss.setContextLost(true)
-      cbLoss({ timeRemaining: () => 20 })
-      assert.equal(getCachedGpuReplayProgramCount(glLoss), 0)
-      assert.equal(idleQueue.size, 0)
-    } finally {
-      if (prevRequestIdle === undefined) delete g.requestIdleCallback
-      else g.requestIdleCallback = prevRequestIdle
-      if (prevCancelIdle === undefined) delete g.cancelIdleCallback
-      else g.cancelIdleCallback = prevCancelIdle
-    }
-
-    // `setTimeout(..., 0)` fallback + immediate cancel & AbortSignal
-    const mockTimeout = createMockGl({ floatBlend: true })
-    const glTimeout = mockTimeout as unknown as WebGL2RenderingContext
-    const cancelTimeoutPrewarm = scheduleGpuReplayProgramPrewarm(glTimeout)
-    cancelTimeoutPrewarm()
-    await new Promise((r) => setTimeout(r, 15))
-    assert.equal(getCachedGpuReplayProgramCount(glTimeout), 0)
-
-    const controller = new AbortController()
-    scheduleGpuReplayProgramPrewarm(glTimeout, { signal: controller.signal })
-    await new Promise((r) => setTimeout(r, 40))
-    assert.equal(getCachedGpuReplayProgramCount(glTimeout), 4)
-    disposeCachedGpuReplayResources(glTimeout)
-  }
 
   // 8c. `waitSyncNonBlocking` `MessageChannel` fast-poll (visible vs `document.hidden`) & `session.dispose()` port cleanup.
   {

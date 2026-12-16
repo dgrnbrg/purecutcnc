@@ -32,10 +32,9 @@ import {
   uploadHeightfieldRegion,
 } from '../../engine/simulation/gpuMesh'
 import { isGpuDeferredGrid, materializeGpuDeferredGrid } from '../../engine/simulation/gpuDeferredReplay'
-import {
-  scheduleGpuReplayProgramPrewarm,
-  type GpuPlaybackDriver,
-  type GpuReplaySession,
+import type {
+  GpuPlaybackDriver,
+  GpuReplaySession,
 } from '../../engine/simulation/gpuReplay'
 import { OUTLINE_PASS_FRAGMENT_GLSL, type OutlineCorners } from '../../engine/simulation/outlineCorners'
 import type { WinnerShading } from '../../engine/simulation/winnerShading'
@@ -604,7 +603,6 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
   const barDragRef = useRef<{ pointerId: number; startX: number; startY: number; startBarX: number; startBarY: number } | null>(null)
 
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null)
-  const gpuPrewarmCancelRef = useRef<(() => void) | null>(null)
   const sceneRef = useRef<THREE.Scene | null>(null)
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null)
   const controlsRef = useRef<OrbitControls | null>(null)
@@ -762,13 +760,6 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
     mount.appendChild(renderer.domElement)
      
     rendererRef.current = renderer
-    const initialGl = renderer.getContext()
-    if (initialGl instanceof WebGL2RenderingContext) {
-      gpuPrewarmCancelRef.current?.()
-      gpuPrewarmCancelRef.current = scheduleGpuReplayProgramPrewarm(initialGl, {
-        outlinePassFragmentGlsl: OUTLINE_PASS_FRAGMENT_GLSL,
-      })
-    }
     registerSimulationViewportDebug({
       getRenderer: () => rendererRef.current,
       getStaticSession: () => staticGpuSessionRef.current,
@@ -811,8 +802,6 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
         isPlayingRef.current = false
         setIsPlaying(false)
         webglStatusRef.current = 'context-lost'
-        gpuPrewarmCancelRef.current?.()
-        gpuPrewarmCancelRef.current = null
         const gl = renderer.getContext()
         if (gl instanceof WebGL2RenderingContext) {
           disposeCachedGpuReplayResources(gl)
@@ -836,13 +825,6 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
         staticZoomCacheRef.current?.invalidate()
         playbackZoomCacheRef.current?.invalidate()
         setWebglRestoreEpoch((epoch) => epoch + 1)
-        const restoredGl = renderer.getContext()
-        if (restoredGl instanceof WebGL2RenderingContext) {
-          gpuPrewarmCancelRef.current?.()
-          gpuPrewarmCancelRef.current = scheduleGpuReplayProgramPrewarm(restoredGl, {
-            outlinePassFragmentGlsl: OUTLINE_PASS_FRAGMENT_GLSL,
-          })
-        }
         needsRenderRef.current = true
         setWebglStatus('ok')
       },
@@ -876,8 +858,6 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       cancelAnimationFrame(frameRef.current)
       registerSimulationViewportDebug(null)
       detachContextGuard()
-      gpuPrewarmCancelRef.current?.()
-      gpuPrewarmCancelRef.current = null
       const gl = renderer.getContext()
       if (gl instanceof WebGL2RenderingContext) {
         disposeCachedGpuReplayResources(gl)
