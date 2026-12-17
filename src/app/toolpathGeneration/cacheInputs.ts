@@ -208,7 +208,6 @@ export function operationComputationEquals(a: Operation, b: Operation): boolean 
     && a.finishSlopeMax === b.finishSlopeMax
     && a.finishScallopHeight === b.finishScallopHeight
     && (a.finishParallelAdaptiveStyle ?? 'local_infill') === (b.finishParallelAdaptiveStyle ?? 'local_infill')
-    && Boolean(a.finishParallelUphillSplit) === Boolean(b.finishParallelUphillSplit)
     && (a.finishFeedMode ?? 'fixed') === (b.finishFeedMode ?? 'fixed')
     && a.targetChipLoad === b.targetChipLoad
     && (a.chipLoadAllowBoost ?? true) === (b.chipLoadAllowBoost ?? true)

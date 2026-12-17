@@ -144,7 +144,6 @@ const OPERATION_FIELD_CLASSIFICATION: Record<keyof Operation, FieldClass> = {
   finishSlopeMax: 'compare',
   finishScallopHeight: 'compare',
   finishParallelAdaptiveStyle: 'compare',
-  finishParallelUphillSplit: 'compare',
   finishFeedMode: 'compare',
   targetChipLoad: 'compare',
   chipLoadAllowBoost: 'compare',

@@ -35,7 +35,7 @@ import { SetupOperationControls } from './SetupOperationControls'
 import { OperationCuts } from './OperationCuts'
 import { SurfaceSlopeFields } from './SurfaceSlopeFields'
 import { FinishAdaptiveStyleField } from './FinishAdaptiveStyleField'
-import { FinishCutDirectionField, FinishParallelUphillSplitField } from './FinishDirectionFields'
+import { FinishCutDirectionField } from './FinishDirectionFields'
 import { FinishFeedControls } from './FinishFeedControls'
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { DragEvent, ReactNode } from 'react'
@@ -1693,12 +1693,6 @@ export function CAMPanel({
       ),
       cutDirection: () => (
         <FinishCutDirectionField
-          operation={operation}
-          onPatch={(patch) => updateOperation(operation.id, patch)}
-        />
-      ),
-      finishParallelUphillSplit: () => (
-        <FinishParallelUphillSplitField
           operation={operation}
           onPatch={(patch) => updateOperation(operation.id, patch)}
         />

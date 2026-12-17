@@ -262,7 +262,6 @@ export const OPERATION_FIELD_IDS = [
   'pattern',
   'rasterAngle',
   'cutDirection',
-  'finishParallelUphillSplit',
   'machiningOrder',
   'edgeStrategy',
   'carveStrategy',
@@ -444,13 +443,6 @@ export const OPERATION_FIELDS: readonly OperationFieldSpec[] = [
       || operation.kind === 'finish_surface'
       || operation.kind === 'finish_surface_cleanup'
       || isTrochoidalCarve(operation),
-  },
-  {
-    id: 'finishParallelUphillSplit',
-    group: 'strategy',
-    appliesTo: (operation, tool) => operation.kind === 'finish_surface'
-      && operation.pocketPattern === 'parallel'
-      && (tool?.type === 'ball_endmill' || tool?.type === 'tapered_ball_endmill'),
   },
   {
     id: 'machiningOrder',

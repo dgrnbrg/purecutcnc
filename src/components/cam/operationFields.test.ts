@@ -664,55 +664,6 @@ function testFinishParallelAdaptiveStyleVisibility() {
   )
 }
 
-function testFinishParallelUphillSplitVisibility() {
-  const flatTool = defaultTool('mm', 1)
-  const ballTool = { ...flatTool, type: 'ball_endmill' as const }
-  const taperedBallTool = {
-    ...flatTool,
-    type: 'tapered_ball_endmill' as const,
-    tipRadius: 0.5,
-    taperAngle: 5,
-    cuttingLength: 10,
-  }
-  const strategyIds = (operation: Operation, tool: typeof flatTool | null) =>
-    operationFieldsForGroup('strategy', operation, tool).map((field) => field.id)
-
-  const parallel = makeOperation({
-    kind: 'finish_surface',
-    pass: 'finish',
-    pocketPattern: 'parallel',
-    finishScallopHeight: 0,
-  })
-  assert(
-    strategyIds(parallel, ballTool).includes('finishParallelUphillSplit'),
-    'parallel finish_surface must offer finishParallelUphillSplit for ball endmill',
-  )
-  assert(
-    strategyIds(parallel, taperedBallTool).includes('finishParallelUphillSplit'),
-    'parallel finish_surface must offer finishParallelUphillSplit for tapered ball endmill',
-  )
-  assert(
-    !strategyIds({ ...parallel, pocketPattern: 'constant_scallop' }, ballTool).includes('finishParallelUphillSplit'),
-    'constant_scallop must hide finishParallelUphillSplit',
-  )
-  assert(
-    !strategyIds({ ...parallel, pocketPattern: 'waterline' }, ballTool).includes('finishParallelUphillSplit'),
-    'waterline must hide finishParallelUphillSplit',
-  )
-  assert(
-    !strategyIds(parallel, flatTool).includes('finishParallelUphillSplit'),
-    'flat endmill must hide finishParallelUphillSplit',
-  )
-  assert(
-    !strategyIds(parallel, null).includes('finishParallelUphillSplit'),
-    'missing tool must hide finishParallelUphillSplit',
-  )
-  assert(
-    !strategyIds(makeOperation({ kind: 'pocket', pocketPattern: 'parallel' }), ballTool).includes('finishParallelUphillSplit'),
-    'non-finish_surface operations must hide finishParallelUphillSplit',
-  )
-}
-
 function testFinishFeedControlsVisibility() {
   const ballTool = { ...defaultTool('mm', 1), type: 'ball_endmill' as const }
   const feedIds = (operation: Operation) =>
@@ -745,7 +696,6 @@ testEveryFieldIsReachable()
 testEveryKindRendersAtLeastOneGroup()
 testScallopHeightIsOnlyOfferedForBallEndmillSurfaceFinishing()
 testFinishParallelAdaptiveStyleVisibility()
-testFinishParallelUphillSplitVisibility()
 testFinishFeedControlsVisibility()
 testGoldenRenderOrder()
 testSpeedsAndFeedsSitAboveTheFold()

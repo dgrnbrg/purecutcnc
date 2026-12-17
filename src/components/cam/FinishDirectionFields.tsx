@@ -58,14 +58,3 @@ export function FinishCutDirectionField({ operation, onPatch }: FinishCutDirecti
     </div>
   )
 }
-
-interface FinishParallelUphillSplitFieldProps {
-  operation?: Pick<Operation, 'finishParallelUphillSplit'>
-  onPatch?: (patch: Partial<Operation>) => void
-}
-
-/** Deprecated no-op stub kept until Post-Wave 2 removes CAMPanel wiring. */
-export function FinishParallelUphillSplitField(props: FinishParallelUphillSplitFieldProps): null {
-  void props
-  return null
-}

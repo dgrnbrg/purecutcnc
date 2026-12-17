@@ -491,6 +491,50 @@ test('format 3.7 preserves explicit conventional cutDirection on parallel finish
   assert(decoded.project.version === SURFACE_DIRECTION_PROJECT_VERSION, `expected ${SURFACE_DIRECTION_PROJECT_VERSION}, got ${decoded.project.version}`)
 })
 
+test('legacy finishFeedMode engagement normalizes to chip_load with chipLoadAllowBoost false', () => {
+  const legacyOp = {
+    finishFeedMode: 'engagement',
+    finishParallelUphillSplit: true,
+    targetChipLoad: 0.04,
+  } as unknown as Partial<Operation>
+  const normalized = normalizeProject(finishSurfaceFile('3.7', legacyOp))
+  const normOp = normalized.operations.find((entry) => entry.id === 'finish-op')
+  assert(normOp !== undefined, 'expected normalized finish op')
+  assert(normOp.finishFeedMode === 'chip_load', `expected chip_load, got ${normOp.finishFeedMode}`)
+  assert(normOp.chipLoadAllowBoost === false, `expected chipLoadAllowBoost false, got ${normOp.chipLoadAllowBoost}`)
+  assert(normOp.targetChipLoad === 0.04, `expected targetChipLoad 0.04, got ${normOp.targetChipLoad}`)
+  assert(
+    !('finishParallelUphillSplit' in normOp),
+    'normalizeProject must strip removed finishParallelUphillSplit field',
+  )
+
+  const decoded = decodeProjectFormat(finishSurfaceFile('3.7', {
+    finishFeedMode: 'engagement',
+    chipLoadAllowBoost: true,
+    finishParallelUphillSplit: true,
+  } as unknown as Partial<Operation>))
+  const decOp = decoded.project.operations.find((entry) => entry.id === 'finish-op')
+  assert(decOp !== undefined, 'expected decoded finish op')
+  assert(decOp.finishFeedMode === 'chip_load', `expected chip_load on decode, got ${decOp.finishFeedMode}`)
+  assert(decOp.chipLoadAllowBoost === false, `legacy engagement must force chipLoadAllowBoost false, got ${decOp.chipLoadAllowBoost}`)
+  assert(
+    !('finishParallelUphillSplit' in decOp),
+    'decodeProjectFormat must strip removed finishParallelUphillSplit field',
+  )
+})
+
+test('finishFeedMode chip_load preserves chipLoadAllowBoost setting', () => {
+  const decoded = decodeProjectFormat(finishSurfaceFile('3.7', {
+    finishFeedMode: 'chip_load',
+    chipLoadAllowBoost: true,
+    targetChipLoad: 0.05,
+  }))
+  const op = decoded.project.operations.find((entry) => entry.id === 'finish-op')
+  assert(op !== undefined, 'expected finish op')
+  assert(op.finishFeedMode === 'chip_load', `expected chip_load, got ${op.finishFeedMode}`)
+  assert(op.chipLoadAllowBoost === true, `expected chipLoadAllowBoost true preserved, got ${op.chipLoadAllowBoost}`)
+})
+
 console.log(`\noperationMigration.test.ts: ${passed} passed, ${failed} failed`)
 if (failed > 0) {
   throw new Error(`${failed} operationMigration test(s) failed`)

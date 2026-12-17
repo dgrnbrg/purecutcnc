@@ -267,9 +267,14 @@ export function normalizeOperation(rawOperation: Operation, project: Project, in
   // Migrate the retired recursive skeleton op to the medial-axis op (issue
   // #279). Legacy parameters stay serialized for compatibility; the current
   // medial generator derives resolution from geometry and ignores `stepover`.
-  const operation: Operation = (rawOperation.kind as string) === 'v_carve_recursive'
-    ? { ...rawOperation, kind: 'v_carve_medial' }
-    : rawOperation
+  const { finishParallelUphillSplit: _ignoredUphillSplit, ...cleanRawOperation } = rawOperation as Operation & {
+    finishParallelUphillSplit?: unknown
+  }
+  const operation: Operation = (cleanRawOperation.kind as string) === 'v_carve_recursive'
+    ? { ...cleanRawOperation, kind: 'v_carve_medial' }
+    : cleanRawOperation
+  const legacyEngagementFinishFeedMode = operation.kind === 'finish_surface'
+    && (operation.finishFeedMode as string | undefined) === 'engagement'
   const fallbackTarget = fallbackOperationTarget(project, operation.kind)
   const defaults = defaultOperationForTarget(project, operation.kind, 'rough', fallbackTarget, index)
   const normalized = {
@@ -332,23 +337,23 @@ export function normalizeOperation(rawOperation: Operation, project: Project, in
         || operation.finishParallelAdaptiveStyle === 'variable_pitch')
       ? operation.finishParallelAdaptiveStyle
       : undefined,
-    finishParallelUphillSplit: operation.kind === 'finish_surface'
-      && operation.finishParallelUphillSplit === true
-      ? true
-      : undefined,
     finishFeedMode: operation.kind === 'finish_surface'
-      && (operation.finishFeedMode === 'fixed'
-        || operation.finishFeedMode === 'engagement'
-        || operation.finishFeedMode === 'chip_load')
-      ? operation.finishFeedMode
+      ? (legacyEngagementFinishFeedMode || operation.finishFeedMode === 'chip_load'
+        ? ('chip_load' as const)
+        : operation.finishFeedMode === 'fixed'
+          ? ('fixed' as const)
+          : undefined)
       : undefined,
     targetChipLoad: operation.kind === 'finish_surface'
       && typeof operation.targetChipLoad === 'number'
       ? operation.targetChipLoad
       : undefined,
     chipLoadAllowBoost: operation.kind === 'finish_surface'
-      && typeof operation.chipLoadAllowBoost === 'boolean'
-      ? operation.chipLoadAllowBoost
+      ? (legacyEngagementFinishFeedMode
+        ? false
+        : typeof operation.chipLoadAllowBoost === 'boolean'
+          ? operation.chipLoadAllowBoost
+          : undefined)
       : undefined,
     chipLoadMaxFeed: operation.kind === 'finish_surface'
       && typeof operation.chipLoadMaxFeed === 'number'

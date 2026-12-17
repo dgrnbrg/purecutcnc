@@ -147,7 +147,6 @@ const OPERATION_FIELDS: Record<keyof Required<Operation>, FieldProbe> = {
   finishSlopeMax: { role: 'computation', change: { finishSlopeMax: 30 } },
   finishScallopHeight: { role: 'computation', change: { finishScallopHeight: 0.02 } },
   finishParallelAdaptiveStyle: { role: 'computation', change: { finishParallelAdaptiveStyle: 'variable_pitch' } },
-  finishParallelUphillSplit: { role: 'computation', change: { finishParallelUphillSplit: true } },
   finishFeedMode: { role: 'computation', change: { finishFeedMode: 'chip_load' } },
   targetChipLoad: { role: 'computation', change: { targetChipLoad: 0.05 } },
   chipLoadAllowBoost: { role: 'computation', change: { chipLoadAllowBoost: false } },

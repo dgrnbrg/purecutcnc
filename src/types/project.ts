@@ -798,7 +798,7 @@ export type CarveStrategy = 'direct' | 'trochoidal'
  */
 export type PocketPattern = 'offset' | 'parallel' | 'waterline' | 'constant_scallop' | 'seeded_offset' | 'trochoidal'
 export type FinishParallelAdaptiveStyle = 'local_infill' | 'variable_pitch'
-export type FinishFeedMode = 'fixed' | 'engagement' | 'chip_load'
+export type FinishFeedMode = 'fixed' | 'chip_load'
 export type CutDirection = 'conventional' | 'climb' | 'either'
 /**
  * Drilling mode (issue #489 added `countersink`).
@@ -1005,8 +1005,6 @@ export interface Operation {
   finishScallopHeight?: number
   /** Adaptive stepover style for Parallel finish_surface when finishScallopHeight is configured. */
   finishParallelAdaptiveStyle?: FinishParallelAdaptiveStyle
-  /** Opt-in ridge-splitting on Parallel finish_surface with ball/tapered-ball tools so passes cut uphill off the zero-speed tip. Missing or false keeps continuous rows. */
-  finishParallelUphillSplit?: boolean
   /** 3D finish_surface feed adaptation mode. Missing or `'fixed'` keeps programmed feed unchanged. */
   finishFeedMode?: FinishFeedMode
   /** Target chip load per tooth in project units (`mm/tooth` or `in/tooth`) for `'chip_load'` mode. */
