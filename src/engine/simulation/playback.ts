@@ -19,7 +19,8 @@ import type { TaperedBallProfile } from '../../taperedBallGeometry'
 import type { ToolType } from '../../types/project'
 import type { ToolpathMove } from '../toolpaths/types'
 import { effectiveFeed } from '../toolpaths/feed'
-import { appendMoveTableEntry, extendMoveTable, moveTableToolSlot } from './moveTable'
+import { appendMoveTableEntry, extendMoveTable, moveTableToolSlot, type SimulationMoveTable } from './moveTable'
+import { ensureMaterializedCpuGrid } from './gpuDeferredReplay'
 import { applyMoveToGrid } from './replay'
 import { createTileSegmentArena, type TileSegmentArena } from './tileSegmentArena'
 import type { DirtyRegion, SimulationGrid } from './types'
@@ -88,14 +89,14 @@ export function cloneSimulationGrid(source: SimulationGrid): SimulationGrid {
   }
 }
 
-function moveLength(move: ToolpathMove): number {
+export function moveLength(move: ToolpathMove): number {
   const dx = move.to.x - move.from.x
   const dy = move.to.y - move.from.y
   const dz = move.to.z - move.from.z
   return Math.hypot(dx, dy, dz)
 }
 
-function interpolatePoint(move: ToolpathMove, fraction: number): { x: number; y: number; z: number; a?: number } {
+export function interpolatePoint(move: ToolpathMove, fraction: number): { x: number; y: number; z: number; a?: number } {
   const point: { x: number; y: number; z: number; a?: number } = {
     x: move.from.x + (move.to.x - move.from.x) * fraction,
     y: move.from.y + (move.to.y - move.from.y) * fraction,
@@ -188,6 +189,164 @@ export function subdivideMoves(moves: ToolpathMove[], maxSegmentLength: number):
   return subdivideSegments(moves, maxSegmentLength).map((segment) => segment.move)
 }
 
+export function buildPlaybackTableIndex(
+  moves: readonly ToolpathMove[],
+  table: SimulationMoveTable,
+  slot: number,
+): Int32Array {
+  const indices = new Int32Array(moves.length)
+  for (let i = 0; i < moves.length; i += 1) {
+    indices[i] = slot >= 0 && isCuttingMove(moves[i]) ? appendMoveTableEntry(table, moves[i], slot) : -1
+  }
+  // A piece that does not cut points at the next entry, which is what the
+  // shader's "entries before this one are complete" test needs.
+  let next = table.count
+  for (let i = moves.length - 1; i >= 0; i -= 1) {
+    if (indices[i] < 0) indices[i] = next
+    else next = indices[i]
+  }
+  return slot >= 0 ? indices : new Int32Array(0)
+}
+
+export interface MoveTimelineStepHooks {
+  onCompleteMove?: (moveIndex: number, move: ToolpathMove) => void
+  onPartialMove?: (moveIndex: number, move: ToolpathMove, prevFraction: number, nextFraction: number) => void
+}
+
+export class MoveTimelineCursor {
+  readonly moves: ToolpathMove[]
+  readonly totalPathLength: number
+  moveIndex = 0
+  moveFraction = 0
+  distanceTraveled = 0
+  finished: boolean
+  private readonly referenceFeedPerSecond: number
+  private readonly plungeFeedPerSecond: number
+
+  constructor(moves: ToolpathMove[], options: PlaybackOptions = {}) {
+    this.moves = moves
+    this.totalPathLength = moves.reduce((sum, move) => sum + moveLength(move), 0)
+    this.referenceFeedPerSecond = options.referenceFeedPerSecond && options.referenceFeedPerSecond > 0
+      ? options.referenceFeedPerSecond
+      : 0
+    this.plungeFeedPerSecond = options.plungeFeedPerSecond && options.plungeFeedPerSecond > 0
+      ? options.plungeFeedPerSecond
+      : 0
+    this.finished = moves.length === 0
+  }
+
+  reset(): void {
+    this.moveIndex = 0
+    this.moveFraction = 0
+    this.distanceTraveled = 0
+    this.finished = this.moves.length === 0
+  }
+
+  /**
+   * Feed of `move` relative to the reference cut feed, in (0, 1]-ish units.
+   */
+  feedRatioForMove(move: ToolpathMove): number {
+    if (this.referenceFeedPerSecond <= 0) return 1
+    if (move.kind === 'rapid') return 1
+    if (move.kind === 'plunge' && this.plungeFeedPerSecond <= 0) return 1
+    const feed = effectiveFeed(
+      move.kind,
+      move.feedScale,
+      this.referenceFeedPerSecond,
+      this.plungeFeedPerSecond,
+    )
+    return Math.max(feed / this.referenceFeedPerSecond, 1e-3)
+  }
+
+  getPose(): PlaybackPose {
+    if (this.moves.length === 0) {
+      return { x: 0, y: 0, z: 0, moveKind: null, feedScale: undefined }
+    }
+    if (this.finished) {
+      const last = this.moves[this.moves.length - 1]
+      return {
+        x: last.to.x, y: last.to.y, z: last.to.z, moveKind: last.kind, feedScale: last.feedScale,
+        ...(last.to.a !== undefined ? { a: last.to.a } : {}),
+      }
+    }
+    const move = this.moves[this.moveIndex]
+    const p = interpolatePoint(move, this.moveFraction)
+    return {
+      x: p.x, y: p.y, z: p.z, moveKind: move.kind, feedScale: move.feedScale,
+      ...(p.a !== undefined ? { a: p.a } : {}),
+    }
+  }
+
+  getWinnerProgress(tableIndex: Int32Array, tableCount: number): { index: number; fraction: number } {
+    if (this.finished || tableIndex.length === 0) return { index: tableCount, fraction: 1 }
+    const index = tableIndex[this.moveIndex]
+    return { index, fraction: isCuttingMove(this.moves[this.moveIndex]) ? this.moveFraction : 0 }
+  }
+
+  private advanceToNextMove(): void {
+    this.moveIndex += 1
+    this.moveFraction = 0
+    if (this.moveIndex >= this.moves.length) {
+      this.moveIndex = Math.max(0, this.moves.length - 1)
+      this.moveFraction = this.moves.length > 0 ? 1 : 0
+      this.finished = true
+    }
+  }
+
+  step(amount: number, feedScaled: boolean, hooks?: MoveTimelineStepHooks): boolean {
+    if (this.finished || amount <= 0) return false
+    let remaining = amount
+    let cuttingChanged = false
+
+    while (remaining > 0 && !this.finished) {
+      const move = this.moves[this.moveIndex]
+      const length = moveLength(move)
+      if (length <= 1e-9) {
+        if (isCuttingMove(move)) cuttingChanged = true
+        hooks?.onCompleteMove?.(this.moveIndex, move)
+        this.advanceToNextMove()
+        continue
+      }
+      const ratio = feedScaled ? this.feedRatioForMove(move) : 1
+      const available = length * (1 - this.moveFraction)
+      const budgetToFinish = available / ratio
+      if (remaining >= budgetToFinish - 1e-9) {
+        if (isCuttingMove(move)) cuttingChanged = true
+        hooks?.onCompleteMove?.(this.moveIndex, move)
+        this.distanceTraveled += available
+        remaining -= budgetToFinish
+        this.advanceToNextMove()
+      } else {
+        const geometricProgress = remaining * ratio
+        const prevFraction = this.moveFraction
+        const nextFraction = prevFraction + geometricProgress / length
+        if (isCuttingMove(move)) cuttingChanged = true
+        hooks?.onPartialMove?.(this.moveIndex, move, prevFraction, nextFraction)
+        this.moveFraction = nextFraction
+        this.distanceTraveled += geometricProgress
+        remaining = 0
+      }
+    }
+    return cuttingChanged
+  }
+
+  seekToDistance(target: number, onBackwardReset: () => void, stepForward: (delta: number) => boolean): boolean {
+    const clampedTarget = Math.max(0, Math.min(this.totalPathLength, target))
+    const delta = clampedTarget - this.distanceTraveled
+    if (delta > 0 && !this.finished) {
+      return stepForward(delta)
+    }
+    if (delta >= -1e-9) {
+      return false
+    }
+    onBackwardReset()
+    if (clampedTarget > 0) {
+      stepForward(clampedTarget)
+    }
+    return true
+  }
+}
+
 export class PlaybackController {
   readonly baseGrid: SimulationGrid
   readonly liveGrid: SimulationGrid
@@ -203,14 +362,9 @@ export class PlaybackController {
    * the grid records no winners.
    */
   private readonly tableIndex: Int32Array
-  private moveIndex = 0
-  private moveFraction = 0
-  private distanceTraveled = 0
-  private finished = false
+  private readonly cursor: MoveTimelineCursor
   private lastMoveApplied = -1
   private frameDirtyRegion: DirtyRegion | null = null
-  private readonly referenceFeedPerSecond: number
-  private readonly plungeFeedPerSecond: number
   private readonly baseTileArena: TileSegmentArena | undefined
 
   constructor(
@@ -219,6 +373,7 @@ export class PlaybackController {
     tool: PlaybackToolInfo,
     options: PlaybackOptions = {},
   ) {
+    ensureMaterializedCpuGrid(baseGrid)
     this.baseGrid = baseGrid
     this.liveGrid = cloneSimulationGrid(baseGrid)
     if (tool.bowlTray || tool.toolType === 'point_roundover') this.liveGrid.profiledCutterReplay = true
@@ -229,39 +384,9 @@ export class PlaybackController {
     this.tableIndex = this.appendPiecesToMoveTable(tool)
     this.baseTileArena = this.baseGrid.tileArena ?? this.liveGrid.tileArena?.clone(this.liveGrid.moveTable)
     this.tool = tool
-    this.totalPathLength = this.moves.reduce((sum, move) => sum + moveLength(move), 0)
-    this.referenceFeedPerSecond = options.referenceFeedPerSecond && options.referenceFeedPerSecond > 0
-      ? options.referenceFeedPerSecond
-      : 0
-    this.plungeFeedPerSecond = options.plungeFeedPerSecond && options.plungeFeedPerSecond > 0
-      ? options.plungeFeedPerSecond
-      : 0
-
-    if (this.moves.length === 0) {
-      this.finished = true
-    }
+    this.cursor = new MoveTimelineCursor(this.moves, options)
+    this.totalPathLength = this.cursor.totalPathLength
     this.syncTileArenaProgress()
-  }
-
-  /**
-   * Feed of `move` relative to the reference cut feed, in (0, 1]-ish units.
-   * The tool covers `ratio × budget` geometric distance per unit of the
-   * advance budget, so a lower ratio means slower on-screen motion. Returns 1
-   * (no scaling) when no reference feed was supplied or for rapids. Cut moves
-   * fold their slot-feed reduction straight in via feedScale; plunges use the
-   * plunge/reference ratio. Clamped to a small floor to avoid div-by-zero.
-   */
-  private feedRatioForMove(move: ToolpathMove): number {
-    if (this.referenceFeedPerSecond <= 0) return 1
-    if (move.kind === 'rapid') return 1
-    if (move.kind === 'plunge' && this.plungeFeedPerSecond <= 0) return 1
-    const feed = effectiveFeed(
-      move.kind,
-      move.feedScale,
-      this.referenceFeedPerSecond,
-      this.plungeFeedPerSecond,
-    )
-    return Math.max(feed / this.referenceFeedPerSecond, 1e-3)
   }
 
   /**
@@ -281,18 +406,7 @@ export class PlaybackController {
       this.liveGrid.tileArena = createTileSegmentArena(this.liveGrid, table)
     }
     const slot = moveTableToolSlot(table, tool)
-    const indices = new Int32Array(this.moves.length)
-    for (let i = 0; i < this.moves.length; i += 1) {
-      indices[i] = slot >= 0 && isCuttingMove(this.moves[i]) ? appendMoveTableEntry(table, this.moves[i], slot) : -1
-    }
-    // A piece that does not cut points at the next entry, which is what the
-    // shader's "entries before this one are complete" test needs.
-    let next = table.count
-    for (let i = this.moves.length - 1; i >= 0; i -= 1) {
-      if (indices[i] < 0) indices[i] = next
-      else next = indices[i]
-    }
-    return slot >= 0 ? indices : new Int32Array(0)
+    return buildPlaybackTableIndex(this.moves, table, slot)
   }
 
   /** The table index to pass the kernel for piece `i`; undefined records unknown. */
@@ -308,9 +422,7 @@ export class PlaybackController {
    */
   getWinnerProgress(): { index: number; fraction: number } {
     const count = this.liveGrid.moveTable?.count ?? 0
-    if (this.finished || this.tableIndex.length === 0) return { index: count, fraction: 1 }
-    const index = this.tableIndex[this.moveIndex]
-    return { index, fraction: isCuttingMove(this.moves[this.moveIndex]) ? this.moveFraction : 0 }
+    return this.cursor.getWinnerProgress(this.tableIndex, count)
   }
 
   private syncTileArenaProgress(): void {
@@ -328,10 +440,7 @@ export class PlaybackController {
     if (this.liveGrid.tileArena && this.baseTileArena) {
       this.liveGrid.tileArena.resetFrom(this.baseTileArena)
     }
-    this.moveIndex = 0
-    this.moveFraction = 0
-    this.distanceTraveled = 0
-    this.finished = this.moves.length === 0
+    this.cursor.reset()
     this.lastMoveApplied = -1
     this.syncTileArenaProgress()
     // Restoring the base grid can RAISE cells (un-cut them), which per-move cut
@@ -370,15 +479,15 @@ export class PlaybackController {
   }
 
   isFinished(): boolean {
-    return this.finished
+    return this.cursor.finished
   }
 
   getDistanceTraveled(): number {
-    return this.distanceTraveled
+    return this.cursor.distanceTraveled
   }
 
   getMoveIndex(): number {
-    return this.moveIndex
+    return this.cursor.moveIndex
   }
 
   getMoveCount(): number {
@@ -386,24 +495,7 @@ export class PlaybackController {
   }
 
   getPose(): PlaybackPose {
-    if (this.moves.length === 0) {
-      return { x: 0, y: 0, z: 0, moveKind: null, feedScale: undefined }
-    }
-
-    if (this.finished) {
-      const last = this.moves[this.moves.length - 1]
-      return {
-        x: last.to.x, y: last.to.y, z: last.to.z, moveKind: last.kind, feedScale: last.feedScale,
-        ...(last.to.a !== undefined ? { a: last.to.a } : {}),
-      }
-    }
-
-    const move = this.moves[this.moveIndex]
-    const p = interpolatePoint(move, this.moveFraction)
-    return {
-      x: p.x, y: p.y, z: p.z, moveKind: move.kind, feedScale: move.feedScale,
-      ...(p.a !== undefined ? { a: p.a } : {}),
-    }
+    return this.cursor.getPose()
   }
 
   /**
@@ -422,134 +514,50 @@ export class PlaybackController {
     return this.step(budget, true)
   }
 
-  /**
-   * Shared stepping primitive. When `feedScaled` is true the amount is a
-   * reference-feed budget scaled per move by its feed ratio (used by playback,
-   * so slow moves take longer). When false the amount is plain geometric
-   * distance with every ratio treated as 1 (used by seeking, which places the
-   * tool at a path distance instantly and must stay linear in geometry so the
-   * progress bar maps 1:1).
-   */
   private step(amount: number, feedScaled: boolean): boolean {
-    if (this.finished || amount <= 0) {
-      return false
-    }
-
-    let remaining = amount
     let gridChanged = false
-
-    while (remaining > 0 && !this.finished) {
-      const move = this.moves[this.moveIndex]
-      const length = moveLength(move)
-
-      if (length <= 1e-9) {
-        if (isCuttingMove(move) && this.lastMoveApplied !== this.moveIndex) {
-          const winnerIdx = this.winnerIndexAt(this.moveIndex)
-          if (winnerIdx !== undefined && this.liveGrid.tileArena) {
-            this.liveGrid.tileArena.appendMove(winnerIdx, this.tool.bowlTray, move)
-          }
-          const result = applyMoveToGrid(
-            this.liveGrid,
-            move,
-            this.tool.toolRadius,
-            this.tool.toolType,
-            this.tool.vBitAngle,
-            this.parents[this.moveIndex],
-            elapsedFractionOf(move, this.parents[this.moveIndex]),
-            winnerIdx,
-            this.tool.bowlTray,
-            this.tool.taperedBall,
-          )
-          // A winner or crossing can change with no height changing; the
-          // dirty region carries those too, so it is what gets uploaded.
-          if (result.dirtyRegion) {
-            gridChanged = true
-            this.expandDirtyRegion(result.dirtyRegion)
-          }
-          this.lastMoveApplied = this.moveIndex
-        }
-        this.advanceToNextMove()
-        continue
+    const applyPiece = (piece: ToolpathMove, idx: number): void => {
+      const winnerIdx = this.winnerIndexAt(idx)
+      if (winnerIdx !== undefined && this.liveGrid.tileArena) {
+        this.liveGrid.tileArena.appendMove(winnerIdx, this.tool.bowlTray, this.moves[idx])
       }
-
-      const ratio = feedScaled ? this.feedRatioForMove(move) : 1
-      const traveled = length * this.moveFraction
-      const available = length - traveled
-      // Reference-feed budget needed to finish the remaining geometry of this
-      // move: slower moves (ratio < 1) cost more budget per unit of geometry.
-      const budgetToFinish = available / ratio
-
-      if (remaining >= budgetToFinish - 1e-9) {
-        if (isCuttingMove(move) && this.lastMoveApplied !== this.moveIndex) {
-          const winnerIdx = this.winnerIndexAt(this.moveIndex)
-          if (winnerIdx !== undefined && this.liveGrid.tileArena) {
-            this.liveGrid.tileArena.appendMove(winnerIdx, this.tool.bowlTray, move)
-          }
-          const result = applyMoveToGrid(
-            this.liveGrid,
-            move,
-            this.tool.toolRadius,
-            this.tool.toolType,
-            this.tool.vBitAngle,
-            this.parents[this.moveIndex],
-            elapsedFractionOf(move, this.parents[this.moveIndex]),
-            winnerIdx,
-            this.tool.bowlTray,
-            this.tool.taperedBall,
-          )
-          // A winner or crossing can change with no height changing; the
-          // dirty region carries those too, so it is what gets uploaded.
-          if (result.dirtyRegion) {
-            gridChanged = true
-            this.expandDirtyRegion(result.dirtyRegion)
-          }
-          this.lastMoveApplied = this.moveIndex
-        }
-        this.distanceTraveled += available
-        remaining -= budgetToFinish
-        this.advanceToNextMove()
-      } else {
-        const geometricProgress = remaining * ratio
-        const prevFraction = this.moveFraction
-        const nextFraction = prevFraction + geometricProgress / length
-
-        if (isCuttingMove(move)) {
-          const prevPoint = interpolatePoint(move, prevFraction)
-          const nextPoint = interpolatePoint(move, nextFraction)
-          const partial: ToolpathMove = {
-            kind: move.kind,
-            from: prevPoint,
-            to: nextPoint,
-          }
-          const winnerIdx = this.winnerIndexAt(this.moveIndex)
-          if (winnerIdx !== undefined && this.liveGrid.tileArena) {
-            this.liveGrid.tileArena.appendMove(winnerIdx, this.tool.bowlTray, move)
-          }
-          const result = applyMoveToGrid(
-            this.liveGrid,
-            partial,
-            this.tool.toolRadius,
-            this.tool.toolType,
-            this.tool.vBitAngle,
-            this.parents[this.moveIndex],
-            elapsedFractionOf(partial, this.parents[this.moveIndex]),
-            winnerIdx,
-            this.tool.bowlTray,
-            this.tool.taperedBall,
-          )
-          // A winner or crossing can change with no height changing; the
-          // dirty region carries those too, so it is what gets uploaded.
-          if (result.dirtyRegion) {
-            gridChanged = true
-            this.expandDirtyRegion(result.dirtyRegion)
-          }
-        }
-
-        this.moveFraction = nextFraction
-        this.distanceTraveled += geometricProgress
-        remaining = 0
+      const result = applyMoveToGrid(
+        this.liveGrid,
+        piece,
+        this.tool.toolRadius,
+        this.tool.toolType,
+        this.tool.vBitAngle,
+        this.parents[idx],
+        elapsedFractionOf(piece, this.parents[idx]),
+        winnerIdx,
+        this.tool.bowlTray,
+        this.tool.taperedBall,
+      )
+      // A winner or crossing can change with no height changing; the
+      // dirty region carries those too, so it is what gets uploaded.
+      if (result.dirtyRegion) {
+        gridChanged = true
+        this.expandDirtyRegion(result.dirtyRegion)
       }
     }
+
+    this.cursor.step(amount, feedScaled, {
+      onCompleteMove: (idx, move) => {
+        if (isCuttingMove(move) && this.lastMoveApplied !== idx) {
+          applyPiece(move, idx)
+          this.lastMoveApplied = idx
+        }
+      },
+      onPartialMove: (idx, move, prevFraction, nextFraction) => {
+        if (!isCuttingMove(move)) return
+        const partial: ToolpathMove = {
+          kind: move.kind,
+          from: interpolatePoint(move, prevFraction),
+          to: interpolatePoint(move, nextFraction),
+        }
+        applyPiece(partial, idx)
+      },
+    })
 
     this.syncTileArenaProgress()
     return gridChanged
@@ -569,38 +577,10 @@ export class PlaybackController {
    * backward seek).
    */
   seekToDistance(target: number): boolean {
-    const clampedTarget = Math.max(0, Math.min(this.totalPathLength, target))
-    const delta = clampedTarget - this.distanceTraveled
-
-    if (delta > 0 && !this.finished) {
-      // A forward delta, however small, is remaining geometry: stepping it is
-      // what finishes a seek that lands within a rounding step of the end.
-      return this.step(delta, false)
-    }
-    if (delta >= -1e-9) {
-      // Already at the target (within float tolerance) — nothing to do.
-      return false
-    }
-
-    this.reset()
-    if (clampedTarget > 0) {
-      this.step(clampedTarget, false)
-    }
-    // A backward seek always un-cuts material, so the grid always changed.
-    return true
+    return this.cursor.seekToDistance(target, () => this.reset(), (delta) => this.step(delta, false))
   }
 
   seekToFraction(fraction: number): boolean {
     return this.seekToDistance(fraction * this.totalPathLength)
-  }
-
-  private advanceToNextMove(): void {
-    this.moveIndex += 1
-    this.moveFraction = 0
-    if (this.moveIndex >= this.moves.length) {
-      this.moveIndex = this.moves.length - 1
-      this.moveFraction = 1
-      this.finished = true
-    }
   }
 }

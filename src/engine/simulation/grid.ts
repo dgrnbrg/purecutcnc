@@ -217,7 +217,7 @@ function flatRoundBarSurfaceZ(flatRoundBar: FlatRoundBarDescriptor, distance: nu
  */
 export function seedFlatRoundBarTopZ(
   topZ: Float32Array,
-  spec: SimulationGridSpec,
+  spec: Pick<SimulationGrid, 'cols' | 'rows' | 'originX' | 'originY' | 'cellSize' | 'stockBottomZ'>,
   flatRoundBar: FlatRoundBarDescriptor,
 ): void {
   const acrossOrigin = flatRoundBar.axis === 'x' ? spec.originY : spec.originX
@@ -235,13 +235,21 @@ export function seedFlatRoundBarTopZ(
   }
 }
 
+export interface SimulationGridBuildOptions extends SimulationBuildOptions {
+  /**
+   * When true for GPU-deferred flat grids, omit up-front CPU `topZ`, `winners`,
+   * and `edgeCrossings` buffer allocations while keeping `initialTopZ` populated
+   * on `flatRoundBar`.
+   */
+  deferCpuBuffers?: boolean
+}
+
 export function createSimulationGrid(
   project: Project,
-  options: SimulationBuildOptions = {},
+  options: SimulationGridBuildOptions = {},
 ): SimulationGrid {
   const spec = resolveSimulationGridSpec(project, options)
   const cellCount = spec.cols * spec.rows
-  const topZ = new Float32Array(cellCount)
 
   const flatRoundBar = options.flatRoundBar
   if (flatRoundBar) {
@@ -249,6 +257,17 @@ export function createSimulationGrid(
     // the starting heights are the bar's real upper profile, and the immutable
     // snapshot keeps a virgin bar from reporting its own curvature as removal.
     // Everything downstream is the same flat kernel that cuts a block.
+    if (options.deferCpuBuffers) {
+      const initialTopZ = new Float32Array(cellCount)
+      seedFlatRoundBarTopZ(initialTopZ, spec, flatRoundBar)
+      return {
+        ...spec,
+        ...(options.wrap ? { wrap: options.wrap } : {}),
+        initialTopZ,
+        topZ: new Float32Array(0),
+      }
+    }
+    const topZ = new Float32Array(cellCount)
     seedFlatRoundBarTopZ(topZ, spec, flatRoundBar)
     const initialTopZ = new Float32Array(topZ)
     return {
@@ -265,6 +284,7 @@ export function createSimulationGrid(
     // A square blank enters here and only here: the starting heights are its
     // true cross section, and the immutable snapshot is what statistics
     // measure against. Everything downstream is the round bar's path.
+    const topZ = new Float32Array(cellCount)
     seedSquareTopZ(topZ, spec, squareBar)
     const initialTopZ = new Float32Array(topZ)
     return {
@@ -276,13 +296,23 @@ export function createSimulationGrid(
     }
   }
 
+  const effectiveProfile = getEffectiveStockProfile(project.stock)
+  const hasProfileMask = Boolean(effectiveProfile && project.stock.sourceFeatureId)
+  if (options.deferCpuBuffers && !options.wrap && !hasProfileMask) {
+    return {
+      ...spec,
+      topZ: new Float32Array(0),
+      moveTable: createMoveTable(),
+    }
+  }
+
+  const topZ = new Float32Array(cellCount)
   topZ.fill(spec.stockTopZ)
 
   // If stock has a non-rectangular profile (from a source feature), mask cells
   // outside the profile. Use sampleProfilePoints (not profileVertices) so that
   // circle and arc segments are properly tessellated — profileVertices returns
   // a single point for circle-only profiles, which silently skips masking (issue #644).
-  const effectiveProfile = getEffectiveStockProfile(project.stock)
   if (effectiveProfile && project.stock.sourceFeatureId) {
     const vertices = sampleProfilePoints(effectiveProfile)
     if (vertices.length >= 3) {

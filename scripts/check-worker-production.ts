@@ -220,6 +220,12 @@ async function main(): Promise<void> {
     subChunks.length === 1,
     `expected 1, found ${subChunks.length}`,
   )
+  const simSubChunks = assets.filter((name) => /^simulationSub\.worker-.*\.js$/.test(name))
+  check(
+    `the build emits exactly one simulation sub-worker chunk (${simSubChunks.join(', ') || 'none'})`,
+    simSubChunks.length === 1,
+    `expected 1, found ${simSubChunks.length}`,
+  )
   const meshSimdChunks = assets.filter((name) => /^mesh_kernel_simd128-.*\.wasm$/.test(name))
   check(
     `the build emits exactly one mesh_kernel_simd128 WASM chunk (${meshSimdChunks.join(', ') || 'none'})`,
@@ -236,6 +242,7 @@ async function main(): Promise<void> {
     workerChunks.length !== 1
     || angleChunks.length !== 1
     || subChunks.length !== 1
+    || simSubChunks.length !== 1
     || meshSimdChunks.length !== 1
     || clipper2Chunks.length !== 1
   ) {
@@ -416,6 +423,15 @@ async function main(): Promise<void> {
       `the production compute sub-worker chunk starts and completes install/batch (${subHandshake.detail})`,
       subHandshake.ok,
       subHandshake.detail,
+    )
+
+    // The simulation sub-worker: ready handshake + echo install + batch round-trip.
+    const simSubHandshake = await runComputeSubWorkerHandshake(page, simSubChunks[0], 'simulation:echo')
+
+    check(
+      `the production simulation sub-worker chunk starts and completes install/batch (${simSubHandshake.detail})`,
+      simSubHandshake.ok,
+      simSubHandshake.detail,
     )
 
     // Nested spawn from inside `toolpath.worker-*.js` under `/deep/nested/app/`:

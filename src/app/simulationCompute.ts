@@ -226,6 +226,21 @@ function visibleReplayItems(
     .filter((item) => item !== null)
 }
 
+export function replayItemsForSimulationInput(input: SimulationResultInput): {
+  readonly localProject: Project
+  readonly items: SimulationReplayItem[]
+  readonly options: SimulationBuildOptions
+} {
+  const context = simulationContext(input.setupInput, input.project, input.simulationDetailCells)
+  const items = input.simulationMode === 'selected'
+    ? (() => {
+        const item = selectedReplayItem(context, input.selectedInSetup)
+        return item ? [item] : []
+      })()
+    : visibleReplayItems(context, input.setupInput, input.paths)
+  return { localProject: context.localProject, items, options: context.options }
+}
+
 /**
  * The synchronous result (issue #1016 C2). Kept for the tests and consumers
  * that already hold every input; the app opens the simulation tab through

@@ -51,15 +51,39 @@
  */
 
 import { getManifoldModule } from '../csg'
+import type { ComputeWorkerSource } from '../computePool/pool'
 import { toolpathInSetupFrame } from '../setupFrameProject'
 import { isRotaryOperationKind, isRoundStock, type MachiningSetup, type Operation, type Project, type RoundStock, type Tab } from '../../types/project'
 import { barCentre, barInscribedRadius, barLength, barPivotZ } from '../../types/barStock'
 import { applyFlatBottomModelTarget } from './flatBottomModelTarget'
 import { createSimulationGrid } from './grid'
-import { modelSetupView, modelTessellationTolerances, rasterModelTargetHeights } from './modelTarget'
+import {
+  modelSetupView,
+  modelTessellationTolerances,
+  rasterModelTargetHeights,
+  rasterModelTargetHeightsTiled,
+} from './modelTarget'
 import { spacingToScallopHeight } from '../toolpaths/scallopHeight'
 import { finalizeEdgeCrossings, moveIsMaterialRemoving, replayItemsIntoGrid } from './replay'
+import {
+  assertCpuTopZAllocated,
+  classifyModelDeviationTiledAsync,
+  extractDeviationStripComponentsAsync,
+  getDefaultSimulationWorkerSource,
+  tiledReplayItemsIntoGridAsync,
+  type ModelDeviationRegionsResult,
+  type StripDeviationComponent,
+} from './tiledReplay'
+import {
+  classifyModelDeviationWindow,
+  dilateCells,
+  extractStripDeviationComponents,
+  gougeDepth,
+  windowWallReach,
+} from './tiledVerify'
 import type { FlatRoundBarDescriptor, SimulationBuildOptions, SimulationGrid, SimulationReplayItem } from './types'
+
+export { gougeDepth }
 
 // ── Public types (consumed by the Verify view, #1269) ───────────────────────
 
@@ -213,6 +237,13 @@ export type ModelVerificationResult =
     summary: null
   }
 
+export interface ModelVerifyTiledOptions {
+  readonly stripCount?: number
+  readonly workerSource?: ComputeWorkerSource<unknown, unknown, unknown> | null
+  readonly contextKey?: string
+  readonly signal?: AbortSignal
+}
+
 export interface VerifyAgainstModelInput {
   /** The canonical (stock-space) project. */
   project: Project
@@ -234,6 +265,10 @@ export interface VerifyAgainstModelInput {
   tolerance?: number
   /** Grid cells along the stock's long axis (the simulation's detail). */
   detailCells?: number
+  /** Optional tiled multi-worker execution override. */
+  tiled?: ModelVerifyTiledOptions
+  /** Optional abort signal for cancelling async tiled verification stages. */
+  signal?: AbortSignal
 }
 
 // ── Attribution replay ──────────────────────────────────────────────────────
@@ -255,6 +290,7 @@ export function replayItemsWithRemovalAttribution(
   grid: SimulationGrid,
   items: readonly SimulationReplayItem[],
 ): RemovalAttribution {
+  assertCpuTopZAllocated(grid, 'replayItemsWithRemovalAttribution')
   const lastItem = new Int32Array(grid.cols * grid.rows).fill(-1)
   const before = new Float32Array(grid.topZ.length)
   let processedMoveCount = 0
@@ -271,36 +307,31 @@ export function replayItemsWithRemovalAttribution(
   return { lastItem, processedMoveCount }
 }
 
+/**
+ * Strip-tiled parallel counterpart of {@link replayItemsWithRemovalAttribution}:
+ * replays all items in one tiled pass with per-move item attribution, yielding
+ * byte-identical `topZ`, `winners`, `edgeCrossings`, and `lastItem`.
+ */
+export async function replayItemsWithRemovalAttributionTiled(
+  grid: SimulationGrid,
+  items: readonly SimulationReplayItem[],
+  options: ModelVerifyTiledOptions = {},
+): Promise<RemovalAttribution> {
+  assertCpuTopZAllocated(grid, 'replayItemsWithRemovalAttributionTiled')
+  const outcome = await tiledReplayItemsIntoGridAsync(grid, items, {
+    ...options,
+    trackAttribution: true,
+  })
+  if (!outcome || !outcome.lastItem) {
+    return replayItemsWithRemovalAttribution(grid, items)
+  }
+  return { lastItem: outcome.lastItem, processedMoveCount: outcome.processedMoveCount }
+}
+
 // ── Classification ──────────────────────────────────────────────────────────
 
 /** Neighbourhood half-width cap, in cells, so a huge allowance cannot stall a check. */
 const MAX_NEIGHBOURHOOD_CELLS = 64
-
-/**
- * The model surface offset outward by an ellipsoid of `radial` × `axial` at
- * one cell: the highest point of the offset surface over the cell centre.
- */
-function offsetAbove(
-  target: Float32Array, cols: number, rows: number, cellSize: number,
-  col: number, row: number, radial: number, axial: number,
-): number {
-  const reach = Math.min(MAX_NEIGHBOURHOOD_CELLS, Math.floor(radial / cellSize))
-  const radialSq = radial * radial
-  let best = target[row * cols + col] + axial
-  for (let dr = -reach; dr <= reach; dr += 1) {
-    const r = row + dr
-    if (r < 0 || r >= rows) continue
-    for (let dc = -reach; dc <= reach; dc += 1) {
-      const c = col + dc
-      if (c < 0 || c >= cols || (dr === 0 && dc === 0)) continue
-      const distSq = (dc * dc + dr * dr) * cellSize * cellSize
-      if (distSq > radialSq) continue
-      const height = target[r * cols + c] + axial * Math.sqrt(1 - distSq / radialSq)
-      if (height > best) best = height
-    }
-  }
-  return best
-}
 
 /**
  * Tabs as intended-leftover ceilings (issue #1269): inside a tab's footprint,
@@ -338,9 +369,6 @@ export function tabIntendedCeilings(
   return ceilings
 }
 
-/** A model step steeper than this between neighbouring cell centres is a wall. */
-const WALL_SLOPE = Math.tan((60 * Math.PI) / 180)
-
 /**
  * Per cell, 1 when a wall — a step between 4-neighbours steeper than 60° in
  * any of `surfaces` (the model, and the simulated stock whose cut walls also
@@ -348,47 +376,7 @@ const WALL_SLOPE = Math.tan((60 * Math.PI) / 180)
  * cells rounded up).
  */
 export function modelWallReach(surfaces: Float32Array | readonly Float32Array[], cols: number, rows: number, cellSize: number, reach: number): Uint8Array {
-  const count = cols * rows
-  const wall = new Uint8Array(count)
-  const step = cellSize * WALL_SLOPE
-  for (const heights of surfaces instanceof Float32Array ? [surfaces] : surfaces) {
-    for (let row = 0; row < rows; row += 1) {
-      for (let col = 0; col < cols; col += 1) {
-        const cell = row * cols + col
-        if (col + 1 < cols && Math.abs(heights[cell + 1] - heights[cell]) > step) { wall[cell] = 1; wall[cell + 1] = 1 }
-        if (row + 1 < rows && Math.abs(heights[cell + cols] - heights[cell]) > step) { wall[cell] = 1; wall[cell + cols] = 1 }
-      }
-    }
-  }
-  return dilateCells(wall, cols, rows, Math.min(MAX_NEIGHBOURHOOD_CELLS, Math.ceil(reach / cellSize)))
-}
-
-/** `mask` grown by `radius` cells in a square neighbourhood (separable running counts). */
-function dilateCells(mask: Uint8Array, cols: number, rows: number, radius: number): Uint8Array {
-  if (radius <= 0) return mask
-  const count = cols * rows
-  const across = new Uint8Array(count)
-  for (let row = 0; row < rows; row += 1) {
-    let inWindow = 0
-    const base = row * cols
-    for (let col = 0; col < Math.min(cols, radius); col += 1) inWindow += mask[base + col]
-    for (let col = 0; col < cols; col += 1) {
-      if (col + radius < cols) inWindow += mask[base + col + radius]
-      if (col - radius - 1 >= 0) inWindow -= mask[base + col - radius - 1]
-      across[base + col] = inWindow > 0 ? 1 : 0
-    }
-  }
-  const near = new Uint8Array(count)
-  for (let col = 0; col < cols; col += 1) {
-    let inWindow = 0
-    for (let row = 0; row < Math.min(rows, radius); row += 1) inWindow += across[row * cols + col]
-    for (let row = 0; row < rows; row += 1) {
-      if (row + radius < rows) inWindow += across[(row + radius) * cols + col]
-      if (row - radius - 1 >= 0) inWindow -= across[(row - radius - 1) * cols + col]
-      near[row * cols + col] = inWindow > 0 ? 1 : 0
-    }
-  }
-  return near
+  return windowWallReach(surfaces, cols, rows, cellSize, reach)
 }
 
 /**
@@ -437,181 +425,43 @@ export function spreadAllowancesToUncutCells(
   }
 }
 
+function parseClassifyInputs(
+  simulated: Pick<SimulationGrid, 'topZ' | 'cols' | 'rows' | 'cellSize'>,
+  target: Float32Array,
+  allowances: ModelCellAllowances,
+  tolerance: number | ModelDeviationTolerance,
+  caller: string,
+): { topZ: Float32Array; cols: number; rows: number; cellSize: number; lat: number; vert: number } {
+  assertCpuTopZAllocated(simulated, caller)
+  const { topZ, cols, rows, cellSize } = simulated
+  const count = cols * rows
+  if (target.length !== count || allowances.radial.length !== count || allowances.axial.length !== count) {
+    throw new RangeError(`${caller}: every raster must have one value per grid cell`)
+  }
+  return {
+    topZ, cols, rows, cellSize,
+    lat: Math.max(0, typeof tolerance === 'number' ? tolerance : tolerance.lateral),
+    vert: Math.max(0, typeof tolerance === 'number' ? tolerance : tolerance.vertical),
+  }
+}
+
 /**
  * Classify each cell of `simulated` against `target` (issue #1268).
- *
- * At a cell centre, with simulated height `s`, model height `t`, tolerance
- * `(lat, vert)` — a plain number means both — and the cell's allowance
- * `(radial, axial)`: gouge when `s < t − vert`; intended leftover when the
- * excess is at most the allowance plus the tolerance; unintended leftover
- * beyond. Both comparisons are made against the offset model surface, so a
- * neighbour within reach counts too: the tolerance is an ellipsoid of `lat`
- * sideways and `vert` up and down, the allowance one of `radial + lat`
- * sideways and `axial + vert` up. Only cells outside the straight-down band
- * pay for the neighbourhood.
- *
- * The sideways tolerance applies only within `lat` of a wall
- * ({@link modelWallReach}): where a surface steps, the two may step at
- * different places inside a cell. On a smooth surface the comparison at the
- * cell centre is exact, and a sideways reach would let a scallop on a slope
- * match the higher model beside it (issue #1269). Below the model only a wall
- * **of the model** counts: both rasters are exact at a cell centre, so a cut
- * below a gentle model there removed real material, whatever wall the cut has
- * beside it. Excusing it beside the cut's own terraces hid Surface clean's
- * real 0.001 in nicks after a rough and showed them after the finish smoothed
- * the terraces away (issue #1307). Above the model, the cut's walls count too:
- * stock left standing a cell off a wall is the wall, a little off.
  */
 export function classifyModelDeviation(
   simulated: Pick<SimulationGrid, 'topZ' | 'cols' | 'rows' | 'cellSize'>,
   target: Float32Array,
   allowances: ModelCellAllowances,
   tolerance: number | ModelDeviationTolerance,
-  /**
-   * Per cell, a height material may stand up to and still be intended though
-   * the model has none there — a tab's top inside its footprint (issue #1269);
-   * `-Infinity` where none applies. Absent: none anywhere.
-   */
   intendedCeilings?: Float32Array,
 ): ModelDeviationClassification {
-  const { topZ, cols, rows, cellSize } = simulated
-  const count = cols * rows
-  if (target.length !== count || allowances.radial.length !== count || allowances.axial.length !== count) {
-    throw new RangeError('classifyModelDeviation: every raster must have one value per grid cell')
-  }
-  const lat = Math.max(0, typeof tolerance === 'number' ? tolerance : tolerance.lateral)
-  const vert = Math.max(0, typeof tolerance === 'number' ? tolerance : tolerance.vertical)
-  const nearWall = modelWallReach([target, topZ], cols, rows, cellSize, lat)
-  const nearModelWall = modelWallReach(target, cols, rows, cellSize, lat)
-  /** Cells ok only because a model level within the sideways tolerance matches them. */
-  const shifted = new Uint8Array(count)
-  const cellClasses = new Uint8Array(count)
-  const deviation = new Float32Array(count)
-  for (let row = 0; row < rows; row += 1) {
-    for (let col = 0; col < cols; col += 1) {
-      const cell = row * cols + col
-      const s = topZ[cell]
-      const t = target[cell]
-      deviation[cell] = s - t
-      const sideways = nearWall[cell] ? lat : 0
-      if (s >= t - vert && s <= t + vert) continue
-      const radial = allowances.radial[cell]
-      const axial = allowances.axial[cell]
-      if (s < t - vert) {
-        // Below the model: near a wall of the model, a gouge only if below the
-        // model everywhere within the sideways tolerance — the model coming
-        // down to the cut a cell or so away is that wall, a little off.
-        if (nearModelWall[cell] && modelReachesDownTo(target, cols, rows, cellSize, col, row, lat, s, vert)) shifted[cell] = 1
-        else cellClasses[cell] = MODEL_DEVIATION_GOUGE
-        continue
-      }
-      // Above the model: an allowance it is within decides first, so a floor
-      // left high beside a wall reads as the allowance it is.
-      if (intendedCeilings && s <= intendedCeilings[cell] + vert) {
-        cellClasses[cell] = MODEL_DEVIATION_INTENDED_LEFTOVER
-      } else if ((radial > 0 || axial > 0)
-        && s <= offsetAbove(target, cols, rows, cellSize, col, row, radial + sideways, axial + vert)) {
-        cellClasses[cell] = MODEL_DEVIATION_INTENDED_LEFTOVER
-      } else if (sideways > 0 && matchesNearbyModelLevel(target, cols, rows, cellSize, col, row, sideways, s, t, vert, 0)) {
-        shifted[cell] = 1
-      } else {
-        cellClasses[cell] = MODEL_DEVIATION_UNINTENDED_LEFTOVER
-      }
-    }
-  }
-  extendRegionsOverShiftedCells(cellClasses, shifted, topZ, cols, rows, cellSize, Math.min(MAX_NEIGHBOURHOOD_CELLS, Math.ceil(lat / cellSize)))
-  return { cellClasses, deviation }
-}
-
-/**
- * Whether the model, within `sideways` of the cell (in plan), comes down to
- * the simulated height `s` (within `vert`): the model shrunk inward by the
- * sideways tolerance does not reach above `s`, so the cut is not into it. The
- * model is continuous between cell centres, so a neighbour at or below `s`
- * means the surface passes through `s` within reach, on a wall or a slope.
- */
-function modelReachesDownTo(
-  target: Float32Array, cols: number, rows: number, cellSize: number,
-  col: number, row: number, sideways: number, s: number, vert: number,
-): boolean {
-  const reach = Math.min(MAX_NEIGHBOURHOOD_CELLS, Math.floor(sideways / cellSize))
-  const reachSq = sideways * sideways
-  for (let dr = -reach; dr <= reach; dr += 1) {
-    const r = row + dr
-    if (r < 0 || r >= rows) continue
-    for (let dc = -reach; dc <= reach; dc += 1) {
-      const c = col + dc
-      if (c < 0 || c >= cols) continue
-      if ((dc * dc + dr * dr) * cellSize * cellSize > reachSq) continue
-      if (target[r * cols + c] <= s + vert) return true
-    }
-  }
-  return false
-}
-
-/**
- * Whether a model height within `sideways` of the cell (in plan), on another
- * level than the cell's own model height `t`, matches the simulated height `s`: within `vert`, or above it by no more than the cell's
- * axial allowance — the cut stands at a level the model has (or a level the
- * operation means to leave over it) a cell or so away, so it is that wall, a
- * little off. Only that may be excused sideways: a floor left high beside a
- * wall matches no model level and is judged by its allowance.
- */
-function matchesNearbyModelLevel(
-  target: Float32Array, cols: number, rows: number, cellSize: number,
-  col: number, row: number, sideways: number, s: number, t: number, vert: number, axial: number,
-): boolean {
-  const reach = Math.min(MAX_NEIGHBOURHOOD_CELLS, Math.floor(sideways / cellSize))
-  const reachSq = sideways * sideways
-  for (let dr = -reach; dr <= reach; dr += 1) {
-    const r = row + dr
-    if (r < 0 || r >= rows) continue
-    for (let dc = -reach; dc <= reach; dc += 1) {
-      const c = col + dc
-      if (c < 0 || c >= cols) continue
-      if ((dc * dc + dr * dr) * cellSize * cellSize > reachSq) continue
-      const level = target[r * cols + c]
-      if (Math.abs(level - t) <= vert) continue // the cell's own surface, not another level
-      const above = s - level
-      if (above >= -vert && above <= axial + vert) return true
-    }
-  }
-  return false
-}
-
-/**
- * A cell excused as a shifted wall that borders a gouge or a leftover on the
- * same surface — no wall step between them in the cut — is part of that
- * region, not of a wall a cell off: the region then runs to the wall instead
- * of stopping a cell short. Grown `steps` cells, 4-neighbour.
- */
-function extendRegionsOverShiftedCells(
-  cellClasses: Uint8Array, shifted: Uint8Array, topZ: Float32Array,
-  cols: number, rows: number, cellSize: number, steps: number,
-): void {
-  const wallStep = cellSize * WALL_SLOPE
-  for (let step = 0; step < steps; step += 1) {
-    const adopted: Array<[number, number]> = []
-    for (let cell = 0; cell < cellClasses.length; cell += 1) {
-      if (!shifted[cell] || cellClasses[cell] !== MODEL_DEVIATION_OK) continue
-      const col = cell % cols
-      const row = (cell - col) / cols
-      const neighbours = [
-        col > 0 ? cell - 1 : -1,
-        col < cols - 1 ? cell + 1 : -1,
-        row > 0 ? cell - cols : -1,
-        row < rows - 1 ? cell + cols : -1,
-      ]
-      for (const next of neighbours) {
-        if (next >= 0 && cellClasses[next] !== MODEL_DEVIATION_OK && Math.abs(topZ[next] - topZ[cell]) <= wallStep) {
-          adopted.push([cell, cellClasses[next]])
-          break
-        }
-      }
-    }
-    if (adopted.length === 0) return
-    for (const [cell, code] of adopted) cellClasses[cell] = code
-  }
+  const { topZ, cols, rows, cellSize, lat, vert } = parseClassifyInputs(
+    simulated, target, allowances, tolerance, 'classifyModelDeviation',
+  )
+  return classifyModelDeviationWindow(
+    cols, rows, cellSize, lat, vert, topZ, target,
+    allowances.radial, allowances.axial, intendedCeilings, 0, rows - 1,
+  )
 }
 
 // ── Scrap ───────────────────────────────────────────────────────────────────
@@ -730,42 +580,96 @@ export function releaseScrap(
 
 // ── Regions ─────────────────────────────────────────────────────────────────
 
-/**
- * Connected components (4-neighbour) of each non-ok class. `cellOperation`
- * holds, per cell, an index into `operationIds` (or -1). Ordered by class
- * code, then by area, largest first.
- */
-/**
- * How far a gouged cell's cut is into the model: the shorter of its depth
- * below the model straight down and the plan distance to the nearest cell
- * centre where the model is at or below the cut (issue #1269). On a floor the
- * two agree on the vertical; in a steep wall the vertical is the wall's
- * height, while the cut is only that sideways distance into it. Searched out
- * to the vertical depth (at most the neighbourhood cap).
- */
-export function gougeDepth(
-  target: Float32Array, topZ: Float32Array, cols: number, rows: number, cellSize: number,
-  col: number, row: number,
+interface DeviationComponentStats {
+  readonly code: number
+  readonly cellCount: number
+  readonly minCol: number
+  readonly maxCol: number
+  readonly minRow: number
+  readonly maxRow: number
+  readonly sumCol: number
+  readonly sumRow: number
+  readonly maxDeviation: number
+  readonly maxCell: number
+  readonly minZ: number
+  readonly maxZ: number
+  readonly votes: Iterable<readonly [number, number]>
+  readonly borderVotes: Iterable<readonly [number, number]>
+}
+
+function pickWinningOperation(
+  votes: Iterable<readonly [number, number]>,
+  borderVotes: Iterable<readonly [number, number]>,
 ): number {
-  const cell = row * cols + col
-  const cut = topZ[cell]
-  let best = Math.max(0, target[cell] - cut)
-  const rings = Math.min(MAX_NEIGHBOURHOOD_CELLS, Math.ceil(best / cellSize))
-  for (let ring = 1; ring <= rings && ring * cellSize < best; ring += 1) {
-    for (let dr = -ring; dr <= ring; dr += 1) {
-      const r = row + dr
-      if (r < 0 || r >= rows) continue
-      const edge = dr === -ring || dr === ring
-      for (let dc = -ring; dc <= ring; dc += edge ? 1 : 2 * ring) {
-        const c = col + dc
-        if (c < 0 || c >= cols) continue
-        if (target[r * cols + c] > cut) continue
-        const distance = Math.hypot(dc, dr) * cellSize
-        if (distance < best) best = distance
-      }
+  let operation = -1
+  let bestVotes = 0
+  let hasVotes = false
+  for (const [op, n] of votes) {
+    hasVotes = true
+    if (n > bestVotes || (n === bestVotes && op > operation)) {
+      bestVotes = n
+      operation = op
     }
   }
-  return best
+  if (hasVotes) return operation
+  for (const [op, n] of borderVotes) {
+    if (n > bestVotes || (n === bestVotes && op > operation)) {
+      bestVotes = n
+      operation = op
+    }
+  }
+  return operation
+}
+
+function componentToRegion(
+  grid: Pick<SimulationGrid, 'topZ' | 'cols' | 'cellSize' | 'originX' | 'originY'>,
+  target: Float32Array,
+  cellOperation: Int32Array,
+  operationIds: readonly string[],
+  comp: DeviationComponentStats,
+): ModelDeviationRegion {
+  const { cols, cellSize, originX, originY, topZ } = grid
+  const operation = comp.code === MODEL_DEVIATION_GOUGE
+    ? cellOperation[comp.maxCell]
+    : pickWinningOperation(comp.votes, comp.borderVotes)
+  const maxCol0 = comp.maxCell % cols
+  const maxRow0 = (comp.maxCell - maxCol0) / cols
+  return {
+    class: MODEL_DEVIATION_CLASSES[comp.code] as ModelDeviationRegion['class'],
+    cellCount: comp.cellCount,
+    area: comp.cellCount * cellSize * cellSize,
+    bounds: {
+      minX: originX + comp.minCol * cellSize,
+      minY: originY + comp.minRow * cellSize,
+      maxX: originX + (comp.maxCol + 1) * cellSize,
+      maxY: originY + (comp.maxRow + 1) * cellSize,
+    },
+    centroid: {
+      x: originX + (comp.sumCol / comp.cellCount + 0.5) * cellSize,
+      y: originY + (comp.sumRow / comp.cellCount + 0.5) * cellSize,
+    },
+    maxDeviation: comp.maxDeviation,
+    maxDeviationAt: {
+      x: originX + (maxCol0 + 0.5) * cellSize,
+      y: originY + (maxRow0 + 0.5) * cellSize,
+      simulatedZ: topZ[comp.maxCell],
+      targetZ: target[comp.maxCell],
+    },
+    zRange: { min: comp.minZ, max: comp.maxZ },
+    operationId: operation >= 0 ? operationIds[operation] ?? null : null,
+  }
+}
+
+function finalizeDeviationRegions(
+  regions: ModelDeviationRegion[],
+  label: Int32Array | null,
+  grid: Pick<SimulationGrid, 'cols' | 'rows' | 'cellSize'>,
+  groupReach?: (operationId: string | null) => number,
+): ModelDeviationRegion[] {
+  const grouped = label && groupReach ? groupNearbyRegions(regions, label, grid, groupReach) : regions
+  const order = (region: ModelDeviationRegion) => MODEL_DEVIATION_CLASSES.indexOf(region.class)
+  grouped.sort((a, b) => order(a) - order(b) || b.cellCount - a.cellCount)
+  return grouped
 }
 
 export function modelDeviationRegions(
@@ -774,120 +678,261 @@ export function modelDeviationRegions(
   classification: ModelDeviationClassification,
   cellOperation: Int32Array,
   operationIds: readonly string[],
-  /**
-   * How far apart two regions of the same class and operation may lie and
-   * still be one finding: the operation's tool radius (issue #1269). Absent:
-   * every connected region stands alone.
-   */
   groupReach?: (operationId: string | null) => number,
 ): ModelDeviationRegion[] {
-  const { cols, rows, cellSize, originX, originY, topZ } = grid
-  const { cellClasses, deviation } = classification
-  const visited = new Uint8Array(cols * rows)
-  // Each classified cell's region, for grouping.
-  const label = groupReach ? new Int32Array(cols * rows).fill(-1) : null
-  const stack: number[] = []
-  const regions: ModelDeviationRegion[] = []
-  for (let start = 0; start < cellClasses.length; start += 1) {
-    const code = cellClasses[start]
-    if (code === MODEL_DEVIATION_OK || visited[start]) continue
-    visited[start] = 1
-    stack.push(start)
-    let cellCount = 0
-    let minCol = cols, maxCol = -1, minRow = rows, maxRow = -1
-    let sumCol = 0, sumRow = 0
-    let maxDeviation = -1
-    let maxCell = start
-    let minZ = Infinity, maxZ = -Infinity
-    const votes = new Map<number, number>()
-    const borderVotes = new Map<number, number>()
-    while (stack.length > 0) {
-      const cell = stack.pop()!
-      const col = cell % cols
-      const row = (cell - col) / cols
-      if (label) label[cell] = regions.length
-      cellCount += 1
-      for (const z of [topZ[cell], target[cell]]) {
-        if (!Number.isFinite(z)) continue
-        if (z < minZ) minZ = z
-        if (z > maxZ) maxZ = z
-      }
-      sumCol += col
-      sumRow += row
-      if (col < minCol) minCol = col
-      if (col > maxCol) maxCol = col
-      if (row < minRow) minRow = row
-      if (row > maxRow) maxRow = row
-      const size = code === MODEL_DEVIATION_GOUGE
-        ? gougeDepth(target, topZ, cols, rows, cellSize, col, row)
-        : Math.abs(deviation[cell])
-      if (size > maxDeviation) {
-        maxDeviation = size
-        maxCell = cell
-      }
-      const op = cellOperation[cell]
-      if (op >= 0) votes.set(op, (votes.get(op) ?? 0) + 1)
-      const neighbours = [
-        col > 0 ? cell - 1 : -1,
-        col < cols - 1 ? cell + 1 : -1,
-        row > 0 ? cell - cols : -1,
-        row < rows - 1 ? cell + cols : -1,
-      ]
-      for (const next of neighbours) {
-        if (next < 0) continue
-        if (cellClasses[next] !== code) {
-          const border = cellOperation[next]
-          if (border >= 0) borderVotes.set(border, (borderVotes.get(border) ?? 0) + 1)
-          continue
-        }
-        if (visited[next]) continue
-        visited[next] = 1
-        stack.push(next)
-      }
-    }
-    let operation = -1
-    if (code === MODEL_DEVIATION_GOUGE) {
-      operation = cellOperation[maxCell]
-    } else {
-      let bestVotes = 0
-      for (const [op, n] of votes.size > 0 ? votes : borderVotes) {
-        if (n > bestVotes || (n === bestVotes && op > operation)) {
-          bestVotes = n
-          operation = op
-        }
-      }
-    }
-    const maxCol0 = maxCell % cols
-    const maxRow0 = (maxCell - maxCol0) / cols
-    regions.push({
-      class: MODEL_DEVIATION_CLASSES[code] as ModelDeviationRegion['class'],
-      cellCount,
-      area: cellCount * cellSize * cellSize,
-      bounds: {
-        minX: originX + minCol * cellSize,
-        minY: originY + minRow * cellSize,
-        maxX: originX + (maxCol + 1) * cellSize,
-        maxY: originY + (maxRow + 1) * cellSize,
-      },
-      centroid: {
-        x: originX + (sumCol / cellCount + 0.5) * cellSize,
-        y: originY + (sumRow / cellCount + 0.5) * cellSize,
-      },
-      maxDeviation,
-      maxDeviationAt: {
-        x: originX + (maxCol0 + 0.5) * cellSize,
-        y: originY + (maxRow0 + 0.5) * cellSize,
-        simulatedZ: topZ[maxCell],
-        targetZ: target[maxCell],
-      },
-      zRange: { min: minZ, max: maxZ },
-      operationId: operation >= 0 ? operationIds[operation] ?? null : null,
-    })
+  assertCpuTopZAllocated(grid, 'modelDeviationRegions')
+  const { cols, rows, cellSize, topZ } = grid
+  const { stripLabels, components } = extractStripDeviationComponents(
+    {
+      cols, rows, cellSize, topZ, target,
+      cellClasses: classification.cellClasses, deviation: classification.deviation, cellOperation,
+    },
+    0,
+    rows - 1,
+  )
+  const regions = components.map((comp) => componentToRegion(grid, target, cellOperation, operationIds, comp))
+  return finalizeDeviationRegions(regions, groupReach ? stripLabels : null, grid, groupReach)
+}
+
+/**
+ * Strip-tiled parallel counterpart of {@link classifyModelDeviation}.
+ */
+export async function classifyModelDeviationTiled(
+  simulated: Pick<SimulationGrid, 'topZ' | 'cols' | 'rows' | 'cellSize'>,
+  target: Float32Array,
+  allowances: ModelCellAllowances,
+  tolerance: number | ModelDeviationTolerance,
+  intendedCeilings?: Float32Array,
+  options: ModelVerifyTiledOptions = {},
+): Promise<ModelDeviationClassification> {
+  const { topZ, cols, rows, cellSize, lat, vert } = parseClassifyInputs(
+    simulated, target, allowances, tolerance, 'classifyModelDeviationTiled',
+  )
+  return classifyModelDeviationTiledAsync(
+    cols, rows, cellSize, lat, vert, topZ, target,
+    allowances.radial, allowances.axial, intendedCeilings, options,
+  )
+}
+
+/**
+ * 1D boundary Union-Find pass merging strip-local 4-connected gouge/leftover
+ * components across strip seams into exact full-grid {@link ModelDeviationRegion}s.
+ */
+export function mergeStripDeviationRegionsAtSeams(
+  grid: Pick<SimulationGrid, 'topZ' | 'cols' | 'rows' | 'cellSize' | 'originX' | 'originY'>,
+  target: Float32Array,
+  cellClasses: Uint8Array,
+  cellOperation: Int32Array,
+  operationIds: readonly string[],
+  stripResults: readonly ModelDeviationRegionsResult[],
+  groupReach?: (operationId: string | null) => number,
+): ModelDeviationRegion[] {
+  assertCpuTopZAllocated(grid, 'mergeStripDeviationRegionsAtSeams')
+  const { cols, rows } = grid
+  const orderedStrips = [...stripResults].sort((a, b) => a.rowStart - b.rowStart)
+  const offsets: number[] = []
+  let totalLocal = 0
+  for (let s = 0; s < orderedStrips.length; s += 1) {
+    offsets.push(totalLocal)
+    totalLocal += orderedStrips[s].components.length
   }
-  const grouped = label && groupReach ? groupNearbyRegions(regions, label, grid, groupReach) : regions
-  const order = (region: ModelDeviationRegion) => MODEL_DEVIATION_CLASSES.indexOf(region.class)
-  grouped.sort((a, b) => order(a) - order(b) || b.cellCount - a.cellCount)
-  return grouped
+  if (totalLocal === 0) return []
+
+  const parent = new Int32Array(totalLocal)
+  for (let i = 0; i < totalLocal; i += 1) parent[i] = i
+  const find = (x: number): number => {
+    let curr = x
+    while (parent[curr] !== curr) {
+      parent[curr] = parent[parent[curr]]
+      curr = parent[curr]
+    }
+    return curr
+  }
+  const union = (a: number, b: number): void => {
+    const ra = find(a)
+    const rb = find(b)
+    if (ra !== rb) {
+      if (ra < rb) parent[rb] = ra
+      else parent[ra] = rb
+    }
+  }
+
+  for (let s = 0; s + 1 < orderedStrips.length; s += 1) {
+    const upper = orderedStrips[s]
+    const lower = orderedStrips[s + 1]
+    if (upper.rowEnd + 1 !== lower.rowStart) continue
+    const rowA = upper.rowEnd
+    const rowB = lower.rowStart
+    const upperRowOff = (rowA - upper.rowStart) * cols
+    const fullRowA = rowA * cols
+    const fullRowB = rowB * cols
+    const offA = offsets[s]
+    const offB = offsets[s + 1]
+    for (let col = 0; col < cols; col += 1) {
+      const clsA = cellClasses[fullRowA + col]
+      if (clsA === MODEL_DEVIATION_OK || clsA !== cellClasses[fullRowB + col]) continue
+      const localA = upper.stripLabels[upperRowOff + col]
+      const localB = lower.stripLabels[col]
+      if (localA >= 0 && localB >= 0) {
+        union(offA + localA, offB + localB)
+      }
+    }
+  }
+
+  interface MergedAccumulator {
+    code: number
+    cellCount: number
+    minCol: number
+    maxCol: number
+    minRow: number
+    maxRow: number
+    sumCol: number
+    sumRow: number
+    maxDeviation: number
+    maxCell: number
+    minZ: number
+    maxZ: number
+    votes: Map<number, number>
+    borderVotes: Map<number, number>
+  }
+
+  const mergedByRoot = new Map<number, MergedAccumulator>()
+  const rootToRegionIndex = new Map<number, number>()
+  const addComp = (globalId: number, comp: StripDeviationComponent): void => {
+    const root = find(globalId)
+    let acc = mergedByRoot.get(root)
+    if (!acc) {
+      acc = {
+        code: comp.code,
+        cellCount: 0,
+        minCol: cols,
+        maxCol: -1,
+        minRow: rows,
+        maxRow: -1,
+        sumCol: 0,
+        sumRow: 0,
+        maxDeviation: -1,
+        maxCell: comp.maxCell,
+        minZ: Infinity,
+        maxZ: -Infinity,
+        votes: new Map(),
+        borderVotes: new Map(),
+      }
+      mergedByRoot.set(root, acc)
+    }
+    acc.cellCount += comp.cellCount
+    if (comp.minCol < acc.minCol) acc.minCol = comp.minCol
+    if (comp.maxCol > acc.maxCol) acc.maxCol = comp.maxCol
+    if (comp.minRow < acc.minRow) acc.minRow = comp.minRow
+    if (comp.maxRow > acc.maxRow) acc.maxRow = comp.maxRow
+    acc.sumCol += comp.sumCol
+    acc.sumRow += comp.sumRow
+    if (
+      comp.maxDeviation > acc.maxDeviation
+      || (comp.maxDeviation === acc.maxDeviation && comp.maxCell < acc.maxCell)
+    ) {
+      acc.maxDeviation = comp.maxDeviation
+      acc.maxCell = comp.maxCell
+    }
+    if (comp.minZ < acc.minZ) acc.minZ = comp.minZ
+    if (comp.maxZ > acc.maxZ) acc.maxZ = comp.maxZ
+    for (let i = 0; i < comp.votes.length; i += 1) {
+      const [op, n] = comp.votes[i]
+      acc.votes.set(op, (acc.votes.get(op) ?? 0) + n)
+    }
+    for (let i = 0; i < comp.borderVotes.length; i += 1) {
+      const [op, n] = comp.borderVotes[i]
+      acc.borderVotes.set(op, (acc.borderVotes.get(op) ?? 0) + n)
+    }
+  }
+
+  for (let s = 0; s < orderedStrips.length; s += 1) {
+    const strip = orderedStrips[s]
+    const off = offsets[s]
+    for (let c = 0; c < strip.components.length; c += 1) {
+      addComp(off + c, strip.components[c])
+    }
+  }
+
+  const regions: ModelDeviationRegion[] = []
+  for (const [root, acc] of mergedByRoot.entries()) {
+    rootToRegionIndex.set(root, regions.length)
+    regions.push(componentToRegion(grid, target, cellOperation, operationIds, acc))
+  }
+
+  let label: Int32Array | null = null
+  if (groupReach) {
+    label = new Int32Array(cols * rows).fill(-1)
+    for (let s = 0; s < orderedStrips.length; s += 1) {
+      const strip = orderedStrips[s]
+      const off = offsets[s]
+      const dstOff = strip.rowStart * cols
+      const labels = strip.stripLabels
+      for (let i = 0; i < labels.length; i += 1) {
+        const localId = labels[i]
+        if (localId >= 0) {
+          label[dstOff + i] = rootToRegionIndex.get(find(off + localId)) ?? -1
+        }
+      }
+    }
+  }
+  return finalizeDeviationRegions(regions, label, grid, groupReach)
+}
+
+/**
+ * Strip-partitioned parallel counterpart of {@link modelDeviationRegions}
+ * with 1D boundary seam Union-Find region merging.
+ */
+export async function modelDeviationRegionsTiled(
+  grid: Pick<SimulationGrid, 'topZ' | 'cols' | 'rows' | 'cellSize' | 'originX' | 'originY'>,
+  target: Float32Array,
+  classification: ModelDeviationClassification,
+  cellOperation: Int32Array,
+  operationIds: readonly string[],
+  groupReach?: (operationId: string | null) => number,
+  options: ModelVerifyTiledOptions = {},
+): Promise<ModelDeviationRegion[]> {
+  assertCpuTopZAllocated(grid, 'modelDeviationRegionsTiled')
+  const stripResults = await extractDeviationStripComponentsAsync(
+    {
+      cols: grid.cols,
+      rows: grid.rows,
+      cellSize: grid.cellSize,
+      topZ: grid.topZ,
+      target,
+      cellClasses: classification.cellClasses,
+      deviation: classification.deviation,
+      cellOperation,
+    },
+    options,
+  )
+  return mergeStripDeviationRegionsAtSeams(
+    grid, target, classification.cellClasses, cellOperation, operationIds, stripResults, groupReach,
+  )
+}
+
+/**
+ * Combined parallel strip-tiled model deviation classification + seam-merged
+ * connected-region extraction.
+ */
+export async function computeModelDeviationTiled(
+  grid: Pick<SimulationGrid, 'topZ' | 'cols' | 'rows' | 'cellSize' | 'originX' | 'originY'>,
+  target: Float32Array,
+  allowances: ModelCellAllowances,
+  tolerance: number | ModelDeviationTolerance,
+  cellOperation: Int32Array,
+  operationIds: readonly string[],
+  intendedCeilings?: Float32Array,
+  groupReach?: (operationId: string | null) => number,
+  options: ModelVerifyTiledOptions = {},
+): Promise<{ readonly classification: ModelDeviationClassification; readonly regions: ModelDeviationRegion[] }> {
+  const classification = await classifyModelDeviationTiled(
+    grid, target, allowances, tolerance, intendedCeilings, options,
+  )
+  const regions = await modelDeviationRegionsTiled(
+    grid, target, classification, cellOperation, operationIds, groupReach, options,
+  )
+  return { classification, regions }
 }
 
 /**
@@ -1113,12 +1158,23 @@ export async function verifyAgainstModel(input: VerifyAgainstModelInput): Promis
 
   const grid = createSimulationGrid(view.localProject, modelVerificationGridOptions(view.localProject, input.detailCells))
   const module = await getManifoldModule()
-  const target = rasterModelTargetHeights(module, grid, project, setup)
+  const defaultSource = getDefaultSimulationWorkerSource()
+  const useTiled = input.tiled !== undefined || (defaultSource !== null && grid.cols * grid.rows >= 4096)
+  const baseTiledOptions: ModelVerifyTiledOptions = input.tiled ?? (defaultSource ? { workerSource: defaultSource } : {})
+  const tiledOptions: ModelVerifyTiledOptions = input.signal
+    ? { ...baseTiledOptions, signal: baseTiledOptions.signal ?? input.signal }
+    : baseTiledOptions
+
+  const target = useTiled
+    ? await rasterModelTargetHeightsTiled(module, grid, project, setup, tiledOptions)
+    : rasterModelTargetHeights(module, grid, project, setup)
   if (!target) return unverified('noModel', warnings, operationIds)
   const flatBottomPasses = applyFlatBottomModelTarget(grid, target, view.localProject, view.face, operationIds)
 
   const localItems = items.map((item) => ({ ...item, toolpath: toolpathInSetupFrame(item.toolpath, view.frame) }))
-  const { lastItem } = replayItemsWithRemovalAttribution(grid, localItems)
+  const { lastItem } = useTiled
+    ? await replayItemsWithRemovalAttributionTiled(grid, localItems, tiledOptions)
+    : replayItemsWithRemovalAttribution(grid, localItems)
 
   const floor = modelDeviationToleranceFloor(grid, view.localProject)
   const requested = input.tolerance ?? defaultModelVerticalTolerance(view.localProject.meta.units)
@@ -1150,7 +1206,9 @@ export async function verifyAgainstModel(input: VerifyAgainstModelInput): Promis
     return kind === 'edge_route_inside' || kind === 'edge_route_outside' ? Math.max(radius, item.toolRadius) : radius
   }, 0)
   const tabCeilings = tabIntendedCeilings(grid, view.localProject.tabs ?? [], routeToolRadius)
-  const classification = classifyModelDeviation(grid, target, allowances, tolerance, tabCeilings ?? undefined)
+  const classification = useTiled
+    ? await classifyModelDeviationTiled(grid, target, allowances, tolerance, tabCeilings ?? undefined, tiledOptions)
+    : classifyModelDeviation(grid, target, allowances, tolerance, tabCeilings ?? undefined)
   const swept = cellsSweptByCutter(grid, localItems)
   const scrapCells = releaseScrap(grid, target, classification, lastItem, swept, tolerance.vertical)
   // A region joins its neighbours of the same kind within its operation's tool
@@ -1159,8 +1217,12 @@ export async function verifyAgainstModel(input: VerifyAgainstModelInput): Promis
   for (const item of localItems) {
     toolRadiusByOperation.set(item.operationId, Math.max(toolRadiusByOperation.get(item.operationId) ?? 0, item.toolRadius))
   }
-  const regions = modelDeviationRegions(grid, target, classification, lastItem, operationIds,
-    (operationId) => (operationId === null ? 0 : toolRadiusByOperation.get(operationId) ?? 0))
+  const groupReachFn = (operationId: string | null) => (
+    operationId === null ? 0 : toolRadiusByOperation.get(operationId) ?? 0
+  )
+  const regions = useTiled
+    ? await modelDeviationRegionsTiled(grid, target, classification, lastItem, operationIds, groupReachFn, tiledOptions)
+    : modelDeviationRegions(grid, target, classification, lastItem, operationIds, groupReachFn)
   const summary: ModelDeviationSummary = { gougeCells: 0, intendedLeftoverCells: 0, unintendedLeftoverCells: 0, scrapCells }
   for (const code of classification.cellClasses) {
     if (code === MODEL_DEVIATION_GOUGE) summary.gougeCells += 1

@@ -56,6 +56,7 @@ import {
 import { modelSetupView } from '../../engine/simulation/modelTarget'
 import { finalizeEdgeCrossings, replayItemsIntoGrid } from '../../engine/simulation/replay'
 import type { SimulationGrid, SimulationReplayItem } from '../../engine/simulation/types'
+import { hasInFlightSimulationPoolBatch, releaseSimulationPoolContexts } from '../../engine/simulation/tiledReplay'
 import { toolpathInSetupFrame } from '../../engine/setupFrameProject'
 import { normalizeToolForProject } from '../../engine/toolpaths/geometry'
 import type { ToolpathResult } from '../../engine/toolpaths/types'
@@ -278,81 +279,87 @@ export async function runVerification(input: VerifyRunInput, options: VerifyRunO
   options.onProgress?.(0, total)
   const view = setup.kind === 'around' ? null : flatView(project, setup)
 
-  for (const [index, operation] of input.operations.entries()) {
+  try {
+    for (const [index, operation] of input.operations.entries()) {
+      await yieldNow()
+      if (cancelled()) return null
+      const entry = report(operation)
+      stage.reports.set(operation.id, entry)
+      const toolpath = input.toolpaths.get(operation.id)
+      const internal = toolpath ? internalReplayItem(project, operation, toolpath) : null
+      if (!toolpath || !internal) {
+        markUnverified(entry, [{ code: toolpath ? 'noTool' : 'noToolpath' }])
+        stage.unverifiedOperations.add(operation.id)
+        options.onProgress?.(index + 1, total)
+        continue
+      }
+      if (comparison === 'modelInternal') {
+        stage.items.push(internal)
+      } else {
+        let checked: ReturnType<typeof verifyExportedOperation> | null = null
+        try {
+          checked = verifyExportedOperation({ project, operation, toolpath, definition: definition! })
+        } catch {
+          checked = null
+        }
+        if (!checked) {
+          markUnverified(entry, [{ code: 'postFailed' }])
+          stage.unverifiedOperations.add(operation.id)
+        } else if (comparison === 'modelExported') {
+          stage.items.push(exportedReplayItem(internal, checked.motion))
+          if (checked.motion.status !== 'verified') {
+            markUnverified(entry, motionReasons(checked.motion.reasons))
+            stage.unverifiedOperations.add(operation.id)
+          }
+        } else {
+          stage.items.push(internal)
+          const { parity, motion } = checked
+          entry.verdict = parity.verdict
+          entry.deviationCount = parity.deviationCount
+          if (parity.verdict === 'unverified') {
+            markUnverified(entry, [...(parity.reason ? [{ code: parity.reason }] : []), ...motionReasons(motion.reasons)])
+            stage.unverifiedOperations.add(operation.id)
+          } else if (stockComparison) {
+            stage.exportedItems.push(exportedReplayItem(internal, motion))
+          }
+          entry.findings = parity.deviations.map((deviation, n) => {
+            const local = view?.frame ? canonicalToSetupPoint(deviation.location, view.frame) : deviation.location
+            return {
+              id: `${operation.id}:${n}`,
+              kind: deviation.kind,
+              operationId: operation.id,
+              size: deviation.distance,
+              area: null,
+              at: { x: local.x, y: local.y, z: local.z },
+              bounds: pointBounds(local.x, local.y),
+              ...(deviation.expectedFeed !== undefined ? { expectedFeed: deviation.expectedFeed } : {}),
+              ...(deviation.actualFeed !== undefined ? { actualFeed: deviation.actualFeed } : {}),
+              ...(deviation.inverseTime !== undefined ? { inverseTime: deviation.inverseTime } : {}),
+            }
+          })
+        }
+      }
+      options.onProgress?.(index + 1, total)
+    }
+
     await yieldNow()
     if (cancelled()) return null
-    const entry = report(operation)
-    stage.reports.set(operation.id, entry)
-    const toolpath = input.toolpaths.get(operation.id)
-    const internal = toolpath ? internalReplayItem(project, operation, toolpath) : null
-    if (!toolpath || !internal) {
-      markUnverified(entry, [{ code: toolpath ? 'noTool' : 'noToolpath' }])
-      stage.unverifiedOperations.add(operation.id)
-      options.onProgress?.(index + 1, total)
-      continue
-    }
-    if (comparison === 'modelInternal') {
-      stage.items.push(internal)
+    let result: VerifyRunResult | null
+    if (stockComparison && view && stage.unverifiedOperations.size === 0) {
+      result = await pairedStock(input, stage, view, yieldNow, options.signal)
+    } else if (comparison === 'internalExported') {
+      result = await internalStock(input, stage, view, yieldNow, cancelled)
+      if (result && stockComparison) result.stockComparison = 'unavailable'
     } else {
-      let checked: ReturnType<typeof verifyExportedOperation> | null = null
-      try {
-        checked = verifyExportedOperation({ project, operation, toolpath, definition: definition! })
-      } catch {
-        checked = null
-      }
-      if (!checked) {
-        markUnverified(entry, [{ code: 'postFailed' }])
-        stage.unverifiedOperations.add(operation.id)
-      } else if (comparison === 'modelExported') {
-        stage.items.push(exportedReplayItem(internal, checked.motion))
-        if (checked.motion.status !== 'verified') {
-          markUnverified(entry, motionReasons(checked.motion.reasons))
-          stage.unverifiedOperations.add(operation.id)
-        }
-      } else {
-        stage.items.push(internal)
-        const { parity, motion } = checked
-        entry.verdict = parity.verdict
-        entry.deviationCount = parity.deviationCount
-        if (parity.verdict === 'unverified') {
-          markUnverified(entry, [...(parity.reason ? [{ code: parity.reason }] : []), ...motionReasons(motion.reasons)])
-          stage.unverifiedOperations.add(operation.id)
-        } else if (stockComparison) {
-          stage.exportedItems.push(exportedReplayItem(internal, motion))
-        }
-        entry.findings = parity.deviations.map((deviation, n) => {
-          const local = view?.frame ? canonicalToSetupPoint(deviation.location, view.frame) : deviation.location
-          return {
-            id: `${operation.id}:${n}`,
-            kind: deviation.kind,
-            operationId: operation.id,
-            size: deviation.distance,
-            area: null,
-            at: { x: local.x, y: local.y, z: local.z },
-            bounds: pointBounds(local.x, local.y),
-            ...(deviation.expectedFeed !== undefined ? { expectedFeed: deviation.expectedFeed } : {}),
-            ...(deviation.actualFeed !== undefined ? { actualFeed: deviation.actualFeed } : {}),
-            ...(deviation.inverseTime !== undefined ? { inverseTime: deviation.inverseTime } : {}),
-          }
-        })
-      }
+      result = await modelComparison(input, stage, options.signal)
     }
-    options.onProgress?.(index + 1, total)
+    if (result) options.onProgress?.(total, total)
+    return result
+  } finally {
+    if (!hasInFlightSimulationPoolBatch()) {
+      releaseSimulationPoolContexts()
+    }
   }
-
-  await yieldNow()
-  if (cancelled()) return null
-  let result: VerifyRunResult | null
-  if (stockComparison && view && stage.unverifiedOperations.size === 0) {
-    result = await pairedStock(input, stage, view, yieldNow, options.signal)
-  } else if (comparison === 'internalExported') {
-    result = await internalStock(input, stage, view, yieldNow, cancelled)
-    if (result && stockComparison) result.stockComparison = 'unavailable'
-  } else {
-    result = await modelComparison(input, stage)
-  }
-  if (result) options.onProgress?.(total, total)
-  return result
 }
 
 /** Regions smaller than this many cells are not listed: at the grid's resolution they are noise. */
@@ -406,7 +413,7 @@ export function modelFindings(regions: readonly ModelDeviationRegion[]): VerifyF
   return [...findings, ...intended.values()]
 }
 
-async function modelComparison(input: VerifyRunInput, stage: Stage): Promise<VerifyRunResult> {
+async function modelComparison(input: VerifyRunInput, stage: Stage, signal?: AbortSignal): Promise<VerifyRunResult> {
   const { request, setup } = input
   if (stage.items.length === 0) return unverifiedRun(input, { code: 'noOperations' }, stage.reports)
   const model = await verifyAgainstModel({
@@ -415,6 +422,7 @@ async function modelComparison(input: VerifyRunInput, stage: Stage): Promise<Ver
     setup,
     detailCells: request.detailCells,
     ...(request.tolerance != null ? { tolerance: request.tolerance } : {}),
+    ...(signal ? { signal } : {}),
   })
   if (model.status === 'unverified') return unverifiedRun(input, { code: model.reason }, stage.reports)
 
