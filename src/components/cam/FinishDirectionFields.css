@@ -20,8 +20,7 @@
 
 @media (pointer: coarse) {
   .finish-direction-fields .properties-field select,
-  .finish-direction-fields .properties-field button,
-  .finish-direction-fields .properties-check input[type="checkbox"] {
+  .finish-direction-fields .properties-field button {
     min-height: 44px;
     min-width: 44px;
   }

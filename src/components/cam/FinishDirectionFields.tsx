@@ -60,24 +60,12 @@ export function FinishCutDirectionField({ operation, onPatch }: FinishCutDirecti
 }
 
 interface FinishParallelUphillSplitFieldProps {
-  operation: Pick<Operation, 'finishParallelUphillSplit'>
-  onPatch: (patch: Partial<Operation>) => void
+  operation?: Pick<Operation, 'finishParallelUphillSplit'>
+  onPatch?: (patch: Partial<Operation>) => void
 }
 
-export function FinishParallelUphillSplitField({ operation, onPatch }: FinishParallelUphillSplitFieldProps) {
-  return (
-    <div className="finish-direction-fields">
-      <label
-        className="properties-check"
-        title={camT('cam.operation.finishParallelUphillSplitTooltip')}
-      >
-        <input
-          type="checkbox"
-          checked={operation.finishParallelUphillSplit ?? false}
-          onChange={(event) => onPatch({ finishParallelUphillSplit: event.target.checked })}
-        />
-        <span>{camT('cam.operation.finishParallelUphillSplit')}</span>
-      </label>
-    </div>
-  )
+/** Deprecated no-op stub kept until Post-Wave 2 removes CAMPanel wiring. */
+export function FinishParallelUphillSplitField(props: FinishParallelUphillSplitFieldProps): null {
+  void props
+  return null
 }

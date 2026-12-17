@@ -572,8 +572,7 @@ function usesExplicitParallelFinishDirection(operation: Operation): boolean {
   return operation.kind === 'finish_surface'
     && (!operation.pocketPattern || operation.pocketPattern === 'parallel')
     && (operation.cutDirection === 'conventional'
-      || operation.cutDirection === 'climb'
-      || operation.finishParallelUphillSplit === true)
+      || operation.cutDirection === 'climb')
 }
 
 /**
@@ -643,13 +642,14 @@ export function decodeProjectFormat(
   const savedOperations = input.operations
   const owners = new Map(savedOperations.map((operation) => [operation.id, operation]))
   const operations = savedOperations.map((operation) => {
-    const { linkedPassToolRef, bowlTrayToolState, pointRoundoverToolState, taperedBallToolState, numberedToolState, flatBottomVCarveEnabled, flatBottomVCarve, ...rest } = operation as typeof operation & {
+    const { linkedPassToolRef, bowlTrayToolState, pointRoundoverToolState, taperedBallToolState, numberedToolState, flatBottomVCarveEnabled, flatBottomVCarve, finishParallelUphillSplit, ...rest } = operation as typeof operation & {
       linkedPassToolRef?: unknown
       bowlTrayToolState?: unknown
       pointRoundoverToolState?: unknown
       taperedBallToolState?: unknown
       flatBottomVCarveEnabled?: unknown
       numberedToolState?: unknown
+      finishParallelUphillSplit?: unknown
     }
     if ('chainLink' in operation && (!isRecord(operation.chainLink)
       || typeof operation.chainLink.rootId !== 'string'

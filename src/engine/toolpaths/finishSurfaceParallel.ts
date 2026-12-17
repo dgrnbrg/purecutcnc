@@ -48,7 +48,6 @@ import { effectiveToolTipRadius, taperedBallSurfaceOffset, type TaperedBallProfi
 import { convertLength } from '../../utils/units'
 import {
   emitParallelSurfaceMoves,
-  isUphillFinishTool,
   planParallelSurfaceRuns,
   type ParallelScanlineRun,
 } from './surfaceDirectionPlanner'
@@ -1984,8 +1983,7 @@ export function generateFinishSurfaceParallel(
   )
   const angleDeg = operation.pocketAngle ?? 0
   const direction = operation.cutDirection ?? 'either'
-  const uphillSplit = operation.finishParallelUphillSplit === true && isUphillFinishTool(tool)
-  const useDirectionPlanner = uphillSplit || direction !== 'either'
+  const useDirectionPlanner = direction !== 'either'
   const uphillLinkClearance = convertLength(0.5, 'mm', project.meta.units)
   // Issue #712: this strategy never read the field, so the value was stored,
   // shown in the panel, and silently dropped.
@@ -2196,11 +2194,7 @@ export function generateFinishSurfaceParallel(
     const plannedRuns = planParallelSurfaceRuns(scanlines, {
       angleDeg,
       stepoverDistance: rowGapDistance,
-      cellSize: heightMapCellSize,
-      tipRadius,
-      tool,
       direction,
-      uphillSplit,
     })
     if (hasVisibleTabs || hasMultipleSubtractSteps) {
       for (const run of plannedRuns) {

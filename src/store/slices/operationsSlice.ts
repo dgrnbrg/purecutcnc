@@ -313,8 +313,7 @@ export function createOperationsSlice(
           operation.kind === 'finish_surface'
           && (!operation.pocketPattern || operation.pocketPattern === 'parallel')
           && (operation.cutDirection === 'conventional'
-            || operation.cutDirection === 'climb'
-            || operation.finishParallelUphillSplit === true)
+            || operation.cutDirection === 'climb')
         ))
         const [curMaj, curMin] = parseProjectVersion(nextProject.version)
         const bumpedProject: Project = usesExplicitParallelDirection && (curMaj < 3 || (curMaj === 3 && curMin < 7))

@@ -34,20 +34,15 @@ import type { RetainedMaterialCheck } from './retainedMaterial'
 import {
   classifyCutDirectionYDown,
   contourMeanZ,
-  crestOverlapDistance,
   crossProductYDown,
   emitParallelSurfaceMoves,
   isUphillFinishTool,
-  isUphillSplitTrigger,
-  macroCrestProminenceThreshold,
   orientContourByUncutAdvanceYDown,
   planBottomToTopContours,
   planParallelSurfaceRuns,
   rotateClosedContourToNearestPoint,
   scanlineStepSignForDirection,
   scanlineTravelSignForDirection,
-  splitParallelScanlineRun,
-  type ParallelFlankRun,
   type ParallelScanlineRun,
   type SurfaceContourInput,
 } from './surfaceDirectionPlanner'
@@ -284,134 +279,68 @@ test('Y-down Climb/Conventional cross-product and scanline sign helpers', () => 
   assert.equal(isUphillFinishTool({ type: 'v_bit' }), false)
 })
 
-test('Macro-crest prominence and 12-deg dead-tip thresholds reject gentle domes and micro-ripples', () => {
-  const cellSize = 0.2
-  const rTip = 2.0 // max(2*0.2, 0.25*2.0) = 0.50
-  assert.equal(macroCrestProminenceThreshold(cellSize, rTip), 0.5)
-  assert.equal(crestOverlapDistance(rTip), 0.5)
-
-  // 8° flank (< 12° dead-tip angle) never triggers crest split even with huge prominence
-  const slope8 = Math.tan((8 * Math.PI) / 180)
-  assert.equal(isUphillSplitTrigger(5.0, slope8, slope8, cellSize, rTip, { type: 'ball_endmill' }), false)
-
-  // 20° flank (>= 12°) with prominence <= 0.50 never triggers split
-  const slope20 = Math.tan((20 * Math.PI) / 180)
-  assert.equal(isUphillSplitTrigger(0.49, slope20, slope20, cellSize, rTip, { type: 'ball_endmill' }), false)
-  assert.equal(isUphillSplitTrigger(0.51, slope20, slope20, cellSize, rTip, { type: 'ball_endmill' }), true)
-
-  // Scanline on 8° dome stays unsplit
-  const gentlePts: ToolpathPoint[] = []
-  for (let x = -20; x <= 20; x += 0.5) {
-    gentlePts.push({ x, y: 0, z: Math.max(0, 3 - Math.abs(x) * slope8) })
-  }
-  const gentleFlanks = splitParallelScanlineRun(
-    { rotY: 0, points: gentlePts },
-    { cellSize, tipRadius: rTip, tool: { type: 'ball_endmill' }, uphillSplit: true },
-  )
-  assert.equal(gentleFlanks.length, 1, '8-deg dome must remain a single continuous run')
-
-  // Scanline with micro-ripple (0.3 mm <= 0.5 mm prominence) stays unsplit
-  const ripplePts: ToolpathPoint[] = []
-  for (let x = -10; x <= 10; x += 0.25) {
-    ripplePts.push({ x, y: 0, z: Math.max(0, 0.3 - Math.abs(x) * 0.5) })
-  }
-  const rippleFlanks = splitParallelScanlineRun(
-    { rotY: 0, points: ripplePts },
-    { cellSize, tipRadius: rTip, tool: { type: 'ball_endmill' }, uphillSplit: true },
-  )
-  assert.equal(rippleFlanks.length, 1, 'micro-ripple below prominence threshold must not split')
-
-  // Default continuous Parallel (uphillSplit: false, direction: 'either') leaves scanline untouched
-  const sharpPts: ToolpathPoint[] = [
-    { x: -10, y: 0, z: 0 },
-    { x: 0, y: 0, z: 6 },
-    { x: 10, y: 0, z: 0 },
-  ]
-  const legacyRuns = planParallelSurfaceRuns(
-    [{ rotY: 0, points: sharpPts }],
-    {
-      stepoverDistance: 0.5,
-      cellSize,
-      tipRadius: rTip,
-      direction: 'either',
-      uphillSplit: false,
-    },
-  )
-  assert.equal(legacyRuns.length, 1)
-  assert.equal(legacyRuns[0].points.length, 3)
-  assert.equal(legacyRuns[0].crestSplitCount, 0)
-})
-
-test('Multi-crest wave splits at crests & valleys, adds 0.25*r_tip crest overlap, and partitions +rotX/-rotX flanks', () => {
-  const cellSize = 0.2
-  const rTip = 2.0
-  // Wave: (-20,0) -> (-10,6) -> (0,0) -> (10,6) -> (20,0) (31 deg flanks)
+test('Parallel scanline planner keeps runs unsplit and orders Climb/Conventional strips cleanly', () => {
   const sampleWave = (x: number): number => {
     if (x < -10) return (x + 20) * 0.6
     if (x < 0) return (-x) * 0.6
     if (x < 10) return x * 0.6
     return (20 - x) * 0.6
   }
-  const scanlines = buildRotatedRidgeScanlines(sampleWave, 0, -20, 20, 0.25, -2, 2, 1)
+  const scanlines = buildRotatedRidgeScanlines(sampleWave, 0, -20, 20, 0.5, -2, 2, 1)
+
+  // 'either' leaves scanlines unsplit in original order
+  const eitherRuns = planParallelSurfaceRuns(scanlines, {
+    angleDeg: 0,
+    stepoverDistance: 1,
+    direction: 'either',
+  })
+  assert.equal(eitherRuns.length, scanlines.length)
+  assert.deepEqual(eitherRuns.map((r) => r.rotY), [-2, -1, 0, 1, 2])
+
+  // 'climb' orients all unsplit runs along +rotX and steps -rotY
   const climbRuns = planParallelSurfaceRuns(scanlines, {
     angleDeg: 0,
     stepoverDistance: 1,
-    cellSize,
-    tipRadius: rTip,
-    tool: { type: 'tapered_ball_endmill' },
     direction: 'climb',
-    uphillSplit: true,
   })
+  assert.equal(climbRuns.length, scanlines.length)
+  assert.ok(climbRuns.every((r) => r.travelSign === 1))
+  assert.deepEqual(climbRuns.map((r) => r.rotY), [2, 1, 0, -1, -2])
 
-  // 5 scanlines * 4 flanks/scanline = 20 runs
-  assert.equal(climbRuns.length, 20)
-  // Partitioned: all +rotX strips before all -rotX strips
-  const firstNegIdx = climbRuns.findIndex((r) => r.travelSign === -1)
-  assert.ok(firstNegIdx > 0)
-  assert.ok(climbRuns.slice(0, firstNegIdx).every((r) => r.travelSign === 1))
-  assert.ok(climbRuns.slice(firstNegIdx).every((r) => r.travelSign === -1))
+  // 'conventional' orients all unsplit runs along +rotX and steps +rotY
+  const convRuns = planParallelSurfaceRuns(scanlines, {
+    angleDeg: 0,
+    stepoverDistance: 1,
+    direction: 'conventional',
+  })
+  assert.equal(convRuns.length, scanlines.length)
+  assert.ok(convRuns.every((r) => r.travelSign === 1))
+  assert.deepEqual(convRuns.map((r) => r.rotY), [-2, -1, 0, 1, 2])
 
-  // Within each +rotX strip, rotY strictly descends (-rotY Climb); within -rotX, rotY strictly ascends (+rotY Climb)
-  const strips = new Map<number, ParallelFlankRun[]>()
-  for (const run of climbRuns) {
-    const arr = strips.get(run.stripId) ?? []
-    arr.push(run)
-    strips.set(run.stripId, arr)
-  }
-  assert.equal(strips.size, 4, 'two ridges yield 2 +rotX strips and 2 -rotX strips')
-  for (const stripRuns of strips.values()) {
-    assert.equal(stripRuns.length, 5)
-    for (let i = 1; i < stripRuns.length; i += 1) {
-      if (stripRuns[i].travelSign === 1) {
-        assert.ok(stripRuns[i].rotY < stripRuns[i - 1].rotY, '+rotX Climb strip must step in -rotY')
-      } else {
-        assert.ok(stripRuns[i].rotY > stripRuns[i - 1].rotY, '-rotX Climb strip must step in +rotY')
-      }
-    }
-  }
-
-  // Zero downhill moves inside every flank run + 0.25*r_tip crest overlap
-  for (const run of climbRuns) {
-    for (let i = 1; i < run.points.length; i += 1) {
-      const dz = run.points[i].z - run.points[i - 1].z
-      assert.ok(dz >= -1e-9, `unexpected downhill dz=${dz}`)
-    }
-  }
+  // Disjoint X-intervals on the same rotY stay grouped in contiguous strips
+  const splitLobes: ParallelScanlineRun[] = [
+    { rotY: 0, points: [{ x: -10, y: 0, z: 0 }, { x: -5, y: 0, z: 0 }] },
+    { rotY: 0, points: [{ x: 5, y: 0, z: 0 }, { x: 10, y: 0, z: 0 }] },
+    { rotY: 1, points: [{ x: -10, y: 1, z: 0 }, { x: -5, y: 1, z: 0 }] },
+    { rotY: 1, points: [{ x: 5, y: 1, z: 0 }, { x: 10, y: 1, z: 0 }] },
+  ]
+  const lobeClimb = planParallelSurfaceRuns(splitLobes, {
+    angleDeg: 0,
+    stepoverDistance: 1,
+    direction: 'climb',
+  })
+  assert.deepEqual(lobeClimb.map((r) => r.stripId), [0, 0, 1, 1])
+  assert.deepEqual(lobeClimb.map((r) => r.rotY), [1, 0, 1, 0])
 })
 
 test('Micro-clearance liftedLink linking uses zero Safe-Z retracts on open ridges and falls back when blocked', () => {
   const cellSize = 0.2
-  const rTip = 2.0
   const ridgeZ = (x: number): number => Math.max(0, 6 - Math.abs(x) * 0.6)
   const scanlines = buildRotatedRidgeScanlines(ridgeZ, 0, -10, 10, 0.25, -2, 2, 1)
   const runs = planParallelSurfaceRuns(scanlines, {
     angleDeg: 0,
     stepoverDistance: 1,
-    cellSize,
-    tipRadius: rTip,
-    tool: { type: 'ball_endmill' },
     direction: 'climb',
-    uphillSplit: true,
   })
 
   const openResult = emitParallelSurfaceMoves(runs, {
@@ -612,7 +541,7 @@ function extractParallelOracleScanlineVectors(
   return out
 }
 
-test('Machine-Space Y-Up Post-Processed G-Code Oracle: Parallel Climb/Conventional, 0% downhill, and crest overlap', () => {
+test('Machine-Space Y-Up Post-Processed G-Code Oracle: Parallel Climb/Conventional', () => {
   const machine = testMachineDefinition()
   const tools = [makeBallTool('ball-4', 4), makeTaperedBallTool('tbn-1')]
   const angles = [0, 35]
@@ -621,8 +550,6 @@ test('Machine-Space Y-Up Post-Processed G-Code Oracle: Parallel Climb/Convention
   const microClearance = 0.6
 
   for (const tool of tools) {
-    const rTip = tool.type === 'tapered_ball_endmill' ? (tool.tipRadius ?? 0.79375) : tool.diameter / 2
-    const overlapDist = crestOverlapDistance(rTip)
     const project = makeFixtureProject(tool)
     const normalizedTool = normalizeToolForProject(tool, project)
 
@@ -642,11 +569,7 @@ test('Machine-Space Y-Up Post-Processed G-Code Oracle: Parallel Climb/Convention
         const planned = planParallelSurfaceRuns(scanlines, {
           angleDeg,
           stepoverDistance: 1.0,
-          cellSize,
-          tipRadius: rTip,
-          tool,
           direction,
-          uphillSplit: true,
         })
         const emitted = emitParallelSurfaceMoves(planned, {
           surfaceTipZ: (x, y) => ridgeZ(x * cosNeg - y * sinNeg),
@@ -673,21 +596,11 @@ test('Machine-Space Y-Up Post-Processed G-Code Oracle: Parallel Climb/Convention
 
         const gMoves = parseGCodeMovesYUp(posted.gcode)
         const flankVecs = extractParallelOracleScanlineVectors(gMoves, angleDeg, isFlankMove)
-        let posFlankMaxRotX = Number.NEGATIVE_INFINITY
-        let negFlankMinRotX = Number.POSITIVE_INFINITY
 
         for (const fv of flankVecs) {
           const dxM = fv.gm.to.x - fv.gm.from.x
           const dyM = fv.gm.to.y - fv.gm.from.y
-          const dz = fv.gm.to.z - fv.gm.from.z
           const xyLen = Math.hypot(dxM, dyM)
-
-          // 0% downhill moves on sloped ridges when uphill crest-split is active
-          assert.ok(
-            dz >= -1e-6,
-            `${tool.type} angle=${angleDeg} ${direction}: downhill G1 move dz=${dz} from ${JSON.stringify(fv.gm.from)} to ${JSON.stringify(fv.gm.to)}`,
-          )
-
           const vmX = dxM / xyLen
           const vmY = dyM / xyLen
           const crossMachine = vmX * fv.uyM - vmY * fv.uxM
@@ -697,24 +610,9 @@ test('Machine-Space Y-Up Post-Processed G-Code Oracle: Parallel Climb/Convention
           } else {
             assert.ok(crossMachine < 0, `Conventional G1 must have v_m x u_m < 0, got ${crossMachine}`)
           }
-
-          // Track flank crest reach to confirm zero uncut crest sliver (0.25 * r_tip overlap)
-          if (fv.travelSign === 1) {
-            posFlankMaxRotX = Math.max(posFlankMaxRotX, fv.toRotX)
-          } else {
-            negFlankMinRotX = Math.min(negFlankMinRotX, fv.toRotX)
-          }
         }
 
         assert.ok(flankVecs.length > 10, 'expected non-vacuous G1 cutting vectors')
-        assert.ok(
-          posFlankMaxRotX >= overlapDist - 1e-3,
-          `+rotX flank must overlap crest by >= ${overlapDist}, reached ${posFlankMaxRotX}`,
-        )
-        assert.ok(
-          negFlankMinRotX <= -overlapDist + 1e-3,
-          `-rotX flank must overlap crest by <= ${-overlapDist}, reached ${negFlankMinRotX}`,
-        )
       }
 
       // Mutation proof: flipping the Y-down cross-product sign (planning opposite sense)
@@ -722,11 +620,7 @@ test('Machine-Space Y-Up Post-Processed G-Code Oracle: Parallel Climb/Convention
       const plannedMutant = planParallelSurfaceRuns(scanlines, {
         angleDeg,
         stepoverDistance: 1.0,
-        cellSize,
-        tipRadius: rTip,
-        tool,
         direction: 'conventional',
-        uphillSplit: true,
       })
       const emittedMutant = emitParallelSurfaceMoves(plannedMutant, {
         surfaceTipZ: (x, y) => ridgeZ(x * cosNeg - y * sinNeg),
@@ -1032,59 +926,56 @@ test('End-to-end finishSurfaceConstantScallop orders bowl contours bottom-to-top
   }
 })
 
-test('End-to-end finishSurfaceParallel: byte-identical continuous default & uphillSplit Y-up G-code oracle', () => {
+test('End-to-end finishSurfaceParallel: byte-identical continuous default & Climb/Conventional Y-up G-code oracle', () => {
   const ridgeZ = (x: number): number => Math.max(1, 9 - Math.abs(x - 15) * Math.tan((35 * Math.PI) / 180))
   const ridgeMesh = slopeTestMesh((x) => ridgeZ(x), 30, 20, 0.25)
   const machine = testMachineDefinition()
 
   for (const tool of [makeBallTool('ball-ridge', 4), makeTaperedBallTool('tbn-ridge')]) {
     const rTip = tool.type === 'tapered_ball_endmill' ? (tool.tipRadius ?? 0.79375) : tool.diameter / 2
-    const overlapDist = crestOverlapDistance(rTip)
     const { project, operation } = surfaceTestProject(ridgeMesh, tool.diameter)
     project.origin = { ...project.origin, x: 0, y: 0, z: 0 }
     project.tools = [{ ...tool, id: project.tools[0].id }]
     const normalizedTool = normalizeToolForProject(project.tools[0], project)
     const safeZ = getOperationSafeZ(project)
 
-    // 1. Default cutDirection: 'either' + finishParallelUphillSplit omitted vs false => byte-identical
+    // 1. Default cutDirection: 'either' vs undefined => byte-identical
     const opDefault: Operation = {
       ...operation,
       pocketPattern: 'parallel',
       pocketAngle: 0,
       stepover: 0.25,
       cutDirection: 'either',
-      finishParallelUphillSplit: undefined,
     }
-    const opExplicitFalse: Operation = {
+    const opUndefinedDir: Operation = {
       ...opDefault,
-      finishParallelUphillSplit: false,
+      cutDirection: undefined,
     }
     const resDefault = generateFinishSurfaceToolpath({ ...project, operations: [opDefault] }, opDefault)
-    const resFalse = generateFinishSurfaceToolpath({ ...project, operations: [opExplicitFalse] }, opExplicitFalse)
-    assert.deepEqual(resFalse.moves, resDefault.moves, 'finishParallelUphillSplit=false must be byte-identical to omitted')
-    assert.deepEqual(resFalse.stepLevels, resDefault.stepLevels)
-    assert.deepEqual(resFalse.warnings, resDefault.warnings)
+    const resUndefined = generateFinishSurfaceToolpath({ ...project, operations: [opUndefinedDir] }, opUndefinedDir)
+    assert.deepEqual(resUndefined.moves, resDefault.moves, 'cutDirection=undefined must be byte-identical to either')
+    assert.deepEqual(resUndefined.stepLevels, resDefault.stepLevels)
+    assert.deepEqual(resUndefined.warnings, resDefault.warnings)
 
-    // 2. Opt-in finishParallelUphillSplit: true honors Climb/Conventional with 0% downhill & lifted links
+    // 2. Unidirectional Climb/Conventional honors Y-up G-code oracle & lifted links
     for (const direction of ['climb', 'conventional'] as const) {
-      const opUphill: Operation = {
+      const opDirected: Operation = {
         ...opDefault,
         cutDirection: direction,
-        finishParallelUphillSplit: true,
       }
-      const resUphill = generateFinishSurfaceToolpath({ ...project, operations: [opUphill] }, opUphill)
-      const safeRetracts = countSafeRetracts(resUphill.moves, safeZ)
-      assert.equal(safeRetracts, 1, `${tool.type} ${direction} uphillSplit must emit only final Safe-Z retract, got ${safeRetracts}`)
-      const liftedCount = resUphill.moves.filter((m) => m.source === LIFTED_LINK_SOURCE).length
-      assert.ok(liftedCount > 0, `${tool.type} ${direction} uphillSplit must use micro-clearance liftedLink moves`)
+      const resDirected = generateFinishSurfaceToolpath({ ...project, operations: [opDirected] }, opDirected)
+      const safeRetracts = countSafeRetracts(resDirected.moves, safeZ)
+      assert.equal(safeRetracts, 1, `${tool.type} ${direction} must emit only final Safe-Z retract, got ${safeRetracts}`)
+      const liftedCount = resDirected.moves.filter((m) => m.source === LIFTED_LINK_SOURCE).length
+      assert.ok(liftedCount > 0, `${tool.type} ${direction} must use micro-clearance liftedLink moves`)
 
       const posted = runPostProcessor({
         project,
         definition: machine,
         operations: [{
-          operation: opUphill,
+          operation: opDirected,
           tool: normalizedTool,
-          toolpath: { ...resUphill, operationId: opUphill.id },
+          toolpath: { ...resDirected, operationId: opDirected.id },
         }],
         options: { emitToolChanges: false, emitCoolant: false },
       })
@@ -1103,40 +994,20 @@ test('End-to-end finishSurfaceParallel: byte-identical continuous default & uphi
           && Math.max(gm.from.x, gm.to.x) <= 25
         ),
       )
-      let posFlankMaxX = Number.NEGATIVE_INFINITY
-      let negFlankMinX = Number.POSITIVE_INFINITY
 
       for (const fv of flankVecs) {
         const dxM = fv.gm.to.x - fv.gm.from.x
         const dyM = fv.gm.to.y - fv.gm.from.y
-        const dz = fv.gm.to.z - fv.gm.from.z
         const xyLen = Math.hypot(dxM, dyM)
-
-        assert.ok(
-          dz >= -1e-6,
-          `${tool.type} ${direction}: downhill flank G1 move dz=${dz} at x=${fv.gm.from.x}->${fv.gm.to.x}`,
-        )
-
         const crossMachine = (dxM / xyLen) * fv.uyM - (dyM / xyLen) * fv.uxM
         if (direction === 'climb') {
           assert.ok(crossMachine > 0, `End-to-end Climb G1 must have v_m x u_m > 0, got ${crossMachine}`)
         } else {
           assert.ok(crossMachine < 0, `End-to-end Conventional G1 must have v_m x u_m < 0, got ${crossMachine}`)
         }
-
-        if (fv.travelSign === 1) posFlankMaxX = Math.max(posFlankMaxX, fv.gm.to.x)
-        else negFlankMinX = Math.min(negFlankMinX, fv.gm.to.x)
       }
 
       assert.ok(flankVecs.length > 20, `${tool.type} ${direction}: expected non-vacuous sloped flank G1 vectors`)
-      assert.ok(
-        posFlankMaxX >= 15 + overlapDist - 0.35,
-        `${tool.type} ${direction}: +rotX flank must overlap ridge crest (>= ${(15 + overlapDist - 0.35).toFixed(2)}), got ${posFlankMaxX.toFixed(2)}`,
-      )
-      assert.ok(
-        negFlankMinX <= 15 - overlapDist + 0.35,
-        `${tool.type} ${direction}: -rotX flank must overlap ridge crest (<= ${(15 - overlapDist + 0.35).toFixed(2)}), got ${negFlankMinX.toFixed(2)}`,
-      )
     }
   }
 })

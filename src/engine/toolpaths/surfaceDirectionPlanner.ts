@@ -15,8 +15,8 @@
  */
 
 /**
- * 3D surface finish cut-direction planning, zero-retract bottom-to-top contour
- * ordering, and opt-in macro-crest uphill partitioning (`[S6]`).
+ * 3D surface finish cut-direction planning and zero-retract bottom-to-top
+ * contour ordering (`[S6]`).
  *
  * Authoritative PureCutCNC Y-down convention (Contract 01 §3):
  *   Project space has +X right, +Y down, +Z up; post-processing maps Y_m = -Y_p
@@ -27,7 +27,6 @@
  *     cross > 0  =>  Conventional (machine Y-up: v_m x u_m < 0)
  */
 
-import { toolDeadTipAngleDeg } from '../../taperedBallGeometry'
 import type { Point, Tool } from '../../types/project'
 import { appendAll } from './appendAll'
 import { buildLiftedLink, liftedLinkMoves } from './liftedLink'
@@ -71,27 +70,17 @@ export interface ParallelScanlineRun {
   readonly points: readonly ToolpathPoint[]
 }
 
-export interface ParallelFlankRun {
+export interface ParallelPlannedRun {
   readonly rotY: number
   readonly points: ToolpathPoint[]
   readonly travelSign: 1 | -1
   readonly rotXMin: number
   readonly rotXMax: number
   readonly stripId: number
-  readonly crestSplitCount: number
 }
 
-export interface SplitScanlineOptions {
+export interface ParallelSurfacePlanOptions {
   readonly angleDeg?: number
-  readonly cellSize: number
-  readonly tipRadius: number
-  readonly tool?: { readonly type?: Tool['type'] | string }
-  readonly direction?: SurfaceCutDirection
-  readonly uphillSplit: boolean
-  readonly overlapRatio?: number
-}
-
-export interface ParallelSurfacePlanOptions extends SplitScanlineOptions {
   readonly stepoverDistance: number
   readonly direction: SurfaceCutDirection
 }
@@ -116,7 +105,6 @@ export interface ParallelEmitMovesResult {
 }
 
 const DEFAULT_TIE_EPSILON = 1e-7
-const DEFAULT_CREST_OVERLAP_RATIO = 0.25
 const DEFAULT_LINK_CLEARANCE = 0.5
 const VECTOR_EPSILON = 1e-12
 
@@ -189,25 +177,16 @@ export function scanlineTravelSignForDirection(
   return stepSign
 }
 
+function pointsCloseXY(a: Point, b: Point): boolean {
+  return Math.abs(a.x - b.x) <= 1e-9 && Math.abs(a.y - b.y) <= 1e-9
+}
+
 function pointsClose3D(a: ToolpathPoint, b: ToolpathPoint): boolean {
-  return Math.abs(a.x - b.x) <= 1e-9 && Math.abs(a.y - b.y) <= 1e-9 && Math.abs(a.z - b.z) <= 1e-9
+  return pointsCloseXY(a, b) && Math.abs(a.z - b.z) <= 1e-9
 }
 
 export function contourMeanZ(points: readonly ToolpathPoint[], closed = true): number {
-  if (points.length === 0) return 0
-  const end = closed && points.length > 1 && pointsClose3D(points[0], points[points.length - 1])
-    ? points.length - 1
-    : points.length
-  let sum = 0
-  let count = 0
-  for (let i = 0; i < end; i += 1) {
-    const z = points[i].z
-    if (Number.isFinite(z)) {
-      sum += z
-      count += 1
-    }
-  }
-  return count > 0 ? sum / count : 0
+  return contourZStats(points, closed).meanZ
 }
 
 function contourZStats(
@@ -276,10 +255,6 @@ export function orientContourByUncutAdvanceYDown<T extends Point>(
     (direction === 'climb' && weightedCross > 0)
     || (direction === 'conventional' && weightedCross < 0)
   return needsReverse ? copy.reverse() : copy
-}
-
-function pointsCloseXY(a: Point, b: Point): boolean {
-  return Math.abs(a.x - b.x) <= 1e-9 && Math.abs(a.y - b.y) <= 1e-9
 }
 
 /**
@@ -360,407 +335,13 @@ export function planBottomToTopContours<T>(
   })
 }
 
-/**
- * Macro-crest prominence threshold for Parallel uphill crest-splitting:
- * `Math.max(2 * cellSize, 0.25 * r_tip)`.
- */
-export function macroCrestProminenceThreshold(cellSize: number, tipRadius: number): number {
-  return Math.max(2 * Math.max(0, cellSize), 0.25 * Math.max(0, tipRadius))
-}
-
-/**
- * Crest overlap distance added past a macro-crest apex (`0.25 * r_tip`).
- */
-export function crestOverlapDistance(tipRadius: number): number {
-  return DEFAULT_CREST_OVERLAP_RATIO * Math.max(0, tipRadius)
-}
-
-/**
- * Check whether a candidate crest meets both the prominence threshold and the
- * `toolDeadTipAngleDeg(tool)` (`12°`) flank steepness gate.
- */
-export function isUphillSplitTrigger(
-  prominence: number,
-  leftSlope: number,
-  rightSlope: number,
-  cellSize: number,
-  tipRadius: number,
-  tool?: { readonly type?: string },
-): boolean {
-  const deadTipSlope = Math.tan((toolDeadTipAngleDeg(tool) * Math.PI) / 180)
-  return (
-    prominence > macroCrestProminenceThreshold(cellSize, tipRadius)
-    && leftSlope >= deadTipSlope
-    && rightSlope >= deadTipSlope
-  )
-}
-
 function projectToRotX(point: Point, cosNeg: number, sinNeg: number): number {
   return point.x * cosNeg - point.y * sinNeg
 }
 
-function extractRawExtremaIndices(zs: readonly number[]): number[] {
-  const n = zs.length
-  if (n <= 2) return n === 0 ? [] : n === 1 ? [0] : [0, 1]
-
-  const extrema: number[] = [0]
-  let prevTrend = 0 // +1 rising, -1 falling
-  let i = 0
-  while (i < n - 1) {
-    let j = i + 1
-    while (j < n && Math.abs(zs[j] - zs[i]) <= 1e-12) {
-      j += 1
-    }
-    if (j >= n) break
-    const trend = zs[j] > zs[i] ? 1 : -1
-    if (prevTrend !== 0 && trend !== prevTrend) {
-      // Turn occurred on plateau [i .. j-1]; use its midpoint so flat-topped
-      // ridges split symmetrically across the plateau.
-      const plateauMid = Math.floor((i + (j - 1)) / 2)
-      if (plateauMid > extrema[extrema.length - 1] && plateauMid < n - 1) {
-        extrema.push(plateauMid)
-      }
-    }
-    prevTrend = trend
-    i = j - 1 + 1
-  }
-  if (extrema[extrema.length - 1] !== n - 1) {
-    extrema.push(n - 1)
-  }
-  return extrema
-}
-
-function legFlankSlope(
-  zs: readonly number[],
-  rotXs: readonly number[],
-  idxA: number,
-  idxB: number,
-): number {
-  const lo = Math.min(idxA, idxB)
-  const hi = Math.max(idxA, idxB)
-  const zLo = zs[lo]
-  const zHi = zs[hi]
-  const dz = Math.abs(zHi - zLo)
-  const ds = Math.abs(rotXs[hi] - rotXs[lo])
-  if (ds <= 1e-9 || dz <= 1e-12) return 0
-
-  // Measure both full chord slope and steepest plateau-trimmed flank slope so a
-  // wide flat-topped mesa with steep walls still qualifies while gentle domes do not.
-  let slope = dz / ds
-  const highIdx = zHi >= zLo ? hi : lo
-  const lowIdx = highIdx === hi ? lo : hi
-  const zPeak = zs[highIdx]
-  const zThreshold = zPeak - 0.05 * dz
-  let edgeIdx = highIdx
-  if (highIdx > lowIdx) {
-    for (let k = lowIdx; k <= highIdx; k += 1) {
-      if (zs[k] >= zThreshold) {
-        edgeIdx = k
-        break
-      }
-    }
-  } else {
-    for (let k = lowIdx; k >= highIdx; k -= 1) {
-      if (zs[k] >= zThreshold) {
-        edgeIdx = k
-        break
-      }
-    }
-  }
-  const trimmedDs = Math.abs(rotXs[edgeIdx] - rotXs[lowIdx])
-  const trimmedDz = Math.abs(zs[edgeIdx] - zs[lowIdx])
-  if (trimmedDs > 1e-9) {
-    slope = Math.max(slope, trimmedDz / trimmedDs)
-  }
-  return slope
-}
-
-function pruneMacroExtrema(
-  zs: readonly number[],
-  rotXs: readonly number[],
-  prominenceThreshold: number,
-  deadTipSlope: number,
-): number[] {
-  const extrema = extractRawExtremaIndices(zs)
-  if (extrema.length <= 2) return extrema
-
-  // Iterative 1D topological persistence pruning: remove the weakest leg
-  // whenever an interior crest/valley fails prominence or dead-tip flank slope.
-  while (extrema.length > 2) {
-    let worstLeg = -1
-    let worstDz = Number.POSITIVE_INFINITY
-
-    for (let k = 0; k < extrema.length - 1; k += 1) {
-      const a = extrema[k]
-      const b = extrema[k + 1]
-      const dz = Math.abs(zs[b] - zs[a])
-      const slope = legFlankSlope(zs, rotXs, a, b)
-      const violates = dz <= prominenceThreshold || slope < deadTipSlope
-      if (!violates) continue
-
-      const isInterior = k > 0 && k < extrema.length - 2
-      if (isInterior) {
-        const prevDz = Math.abs(zs[a] - zs[extrema[k - 1]])
-        const nextDz = Math.abs(zs[extrema[k + 2]] - zs[b])
-        if (dz <= prevDz + 1e-12 && dz <= nextDz + 1e-12 && dz < worstDz) {
-          worstDz = dz
-          worstLeg = k
-        }
-      } else if (dz < worstDz) {
-        worstDz = dz
-        worstLeg = k
-      }
-    }
-
-    if (worstLeg < 0) break
-
-    if (worstLeg === 0) {
-      const a = extrema[0]
-      const b = extrema[1]
-      const c = extrema[2]
-      // Collapse first leg by keeping path start `a` and restoring strict alternation.
-      const abUp = zs[b] >= zs[a]
-      const acUp = zs[c] >= zs[a]
-      if (abUp === acUp) {
-        extrema.splice(1, 2)
-      } else {
-        extrema.splice(1, 1)
-      }
-    } else if (worstLeg === extrema.length - 2) {
-      const nLast = extrema.length - 1
-      const a = extrema[nLast - 2]
-      const b = extrema[nLast - 1]
-      const c = extrema[nLast]
-      const bcUp = zs[c] >= zs[b]
-      const acUp = zs[c] >= zs[a]
-      if (bcUp === acUp) {
-        extrema.splice(nLast - 2, 2)
-      } else {
-        extrema.splice(nLast - 1, 1)
-      }
-    } else {
-      extrema.splice(worstLeg, 2)
-    }
-  }
-
-  return extrema
-}
-
-function buildPositiveFlankWithCrestOverlap(
-  pts: readonly ToolpathPoint[],
-  rotXs: readonly number[],
-  startIdx: number,
-  crestIdx: number,
-  isInteriorCrest: boolean,
-  overlapDist: number,
-): ToolpathPoint[] {
-  const out: ToolpathPoint[] = []
-  for (let i = startIdx; i <= crestIdx; i += 1) {
-    out.push({ ...pts[i] })
-  }
-  if (!isInteriorCrest || overlapDist <= 1e-9 || crestIdx >= pts.length - 1) {
-    return out
-  }
-
-  const crestZ = pts[crestIdx].z
-  const targetRotX = Math.min(rotXs[rotXs.length - 1], rotXs[crestIdx] + overlapDist)
-  for (let j = crestIdx + 1; j < pts.length; j += 1) {
-    if (rotXs[j] <= targetRotX + 1e-9) {
-      out.push({ x: pts[j].x, y: pts[j].y, z: Math.max(crestZ, pts[j].z) })
-      if (rotXs[j] >= targetRotX - 1e-9) break
-    } else {
-      const prevRotX = rotXs[j - 1]
-      const span = rotXs[j] - prevRotX
-      if (span > 1e-12) {
-        const t = (targetRotX - prevRotX) / span
-        const prevPt = pts[j - 1]
-        const nextPt = pts[j]
-        out.push({
-          x: prevPt.x + (nextPt.x - prevPt.x) * t,
-          y: prevPt.y + (nextPt.y - prevPt.y) * t,
-          z: crestZ,
-        })
-      }
-      break
-    }
-  }
-  return out
-}
-
-function buildNegativeFlankWithCrestOverlap(
-  pts: readonly ToolpathPoint[],
-  rotXs: readonly number[],
-  crestIdx: number,
-  endIdx: number,
-  isInteriorCrest: boolean,
-  overlapDist: number,
-): ToolpathPoint[] {
-  const out: ToolpathPoint[] = []
-  for (let i = endIdx; i >= crestIdx; i -= 1) {
-    out.push({ ...pts[i] })
-  }
-  if (!isInteriorCrest || overlapDist <= 1e-9 || crestIdx <= 0) {
-    return out
-  }
-
-  const crestZ = pts[crestIdx].z
-  const targetRotX = Math.max(rotXs[0], rotXs[crestIdx] - overlapDist)
-  for (let j = crestIdx - 1; j >= 0; j -= 1) {
-    if (rotXs[j] >= targetRotX - 1e-9) {
-      out.push({ x: pts[j].x, y: pts[j].y, z: Math.max(crestZ, pts[j].z) })
-      if (rotXs[j] <= targetRotX + 1e-9) break
-    } else {
-      const prevRotX = rotXs[j + 1]
-      const span = prevRotX - rotXs[j]
-      if (span > 1e-12) {
-        const t = (prevRotX - targetRotX) / span
-        const prevPt = pts[j + 1]
-        const nextPt = pts[j]
-        out.push({
-          x: prevPt.x + (nextPt.x - prevPt.x) * t,
-          y: prevPt.y + (nextPt.y - prevPt.y) * t,
-          z: crestZ,
-        })
-      }
-      break
-    }
-  }
-  return out
-}
-
-/**
- * Split a single Parallel scanline run at macro-crests (and valleys when
- * multiple ridges exist) so every resulting flank cuts uphill with
- * `0.25 * r_tip` crest overlap held at `z >= crestZ` (`0%` downhill moves).
- */
-export function splitParallelScanlineRun(
-  run: ParallelScanlineRun,
-  options: SplitScanlineOptions,
-): ParallelFlankRun[] {
-  if (run.points.length < 2) return []
-
-  const angleRad = ((options.angleDeg ?? 0) * Math.PI) / 180
-  const cosNeg = Math.cos(-angleRad)
-  const sinNeg = Math.sin(-angleRad)
-
-  const ordered = run.points.map((p) => ({ ...p }))
-  const firstRotX = projectToRotX(ordered[0], cosNeg, sinNeg)
-  const lastRotX = projectToRotX(ordered[ordered.length - 1], cosNeg, sinNeg)
-  if (lastRotX < firstRotX) ordered.reverse()
-
-  const rotXs = ordered.map((p) => projectToRotX(p, cosNeg, sinNeg))
-  const zs = ordered.map((p) => p.z)
-  const rotXMin = rotXs[0]
-  const rotXMax = rotXs[rotXs.length - 1]
-
-  if (!options.uphillSplit) {
-    const travelSign: 1 | -1 = options.direction === 'either'
-      ? (lastRotX >= firstRotX ? 1 : -1)
-      : 1
-    const points = travelSign === 1 ? ordered : [...ordered].reverse()
-    return [{
-      rotY: run.rotY,
-      points,
-      travelSign,
-      rotXMin,
-      rotXMax,
-      stripId: 0,
-      crestSplitCount: 0,
-    }]
-  }
-
-  const prominenceThreshold = macroCrestProminenceThreshold(options.cellSize, options.tipRadius)
-  const deadTipSlope = Math.tan((toolDeadTipAngleDeg(options.tool) * Math.PI) / 180)
-  const overlapDist = (options.overlapRatio ?? DEFAULT_CREST_OVERLAP_RATIO) * Math.max(0, options.tipRadius)
-
-  const extrema = pruneMacroExtrema(zs, rotXs, prominenceThreshold, deadTipSlope)
-  if (extrema.length <= 2) {
-    const dzNet = zs[zs.length - 1] - zs[0]
-    const maxLocalSlope = legFlankSlope(zs, rotXs, 0, ordered.length - 1)
-    const hasSignificantSlope = Math.abs(dzNet) > prominenceThreshold
-      || (Math.abs(dzNet) > 1e-6 && maxLocalSlope >= deadTipSlope)
-    const travelSign: 1 | -1 = hasSignificantSlope
-      ? (dzNet >= 0 ? 1 : -1)
-      : 1
-    const points = travelSign === 1 ? ordered : [...ordered].reverse()
-    return [{
-      rotY: run.rotY,
-      points,
-      travelSign,
-      rotXMin,
-      rotXMax,
-      stripId: 0,
-      crestSplitCount: 0,
-    }]
-  }
-
-  const crestSplitCount = extrema.reduce((acc, idx, pos) => {
-    if (pos === 0 || pos === extrema.length - 1) return acc
-    const prevZ = zs[extrema[pos - 1]]
-    const currZ = zs[idx]
-    const nextZ = zs[extrema[pos + 1]]
-    return currZ > prevZ && currZ > nextZ ? acc + 1 : acc
-  }, 0)
-
-  const flanks: ParallelFlankRun[] = []
-  for (let k = 0; k < extrema.length - 1; k += 1) {
-    const a = extrema[k]
-    const b = extrema[k + 1]
-    if (b <= a) continue
-
-    const rising = zs[b] >= zs[a]
-    if (rising) {
-      const isInteriorCrest = k + 1 < extrema.length - 1
-      const points = buildPositiveFlankWithCrestOverlap(
-        ordered,
-        rotXs,
-        a,
-        b,
-        isInteriorCrest,
-        overlapDist,
-      )
-      if (points.length >= 2) {
-        flanks.push({
-          rotY: run.rotY,
-          points,
-          travelSign: 1,
-          rotXMin: rotXs[a],
-          rotXMax: isInteriorCrest ? Math.min(rotXMax, rotXs[b] + overlapDist) : rotXs[b],
-          stripId: 0,
-          crestSplitCount,
-        })
-      }
-    } else {
-      const isInteriorCrest = k > 0
-      const points = buildNegativeFlankWithCrestOverlap(
-        ordered,
-        rotXs,
-        a,
-        b,
-        isInteriorCrest,
-        overlapDist,
-      )
-      if (points.length >= 2) {
-        flanks.push({
-          rotY: run.rotY,
-          points,
-          travelSign: -1,
-          rotXMin: isInteriorCrest ? Math.max(rotXMin, rotXs[a] - overlapDist) : rotXs[a],
-          rotXMax: rotXs[b],
-          stripId: 0,
-          crestSplitCount,
-        })
-      }
-    }
-  }
-
-  return flanks
-}
-
-interface FlankStrip {
+interface RowStrip {
   readonly stripId: number
-  readonly travelSign: 1 | -1
-  readonly runs: ParallelFlankRun[]
+  readonly runs: ParallelPlannedRun[]
   lastRotY: number
   lastRotXMin: number
   lastRotXMax: number
@@ -776,20 +357,18 @@ function intervalsOverlapOrNear(
   return aMin <= bMax + tolerance && bMin <= aMax + tolerance
 }
 
-function groupIntoFlankStrips(
-  runs: readonly ParallelFlankRun[],
-  travelSign: 1 | -1,
+function groupIntoRowStrips(
+  runs: readonly ParallelPlannedRun[],
   stepoverDistance: number,
-  startStripId: number,
-): FlankStrip[] {
+): RowStrip[] {
   const sorted = [...runs].sort((a, b) => a.rotY - b.rotY || a.rotXMin - b.rotXMin)
-  const strips: FlankStrip[] = []
+  const strips: RowStrip[] = []
   const maxRowGap = Math.max(stepoverDistance * 1.6, 1e-3)
   const xOverlapTolerance = Math.max(stepoverDistance * 1.5, 1e-3)
-  let nextId = startStripId
+  let nextId = 0
 
   for (const run of sorted) {
-    let bestStrip: FlankStrip | null = null
+    let bestStrip: RowStrip | null = null
     let bestCenterDist = Number.POSITIVE_INFINITY
     const runMid = 0.5 * (run.rotXMin + run.rotXMax)
 
@@ -817,7 +396,6 @@ function groupIntoFlankStrips(
       nextId += 1
       strips.push({
         stripId,
-        travelSign,
         runs: [{ ...run, stripId }],
         lastRotY: run.rotY,
         lastRotXMin: run.rotXMin,
@@ -830,21 +408,20 @@ function groupIntoFlankStrips(
 }
 
 /**
- * Split (when `uphillSplit` is active) and partition Parallel scanline runs
- * into `+rotX` (`-rotY` Climb / `+rotY` Conventional) and `-rotX` (`+rotY` Climb /
- * `-rotY` Conventional) flank strips.
- *
- * When `uphillSplit === false && direction === 'either'`, returns the input
- * runs unsplit in their original order for byte-identical legacy parity.
+ * Order unsplit Parallel scanline runs for `'either'` (legacy continuous
+ * order) or unidirectional `'climb'` / `'conventional'` (each run oriented
+ * along `+rotX`, grouped into contiguous row strips and stepped along
+ * `scanlineStepSignForDirection(1, direction)`).
  */
 export function planParallelSurfaceRuns(
   scanlines: readonly ParallelScanlineRun[],
   options: ParallelSurfacePlanOptions,
-): ParallelFlankRun[] {
-  if (!options.uphillSplit && options.direction === 'either') {
-    const angleRad = ((options.angleDeg ?? 0) * Math.PI) / 180
-    const cosNeg = Math.cos(-angleRad)
-    const sinNeg = Math.sin(-angleRad)
+): ParallelPlannedRun[] {
+  const angleRad = ((options.angleDeg ?? 0) * Math.PI) / 180
+  const cosNeg = Math.cos(-angleRad)
+  const sinNeg = Math.sin(-angleRad)
+
+  if (options.direction === 'either') {
     return scanlines.map((scanline) => {
       const points = scanline.points.map((p) => ({ ...p }))
       let rotXMin = Number.POSITIVE_INFINITY
@@ -863,50 +440,52 @@ export function planParallelSurfaceRuns(
         rotXMin: Number.isFinite(rotXMin) ? rotXMin : 0,
         rotXMax: Number.isFinite(rotXMax) ? rotXMax : 0,
         stripId: 0,
-        crestSplitCount: 0,
       }
     })
   }
 
-  const allFlanks: ParallelFlankRun[] = []
+  const orientedRuns: ParallelPlannedRun[] = []
   for (const scanline of scanlines) {
-    appendAll(allFlanks, splitParallelScanlineRun(scanline, options))
+    if (scanline.points.length < 2) continue
+    const points = scanline.points.map((p) => ({ ...p }))
+    const firstRx = projectToRotX(points[0], cosNeg, sinNeg)
+    const lastRx = projectToRotX(points[points.length - 1], cosNeg, sinNeg)
+    if (lastRx < firstRx) points.reverse()
+    let rotXMin = Number.POSITIVE_INFINITY
+    let rotXMax = Number.NEGATIVE_INFINITY
+    for (const p of points) {
+      const rx = projectToRotX(p, cosNeg, sinNeg)
+      if (rx < rotXMin) rotXMin = rx
+      if (rx > rotXMax) rotXMax = rx
+    }
+    orientedRuns.push({
+      rotY: scanline.rotY,
+      points,
+      travelSign: 1,
+      rotXMin: Number.isFinite(rotXMin) ? rotXMin : 0,
+      rotXMax: Number.isFinite(rotXMax) ? rotXMax : 0,
+      stripId: 0,
+    })
   }
 
-  const posFlanks = allFlanks.filter((r) => r.travelSign === 1)
-  const negFlanks = allFlanks.filter((r) => r.travelSign === -1)
-
-  const posStrips = groupIntoFlankStrips(posFlanks, 1, options.stepoverDistance, 0)
-  const negStrips = groupIntoFlankStrips(negFlanks, -1, options.stepoverDistance, posStrips.length)
-
-  const posStepSign: 1 | -1 = options.direction === 'either'
-    ? 1
-    : scanlineStepSignForDirection(1, options.direction)
-  const negStepSign: 1 | -1 = options.direction === 'either'
-    ? -1
-    : scanlineStepSignForDirection(-1, options.direction)
-
-  const ordered: ParallelFlankRun[] = []
-  for (const strip of posStrips) {
-    const stripRuns = posStepSign === 1 ? strip.runs : [...strip.runs].reverse()
+  const strips = groupIntoRowStrips(orientedRuns, options.stepoverDistance)
+  const stepSign = scanlineStepSignForDirection(1, options.direction)
+  const ordered: ParallelPlannedRun[] = []
+  for (const strip of strips) {
+    const stripRuns = stepSign === 1 ? strip.runs : [...strip.runs].reverse()
     appendAll(ordered, stripRuns)
   }
-  for (const strip of negStrips) {
-    const stripRuns = negStepSign === 1 ? strip.runs : [...strip.runs].reverse()
-    appendAll(ordered, stripRuns)
-  }
-
   return ordered
 }
 
 /**
  * Emit 3D cut moves and `#1377` `liftedLink.ts` micro-clearance links for
- * planned Parallel flank runs. Never emits full `retractToSafe` unless an
+ * planned Parallel runs. Never emits full `retractToSafe` unless an
  * obstacle (`!linkInside`, `!retainedCheck.segmentIsClear`, non-finite surface,
  * or `z >= safeZ`) blocks the micro-link.
  */
 export function emitParallelSurfaceMoves(
-  runs: readonly ParallelFlankRun[],
+  runs: readonly ParallelPlannedRun[],
   options: ParallelEmitLinksOptions,
 ): ParallelEmitMovesResult {
   const moves: ToolpathMove[] = []
