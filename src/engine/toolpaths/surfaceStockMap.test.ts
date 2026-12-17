@@ -26,12 +26,17 @@ import { defaultTool, newProject, rectProfile, type Operation, type Project, typ
 import { defaultOperationForTarget } from '../../store/helpers/operationDefaults'
 import { projectWithFeatures } from '../../test/projectFixtures'
 import { taperedBallGeometry, taperedBallSurfaceOffset } from '../../taperedBallGeometry'
+import { createComputePool } from '../computePool/pool'
+import { createNodeComputeWorkerSource, registerNodeKernelModule } from '../computePool/nodeTransport'
+import { getRegisteredComputeKernel, type ComputeJob, type ComputeJobResult, type ComputeKernel } from '../computePool/protocol'
 import { cutterSurfaceZ } from '../simulation/tools'
 import { buildHeightMap } from './finishSurfaceParallel'
 import { normalizeToolForProject } from './geometry'
+import type { SurfaceComputePoolProvider } from './surfaceParallelKernels'
 import {
   applyToolpathToSurfaceStockMap,
   buildSurfaceInProcessStockMap,
+  buildSurfaceInProcessStockMapAsync,
   createSurfaceStockMap,
   precedingSurfaceStockOperations,
 } from './surfaceStockMap'
@@ -291,4 +296,101 @@ test('precedingSurfaceStockOperations selects only enabled same-setup same-targe
     found.map((op) => op.id),
     ['clean-stock', 'rough-a'],
   )
+})
+
+test('buildSurfaceInProcessStockMapAsync distinguishes bowlTray and cuttingLength mutations under shared contextKey', async () => {
+  registerNodeKernelModule(new URL('./surfaceParallelKernels.ts', import.meta.url).href)
+  const source = createNodeComputeWorkerSource({ availableParallelism: 4 })
+  const pools = new Map<string, ReturnType<typeof createComputePool<unknown, unknown, unknown>>>()
+  const seenKeys: string[] = []
+  const provider: SurfaceComputePoolProvider = {
+    async runKernelBatch<TSetup, TJob, TResult>(
+      kernelId: string,
+      setup: TSetup,
+      jobs: readonly ComputeJob<TJob>[],
+      options?: { readonly contextKey?: string },
+    ): Promise<readonly ComputeJobResult<TResult>[] | null> {
+      if (options?.contextKey) seenKeys.push(options.contextKey)
+      const kernel = getRegisteredComputeKernel(kernelId) as ComputeKernel<unknown, unknown, unknown> | undefined
+      if (!kernel) return null
+      let pool = pools.get(kernelId)
+      if (!pool) {
+        pool = createComputePool(kernel, source, { maxWorkers: 2 })
+        pools.set(kernelId, pool)
+      }
+      return (await pool.runBatch(jobs as readonly ComputeJob<unknown>[], {
+        setup,
+        contextKey: options?.contextKey,
+      })) as readonly ComputeJobResult<TResult>[]
+    },
+  }
+
+  try {
+    const project = newProject('StockMapSharedKey', 'mm')
+    const mkBowl = (id: string, cornerRadius: number, cuttingLength: number): NormalizedTool =>
+      normalizeToolForProject({
+        ...defaultTool('mm', 1),
+        id,
+        name: id,
+        type: 'bowl_tray',
+        diameter: 12,
+        cornerRadius,
+        cuttingLength,
+      }, project)
+    const bt1 = mkBowl('bt1', 1, 10)
+    const bt5 = mkBowl('bt5', 5, 10)
+    const bt5Long = mkBowl('bt5-long', 5, 20)
+
+    const heightMap = {
+      width: 64,
+      height: 64,
+      originX: 0,
+      originY: 0,
+      cellSize: 0.5,
+      data: new Float32Array(64 * 64).fill(0),
+    }
+    const moves: ToolpathMove[] = Array.from({ length: 80 }, (_, i) => ({
+      kind: 'cut',
+      from: { x: 10, y: 2 + (i % 20) * 1.2, z: 5 },
+      to: { x: 22, y: 2 + (i % 20) * 1.2, z: 5 },
+    }))
+
+    await buildSurfaceInProcessStockMapAsync({
+      heightMap,
+      initialStockZ: 15,
+      passes: [{ tool: bt1, moves }],
+      surfaceBatchPool: provider,
+      contextKey: 'shared-sm',
+    })
+    const asyncBt5 = await buildSurfaceInProcessStockMapAsync({
+      heightMap,
+      initialStockZ: 15,
+      passes: [{ tool: bt5, moves }],
+      surfaceBatchPool: provider,
+      contextKey: 'shared-sm',
+    })
+    await buildSurfaceInProcessStockMapAsync({
+      heightMap,
+      initialStockZ: 15,
+      passes: [{ tool: bt5Long, moves }],
+      surfaceBatchPool: provider,
+      contextKey: 'shared-sm',
+    })
+
+    assert.equal(seenKeys.length, 3)
+    assert.notEqual(seenKeys[0], seenKeys[1], 'bowlTray cornerRadius mutation must change |sm: contextKey')
+    assert.notEqual(seenKeys[1], seenKeys[2], 'cuttingLength mutation must change |sm: contextKey')
+
+    const syncBt5 = buildSurfaceInProcessStockMap({
+      heightMap,
+      initialStockZ: 15,
+      passes: [{ tool: bt5, moves }],
+    })
+    assert.deepEqual(asyncBt5.stockZ, syncBt5.stockZ)
+  } finally {
+    for (const pool of pools.values()) {
+      await pool.dispose()
+    }
+    pools.clear()
+  }
 })

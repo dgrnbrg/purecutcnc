@@ -1,0 +1,610 @@
+/**
+ * Copyright 2026 Franja (Frank) Povazanj
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Vendored upstream Boost-1.0 Clipper2 WebAssembly SIMD128 adapter
+ * (`src/engine/clipper2Wasm/`), with transparent fallback to JS `clipper-lib`
+ * when WASM is unavailable, disabled for test, or coordinates exceed `2^52`.
+ */
+
+import ClipperLib from 'clipper-lib'
+import type { ClipperPath } from '../toolpaths/types'
+import {
+  createSimdWasmController,
+  createWasmScratchArena,
+  getWasmBaseMemoryStats,
+  type WasmBaseMemoryStats,
+  type WasmScratchRegion,
+  type WasmSource,
+} from '../wasmLoader'
+
+export interface ClipperPolyTreeNode {
+  IsHole(): boolean
+  Contour(): ClipperPath
+  Childs(): ClipperPolyTreeNode[]
+  m_Childs: ClipperPolyTreeNode[]
+}
+
+type Clipper2WasmMemoryStats = WasmBaseMemoryStats
+
+interface Clipper2WasmExports {
+  memory: WebAssembly.Memory
+  __heap_base: WebAssembly.Global
+  wasm_heap_base: () => number
+  wasm_allocated_bytes: () => number
+  wasm_alloc: (bytes: number) => number
+  wasm_free: (ptr: number) => void
+  wasm_clipper_boolean: (
+    subjCoordsPtr: number,
+    subjCountsPtr: number,
+    subjPathCount: number,
+    clipCoordsPtr: number,
+    clipCountsPtr: number,
+    clipPathCount: number,
+    clipType: number,
+    fillRule: number,
+    outPolyTree: number,
+  ) => number
+  wasm_clipper_offset: (
+    coordsPtr: number,
+    countsPtr: number,
+    pathCount: number,
+    delta: number,
+    joinType: number,
+    endType: number,
+    miterLimit: number,
+    arcTolerance: number,
+  ) => number
+}
+
+const CLIPPER2_REQUIRED_EXPORTS = [
+  'wasm_heap_base',
+  'wasm_allocated_bytes',
+  'wasm_alloc',
+  'wasm_free',
+  'wasm_clipper_boolean',
+  'wasm_clipper_offset',
+] as const
+
+const wasmController = createSimdWasmController<Clipper2WasmExports>({
+  defaultUrl: new URL('./clipper2_simd128.wasm', import.meta.url),
+  baseUrl: import.meta.url,
+  label: 'Clipper2 WASM',
+  requiredExports: CLIPPER2_REQUIRED_EXPORTS,
+})
+
+// With CLIPPER2_HI_PRECISION=0, coordinates in [-2^30, +2^30] (+/-10,737 mm at
+// DEFAULT_CLIPPER_SCALE=1e5) retain 23 bits of spare IEEE-754 mantissa precision
+// and exact int64_t cross-products; larger coordinates cleanly fall back to JS.
+const MAX_SAFE_CLIPPER_COORD = 2 ** 30
+const DEFAULT_ARCTOLERANCE = 0.25
+const DEFAULT_MITER_LIMIT = 2.0
+
+// WASM ABI clipType constants (0=Union, 1=Intersection, 2=Difference, 3=Xor)
+const ABI_CLIP_UNION = 0
+const ABI_CLIP_INTERSECTION = 1
+const ABI_CLIP_DIFFERENCE = 2
+const ABI_CLIP_XOR = 3
+
+// WASM ABI fillRule constants (0=EvenOdd, 1=NonZero, 2=Positive, 3=Negative)
+const ABI_FILL_EVEN_ODD = 0
+const ABI_FILL_NON_ZERO = 1
+const ABI_FILL_POSITIVE = 2
+const ABI_FILL_NEGATIVE = 3
+
+const stagingArena = createWasmScratchArena<Clipper2WasmExports>(() => wasmController.getExports(), {
+  retainMaxBytes: 256 * 1024,
+})
+wasmController.onReset((exports) => stagingArena.freeRetained(exports))
+
+export async function initClipper2Wasm(source?: WasmSource): Promise<boolean> {
+  return wasmController.initAsync(source)
+}
+
+export function isClipper2WasmReady(): boolean {
+  return wasmController.getExports() !== null
+}
+
+export function setClipper2WasmDisabledForTest(disabled: boolean): void {
+  wasmController.setDisabledForTest(disabled)
+}
+
+export function resetClipper2WasmForTest(): void {
+  wasmController.reset()
+}
+
+export function getClipper2WasmMemoryStats(): Clipper2WasmMemoryStats {
+  return getWasmBaseMemoryStats(wasmController.getExports())
+}
+
+function isSafeCoord(value: number, maxCoord: number = MAX_SAFE_CLIPPER_COORD): boolean {
+  return Number.isFinite(value) && Math.abs(value) <= maxCoord
+}
+
+function pathsStats(
+  paths: readonly ClipperPath[],
+  maxCoord: number = MAX_SAFE_CLIPPER_COORD,
+): { totalPoints: number; safe: boolean } {
+  if (!(maxCoord > 0)) return { totalPoints: 0, safe: false }
+  let totalPoints = 0
+  for (let i = 0; i < paths.length; i += 1) {
+    const path = paths[i]
+    totalPoints += path.length
+    for (let k = 0; k < path.length; k += 1) {
+      const pt = path[k]
+      if (!isSafeCoord(pt.X, maxCoord) || !isSafeCoord(pt.Y, maxCoord)) {
+        return { totalPoints: 0, safe: false }
+      }
+    }
+  }
+  return { totalPoints, safe: true }
+}
+
+function writePathsIntoMemory(
+  memory: WebAssembly.Memory,
+  coordsPtr: number,
+  countsPtr: number,
+  paths: readonly ClipperPath[],
+  totalPoints: number,
+): void {
+  if (paths.length === 0) return
+  const counts = new Int32Array(memory.buffer, countsPtr, paths.length)
+  const coords = totalPoints > 0
+    ? new Float64Array(memory.buffer, coordsPtr, totalPoints * 2)
+    : null
+  let cIdx = 0
+  for (let i = 0; i < paths.length; i += 1) {
+    const path = paths[i]
+    counts[i] = path.length
+    if (coords !== null) {
+      for (let k = 0; k < path.length; k += 1) {
+        const pt = path[k]
+        coords[cIdx++] = pt.X
+        coords[cIdx++] = pt.Y
+      }
+    }
+  }
+}
+
+function readFlatPathsFromResult(
+  memory: WebAssembly.Memory,
+  resultPtr: number,
+): { paths: ClipperPath[]; succeeded: boolean } {
+  const hdr = new Int32Array(memory.buffer, resultPtr, 8)
+  const pathCount = hdr[0]
+  const totalPoints = hdr[1]
+  const coordsPtr = hdr[2] >>> 0
+  const countsPtr = hdr[3] >>> 0
+  const succeeded = hdr[6] !== 0
+  if (!succeeded || pathCount <= 0 || countsPtr === 0) {
+    return { paths: [], succeeded }
+  }
+  const counts = new Int32Array(memory.buffer, countsPtr, pathCount)
+  const coords = totalPoints > 0 && coordsPtr !== 0
+    ? new Float64Array(memory.buffer, coordsPtr, totalPoints * 2)
+    : null
+  const out: ClipperPath[] = new Array(pathCount)
+  let cIdx = 0
+  for (let i = 0; i < pathCount; i += 1) {
+    const n = counts[i]
+    const path: ClipperPath = new Array(n)
+    if (coords !== null) {
+      for (let k = 0; k < n; k += 1) {
+        const X = coords[cIdx++]
+        const Y = coords[cIdx++]
+        path[k] = { X, Y }
+      }
+    }
+    out[i] = path
+  }
+  return { paths: out, succeeded }
+}
+
+function makePolyTreeNode(contour: ClipperPath, hole: boolean): ClipperPolyTreeNode {
+  const children: ClipperPolyTreeNode[] = []
+  return {
+    IsHole: () => hole,
+    Contour: () => contour,
+    Childs: () => children,
+    m_Childs: children,
+  }
+}
+
+function readPolyTreeFromResult(
+  memory: WebAssembly.Memory,
+  resultPtr: number,
+): { root: ClipperPolyTreeNode; succeeded: boolean } {
+  const root = makePolyTreeNode([], false)
+  const hdr = new Int32Array(memory.buffer, resultPtr, 8)
+  const pathCount = hdr[0]
+  const totalPoints = hdr[1]
+  const coordsPtr = hdr[2] >>> 0
+  const countsPtr = hdr[3] >>> 0
+  const isHolePtr = hdr[4] >>> 0
+  const parentIdxPtr = hdr[5] >>> 0
+  const succeeded = hdr[6] !== 0
+  if (!succeeded || pathCount <= 0 || countsPtr === 0 || isHolePtr === 0 || parentIdxPtr === 0) {
+    return { root, succeeded }
+  }
+  const counts = new Int32Array(memory.buffer, countsPtr, pathCount)
+  const parents = new Int32Array(memory.buffer, parentIdxPtr, pathCount)
+  const isHoles = new Uint8Array(memory.buffer, isHolePtr, pathCount)
+  const coords = totalPoints > 0 && coordsPtr !== 0
+    ? new Float64Array(memory.buffer, coordsPtr, totalPoints * 2)
+    : null
+
+  const nodes: ClipperPolyTreeNode[] = new Array(pathCount)
+  let cIdx = 0
+  for (let i = 0; i < pathCount; i += 1) {
+    const n = counts[i]
+    const contour: ClipperPath = new Array(n)
+    if (coords !== null) {
+      for (let k = 0; k < n; k += 1) {
+        const X = coords[cIdx++]
+        const Y = coords[cIdx++]
+        contour[k] = { X, Y }
+      }
+    }
+    nodes[i] = makePolyTreeNode(contour, isHoles[i] !== 0)
+  }
+  for (let i = 0; i < pathCount; i += 1) {
+    const parentIdx = parents[i]
+    const parent = parentIdx >= 0 && parentIdx < pathCount ? nodes[parentIdx] : root
+    parent.m_Childs.push(nodes[i])
+  }
+  return { root, succeeded }
+}
+
+function mapClipTypeToAbi(clipType: number): number | null {
+  switch (clipType) {
+    case ClipperLib.ClipType.ctUnion:
+      return ABI_CLIP_UNION
+    case ClipperLib.ClipType.ctIntersection:
+      return ABI_CLIP_INTERSECTION
+    case ClipperLib.ClipType.ctDifference:
+      return ABI_CLIP_DIFFERENCE
+    case ClipperLib.ClipType.ctXor:
+      return ABI_CLIP_XOR
+    default:
+      return null
+  }
+}
+
+function mapFillTypeToAbi(fillType: number): number | null {
+  switch (fillType) {
+    case ClipperLib.PolyFillType.pftEvenOdd:
+      return ABI_FILL_EVEN_ODD
+    case ClipperLib.PolyFillType.pftNonZero:
+      return ABI_FILL_NON_ZERO
+    case 2: // pftPositive
+      return ABI_FILL_POSITIVE
+    case 3: // pftNegative
+      return ABI_FILL_NEGATIVE
+    default:
+      return null
+  }
+}
+
+function runBooleanFallback(
+  subjPaths: readonly ClipperPath[],
+  clipPaths: readonly ClipperPath[],
+  clipType: number,
+  subjFillType: number,
+  clipFillType: number,
+): ClipperPath[] {
+  const clipper = new ClipperLib.Clipper()
+  if (subjPaths.length > 0) {
+    clipper.AddPaths(subjPaths as ClipperPath[], ClipperLib.PolyType.ptSubject, true)
+  }
+  if (clipPaths.length > 0) {
+    clipper.AddPaths(clipPaths as ClipperPath[], ClipperLib.PolyType.ptClip, true)
+  }
+  const solution = new ClipperLib.Paths()
+  clipper.Execute(clipType, solution, subjFillType, clipFillType)
+  return solution as ClipperPath[]
+}
+
+function runBooleanPolyTreeFallback(
+  subjPaths: readonly ClipperPath[],
+  clipPaths: readonly ClipperPath[],
+  clipType: number,
+  subjFillType: number,
+  clipFillType: number,
+): ClipperPolyTreeNode {
+  const clipper = new ClipperLib.Clipper()
+  if (subjPaths.length > 0) {
+    clipper.AddPaths(subjPaths as ClipperPath[], ClipperLib.PolyType.ptSubject, true)
+  }
+  if (clipPaths.length > 0) {
+    clipper.AddPaths(clipPaths as ClipperPath[], ClipperLib.PolyType.ptClip, true)
+  }
+  const polyTree = new ClipperLib.PolyTree()
+  clipper.Execute(clipType, polyTree, subjFillType, clipFillType)
+  return polyTree as unknown as ClipperPolyTreeNode
+}
+
+function runBooleanWasmInternal(
+  wasm: Clipper2WasmExports,
+  subjPaths: readonly ClipperPath[],
+  clipPaths: readonly ClipperPath[],
+  abiClipType: number,
+  abiFillRule: number,
+  outPolyTree: boolean,
+): { resultPtr: number; staging: WasmScratchRegion | null } | null {
+  const subjStats = pathsStats(subjPaths)
+  const clipStats = pathsStats(clipPaths)
+  if (!subjStats.safe || !clipStats.safe) return null
+
+  const totalPoints = subjStats.totalPoints + clipStats.totalPoints
+  const totalPaths = subjPaths.length + clipPaths.length
+  const coordsBytes = totalPoints * 16
+  const countsBytes = totalPaths * 4
+  const totalStagingBytes = coordsBytes + countsBytes
+
+  let staging: WasmScratchRegion | null = null
+  if (totalStagingBytes > 0) {
+    staging = stagingArena.acquire(totalStagingBytes)
+    if (!staging) return null
+  }
+
+  const basePtr = staging ? staging.ptr : 0
+  const subjCoordsPtr = subjStats.totalPoints > 0 ? basePtr : 0
+  const clipCoordsPtr = clipStats.totalPoints > 0 ? basePtr + subjStats.totalPoints * 16 : 0
+  const subjCountsPtr = subjPaths.length > 0 ? basePtr + coordsBytes : 0
+  const clipCountsPtr = clipPaths.length > 0 ? basePtr + coordsBytes + subjPaths.length * 4 : 0
+
+  writePathsIntoMemory(wasm.memory, subjCoordsPtr, subjCountsPtr, subjPaths, subjStats.totalPoints)
+  writePathsIntoMemory(wasm.memory, clipCoordsPtr, clipCountsPtr, clipPaths, clipStats.totalPoints)
+
+  const resultPtr = wasm.wasm_clipper_boolean(
+    subjCoordsPtr,
+    subjCountsPtr,
+    subjPaths.length,
+    clipCoordsPtr,
+    clipCountsPtr,
+    clipPaths.length,
+    abiClipType,
+    abiFillRule,
+    outPolyTree ? 1 : 0,
+  )
+  if (resultPtr === 0) {
+    if (staging) stagingArena.release(staging)
+    return null
+  }
+  return { resultPtr, staging }
+}
+
+export function executeClipperBooleanWasm(
+  subjPaths: readonly ClipperPath[],
+  clipPaths: readonly ClipperPath[],
+  clipType: number,
+  subjFillType: number = ClipperLib.PolyFillType.pftNonZero,
+  clipFillType: number = subjFillType,
+): ClipperPath[] {
+  const wasm = wasmController.getExports()
+  const abiClip = mapClipTypeToAbi(clipType)
+  const abiFill = subjFillType === clipFillType ? mapFillTypeToAbi(subjFillType) : null
+  if (!wasm || abiClip === null || abiFill === null) {
+    return runBooleanFallback(subjPaths, clipPaths, clipType, subjFillType, clipFillType)
+  }
+
+  const run = runBooleanWasmInternal(wasm, subjPaths, clipPaths, abiClip, abiFill, false)
+  if (!run) {
+    return runBooleanFallback(subjPaths, clipPaths, clipType, subjFillType, clipFillType)
+  }
+  try {
+    const parsed = readFlatPathsFromResult(wasm.memory, run.resultPtr)
+    if (!parsed.succeeded) {
+      return runBooleanFallback(subjPaths, clipPaths, clipType, subjFillType, clipFillType)
+    }
+    return parsed.paths
+  } finally {
+    wasm.wasm_free(run.resultPtr)
+    if (run.staging) stagingArena.release(run.staging)
+  }
+}
+
+export function executeClipperBooleanPolyTreeWasm(
+  subjPaths: readonly ClipperPath[],
+  clipPaths: readonly ClipperPath[],
+  clipType: number,
+  subjFillType: number = ClipperLib.PolyFillType.pftNonZero,
+  clipFillType: number = subjFillType,
+): ClipperPolyTreeNode {
+  const wasm = wasmController.getExports()
+  const abiClip = mapClipTypeToAbi(clipType)
+  const abiFill = subjFillType === clipFillType ? mapFillTypeToAbi(subjFillType) : null
+  if (!wasm || abiClip === null || abiFill === null) {
+    return runBooleanPolyTreeFallback(subjPaths, clipPaths, clipType, subjFillType, clipFillType)
+  }
+
+  const run = runBooleanWasmInternal(wasm, subjPaths, clipPaths, abiClip, abiFill, true)
+  if (!run) {
+    return runBooleanPolyTreeFallback(subjPaths, clipPaths, clipType, subjFillType, clipFillType)
+  }
+  try {
+    const parsed = readPolyTreeFromResult(wasm.memory, run.resultPtr)
+    if (!parsed.succeeded) {
+      return runBooleanPolyTreeFallback(subjPaths, clipPaths, clipType, subjFillType, clipFillType)
+    }
+    return parsed.root
+  } finally {
+    wasm.wasm_free(run.resultPtr)
+    if (run.staging) stagingArena.release(run.staging)
+  }
+}
+
+function runOffsetFallback(
+  paths: readonly ClipperPath[],
+  delta: number,
+  joinType: number,
+  endType: number,
+  miterLimit: number,
+  arcTolerance: number,
+): ClipperPath[] {
+  const offset = new ClipperLib.ClipperOffset(miterLimit, arcTolerance)
+  offset.AddPaths(paths as ClipperPath[], joinType, endType)
+  const solution = new ClipperLib.Paths()
+  offset.Execute(solution, delta)
+  return solution as ClipperPath[]
+}
+
+export function executeClipperOffsetWasm(
+  paths: readonly ClipperPath[],
+  delta: number,
+  joinType: number,
+  endType: number = ClipperLib.EndType.etClosedPolygon,
+  miterLimit: number = DEFAULT_MITER_LIMIT,
+  arcTolerance: number = DEFAULT_ARCTOLERANCE,
+): ClipperPath[] {
+  if (paths.length === 0) return []
+  const effectiveArcTol = Number.isFinite(arcTolerance) && arcTolerance > 0 ? arcTolerance : DEFAULT_ARCTOLERANCE
+  const effectiveMiter = Number.isFinite(miterLimit) && miterLimit > 0 ? miterLimit : DEFAULT_MITER_LIMIT
+
+  const wasm = wasmController.getExports()
+  const maxDisplacement = Math.ceil(Math.abs(delta) * Math.max(1, effectiveMiter))
+  if (!wasm || !Number.isFinite(delta) || maxDisplacement >= MAX_SAFE_CLIPPER_COORD) {
+    return runOffsetFallback(paths, delta, joinType, endType, effectiveMiter, effectiveArcTol)
+  }
+
+  const stats = pathsStats(paths, MAX_SAFE_CLIPPER_COORD - maxDisplacement)
+  if (!stats.safe || stats.totalPoints === 0) {
+    return runOffsetFallback(paths, delta, joinType, endType, effectiveMiter, effectiveArcTol)
+  }
+
+  const coordsBytes = stats.totalPoints * 16
+  const countsBytes = paths.length * 4
+  const staging = stagingArena.acquire(coordsBytes + countsBytes)
+  if (!staging) {
+    return runOffsetFallback(paths, delta, joinType, endType, effectiveMiter, effectiveArcTol)
+  }
+
+  const coordsPtr = staging.ptr
+  const countsPtr = staging.ptr + coordsBytes
+  writePathsIntoMemory(wasm.memory, coordsPtr, countsPtr, paths, stats.totalPoints)
+
+  const resultPtr = wasm.wasm_clipper_offset(
+    coordsPtr,
+    countsPtr,
+    paths.length,
+    delta,
+    joinType,
+    endType,
+    effectiveMiter,
+    effectiveArcTol,
+  )
+  if (resultPtr === 0) {
+    stagingArena.release(staging)
+    return runOffsetFallback(paths, delta, joinType, endType, effectiveMiter, effectiveArcTol)
+  }
+
+  try {
+    const parsed = readFlatPathsFromResult(wasm.memory, resultPtr)
+    if (!parsed.succeeded) {
+      return runOffsetFallback(paths, delta, joinType, endType, effectiveMiter, effectiveArcTol)
+    }
+    return parsed.paths
+  } finally {
+    wasm.wasm_free(resultPtr)
+    stagingArena.release(staging)
+  }
+}
+
+function exactCrossProductSign(ax: number, by: number, bx: number, ay: number): number {
+  const p1 = ax * by
+  const p2 = bx * ay
+  const d = p1 - p2
+  const abs1 = Math.abs(p1)
+  const abs2 = Math.abs(p2)
+  if (abs1 <= Number.MAX_SAFE_INTEGER && abs2 <= Number.MAX_SAFE_INTEGER) {
+    return d === 0 ? 0 : d > 0 ? 1 : -1
+  }
+  const errBound = (abs1 + abs2) * 4.440892098500626e-16
+  if (Math.abs(d) > errBound) {
+    return d > 0 ? 1 : -1
+  }
+  const bigD = BigInt(ax) * BigInt(by) - BigInt(bx) * BigInt(ay)
+  return bigD === 0n ? 0 : bigD > 0n ? 1 : -1
+}
+
+export function pointInPolygonWasmScalar(
+  px: number,
+  py: number,
+  path: readonly { readonly X: number; readonly Y: number }[],
+): number {
+  const cnt = path.length
+  if (cnt < 3) return 0
+  let result = 0
+  const x0 = Math.round(path[0].X)
+  const y0 = Math.round(path[0].Y)
+  let ix = x0
+  let iy = y0
+  for (let i = 1; i <= cnt; i += 1) {
+    let nx: number
+    let ny: number
+    if (i === cnt) {
+      nx = x0
+      ny = y0
+    } else {
+      const pNext = path[i]
+      nx = Math.round(pNext.X)
+      ny = Math.round(pNext.Y)
+    }
+    if (ny === py) {
+      if (nx === px || (iy === py && ((nx > px) === (ix < px)))) {
+        return -1
+      }
+    }
+    if ((iy < py) !== (ny < py)) {
+      if (ix >= px) {
+        if (nx > px) {
+          result = 1 - result
+        } else {
+          const s = exactCrossProductSign(ix - px, ny - py, nx - px, iy - py)
+          if (s === 0) return -1
+          if ((s > 0) === (ny > iy)) result = 1 - result
+        }
+      } else if (nx > px) {
+        const s = exactCrossProductSign(ix - px, ny - py, nx - px, iy - py)
+        if (s === 0) return -1
+        if ((s > 0) === (ny > iy)) result = 1 - result
+      }
+    }
+    ix = nx
+    iy = ny
+  }
+  return result
+}
+
+export function clipperAreaWasm(
+  path: readonly { readonly X: number; readonly Y: number }[],
+): number {
+  const cnt = path.length
+  if (cnt < 3) return 0
+  // Origin-shift relative to path[0] so coordinates up to 2^52 retain exact
+  // IEEE-754 double precision without per-ring WASM FFI marshaling.
+  const x0 = path[0].X
+  const y0 = path[0].Y
+  let a = 0
+  for (let i = 0, j = cnt - 1; i < cnt; j = i, i += 1) {
+    const xi = path[i].X - x0
+    const yi = path[i].Y - y0
+    const xj = path[j].X - x0
+    const yj = path[j].Y - y0
+    a += (xj + xi) * (yj - yi)
+  }
+  return -a * 0.5
+}

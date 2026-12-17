@@ -33,7 +33,7 @@ import { getProfileBounds, polygonProfile, type Operation, type Point, type Proj
 import type { ToolpathWarning } from './warningCodes'
 import type { ClipperPath, NormalizedTool, PocketToolpathResult, ToolpathBounds, ToolpathMove } from './types'
 import { fromClipperPath, getOperationSafeZ, normalizeToolForProject } from './geometry'
-import { generateStepLevels, retractToSafe, updateBounds } from './pocket'
+import { generateStepLevels, retractToSafe } from './pocket'
 import { resolveFinishModelSurface } from './finishModelSurface'
 import { buildProtectedFootprintPaths, differenceClipperPaths, unionClipperPaths } from './modelProtection'
 import { buildRegionMask, splitFeatureTargets } from './regions'
@@ -43,14 +43,14 @@ import {
   offsetClipperPaths,
   relatedIntersectingAddFeatures,
   relatedSubtractFeatures,
-  safeSubtractBottomZAtPoint,
-  tabTopZAtPoint,
 } from './modelProtection'
 import {
   chooseHeightMapCellSize,
   computeXYBounds,
   generateFinishSurfaceParallel,
+  generateFinishSurfaceParallelAsync,
   getCachedHeightMap,
+  getCachedHeightMapAsync,
   modelSilhouettePathsForFinishSurface,
   queryHeightMapTopZ,
   safeToolTipZAt,
@@ -58,10 +58,21 @@ import {
   type FinishSurfaceParallelResult,
   type HeightMap,
 } from './finishSurfaceParallel'
-import { generateFinishSurfaceWaterline } from './finishSurfaceWaterline'
-import { generateFinishSurfaceConstantScallop } from './finishSurfaceConstantScallop'
+import {
+  generateFinishSurfaceWaterline,
+  generateFinishSurfaceWaterlineAsync,
+} from './finishSurfaceWaterline'
+import {
+  generateFinishSurfaceConstantScallop,
+  generateFinishSurfaceConstantScallopAsync,
+} from './finishSurfaceConstantScallop'
+import {
+  buildSurfaceFloorPredicates,
+  type SurfaceComputePoolProvider,
+  type SurfaceFloorConstraintContext,
+} from './surfaceParallelKernels'
 import { buildRetainedMaterial, buildRetainedMaterialCheck, containingAddFeatures } from './retainedMaterial'
-import { buildExactCutterSupport } from './exactCutterSupport'
+import { buildExactCutterSupport, type ExactCutterSupport } from './exactCutterSupport'
 import { effectivePocketPattern } from './pocketPatterns'
 import {
   finishScallopHeightIsValid,
@@ -72,26 +83,33 @@ import {
 import { appendAll } from './appendAll'
 import {
   analyzeBallContact,
+  analyzeBallContactAsync,
   ballContactAdvisoriesToWarnings,
   isBallContactSupportedTool,
   type BallContactSurfaceMeshInput,
+  type BallContactAnalysisInput,
   type BallContactTelemetry,
 } from './ballContactAnalyzer'
 import type { SurfaceCurvatureField } from './surfaceCurvatureField'
 import {
   buildSurfaceInProcessStockMap,
+  buildSurfaceInProcessStockMapAsync,
   precedingSurfaceStockOperations,
   type SurfaceInProcessStockMap,
   type SurfaceStockSourcePass,
 } from './surfaceStockMap'
-import { planSurfaceRest3d } from './surfaceRest3d'
-import { generateSurfaceRest3dPeelMoves } from './surfaceRest3dPeel'
+import { planSurfaceRest3d, planSurfaceRest3dAsync } from './surfaceRest3d'
+import {
+  generateSurfaceRest3dPeelMoves,
+  generateSurfaceRest3dPeelMovesAsync,
+  liftPeelMovesWithSupportBatch,
+} from './surfaceRest3dPeel'
 import {
   applyFinishSurfaceChipLoadFeed,
   CHIP_LOAD_MAX_RADIAL_BOOST,
   resolveChipLoadBaseFeed,
 } from './chipLoadFeed'
-import { generateRoughSurfaceToolpath } from './roughSurface'
+import { generateRoughSurfaceToolpath, generateRoughSurfaceToolpathAsync } from './roughSurface'
 import { generateSurfaceCleanToolpath } from './surface'
 
 export { maxContourGap } from './finishSurfaceWaterline'
@@ -117,6 +135,21 @@ export interface FinishSurfaceOptions {
   readonly priorPasses?: readonly SurfaceStockSourcePass[]
   /** Optional axial stock-to-leave from the preceding roughing pass. */
   readonly precedingStockToLeaveAxial?: number
+  /** Optional bounded multi-worker compute pool (Seam 1). */
+  readonly surfaceBatchPool?: SurfaceComputePoolProvider
+  /** Optional pool context key for residency reuse across sibling batches. */
+  readonly contextKey?: string
+  /** Optional cooperative abort signal. */
+  readonly signal?: AbortSignal
+  /**
+   * Internal pipeline hook: defer `analyzeBallContactAsync` until after
+   * `optimizeLinearMoves` + `applyClampWarnings` in `generateOperation.ts`
+   * so ball-contact telemetry is computed once on the final moves.
+   */
+  readonly onDeferBallContactInput?: (
+    input: BallContactAnalysisInput,
+    effectiveTipRadius: number,
+  ) => void
 }
 
 export interface FinishSurfaceCurvatureGridInput {
@@ -348,15 +381,6 @@ function mergeFlatAreasDescending(areaByZ: Map<number, number>): Array<{ z: numb
   return merged
 }
 
-/**
- * How far under the depth limit the cutter-location surface has to sit before a
- * point counts as unmachinable rather than as the cutter bottoming out on the
- * floor (issue #711). One micron in mm, 25 nm in inch — physically negligible
- * either way, and tight enough that it only absorbs float noise at the boundary
- * of a subtract's footprint.
- */
-const UNMACHINABLE_SURFACE_EPSILON = 1e-6
-
 function restRegionFeaturesFromPaths(
   paths: ClipperPath[],
   project: Project,
@@ -427,6 +451,40 @@ export function generateFinishSurfaceToolpath(
   surfaceRest?: SurfaceRestInput,
   options?: FinishSurfaceOptions,
 ): PocketToolpathResult {
+  return runFinishSurfaceToolpathPipeline(
+    project,
+    operation,
+    surfaceRest,
+    options,
+    false,
+  ) as PocketToolpathResult
+}
+
+export async function generateFinishSurfaceToolpathAsync(
+  project: Project,
+  operation: Operation,
+  surfaceRest?: SurfaceRestInput,
+  options?: FinishSurfaceOptions,
+): Promise<PocketToolpathResult> {
+  if (!options?.surfaceBatchPool) {
+    return generateFinishSurfaceToolpath(project, operation, surfaceRest, options)
+  }
+  return await (runFinishSurfaceToolpathPipeline(
+    project,
+    operation,
+    surfaceRest,
+    options,
+    true,
+  ) as Promise<PocketToolpathResult>)
+}
+
+function runFinishSurfaceToolpathPipeline(
+  project: Project,
+  operation: Operation,
+  surfaceRest: SurfaceRestInput | undefined,
+  options: FinishSurfaceOptions | undefined,
+  runAsync: boolean,
+): PocketToolpathResult | Promise<PocketToolpathResult> {
   if (surfaceSlopeRange(operation) === 'invalid') {
     return { operationId: operation.id, moves: [], warnings: [{ code: 'finishSlopeInvalid' }], bounds: null, stepLevels: [] }
   }
@@ -472,8 +530,8 @@ export function generateFinishSurfaceToolpath(
     }
   }
 
-  const toolRecord = findOperationTool(project, operation)
-  if (!toolRecord) {
+  const foundToolRecord = findOperationTool(project, operation)
+  if (!foundToolRecord) {
     return {
       operationId: operation.id,
       moves: [],
@@ -482,6 +540,7 @@ export function generateFinishSurfaceToolpath(
       stepLevels: [],
     }
   }
+  const toolRecord = foundToolRecord
   const tool = normalizeToolForProject(toolRecord, project)
   if (!(tool.diameter > 0) || (tool.type === 'tapered_ball_endmill' && !tool.taperedBall)) {
     return {
@@ -530,8 +589,8 @@ export function generateFinishSurfaceToolpath(
     }
   }
 
-  const surface = resolveFinishModelSurface(project, modelFeatures)
-  if (!surface) {
+  const resolvedSurface = resolveFinishModelSurface(project, modelFeatures)
+  if (!resolvedSurface) {
     return {
       operationId: operation.id,
       moves: [],
@@ -540,6 +599,7 @@ export function generateFinishSurfaceToolpath(
       stepLevels: [],
     }
   }
+  const surface = resolvedSurface
 
   const { positions: transformedPos, index } = surface.mesh
 
@@ -674,36 +734,17 @@ export function generateFinishSurfaceToolpath(
   // is already higher and the clamp is a no-op — i.e., the toolpath sweeps
   // over deep tabs normally rather than skipping their XY footprint.
   const tabFootprints = buildExpandedTabFootprints(project, tool.radius)
-  /** The depth limit at a point, ignoring tabs — a subtract's floor, or the operation's own. */
-  const subtractFloorAtPoint = (point: Point): number =>
-    Math.max(stockFloor, safeSubtractBottomZAtPoint(relatedSubtracts, point) ?? effectiveBottom)
-  const minCutZAtPoint = (point: Point): number => {
-    const floor = subtractFloorAtPoint(point)
-    const tabTop = tabTopZAtPoint(tabFootprints, point)
-    return tabTop !== null ? Math.max(floor, tabTop) : floor
+  const floorContext: SurfaceFloorConstraintContext = {
+    stockFloor,
+    effectiveBottom,
+    tabFootprints,
+    relatedSubtracts: relatedSubtracts.map((sub) => ({
+      paths: sub.paths,
+      bottomZ: sub.bottomZ,
+      clearancePaths: sub.clearancePaths,
+    })),
   }
-  /**
-   * Is there anything for a finish pass to cut at this XY (issue #711)?
-   *
-   * The height-map strategies lift each point onto the cutter-location surface
-   * and then clamp it up to `minCutZAtPoint`. Where the surface sits *below* a
-   * subtract's floor that clamp used to turn "I am not allowed to reach the
-   * surface here" into "machine a flat pass at the limit" — a full-feed pass
-   * over ground the subtract's own clearing operation already took to that
-   * floor. On `Oldman-splash-final.camj` that was 27 % of the finish's cutting.
-   *
-   * Two things make this narrow rather than a blanket "skip below the floor":
-   *
-   * - **Tabs must keep clamping.** Where a tab top sits above the surface,
-   *   riding at the tab top is the point: it machines down to the tab and
-   *   preserves it. Skipping there would leave a hole in the finish over every
-   *   tab, so a tab-raised floor always stays machinable.
-   * - A related subtract or the stock base can put a portion of the target
-   *   surface out of reach. Skip that portion instead of adding a flat pass.
-   */
-  const hasMachinableSurface = (point: Point, liftedSurfaceZ: number): boolean =>
-    tabTopZAtPoint(tabFootprints, point) !== null
-    || liftedSurfaceZ >= subtractFloorAtPoint(point) - UNMACHINABLE_SURFACE_EPSILON
+  const { minCutZAtPoint, hasMachinableSurface } = buildSurfaceFloorPredicates(floorContext)
 
   // The adds each strategy's own containment test drops as base geometry — a
   // plate under the model, or the plate a pocket is sunk into — were ignored
@@ -747,13 +788,8 @@ export function generateFinishSurfaceToolpath(
       ? Math.max(1e-6, Math.min(tipRadius / 5, spacing))
       : Math.max(1e-6, Math.min(tipRadius / 3, spacing * 0.5))
     const cellSize = chooseHeightMapCellSize(modelBbox, requestedCellSize, [])
-    const heightMap = getCachedHeightMap(
-      surface.mesh as FinishSurfaceParallelCacheHost,
-      transformedPos,
-      index,
-      modelBbox,
-      cellSize,
-    )
+
+    const runRestWithHeightMap = (heightMap: HeightMap): PocketToolpathResult | Promise<PocketToolpathResult> | null => {
 
     const regionMask = buildRegionMask(regionFeatures)
     const centreInset = tool.radius + Math.max(0, operation.stockToLeaveRadial ?? 0)
@@ -764,6 +800,7 @@ export function generateFinishSurfaceToolpath(
       heightMap,
       (x, y) => safeToolTipZAt(x, y, heightMap, tool),
       slopeWarnings,
+      tool,
     )
     if (slopeDomain !== null) {
       if (slopeDomain.length === 0) {
@@ -801,15 +838,20 @@ export function generateFinishSurfaceToolpath(
     const initialStockZ = !isBarStock(project.stock) && project.stock.thickness > 0
       ? project.stock.thickness
       : modelTopZ
-    const stockMap = buildSurfaceInProcessStockMap({
+    const stockMapArgs = {
       heightMap,
       initialStockZ,
       passes: surfaceRest.priorPasses,
       stockFloorZ: Number.isFinite(stockFloor) ? stockFloor : Number.NEGATIVE_INFINITY,
-    })
+    }
     restHeightMap = heightMap
-    restStockMap = stockMap
-    const support = buildExactCutterSupport(surface.mesh, heightMap, tool)
+    let supportCached: ExactCutterSupport | null | undefined
+    const getSupport = (): ExactCutterSupport | null => {
+      if (supportCached === undefined) {
+        supportCached = buildExactCutterSupport(surface.mesh, heightMap, tool)
+      }
+      return supportCached
+    }
     const hmWidth = heightMap.width
     const hmHeight = heightMap.height
     const hmOriginX = heightMap.originX
@@ -829,6 +871,7 @@ export function generateFinishSurfaceToolpath(
         return Number.NEGATIVE_INFINITY
       }
       const mapped = safeToolTipZAt(cx, cy, heightMap, tool)
+      const support = getSupport()
       const val = support ? support.tipZAt(cx, cy, mapped) : mapped
       cellSurfaceZCache[idx] = val
       return val
@@ -884,6 +927,130 @@ export function generateFinishSurfaceToolpath(
       return Math.max(lifted, minCutZWithRetained({ x, y }))
     }
 
+    const applyRestPlan = (
+      stockMap: SurfaceInProcessStockMap,
+      restPlan: ReturnType<typeof planSurfaceRest3d>,
+      peelResult: ReturnType<typeof generateSurfaceRest3dPeelMoves> | null,
+    ): PocketToolpathResult | null => {
+      restStockMap = stockMap
+      if (restPlan.restRegions.length === 0) {
+        return {
+          operationId: operation.id,
+          moves: [],
+          warnings,
+          bounds: null,
+          stepLevels: [],
+          generatedRestRegions: [],
+        }
+      }
+      if (peelResult) {
+        peelMoves = peelResult.moves
+        peelStepLevels = peelResult.stepLevels
+        if (!peelResult.alreadySupportLifted && peelMoves.length > 0) {
+          const support = getSupport()
+          if (support) {
+            liftPeelMovesWithSupportBatch(peelMoves, support, axialLeave, minCutZWithRetained, peelStepLevels)
+          }
+        }
+      }
+      generatedRestRegions = [{ z: effectiveBottom, loops: restPlan.restRegions }]
+      const syntheticRegions = restRegionFeaturesFromPaths(restPlan.restClipperPaths, project)
+      if (syntheticRegions.length > 0) {
+        effectiveRegionFeatures = syntheticRegions
+      }
+      restDomainPaths = restPlan.restClipperPaths
+      return null
+    }
+
+    if (runAsync && options?.surfaceBatchPool) {
+      const pool = options.surfaceBatchPool
+      const batchContextKey = options.contextKey
+      const batchSignal = options.signal
+      const executeRestAndStrategyAsync = async (): Promise<PocketToolpathResult> => {
+        const stockMap = await buildSurfaceInProcessStockMapAsync({
+          ...stockMapArgs,
+          surfaceBatchPool: pool,
+          contextKey: batchContextKey,
+          signal: batchSignal,
+        })
+        const restPlan = await planSurfaceRest3dAsync(
+          {
+            heightMap,
+            stockMap,
+            detailTool: tool,
+            prevToolTipRadius: effectiveToolTipRadius(surfaceRest.previousPass.tool),
+            operation,
+            units: project.meta.units,
+            machinableDomain,
+            finalCutZAt,
+            prevOperation: surfaceRest.previousPass.operation,
+            prevTool: surfaceRest.previousPass.tool,
+            minCutZAtPoint: minCutZWithRetained,
+          },
+          {
+            surfaceBatchPool: pool,
+            surfaceMesh: { positions: transformedPos, index },
+            axialLeave,
+            floor: floorContext,
+            retainedBands: retainedMaterial?.bands ?? null,
+            contextKey: batchContextKey,
+            signal: batchSignal,
+          },
+        )
+        if (restPlan.cellSurfaceZ) {
+          const copyLen = Math.min(cellSurfaceZCache.length, restPlan.cellSurfaceZ.length)
+          for (let i = 0; i < copyLen; i += 1) {
+            if (!Number.isNaN(restPlan.cellSurfaceZ[i])) {
+              cellSurfaceZCache[i] = restPlan.cellSurfaceZ[i]
+            }
+          }
+        }
+        let peelResult: ReturnType<typeof generateSurfaceRest3dPeelMoves> | null = null
+        if (restPlan.restRegions.length > 0 && restPlan.peelPassCount > 1) {
+          peelResult = await generateSurfaceRest3dPeelMovesAsync(
+            {
+              stockMap,
+              finalCutZ: finalCutZAt,
+              tool,
+              operation,
+              units: project.meta.units,
+              effectiveMaxStepdown: restPlan.peelPlan?.effectiveMaxStepdown,
+              spacing,
+              regions: restPlan.restRegions,
+              rasterMask: restPlan.rasterMask,
+              precomputedCellFinal: restPlan.cellCutZ,
+              precomputedCellSurfaceZ: restPlan.cellSurfaceZ,
+              safeZ,
+              angleDeg: operation.pocketAngle ?? 0,
+              minCutZAtPoint: minCutZWithRetained,
+              maxResidualDepth: restPlan.maxResidualDepth,
+              includeFinalPass: false,
+            },
+            {
+              surfaceBatchPool: pool,
+              surfaceMesh: { positions: transformedPos, index },
+              heightMap,
+              getSupport,
+              axialLeave,
+              floor: floorContext,
+              retainedBands: retainedMaterial?.bands ?? null,
+              contextKey: batchContextKey,
+              signal: batchSignal,
+            },
+          )
+        }
+        const earlyEmpty = applyRestPlan(stockMap, restPlan, peelResult)
+        if (earlyEmpty) return earlyEmpty
+        return await runStrategyAndFinalizeAsync()
+      }
+
+      const runStrategyAndFinalizeAsync = async (): Promise<PocketToolpathResult> => {
+        return await runAsyncPhase(pool, batchContextKey, batchSignal)
+      }
+      return executeRestAndStrategyAsync()
+    }
+
+    const stockMap = buildSurfaceInProcessStockMap(stockMapArgs)
     const restPlan = planSurfaceRest3d({
       heightMap,
       stockMap,
@@ -897,80 +1064,502 @@ export function generateFinishSurfaceToolpath(
       prevTool: surfaceRest.previousPass.tool,
       minCutZAtPoint: minCutZWithRetained,
     })
-    if (restPlan.restRegions.length === 0) {
-      return {
-        operationId: operation.id,
-        moves: [],
+    const peelResult = restPlan.restRegions.length > 0 && restPlan.peelPassCount > 1
+      ? generateSurfaceRest3dPeelMoves({
+          stockMap,
+          finalCutZ: finalCutZAt,
+          tool,
+          operation,
+          units: project.meta.units,
+          effectiveMaxStepdown: restPlan.peelPlan?.effectiveMaxStepdown,
+          spacing,
+          regions: restPlan.restRegions,
+          rasterMask: restPlan.rasterMask,
+          safeZ,
+          angleDeg: operation.pocketAngle ?? 0,
+          minCutZAtPoint: minCutZWithRetained,
+          maxResidualDepth: restPlan.maxResidualDepth,
+          includeFinalPass: false,
+        })
+      : null
+    const earlyEmpty = applyRestPlan(stockMap, restPlan, peelResult)
+    if (earlyEmpty) return earlyEmpty
+    return null
+    }
+
+    if (runAsync && options?.surfaceBatchPool) {
+      return getCachedHeightMapAsync(
+        surface.mesh as FinishSurfaceParallelCacheHost,
+        transformedPos,
+        index,
+        modelBbox,
+        cellSize,
+        {
+          surfaceBatchPool: options.surfaceBatchPool,
+          contextKey: options.contextKey,
+          signal: options.signal,
+        },
+      ).then((hm) => runRestWithHeightMap(hm) as Promise<PocketToolpathResult>)
+    }
+    const syncHeightMap = getCachedHeightMap(
+      surface.mesh as FinishSurfaceParallelCacheHost,
+      transformedPos,
+      index,
+      modelBbox,
+      cellSize,
+    )
+    const restEarlyReturn = runRestWithHeightMap(syncHeightMap)
+    if (restEarlyReturn !== null) return restEarlyReturn
+  }
+
+  function buildFeedInputs(
+    parallelStepoverRatioAtMove: ((move: ToolpathMove) => number | undefined) | undefined,
+  ): {
+    feedHeightMap: HeightMap | undefined
+    precedingAxialLeave: number | undefined
+    nominalSpacing: number
+    aeAtMove: ((move: ToolpathMove) => number | undefined) | undefined
+    precedingOpsForFeed: Operation[]
+  } {
+    const tipRadius = effectiveToolTipRadius(tool)
+    const tipDiameter = 2 * tipRadius
+    const nominalSpacing = Math.max(
+      finishScallopSpacing(operation, tool) ?? (operation.stepover ?? 0.5) * tipDiameter,
+      1e-3,
+    )
+    const feedHeightMap = restHeightMap ?? findFinestCachedHeightMap(surface.mesh as FinishSurfaceParallelCacheHost)
+    const precedingOpsForFeed = feedMode !== 'fixed' && !surfaceRest
+      ? precedingSurfaceStockOperations(project, operation)
+      : []
+    let precedingAxialLeave = surfaceRest
+      ? (surfaceRest.previousPass.operation.stockToLeaveAxial > 0
+          ? surfaceRest.previousPass.operation.stockToLeaveAxial
+          : undefined)
+      : options?.precedingStockToLeaveAxial
+    if (!surfaceRest && precedingAxialLeave === undefined && precedingOpsForFeed.length > 0) {
+      for (let i = precedingOpsForFeed.length - 1; i >= 0; i -= 1) {
+        if (precedingOpsForFeed[i].stockToLeaveAxial > 0) {
+          precedingAxialLeave = precedingOpsForFeed[i].stockToLeaveAxial
+          break
+        }
+      }
+    }
+    const aeAtMove = parallelStepoverRatioAtMove
+      ? (move: ToolpathMove): number | undefined => {
+          const ratio = parallelStepoverRatioAtMove(move)
+          return ratio !== undefined && Number.isFinite(ratio) ? ratio * tipDiameter : undefined
+        }
+      : undefined
+    return {
+      feedHeightMap,
+      precedingAxialLeave,
+      nominalSpacing,
+      aeAtMove,
+      precedingOpsForFeed,
+    }
+  }
+
+  function resolveFeedHeightMapFallbackParams() {
+    const tipRadius = effectiveToolTipRadius(tool)
+    const fallbackBbox = computeXYBounds(transformedPos)
+    const fallbackCellSize = chooseHeightMapCellSize(fallbackBbox, Math.max(1e-3, tipRadius / 3), [])
+    return { fallbackBbox, fallbackCellSize }
+  }
+
+  function assembleFeedStockMapInputs(
+    resolvedPriorPasses: readonly SurfaceStockSourcePass[],
+    feedHeightMap: HeightMap,
+  ) {
+    const initialStockZ = !isBarStock(project.stock) && project.stock.thickness > 0
+      ? project.stock.thickness
+      : modelTopZ
+    return {
+      heightMap: feedHeightMap,
+      initialStockZ,
+      passes: resolvedPriorPasses,
+      stockFloorZ: Number.isFinite(stockFloor) ? stockFloor : Number.NEGATIVE_INFINITY,
+    }
+  }
+
+  function resolveFeedStockMapInputs(
+    resolvedPriorPasses: readonly SurfaceStockSourcePass[] | undefined,
+    existingHeightMap: HeightMap | undefined,
+  ): {
+    heightMap: HeightMap
+    initialStockZ: number
+    passes: readonly SurfaceStockSourcePass[]
+    stockFloorZ: number
+  } | null {
+    if (!resolvedPriorPasses || resolvedPriorPasses.length === 0) return null
+    let feedHeightMap = existingHeightMap
+    if (!feedHeightMap) {
+      const { fallbackBbox, fallbackCellSize } = resolveFeedHeightMapFallbackParams()
+      feedHeightMap = getCachedHeightMap(
+        surface.mesh as FinishSurfaceParallelCacheHost,
+        transformedPos,
+        index,
+        fallbackBbox,
+        fallbackCellSize,
+      )
+    }
+    return assembleFeedStockMapInputs(resolvedPriorPasses, feedHeightMap)
+  }
+
+  async function resolveFeedStockMapInputsAsync(
+    resolvedPriorPasses: readonly SurfaceStockSourcePass[] | undefined,
+    existingHeightMap: HeightMap | undefined,
+    batchOptions: {
+      readonly surfaceBatchPool: SurfaceComputePoolProvider
+      readonly contextKey?: string
+      readonly signal?: AbortSignal
+    },
+  ): Promise<{
+    heightMap: HeightMap
+    initialStockZ: number
+    passes: readonly SurfaceStockSourcePass[]
+    stockFloorZ: number
+  } | null> {
+    if (!resolvedPriorPasses || resolvedPriorPasses.length === 0) return null
+    let feedHeightMap = existingHeightMap
+    if (!feedHeightMap) {
+      const { fallbackBbox, fallbackCellSize } = resolveFeedHeightMapFallbackParams()
+      feedHeightMap = await getCachedHeightMapAsync(
+        surface.mesh as FinishSurfaceParallelCacheHost,
+        transformedPos,
+        index,
+        fallbackBbox,
+        fallbackCellSize,
+        batchOptions,
+      )
+    }
+    return assembleFeedStockMapInputs(resolvedPriorPasses, feedHeightMap)
+  }
+
+  function buildBallContactInput(
+    finalMoves: ToolpathMove[],
+    parallelStepoverRatioAtMove: ((move: ToolpathMove) => number | undefined) | undefined,
+    chipLoadRatioBuffer: Uint8Array | undefined,
+  ) {
+    const stockTopZ = !isBarStock(project.stock) && project.stock.thickness > 0
+      ? project.stock.thickness
+      : modelTopZ
+    const contactCuttingLength = tool.cuttingLength
+      ?? (toolRecord.cuttingLength !== undefined && toolRecord.cuttingLength > 0
+        ? convertToolUnits(toolRecord, project.meta.units).cuttingLength
+        : undefined)
+    const contactTool = contactCuttingLength !== undefined && tool.cuttingLength === undefined
+      ? { ...tool, cuttingLength: contactCuttingLength }
+      : tool
+    let matchingPrecomputedCurvature: SurfaceCurvatureField | undefined
+    if (options?.precomputedCurvature !== undefined) {
+      const pre = options.precomputedCurvature
+      const targetHm = restHeightMap ?? findFinestCachedHeightMap(surface.mesh as FinishSurfaceParallelCacheHost)
+      if (targetHm !== undefined) {
+        if (
+          pre.width === targetHm.width
+          && pre.height === targetHm.height
+          && Math.abs(pre.cellSize - targetHm.cellSize) <= 1e-9
+        ) {
+          matchingPrecomputedCurvature = pre
+        }
+      } else {
+        const fallbackBbox = computeXYBounds(transformedPos)
+        const fallbackRTip = Math.max(1e-3, effectiveToolTipRadius(contactTool))
+        const fallbackCellSize = chooseHeightMapCellSize(fallbackBbox, Math.max(1e-3, fallbackRTip / 3), [])
+        const fallbackWidth = Math.max(1, Math.ceil((fallbackBbox.maxX - fallbackBbox.minX) / fallbackCellSize))
+        const fallbackHeight = Math.max(1, Math.ceil((fallbackBbox.maxY - fallbackBbox.minY) / fallbackCellSize))
+        if (
+          pre.width === fallbackWidth
+          && pre.height === fallbackHeight
+          && Math.abs(pre.cellSize - fallbackCellSize) <= 1e-9
+        ) {
+          matchingPrecomputedCurvature = pre
+        }
+      }
+    }
+    return {
+      moves: finalMoves,
+      tool: contactTool,
+      heightMap: restHeightMap,
+      surfaceMesh: surface.mesh as BallContactSurfaceMeshInput,
+      units: project.meta.units,
+      modelTopZ,
+      effectiveBottom,
+      stockTopZ,
+      priorStockMap: restStockMap?.stockZ,
+      isRestOperation: Boolean(surfaceRest),
+      hasPrecedingRough: precedingSurfaceStockOperations(project, operation).length > 0,
+      shankClearanceHit: warnings.some((w) => w.code === 'taperedBallShankClearance'),
+      ...(parallelStepoverRatioAtMove !== undefined
+        ? { stepoverRatioAtMove: parallelStepoverRatioAtMove }
+        : {}),
+      ...(chipLoadRatioBuffer !== undefined
+        ? {
+            moveChipLoadRatio: chipLoadRatioBuffer,
+            chipLoadMaxBoostScale: CHIP_LOAD_MAX_RADIAL_BOOST,
+          }
+        : {}),
+      ...(matchingPrecomputedCurvature !== undefined
+        ? { precomputedCurvature: matchingPrecomputedCurvature }
+        : {}),
+    }
+  }
+
+  function mergeAndRetractMoves(strategyMoves: ToolpathMove[]): ToolpathMove[] {
+    const finalMoves: ToolpathMove[] = []
+    if (peelMoves.length > 0) {
+      appendAll(finalMoves, peelMoves)
+    }
+    appendAll(finalMoves, strategyMoves)
+    const lastMove = finalMoves[finalMoves.length - 1]
+    if (lastMove && lastMove.to.z !== safeZ) {
+      retractToSafe(finalMoves, lastMove.to, safeZ)
+    }
+    return finalMoves
+  }
+
+  function finishOutput(
+    finalMoves: ToolpathMove[],
+    strategyStepLevels: Set<number>,
+    ballContactTelemetry: BallContactTelemetry | undefined,
+  ): PocketToolpathResult {
+    let bounds: ToolpathBounds | null = null
+    if (finalMoves.length > 0) {
+      let minX = finalMoves[0].from.x
+      let minY = finalMoves[0].from.y
+      let minZ = finalMoves[0].from.z
+      let maxX = minX
+      let maxY = minY
+      let maxZ = minZ
+      for (let i = 0; i < finalMoves.length; i += 1) {
+        const { from, to } = finalMoves[i]
+        if (from.x < minX) minX = from.x
+        if (from.y < minY) minY = from.y
+        if (from.z < minZ) minZ = from.z
+        if (from.x > maxX) maxX = from.x
+        if (from.y > maxY) maxY = from.y
+        if (from.z > maxZ) maxZ = from.z
+        if (to.x < minX) minX = to.x
+        if (to.y < minY) minY = to.y
+        if (to.z < minZ) minZ = to.z
+        if (to.x > maxX) maxX = to.x
+        if (to.y > maxY) maxY = to.y
+        if (to.z > maxZ) maxZ = to.z
+      }
+      bounds = { minX, minY, minZ, maxX, maxY, maxZ }
+    }
+    const combinedStepLevels = new Set<number>(strategyStepLevels)
+    for (const z of peelStepLevels) {
+      combinedStepLevels.add(z)
+    }
+    if (ballContactTelemetry !== undefined) {
+      appendAll(
         warnings,
-        bounds: null,
-        stepLevels: [],
-        generatedRestRegions: [],
+        ballContactAdvisoriesToWarnings(
+          ballContactTelemetry,
+          project.meta.units,
+          effectiveToolTipRadius(tool),
+        ),
+      )
+    }
+    return {
+      operationId: operation.id,
+      moves: finalMoves,
+      warnings,
+      bounds,
+      stepLevels: [...combinedStepLevels].sort((a, b) => b - a),
+      ...(generatedRestRegions !== undefined ? { generatedRestRegions } : {}),
+      ...(ballContactTelemetry !== undefined ? { ballContactTelemetry } : {}),
+    }
+  }
+
+  function applyChipLoadTail(
+    initialMoves: ToolpathMove[],
+    feedInputs: ReturnType<typeof buildFeedInputs>,
+    feedHeightMap: HeightMap | null | undefined,
+    feedStockMap: SurfaceInProcessStockMap | null | undefined,
+  ):
+    | { readonly aborted: PocketToolpathResult }
+    | { readonly aborted?: undefined; readonly moves: ToolpathMove[]; readonly chipLoadRatioBuffer: Uint8Array | undefined } {
+    const machineForFeed = options?.machine !== undefined
+      ? options.machine
+      : getActiveMachineDefinition(project)
+    const chipLoadRes = applyFinishSurfaceChipLoadFeed({
+      moves: initialMoves,
+      operation,
+      tool,
+      toolDefaultChipLoad,
+      units: project.meta.units,
+      machine: machineForFeed,
+      heightMap: feedHeightMap ?? undefined,
+      stockMap: feedStockMap ?? undefined,
+      precedingStockToLeaveAxial: feedInputs.precedingAxialLeave,
+      nominalStepover: feedInputs.nominalSpacing,
+      aeAtMove: feedInputs.aeAtMove,
+    })
+    appendAll(warnings, chipLoadRes.warnings)
+    if (!chipLoadRes.valid) {
+      return {
+        aborted: {
+          operationId: operation.id,
+          moves: [],
+          warnings,
+          bounds: null,
+          stepLevels: [],
+        },
       }
     }
+    return { moves: chipLoadRes.moves, chipLoadRatioBuffer: chipLoadRes.moveChipLoadRatio }
+  }
 
-    if (restPlan.peelPassCount > 1) {
-      const peel = generateSurfaceRest3dPeelMoves({
-        stockMap,
-        finalCutZ: finalCutZAt,
-        tool,
+  function resolvePrecedingPassTools(precedingOps: readonly Operation[]) {
+    const resolved: Array<{ readonly op: Operation; readonly tool: NormalizedTool }> = []
+    for (const precedingOp of precedingOps) {
+      const precedingToolRecord = findOperationTool(project, precedingOp)
+      if (!precedingToolRecord) continue
+      resolved.push({ op: precedingOp, tool: normalizeToolForProject(precedingToolRecord, project) })
+    }
+    return resolved
+  }
+
+  async function runAsyncPhase(
+    pool: SurfaceComputePoolProvider,
+    batchContextKey: string | undefined,
+    batchSignal: AbortSignal | undefined,
+  ): Promise<PocketToolpathResult> {
+    const strategyResult = isWaterline
+      ? await generateFinishSurfaceWaterlineAsync(
+        project,
         operation,
-        units: project.meta.units,
-        effectiveMaxStepdown: restPlan.peelPlan?.effectiveMaxStepdown,
-        spacing,
-        regions: restPlan.restRegions,
+        effectiveRegionFeatures,
+        tool,
+        stepLevels,
+        surface,
         safeZ,
-        angleDeg: operation.pocketAngle ?? 0,
-        minCutZAtPoint: minCutZWithRetained,
-        maxResidualDepth: restPlan.maxResidualDepth,
-        includeFinalPass: false,
-      })
-      peelMoves = peel.moves
-      peelStepLevels = peel.stepLevels
-      if (support && peelMoves.length > 0) {
-        let lastX = Number.NaN
-        let lastY = Number.NaN
-        let lastMinZ = Number.NEGATIVE_INFINITY
-        const exactLiftedZ = (pt: Point, currentZ: number): number => {
-          if (pt.x !== lastX || pt.y !== lastY) {
-            const surfaceZ = support.tipZAt(pt.x, pt.y, currentZ - axialLeave)
-            lastMinZ = Number.isFinite(surfaceZ)
-              ? Math.max(surfaceZ + axialLeave, minCutZWithRetained(pt))
-              : Number.NEGATIVE_INFINITY
-            lastX = pt.x
-            lastY = pt.y
-          }
-          return Math.max(currentZ, lastMinZ)
-        }
-        for (const m of peelMoves) {
-          if (m.kind === 'rapid') continue
-          if (m.kind === 'plunge') {
-            const z1 = exactLiftedZ(m.to, m.to.z)
-            if (z1 > m.to.z) {
-              m.to.z = z1
-              peelStepLevels.add(z1)
+        effectiveBottom,
+        modelTopZ,
+        warnings,
+        intersectingAdds,
+        modelSilhouettePaths,
+        relatedSubtracts,
+        horizontalFloorZs,
+        retainedCheck,
+        stockFloor,
+        restDomainPaths,
+        { surfaceBatchPool: pool, contextKey: batchContextKey, signal: batchSignal },
+      )
+      : isConstantScallop
+        ? await generateFinishSurfaceConstantScallopAsync(
+          project,
+          operation,
+          modelFeatures,
+          effectiveRegionFeatures,
+          tool,
+          surface,
+          safeZ,
+          minCutZAtPoint,
+          hasMachinableSurface,
+          warnings,
+          retainedCheck,
+          restDomainPaths,
+          {
+            surfaceBatchPool: pool,
+            floorContext,
+            retainedBands: retainedMaterial?.bands ?? null,
+            contextKey: batchContextKey,
+            signal: batchSignal,
+          },
+        )
+        : await generateFinishSurfaceParallelAsync(
+          project,
+          operation,
+          modelFeatures,
+          effectiveRegionFeatures,
+          tool,
+          surface,
+          safeZ,
+          minCutZAtPoint,
+          hasMachinableSurface,
+          warnings,
+          retainedCheck,
+          restDomainPaths,
+          options?.precomputedCurvature,
+          {
+            surfaceBatchPool: pool,
+            floorContext,
+            retainedBands: retainedMaterial?.bands ?? null,
+            contextKey: batchContextKey,
+            signal: batchSignal,
+          },
+        )
+
+    let finalMoves = mergeAndRetractMoves(strategyResult.moves)
+    const parallelStepoverRatioAtMove = !isWaterline && !isConstantScallop
+      ? (strategyResult as FinishSurfaceParallelResult).stepoverRatioAtMove
+      : undefined
+
+    let chipLoadRatioBuffer: Uint8Array | undefined
+    if (feedMode !== 'fixed' && finalMoves.length > 0) {
+      const feedInputs = buildFeedInputs(parallelStepoverRatioAtMove)
+      let feedHeightMap = feedInputs.feedHeightMap
+      let feedStockMap = restStockMap
+      if (!surfaceRest) {
+        let resolvedPriorPasses = options?.priorPasses
+        if (resolvedPriorPasses === undefined && feedInputs.precedingOpsForFeed.length > 0) {
+          const built: SurfaceStockSourcePass[] = []
+          for (const { op: precedingOp, tool: precedingTool } of resolvePrecedingPassTools(feedInputs.precedingOpsForFeed)) {
+            const precedingResult = precedingOp.kind === 'rough_surface'
+              ? await generateRoughSurfaceToolpathAsync(project, precedingOp, undefined, undefined, {
+                  surfaceBatchPool: pool,
+                  contextKey: batchContextKey,
+                  signal: batchSignal,
+                })
+              : generateSurfaceCleanToolpath(project, precedingOp)
+            if (precedingResult.moves.length > 0) {
+              built.push({ tool: precedingTool, moves: precedingResult.moves })
             }
-            continue
           }
-          const z0 = exactLiftedZ(m.from, m.from.z)
-          const z1 = exactLiftedZ(m.to, m.to.z)
-          if (z0 > m.from.z) {
-            m.from.z = z0
-            peelStepLevels.add(z0)
-          }
-          if (z1 > m.to.z) {
-            m.to.z = z1
-            peelStepLevels.add(z1)
-          }
+          resolvedPriorPasses = built
+        }
+        const stockInputs = await resolveFeedStockMapInputsAsync(resolvedPriorPasses, feedHeightMap, {
+          surfaceBatchPool: pool,
+          contextKey: batchContextKey,
+          signal: batchSignal,
+        })
+        if (stockInputs) {
+          feedHeightMap = stockInputs.heightMap
+          feedStockMap = await buildSurfaceInProcessStockMapAsync({
+            ...stockInputs,
+            surfaceBatchPool: pool,
+            contextKey: batchContextKey,
+            signal: batchSignal,
+          })
         }
       }
+
+      const chipLoadOutcome = applyChipLoadTail(finalMoves, feedInputs, feedHeightMap, feedStockMap)
+      if (chipLoadOutcome.aborted) return chipLoadOutcome.aborted
+      finalMoves = chipLoadOutcome.moves
+      chipLoadRatioBuffer = chipLoadOutcome.chipLoadRatioBuffer
     }
 
-    generatedRestRegions = [{ z: effectiveBottom, loops: restPlan.restRegions }]
-    const syntheticRegions = restRegionFeaturesFromPaths(restPlan.restClipperPaths, project)
-    if (syntheticRegions.length > 0) {
-      effectiveRegionFeatures = syntheticRegions
+    let ballContactTelemetry: BallContactTelemetry | undefined
+    if (isBallContactSupportedTool(tool) && finalMoves.length > 0) {
+      const ballContactInput = buildBallContactInput(finalMoves, parallelStepoverRatioAtMove, chipLoadRatioBuffer)
+      if (options?.onDeferBallContactInput) {
+        options.onDeferBallContactInput(ballContactInput, effectiveToolTipRadius(tool))
+      } else {
+        ballContactTelemetry = await analyzeBallContactAsync(
+          ballContactInput,
+          { surfaceBatchPool: pool, contextKey: batchContextKey, signal: batchSignal },
+        )
+      }
     }
-    restDomainPaths = restPlan.restClipperPaths
+    return finishOutput(finalMoves, strategyResult.stepLevels, ballContactTelemetry)
+  }
+
+  if (runAsync && options?.surfaceBatchPool) {
+    return runAsyncPhase(options.surfaceBatchPool, options.contextKey, options.signal)
   }
 
   const strategyResult = isWaterline
@@ -1024,47 +1613,21 @@ export function generateFinishSurfaceToolpath(
         options?.precomputedCurvature,
       )
 
-  let finalMoves: ToolpathMove[] = []
-  if (peelMoves.length > 0) {
-    appendAll(finalMoves, peelMoves)
-  }
-  appendAll(finalMoves, strategyResult.moves)
-  const lastMove = finalMoves[finalMoves.length - 1]
-  if (lastMove && lastMove.to.z !== safeZ) {
-    retractToSafe(finalMoves, lastMove.to, safeZ)
-  }
-
+  let finalMoves = mergeAndRetractMoves(strategyResult.moves)
   const parallelStepoverRatioAtMove = !isWaterline && !isConstantScallop
     ? (strategyResult as FinishSurfaceParallelResult).stepoverRatioAtMove
     : undefined
 
   let chipLoadRatioBuffer: Uint8Array | undefined
-  const precedingOpsForFeed = feedMode !== 'fixed' && !surfaceRest
-    ? precedingSurfaceStockOperations(project, operation)
-    : []
   if (feedMode !== 'fixed' && finalMoves.length > 0) {
-    const tipRadius = effectiveToolTipRadius(tool)
-    const tipDiameter = 2 * tipRadius
-    const nominalSpacing = Math.max(
-      finishScallopSpacing(operation, tool) ?? (operation.stepover ?? 0.5) * tipDiameter,
-      1e-3,
-    )
-    let feedHeightMap = restHeightMap ?? findFinestCachedHeightMap(surface.mesh as FinishSurfaceParallelCacheHost)
+    const feedInputs = buildFeedInputs(parallelStepoverRatioAtMove)
+    let feedHeightMap = feedInputs.feedHeightMap
     let feedStockMap = restStockMap
-    let precedingAxialLeave = surfaceRest
-      ? (surfaceRest.previousPass.operation.stockToLeaveAxial > 0
-          ? surfaceRest.previousPass.operation.stockToLeaveAxial
-          : undefined)
-      : options?.precedingStockToLeaveAxial
-
     if (!surfaceRest) {
       let resolvedPriorPasses = options?.priorPasses
-      if (resolvedPriorPasses === undefined && precedingOpsForFeed.length > 0) {
+      if (resolvedPriorPasses === undefined && feedInputs.precedingOpsForFeed.length > 0) {
         const built: SurfaceStockSourcePass[] = []
-        for (const precedingOp of precedingOpsForFeed) {
-          const precedingToolRecord = findOperationTool(project, precedingOp)
-          if (!precedingToolRecord) continue
-          const precedingTool = normalizeToolForProject(precedingToolRecord, project)
+        for (const { op: precedingOp, tool: precedingTool } of resolvePrecedingPassTools(feedInputs.precedingOpsForFeed)) {
           const precedingResult = precedingOp.kind === 'rough_surface'
             ? generateRoughSurfaceToolpath(project, precedingOp)
             : generateSurfaceCleanToolpath(project, precedingOp)
@@ -1074,168 +1637,25 @@ export function generateFinishSurfaceToolpath(
         }
         resolvedPriorPasses = built
       }
-      if (precedingAxialLeave === undefined && precedingOpsForFeed.length > 0) {
-        for (let i = precedingOpsForFeed.length - 1; i >= 0; i -= 1) {
-          if (precedingOpsForFeed[i].stockToLeaveAxial > 0) {
-            precedingAxialLeave = precedingOpsForFeed[i].stockToLeaveAxial
-            break
-          }
-        }
-      }
-      if (resolvedPriorPasses && resolvedPriorPasses.length > 0) {
-        if (!feedHeightMap) {
-          const fallbackBbox = computeXYBounds(transformedPos)
-          const fallbackCellSize = chooseHeightMapCellSize(fallbackBbox, Math.max(1e-3, tipRadius / 3), [])
-          feedHeightMap = getCachedHeightMap(
-            surface.mesh as FinishSurfaceParallelCacheHost,
-            transformedPos,
-            index,
-            fallbackBbox,
-            fallbackCellSize,
-          )
-        }
-        const initialStockZ = !isBarStock(project.stock) && project.stock.thickness > 0
-          ? project.stock.thickness
-          : modelTopZ
-        feedStockMap = buildSurfaceInProcessStockMap({
-          heightMap: feedHeightMap,
-          initialStockZ,
-          passes: resolvedPriorPasses,
-          stockFloorZ: Number.isFinite(stockFloor) ? stockFloor : Number.NEGATIVE_INFINITY,
-        })
+      const stockInputs = resolveFeedStockMapInputs(resolvedPriorPasses, feedHeightMap)
+      if (stockInputs) {
+        feedHeightMap = stockInputs.heightMap
+        feedStockMap = buildSurfaceInProcessStockMap(stockInputs)
       }
     }
 
-    const machineForFeed = options?.machine !== undefined
-      ? options.machine
-      : getActiveMachineDefinition(project)
-    const aeAtMove = parallelStepoverRatioAtMove
-      ? (move: ToolpathMove): number | undefined => {
-          const ratio = parallelStepoverRatioAtMove(move)
-          return ratio !== undefined && Number.isFinite(ratio) ? ratio * tipDiameter : undefined
-        }
-      : undefined
-
-    const chipLoadRes = applyFinishSurfaceChipLoadFeed({
-      moves: finalMoves,
-      operation,
-      tool,
-      toolDefaultChipLoad,
-      units: project.meta.units,
-      machine: machineForFeed,
-      heightMap: feedHeightMap,
-      stockMap: feedStockMap,
-      precedingStockToLeaveAxial: precedingAxialLeave,
-      nominalStepover: nominalSpacing,
-      aeAtMove,
-    })
-    appendAll(warnings, chipLoadRes.warnings)
-    if (!chipLoadRes.valid) {
-      return {
-        operationId: operation.id,
-        moves: [],
-        warnings,
-        bounds: null,
-        stepLevels: [],
-      }
-    }
-    finalMoves = chipLoadRes.moves
-    chipLoadRatioBuffer = chipLoadRes.moveChipLoadRatio
-  }
-
-  let bounds: ToolpathBounds | null = null
-  for (const move of finalMoves) {
-    bounds = updateBounds(bounds, move.from)
-    bounds = updateBounds(bounds, move.to)
-  }
-
-  const combinedStepLevels = new Set<number>(strategyResult.stepLevels)
-  for (const z of peelStepLevels) {
-    combinedStepLevels.add(z)
+    const chipLoadOutcome = applyChipLoadTail(finalMoves, feedInputs, feedHeightMap, feedStockMap)
+    if (chipLoadOutcome.aborted) return chipLoadOutcome.aborted
+    finalMoves = chipLoadOutcome.moves
+    chipLoadRatioBuffer = chipLoadOutcome.chipLoadRatioBuffer
   }
 
   let ballContactTelemetry: BallContactTelemetry | undefined
   if (isBallContactSupportedTool(tool) && finalMoves.length > 0) {
-    const stockTopZ = !isBarStock(project.stock) && project.stock.thickness > 0
-      ? project.stock.thickness
-      : modelTopZ
-    const contactCuttingLength = tool.cuttingLength
-      ?? (toolRecord.cuttingLength !== undefined && toolRecord.cuttingLength > 0
-        ? convertToolUnits(toolRecord, project.meta.units).cuttingLength
-        : undefined)
-    const contactTool = contactCuttingLength !== undefined && tool.cuttingLength === undefined
-      ? { ...tool, cuttingLength: contactCuttingLength }
-      : tool
-    let matchingPrecomputedCurvature: SurfaceCurvatureField | undefined
-    if (options?.precomputedCurvature !== undefined) {
-      const pre = options.precomputedCurvature
-      const targetHm = restHeightMap ?? findFinestCachedHeightMap(surface.mesh as FinishSurfaceParallelCacheHost)
-      if (targetHm !== undefined) {
-        if (
-          pre.width === targetHm.width
-          && pre.height === targetHm.height
-          && Math.abs(pre.cellSize - targetHm.cellSize) <= 1e-9
-        ) {
-          matchingPrecomputedCurvature = pre
-        }
-      } else {
-        const fallbackBbox = computeXYBounds(transformedPos)
-        const fallbackRTip = Math.max(1e-3, effectiveToolTipRadius(contactTool))
-        const fallbackCellSize = chooseHeightMapCellSize(fallbackBbox, Math.max(1e-3, fallbackRTip / 3), [])
-        const fallbackWidth = Math.max(1, Math.ceil((fallbackBbox.maxX - fallbackBbox.minX) / fallbackCellSize))
-        const fallbackHeight = Math.max(1, Math.ceil((fallbackBbox.maxY - fallbackBbox.minY) / fallbackCellSize))
-        if (
-          pre.width === fallbackWidth
-          && pre.height === fallbackHeight
-          && Math.abs(pre.cellSize - fallbackCellSize) <= 1e-9
-        ) {
-          matchingPrecomputedCurvature = pre
-        }
-      }
-    }
-    ballContactTelemetry = analyzeBallContact({
-      moves: finalMoves,
-      tool: contactTool,
-      heightMap: restHeightMap,
-      surfaceMesh: surface.mesh as BallContactSurfaceMeshInput,
-      units: project.meta.units,
-      modelTopZ,
-      effectiveBottom,
-      stockTopZ,
-      priorStockMap: restStockMap?.stockZ,
-      isRestOperation: Boolean(surfaceRest),
-      hasPrecedingRough: precedingSurfaceStockOperations(project, operation).length > 0,
-      shankClearanceHit: warnings.some((w) => w.code === 'taperedBallShankClearance'),
-      ...(parallelStepoverRatioAtMove !== undefined
-        ? { stepoverRatioAtMove: parallelStepoverRatioAtMove }
-        : {}),
-      ...(chipLoadRatioBuffer !== undefined
-        ? {
-            moveChipLoadRatio: chipLoadRatioBuffer,
-            chipLoadMaxBoostScale: CHIP_LOAD_MAX_RADIAL_BOOST,
-          }
-        : {}),
-      ...(matchingPrecomputedCurvature !== undefined
-        ? { precomputedCurvature: matchingPrecomputedCurvature }
-        : {}),
-    })
-    appendAll(
-      warnings,
-      ballContactAdvisoriesToWarnings(
-        ballContactTelemetry,
-        project.meta.units,
-        effectiveToolTipRadius(tool),
-      ),
+    ballContactTelemetry = analyzeBallContact(
+      buildBallContactInput(finalMoves, parallelStepoverRatioAtMove, chipLoadRatioBuffer),
     )
   }
 
-  return {
-    operationId: operation.id,
-    moves: finalMoves,
-    warnings,
-    bounds,
-    stepLevels: [...combinedStepLevels].sort((a, b) => b - a),
-    ...(generatedRestRegions !== undefined ? { generatedRestRegions } : {}),
-    ...(ballContactTelemetry !== undefined ? { ballContactTelemetry } : {}),
-  }
+  return finishOutput(finalMoves, strategyResult.stepLevels, ballContactTelemetry)
 }

@@ -29,6 +29,8 @@ import {
   type ComputeSubWorkerScopeLike,
 } from '../../engine/computePool/subWorkerRunner'
 import { initMeshSimdWasm, isMeshSimdWasmReady } from '../../engine/meshSimdWasm'
+import { initClipper2Wasm, isClipper2WasmReady } from '../../engine/clipper2Wasm'
+import { registerAllSurfaceParallelKernels } from '../../engine/toolpaths/surfaceParallelKernels'
 import { clearWorkerGeometryCache } from '../../engine/toolpaths/workerGeometryCache'
 
 export type ComputeSubWorkerScope = ComputeSubWorkerScopeLike
@@ -42,12 +44,16 @@ export interface AttachComputeSubWorkerOptions {
 export const COMPUTE_SUB_WORKER_ECHO_KERNEL_ID = 'compute-pool:echo'
 
 registerComputeKernel(createEchoComputeKernel(COMPUTE_SUB_WORKER_ECHO_KERNEL_ID))
+registerAllSurfaceParallelKernels()
 
 export function attachComputeSubWorker(
   scope: ComputeSubWorkerScope,
   options: AttachComputeSubWorkerOptions = {},
 ): { readonly dispose: () => void } {
-  const startupPromise = !isMeshSimdWasmReady() ? initMeshSimdWasm() : null
+  const wasmInitPromises: Promise<unknown>[] = []
+  if (!isMeshSimdWasmReady()) wasmInitPromises.push(initMeshSimdWasm())
+  if (!isClipper2WasmReady()) wasmInitPromises.push(initClipper2Wasm())
+  const startupPromise = wasmInitPromises.length > 0 ? Promise.all(wasmInitPromises) : null
   return attachComputeSubWorkerScope(scope, {
     label: 'compute sub-worker',
     locks: options.locks,

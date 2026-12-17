@@ -48,7 +48,7 @@ import { isRotaryOperationKind } from '../../types/project'
 import { flatBottomVCarveChain, operationChainPrefix } from '../operations/operationChains'
 import { generateFlatBottomVCarve, type FlatBottomClearance } from './flatBottomVCarve'
 import { flatBottomAroundSheet, type FlatBottomAround } from './flatBottomVCarveAround'
-import { generateLinkedRest, type LinkedRestDomain } from './linkedRest'
+import { generateLinkedRest, generateLinkedRestAsync, type LinkedRestDomain } from './linkedRest'
 import { generateRotaryOperation, generateRotaryOperationAsync } from './rotaryOperation'
 import type { RotaryBatchFactory } from './rotaryModel'
 import { generatePlasmaProfileToolpath, plasmaSetupIsTop } from './plasma'
@@ -58,12 +58,29 @@ import { applyEdgeRouteTabs, applyTabsToEdgeRoute, applyTabWarnings } from './ta
 import { optimizeLinearMoves } from './linearMoveOptimization'
 import { generateDrillingToolpath } from './drilling'
 import { edgeRouteTargetWalls, generateEdgeRouteToolpath } from './edge'
-import { generateFinishSurfaceCleanupToolpath } from './finishSurfaceCleanup'
-import { generateFinishSurfaceToolpath, resolveFinishSurfaceCurvatureGrid, type FinishSurfaceOptions } from './finishSurface'
-import { refreshBallContactTelemetry } from './ballContactAnalyzer'
+import {
+  generateFinishSurfaceCleanupToolpath,
+  generateFinishSurfaceCleanupToolpathAsync,
+} from './finishSurfaceCleanup'
+import {
+  generateFinishSurfaceToolpath,
+  generateFinishSurfaceToolpathAsync,
+  resolveFinishSurfaceCurvatureGrid,
+  type FinishSurfaceOptions,
+} from './finishSurface'
+import type { SurfaceComputePoolProvider } from './surfaceParallelKernels'
+import {
+  analyzeBallContactAsync,
+  ballContactAdvisoriesToWarnings,
+  refreshBallContactTelemetry,
+  refreshBallContactTelemetryAsync,
+  type AnalyzeBallContactAsyncOptions,
+  type BallContactAnalysisInput,
+} from './ballContactAnalyzer'
 import { buildSurfaceCurvatureField, type SurfaceCurvatureField } from './surfaceCurvatureField'
 import type { MachineDefinition } from '../gcode/types'
 import { findOperationTool } from '../../toolPolicy'
+import { CHIP_LOAD_MAX_RADIAL_BOOST } from './chipLoadFeed'
 import { precedingSurfaceStockOperations, type SurfaceStockSourcePass } from './surfaceStockMap'
 import {
   probeSurfaceWebGL2Capabilities,
@@ -73,7 +90,7 @@ import {
 import { generateFollowLineToolpath } from './carving'
 import { generatePocketToolpath } from './pocket'
 import { cutterProfileToolError, normalizeToolForProject } from './geometry'
-import { generateRoughSurfaceToolpath } from './roughSurface'
+import { generateRoughSurfaceToolpath, generateRoughSurfaceToolpathAsync } from './roughSurface'
 import { generateSurfaceCleanToolpath } from './surface'
 import { generateVCarveMedialToolpath } from './vcarveMedial'
 import { generateVCarveToolpath } from './vcarve'
@@ -148,6 +165,23 @@ export interface ComputeOperationAsyncOptions extends ComputeOperationOptions {
   surfaceUseWebGL2?: boolean
   /** Optional diagnostic callback reporting which curvature tier executed. */
   onSurfaceCurvatureComputed?: (info: SurfaceCurvatureComputeInfo) => void
+  /** Bounded multi-worker compute pool for finish/cleanup/rough/linked-rest (Seam 1). */
+  surfaceBatchPool?: SurfaceComputePoolProvider
+  /** Optional pool context key for worker residency reuse across batches. */
+  contextKey?: string
+  /** Optional cooperative abort signal propagated into async batches. */
+  signal?: AbortSignal
+  /**
+   * Optional snapshot-scoped cache lookup for prior/prefix operations (`opRough`,
+   * `opRootFinish`) whose settings match cleanly, preventing 2x-3x redundant
+   * recomputation across linked rest chains and engagement-feed passes.
+   */
+  getCachedOperationResult?: (operation: Operation) => ToolpathResult | undefined
+  /**
+   * Optional callback notified whenever an intermediate prior/prefix operation
+   * is computed during async chain/engagement generation.
+   */
+  onOperationComputed?: (operation: Operation, result: ToolpathResult) => void
 }
 
 export interface OperationToolpathEnvelope {
@@ -244,37 +278,161 @@ function reachesCentreline(result: ToolpathResult): boolean {
  * that is not in an Around setup is generated without the project's Around
  * features, which belong to the bar's unrolled sheet.
  */
-export function computeOperationToolpath(
-  project: Project,
-  operation: Operation,
-  options: ComputeOperationOptions = {},
-): OperationToolpathEnvelope | null {
+type ValidatedOperationChain =
+  | { readonly error: OperationToolpathEnvelope }
+  | {
+      readonly prefix: readonly Operation[]
+      readonly root: Operation | undefined
+      readonly flatBottomRoot: Operation | undefined
+      readonly flatBottomChain: Operation[] | null | undefined
+    }
+
+function validateOperationChain(project: Project, operation: Operation): ValidatedOperationChain {
   const profileWarning = cutterProfileToolError(project, operation)
   if (profileWarning) {
-    return { result: { operationId: operation.id, moves: [], warnings: [profileWarning], bounds: null }, raw: null }
+    return {
+      error: { result: { operationId: operation.id, moves: [], warnings: [profileWarning], bounds: null }, raw: null },
+    }
   }
   const prefix = operationChainPrefix(project.operations, operation)
   if (prefix === null) {
     return {
-      result: { operationId: operation.id, moves: [], warnings: [{ code: 'restChainInvalidLink' }], bounds: null },
-      raw: null,
+      error: {
+        result: { operationId: operation.id, moves: [], warnings: [{ code: 'restChainInvalidLink' }], bounds: null },
+        raw: null,
+      },
     }
   }
   const root = prefix[0]
   const flatBottomRoot = operation.flatBottomVCarve ? operation : root?.flatBottomVCarve ? root : undefined
   const flatBottomChain = flatBottomRoot && flatBottomVCarveChain(project.operations, flatBottomRoot)
   if (flatBottomRoot && !flatBottomChain) {
-    return { result: { operationId: operation.id, moves: [], warnings: [{ code: 'restChainInvalidLink' }], bounds: null }, raw: null }
+    return {
+      error: {
+        result: { operationId: operation.id, moves: [], warnings: [{ code: 'restChainInvalidLink' }], bounds: null },
+        raw: null,
+      },
+    }
   }
   if (flatBottomChain && project.meta.projectType === 'plasma') {
-    return { result: { operationId: operation.id, moves: [], warnings: [{ code: 'flatBottomTargetUnavailable' }], bounds: null }, raw: null }
+    return {
+      error: {
+        result: { operationId: operation.id, moves: [], warnings: [{ code: 'flatBottomTargetUnavailable' }], bounds: null },
+        raw: null,
+      },
+    }
   }
   if (root && setupGenerationBlock(project, root)) {
     return {
-      result: { operationId: operation.id, moves: [], warnings: [{ code: 'restChainInvalidPass', params: { operation: root.name } }], bounds: null },
+      error: {
+        result: {
+          operationId: operation.id,
+          moves: [],
+          warnings: [{ code: 'restChainInvalidPass', params: { operation: root.name } }],
+          bounds: null,
+        },
+        raw: null,
+      },
+    }
+  }
+  return { prefix, root, flatBottomRoot, flatBottomChain }
+}
+
+function prepareAroundFrameInputs(
+  project: Project,
+  operation: Operation,
+  root: Operation | undefined,
+  flatBottomRoot: Operation | undefined,
+  face: ReturnType<typeof operationFace>,
+) {
+  const reference = aroundFrameForOperation(project, operation)
+  const surfaceRadius = reference && operation.kind !== 'drilling' ? operationTurnSurfaceRadius(project, root ?? operation) : null
+  const around = reference && surfaceRadius !== null ? surfaceAroundFrame(reference, surfaceRadius) : reference
+  if (!around) return null
+  const sheetProject = reference && surfaceRadius !== null
+    ? acrossScaledAroundProject(project, reference, surfaceRadius / reference.radius)
+    : project
+  const materials = operation.kind === 'follow_line' ? aroundMaterialBands(sheetProject, around) : undefined
+  const travelZ = squareSheetTravelZ(project)
+  const compound = flatBottomRoot ? flatBottomAroundSheet(sheetProject, around, flatBottomRoot.target) : undefined
+  return {
+    around,
+    materials,
+    travelZ,
+    compound,
+    frameProject: withoutUnreachableSubtracts(compound?.project ?? unrolledProject(sheetProject, around), face),
+    canUsePrefixCut: (path: ToolpathResult, pass: Operation) => !reachesCentreline(path) && (travelZ === null
+      || !squareSheetPathBlock(project, pass, liftSquareSheetTravel(wrapToolpath(path, around), around.axis, travelZ))),
+  }
+}
+
+function finalizeAroundEnvelope(
+  project: Project,
+  operation: Operation,
+  face: ReturnType<typeof operationFace>,
+  around: NonNullable<ReturnType<typeof aroundFrameForOperation>>,
+  travelZ: number | null,
+  flatBottomChain: Operation[] | null | undefined,
+  envelope: OperationToolpathEnvelope | null,
+): OperationToolpathEnvelope | null {
+  if (!envelope) return null
+  if (reachesCentreline(envelope.result)) {
+    return {
+      result: {
+        operationId: operation.id,
+        moves: [],
+        warnings: [{ code: 'aroundCutReachesCentreline', params: { operation: operation.name } }],
+        bounds: null,
+      },
       raw: null,
     }
   }
+  const forward = <T extends typeof envelope.result>(path: T): T =>
+    operation.kind === 'follow_line' ? forwardWrappedToolpath(path) : path
+  const finish = <T extends typeof envelope.result>(path: T): T => {
+    const wrapped = forward(wrapToolpath(path, around))
+    if (flatBottomChain && path.generatedRestRegions) {
+      wrapped.generatedRestRegions = path.generatedRestRegions.map((region) => ({ ...region, z: region.z + around.radius }))
+    }
+    return travelZ === null ? wrapped : liftSquareSheetTravel(wrapped, around.axis, travelZ)
+  }
+  const result = finish(envelope.result)
+  if (travelZ !== null) {
+    const section = squareSheetPathBlock(project, operation, result)
+    if (section) {
+      return blockedToolpath(project, operation, {
+        reason: 'squareSectionNotRound',
+        face,
+        features: [],
+        section,
+      })
+    }
+  }
+  return {
+    result,
+    raw: envelope.raw ? finish(envelope.raw) : null,
+  }
+}
+
+function finalizeSetupFrameEnvelope(
+  envelope: OperationToolpathEnvelope | null,
+  frame: NonNullable<ReturnType<typeof setupFrameForOperation>>,
+): OperationToolpathEnvelope | null {
+  if (!envelope) return null
+  return {
+    result: toolpathInStockFrame(envelope.result, frame),
+    raw: envelope.raw ? toolpathInStockFrame(envelope.raw, frame) : null,
+  }
+}
+
+export function computeOperationToolpath(
+  project: Project,
+  operation: Operation,
+  options: ComputeOperationOptions = {},
+): OperationToolpathEnvelope | null {
+  const validated = validateOperationChain(project, operation)
+  if ('error' in validated) return validated.error
+  const { prefix, root, flatBottomRoot, flatBottomChain } = validated
   const generateInFrame = (
     local: Project,
     materials?: AroundMaterialBands,
@@ -329,80 +487,23 @@ export function computeOperationToolpath(
   // is turned, and the one gate that keeps every resolver below from reading
   // work authored on the other face as if this setup could reach it (#1079).
   const face = operationFace(project, operation)
-
-  const reference = aroundFrameForOperation(project, operation)
-  // Work wholly on one Turn is planned across the bar at the Turn's radius
-  // (#1131, Frank 2026-11-06): angles and heights are unchanged, only sheet
-  // distances across shrink to the surface they are cut on.
-  const surfaceRadius = reference && operation.kind !== 'drilling' ? operationTurnSurfaceRadius(project, root ?? operation) : null
-  const around = reference && surfaceRadius !== null ? surfaceAroundFrame(reference, surfaceRadius) : reference
-  const sheetProject = reference && surfaceRadius !== null
-    ? acrossScaledAroundProject(project, reference, surfaceRadius / reference.radius)
-    : project
-  if (around) {
-    // What stands on the sheet, for the Follow line's keep-out (issue #1112
-    // rt6-e). Computed from the real project, before the unroll drops the
-    // models it is made of, and in the unrolled frame the generator reads.
-    const materials = operation.kind === 'follow_line' ? aroundMaterialBands(sheetProject, around) : undefined
-    const travelZ = squareSheetTravelZ(project)
-    const compound = flatBottomRoot ? flatBottomAroundSheet(sheetProject, around, flatBottomRoot.target) : undefined
+  const aroundPrepared = prepareAroundFrameInputs(project, operation, root, flatBottomRoot, face)
+  if (aroundPrepared) {
     const envelope = generateInFrame(
-      withoutUnreachableSubtracts(compound?.project ?? unrolledProject(sheetProject, around), face),
-      materials,
-      (path, pass) => !reachesCentreline(path) && (travelZ === null
-        || !squareSheetPathBlock(project, pass, liftSquareSheetTravel(wrapToolpath(path, around), around.axis, travelZ))),
-      compound?.around,
+      aroundPrepared.frameProject,
+      aroundPrepared.materials,
+      aroundPrepared.canUsePrefixCut,
+      aroundPrepared.compound?.around,
     )
-    if (!envelope) return null
-    // A depth the operation works out itself — an Engrave's carve depth, a
-    // countersink's derived plunge — can reach the centreline although the
-    // target is stored short of it. Refuse rather than cut the bar through.
-    if (reachesCentreline(envelope.result)) {
-      return {
-        result: {
-          operationId: operation.id,
-          moves: [],
-          warnings: [{ code: 'aroundCutReachesCentreline', params: { operation: operation.name } }],
-          bounds: null,
-        },
-        raw: null,
-      }
-    }
-    // #1103 slice ca-h: a wrapped Follow line's lifted returns go forward. A
-    // Thread/Flutes canned shape is cut by a Follow line whose every depth pass
-    // starts at its own line's angle; without this, each pass's return unwinds
-    // the whole thread's turns. Only whole turns are added, so the thread's
-    // phase and every cut are unchanged. No other wrapped kind is retargeted:
-    // a pocket/profile arc is a closed loop rather than a pass of a longer
-    // pattern, and its output stays byte-identical.
-    const forward = <T extends typeof envelope.result>(path: T): T =>
-      operation.kind === 'follow_line' ? forwardWrappedToolpath(path) : path
-    // A square blank's sheet work (#1131) travels above the standing corners
-    // and must keep the cutter over the turned section. `travelZ` is null on a
-    // round bar, whose path is returned exactly as before.
-    const finish = <T extends typeof envelope.result>(path: T): T => {
-      const wrapped = forward(wrapToolpath(path, around))
-      if (flatBottomChain && path.generatedRestRegions) {
-        wrapped.generatedRestRegions = path.generatedRestRegions.map((region) => ({ ...region, z: region.z + around.radius }))
-      }
-      return travelZ === null ? wrapped : liftSquareSheetTravel(wrapped, around.axis, travelZ)
-    }
-    const result = finish(envelope.result)
-    if (travelZ !== null) {
-      const section = squareSheetPathBlock(project, operation, result)
-      if (section) {
-        return blockedToolpath(project, operation, {
-          reason: 'squareSectionNotRound',
-          face,
-          features: [],
-          section,
-        })
-      }
-    }
-    return {
-      result,
-      raw: envelope.raw ? finish(envelope.raw) : null,
-    }
+    return finalizeAroundEnvelope(
+      project,
+      operation,
+      face,
+      aroundPrepared.around,
+      aroundPrepared.travelZ,
+      flatBottomChain,
+      envelope,
+    )
   }
 
   const frame = setupFrameForOperation(project, operation)
@@ -411,12 +512,10 @@ export function computeOperationToolpath(
     return generateInFrame(withoutUnreachableSubtracts(flat, face))
   }
 
-  const envelope = generateInFrame(withoutUnreachableSubtracts(projectInSetupFrame(flat, frame), face))
-  if (!envelope) return null
-  return {
-    result: toolpathInStockFrame(envelope.result, frame),
-    raw: envelope.raw ? toolpathInStockFrame(envelope.raw, frame) : null,
-  }
+  return finalizeSetupFrameEnvelope(
+    generateInFrame(withoutUnreachableSubtracts(projectInSetupFrame(flat, frame), face)),
+    frame,
+  )
 }
 
 async function precomputeFinishSurfaceCurvatureAsync(
@@ -499,6 +598,11 @@ export async function computeOperationToolpathAsync(
   operation: Operation,
   options: ComputeOperationAsyncOptions = {},
 ): Promise<OperationToolpathEnvelope | null> {
+  if (options.signal?.aborted) {
+    const err = new Error('Aborted')
+    err.name = 'AbortError'
+    throw err
+  }
   if (isRotaryOperationKind(operation.kind) && !operation.chainLink) {
     const block = setupGenerationBlock(project, operation)
     if (block) return blockedToolpath(project, operation, block)
@@ -508,19 +612,137 @@ export async function computeOperationToolpathAsync(
     }
   }
 
-  if (operation.kind === 'finish_surface' && options.precomputedCurvature === undefined) {
+  let effectiveOptions: ComputeOperationAsyncOptions = options
+  const shouldPrecomputeCurvature =
+    options.surfaceShaderOptions !== undefined
+    || options.onSurfaceCurvatureComputed !== undefined
+    || options.surfaceUseWebGL2 === true
+    || (options.surfaceUseWebGL2 !== false && probeSurfaceWebGL2Capabilities().available)
+  if (operation.kind === 'finish_surface' && options.precomputedCurvature === undefined && shouldPrecomputeCurvature) {
     const precomputedCurvature = await precomputeFinishSurfaceCurvatureAsync(project, operation, options)
     if (precomputedCurvature !== undefined) {
-      return computeOperationToolpath(project, operation, {
+      effectiveOptions = {
         ...options,
         precomputedCurvature,
-      })
+      }
     }
   }
 
-  // Every other non-rotary kind -- plasma's setup diagnosis, the Around unwrap,
-  // the face and setup frames -- stays on the synchronous path untouched.
-  return computeOperationToolpath(project, operation, options)
+  if (
+    !effectiveOptions.surfaceBatchPool
+    && !effectiveOptions.getCachedOperationResult
+    && !effectiveOptions.onOperationComputed
+    && !effectiveOptions.signal
+  ) {
+    return computeOperationToolpath(project, operation, effectiveOptions)
+  }
+
+  const validated = validateOperationChain(project, operation)
+  if ('error' in validated) return validated.error
+  const { prefix, root, flatBottomRoot, flatBottomChain } = validated
+
+  const generateInFrameAsync = async (
+    local: Project,
+    canUseStockFrameCache: boolean,
+    materials?: AroundMaterialBands,
+    canUsePrefixCut?: (path: ToolpathResult, pass: Operation) => boolean,
+    flatBottomAround?: FlatBottomAround,
+  ): Promise<OperationToolpathEnvelope | null> => {
+    const frameOptions: ComputeOperationAsyncOptions = canUseStockFrameCache
+      ? effectiveOptions
+      : {
+          ...effectiveOptions,
+          getCachedOperationResult: undefined,
+          onOperationComputed: undefined,
+        }
+    if (flatBottomChain) {
+      let raw: ToolpathResult | null = null
+      const validatedClearance = frameOptions.trace || canUsePrefixCut ? undefined : frameOptions.validatedFlatBottomClearance
+      const requested = flatBottomChain.find((pass) => pass.id === operation.id) ?? operation
+      let result = generateFlatBottomVCarve(local, requested, flatBottomChain, (pass, resolved, restDomain) => {
+        const isRequested = pass.id === operation.id
+        const envelope = computeTopDownToolpath(local, pass, isRequested ? frameOptions : {}, materials, restDomain, resolved)
+        if (isRequested) raw = envelope?.raw ?? null
+        if (!isRequested && envelope && canUsePrefixCut && !canUsePrefixCut(envelope.result, pass)) return null
+        return envelope?.result ?? null
+      }, flatBottomAround, validatedClearance)
+      if (operation.chainLink?.role === 'required') {
+        if (frameOptions.trace) raw = result
+        result = applyClampWarnings(local, optimizeLinearMoves(result), operation)
+      }
+      return { result, raw }
+    }
+    if (!operation.chainLink) {
+      return computeTopDownToolpathAsync(local, operation, frameOptions, materials)
+    }
+    let raw: ToolpathResult | null = null
+    const result = await generateLinkedRestAsync(local, operation, prefix, async (pass, restDomain) => {
+      const requested = pass.id === operation.id
+      const passOptions: ComputeOperationAsyncOptions = requested
+        ? frameOptions
+        : {
+            surfaceBatchPool: frameOptions.surfaceBatchPool,
+            contextKey: frameOptions.contextKey,
+            signal: frameOptions.signal,
+            getCachedOperationResult: frameOptions.getCachedOperationResult,
+            onOperationComputed: frameOptions.onOperationComputed,
+          }
+      const envelope = await computeTopDownToolpathAsync(local, pass, passOptions, materials, restDomain)
+      if (requested) {
+        raw = envelope?.raw ?? null
+      } else if (envelope && canUsePrefixCut && !canUsePrefixCut(envelope.result, pass)) {
+        return null
+      } else if (envelope && canUseStockFrameCache) {
+        frameOptions.onOperationComputed?.(pass, envelope.result)
+      }
+      return envelope?.result ?? null
+    }, {
+      surfaceBatchPool: frameOptions.surfaceBatchPool,
+      contextKey: frameOptions.contextKey,
+      signal: frameOptions.signal,
+      getCachedOperationResult: frameOptions.getCachedOperationResult,
+    })
+    return { result, raw }
+  }
+
+  if (operation.kind === 'plasma_profile' && !plasmaSetupIsTop(project, operation)) {
+    return computeTopDownToolpath(flatFaceProject(project), operation, effectiveOptions)
+  }
+
+  const block = setupGenerationBlock(project, operation)
+  if (block) return blockedToolpath(project, operation, block)
+
+  const face = operationFace(project, operation)
+  const aroundPrepared = prepareAroundFrameInputs(project, operation, root, flatBottomRoot, face)
+  if (aroundPrepared) {
+    const envelope = await generateInFrameAsync(
+      aroundPrepared.frameProject,
+      false,
+      aroundPrepared.materials,
+      aroundPrepared.canUsePrefixCut,
+      aroundPrepared.compound?.around,
+    )
+    return finalizeAroundEnvelope(
+      project,
+      operation,
+      face,
+      aroundPrepared.around,
+      aroundPrepared.travelZ,
+      flatBottomChain,
+      envelope,
+    )
+  }
+
+  const frame = setupFrameForOperation(project, operation)
+  const flat = flatFaceProject(project)
+  if (!frame) {
+    return generateInFrameAsync(withoutUnreachableSubtracts(flat, face), true)
+  }
+
+  return finalizeSetupFrameEnvelope(
+    await generateInFrameAsync(withoutUnreachableSubtracts(projectInSetupFrame(flat, frame), face), false),
+    frame,
+  )
 }
 
 /**
@@ -543,6 +765,255 @@ function blockedToolpath(
     result: { operationId: operation.id, moves: [], warnings: [setupBlockWarning(block, operation, project.meta.units)], bounds: null },
     raw: null,
   }
+}
+
+function finalizeTopDownRoughSurface(
+  project: Project,
+  operation: Operation,
+  generated: ToolpathResult,
+  trace: boolean | undefined,
+): OperationToolpathEnvelope {
+  const warned = applyTabWarnings(project, operation, generated)
+  const raw = trace ? warned : null
+  const result = applyClampWarnings(project, optimizeLinearMoves(warned), operation)
+  return { result, raw }
+}
+
+function finalizeTopDownFinishSurface(
+  project: Project,
+  operation: Operation,
+  generated: ToolpathResult,
+  trace: boolean | undefined,
+): OperationToolpathEnvelope {
+  const warned = applyTabWarnings(project, operation, generated)
+  const tabbed = applyTabsToEdgeRoute(project, operation, warned)
+  const raw = trace ? tabbed : null
+  let result = applyClampWarnings(project, optimizeLinearMoves(tabbed), operation)
+  if (result.ballContactTelemetry && result.moves !== generated.moves) {
+    result = {
+      ...result,
+      ballContactTelemetry: refreshBallContactTelemetry(result.ballContactTelemetry, result.moves),
+    }
+  }
+  return { result, raw }
+}
+
+interface DeferredBallContactPayload {
+  readonly input: BallContactAnalysisInput
+  readonly effectiveTipRadius: number
+}
+
+async function finalizeTopDownFinishSurfaceAsync(
+  project: Project,
+  operation: Operation,
+  generated: ToolpathResult,
+  trace: boolean | undefined,
+  refreshOptions?: AnalyzeBallContactAsyncOptions,
+  deferredBallContact?: DeferredBallContactPayload,
+): Promise<OperationToolpathEnvelope> {
+  const warned = applyTabWarnings(project, operation, generated)
+  const tabbed = applyTabsToEdgeRoute(project, operation, warned)
+  const raw = trace ? tabbed : null
+  const optimized = optimizeLinearMoves(tabbed)
+  let result = applyClampWarnings(project, optimized, operation)
+  if (deferredBallContact) {
+    const movesChanged = result.moves !== generated.moves
+    let inputForFinal: BallContactAnalysisInput
+    if (movesChanged) {
+      const {
+        moves: _moves,
+        moveRemainingStockRatio: _moveRemainingStockRatio,
+        moveChipLoadRatio: _moveChipLoadRatio,
+        ...restContext
+      } = deferredBallContact.input
+      inputForFinal = {
+        ...restContext,
+        ...(deferredBallContact.input.moveChipLoadRatio !== undefined && restContext.chipLoadMaxBoostScale === undefined
+          ? { chipLoadMaxBoostScale: CHIP_LOAD_MAX_RADIAL_BOOST }
+          : {}),
+        moves: result.moves,
+      }
+    } else {
+      inputForFinal = deferredBallContact.input
+    }
+    const telemetry = await analyzeBallContactAsync(inputForFinal, refreshOptions)
+    const advisoryWarnings = ballContactAdvisoriesToWarnings(
+      telemetry,
+      project.meta.units,
+      deferredBallContact.effectiveTipRadius,
+    )
+    result = {
+      ...result,
+      ...(advisoryWarnings.length > 0 ? { warnings: [...result.warnings, ...advisoryWarnings] } : {}),
+      ballContactTelemetry: telemetry,
+    }
+  } else if (result.ballContactTelemetry && result.moves !== generated.moves) {
+    result = {
+      ...result,
+      ballContactTelemetry: await refreshBallContactTelemetryAsync(
+        result.ballContactTelemetry,
+        result.moves,
+        refreshOptions,
+      ),
+    }
+  }
+  return { result, raw }
+}
+
+function finalizeTopDownFinishCleanup(
+  project: Project,
+  operation: Operation,
+  generated: ToolpathResult,
+  trace: boolean | undefined,
+): OperationToolpathEnvelope {
+  const warned = applyTabWarnings(project, operation, generated)
+  const tabbed = applyTabsToEdgeRoute(project, operation, warned)
+  const raw = trace ? tabbed : null
+  const result = applyClampWarnings(project, optimizeLinearMoves(tabbed), operation)
+  return { result, raw }
+}
+
+interface PrecedingStockPassMeta {
+  readonly precedingOps: Operation[]
+  readonly precedingStockToLeaveAxial: number | undefined
+  readonly resolvedTools: Array<{ readonly op: Operation; readonly tool: ReturnType<typeof normalizeToolForProject> }>
+}
+
+function collectPrecedingStockPassMeta(
+  project: Project,
+  operation: Operation,
+  restDomain: LinkedRestDomain | undefined,
+): PrecedingStockPassMeta | null {
+  if (restDomain?.surfaceRest || (operation.finishFeedMode !== 'engagement' && operation.finishFeedMode !== 'chip_load')) {
+    return null
+  }
+  const precedingOps = precedingSurfaceStockOperations(project, operation)
+  if (precedingOps.length === 0) return null
+  let precedingStockToLeaveAxial: number | undefined
+  const resolvedTools: Array<{ readonly op: Operation; readonly tool: ReturnType<typeof normalizeToolForProject> }> = []
+  for (const precedingOp of precedingOps) {
+    if (precedingOp.stockToLeaveAxial > 0) {
+      precedingStockToLeaveAxial = precedingOp.stockToLeaveAxial
+    }
+    const precedingToolRecord = findOperationTool(project, precedingOp)
+    if (!precedingToolRecord) continue
+    resolvedTools.push({
+      op: precedingOp,
+      tool: normalizeToolForProject(precedingToolRecord, project),
+    })
+  }
+  return { precedingOps, precedingStockToLeaveAxial, resolvedTools }
+}
+
+async function computeTopDownToolpathAsync(
+  project: Project,
+  operation: Operation,
+  options: ComputeOperationAsyncOptions,
+  materials?: AroundMaterialBands,
+  restDomain?: LinkedRestDomain,
+  clearance?: FlatBottomClearance,
+): Promise<OperationToolpathEnvelope | null> {
+  if (options.signal?.aborted) {
+    const err = new Error('Aborted')
+    err.name = 'AbortError'
+    throw err
+  }
+  if (!options.surfaceBatchPool && !options.getCachedOperationResult && !options.onOperationComputed && !options.signal) {
+    return computeTopDownToolpath(project, operation, options, materials, restDomain, clearance)
+  }
+  const pool = options.surfaceBatchPool
+  if (operation.kind === 'rough_surface') {
+    const generated = await generateRoughSurfaceToolpathAsync(project, operation, undefined, undefined, {
+      surfaceBatchPool: pool,
+      contextKey: options.contextKey,
+      signal: options.signal,
+    })
+    return finalizeTopDownRoughSurface(project, operation, generated, options.trace)
+  }
+  if (operation.kind === 'finish_surface_cleanup') {
+    const generated = await generateFinishSurfaceCleanupToolpathAsync(project, operation, {
+      surfaceBatchPool: pool,
+      contextKey: options.contextKey,
+      signal: options.signal,
+    })
+    return finalizeTopDownFinishCleanup(project, operation, generated, options.trace)
+  }
+  if (operation.kind === 'finish_surface') {
+    const finishOptions: {
+      precomputedCurvature?: SurfaceCurvatureField
+      machine?: MachineDefinition | null
+      priorPasses?: readonly SurfaceStockSourcePass[]
+      precedingStockToLeaveAxial?: number
+      surfaceBatchPool?: SurfaceComputePoolProvider
+      contextKey?: string
+      signal?: AbortSignal
+    } = {
+      ...(pool ? { surfaceBatchPool: pool } : {}),
+      ...(options.contextKey !== undefined ? { contextKey: options.contextKey } : {}),
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    }
+    if (options.precomputedCurvature !== undefined) {
+      finishOptions.precomputedCurvature = options.precomputedCurvature
+    }
+    if (options.machine !== undefined) {
+      finishOptions.machine = options.machine
+    }
+    const precedingMeta = collectPrecedingStockPassMeta(project, operation, restDomain)
+    if (precedingMeta) {
+      const priorPasses: SurfaceStockSourcePass[] = []
+      for (const { op: precedingOp, tool: precedingTool } of precedingMeta.resolvedTools) {
+        const cachedPreceding = options.getCachedOperationResult?.(precedingOp)
+        if (cachedPreceding) {
+          if (cachedPreceding.moves.length > 0) {
+            priorPasses.push({ tool: precedingTool, moves: cachedPreceding.moves })
+          }
+          continue
+        }
+        const precedingEnvelope = await computeTopDownToolpathAsync(project, precedingOp, {
+          surfaceBatchPool: pool,
+          contextKey: options.contextKey,
+          signal: options.signal,
+          getCachedOperationResult: options.getCachedOperationResult,
+          onOperationComputed: options.onOperationComputed,
+        })
+        if (precedingEnvelope) {
+          options.onOperationComputed?.(precedingOp, precedingEnvelope.result)
+          if (precedingEnvelope.result.moves.length > 0) {
+            priorPasses.push({ tool: precedingTool, moves: precedingEnvelope.result.moves })
+          }
+        }
+      }
+      finishOptions.priorPasses = priorPasses
+      if (precedingMeta.precedingStockToLeaveAxial !== undefined) {
+        finishOptions.precedingStockToLeaveAxial = precedingMeta.precedingStockToLeaveAxial
+      }
+    }
+    let deferredBallContact: DeferredBallContactPayload | undefined
+    const generated = await generateFinishSurfaceToolpathAsync(
+      project,
+      operation,
+      restDomain?.surfaceRest,
+      {
+        ...(finishOptions as FinishSurfaceOptions),
+        onDeferBallContactInput: (input, effectiveTipRadius) => {
+          deferredBallContact = { input, effectiveTipRadius }
+        },
+      },
+    )
+    return finalizeTopDownFinishSurfaceAsync(
+      project,
+      operation,
+      generated,
+      options.trace,
+      {
+        surfaceBatchPool: pool,
+        contextKey: options.contextKey,
+        signal: options.signal,
+      },
+      deferredBallContact,
+    )
+  }
+  return computeTopDownToolpath(project, operation, options, materials, restDomain, clearance)
 }
 
 function computeTopDownToolpath(
@@ -592,7 +1063,7 @@ function computeTopDownToolpath(
     const toolpath = generateSurfaceCleanToolpath(project, operation, boundary)
     result = applyClampWarnings(project, optimizeAndCapture(applyTabWarnings(project, operation, toolpath)), operation)
   } else if (operation.kind === 'rough_surface') {
-    result = applyClampWarnings(project, optimizeAndCapture(applyTabWarnings(project, operation, generateRoughSurfaceToolpath(project, operation))), operation)
+    return finalizeTopDownRoughSurface(project, operation, generateRoughSurfaceToolpath(project, operation), options.trace)
   } else if (operation.kind === 'finish_surface') {
     const finishOptions: {
       precomputedCurvature?: SurfaceCurvatureField
@@ -606,27 +1077,18 @@ function computeTopDownToolpath(
     if (options.machine !== undefined) {
       finishOptions.machine = options.machine
     }
-    if (!restDomain?.surfaceRest && (operation.finishFeedMode === 'engagement' || operation.finishFeedMode === 'chip_load')) {
-      const precedingOps = precedingSurfaceStockOperations(project, operation)
-      if (precedingOps.length > 0) {
-        const priorPasses: SurfaceStockSourcePass[] = []
-        let precedingStockToLeaveAxial: number | undefined
-        for (const precedingOp of precedingOps) {
-          if (precedingOp.stockToLeaveAxial > 0) {
-            precedingStockToLeaveAxial = precedingOp.stockToLeaveAxial
-          }
-          const precedingToolRecord = findOperationTool(project, precedingOp)
-          if (!precedingToolRecord) continue
-          const precedingTool = normalizeToolForProject(precedingToolRecord, project)
-          const precedingEnvelope = computeTopDownToolpath(project, precedingOp, {})
-          if (precedingEnvelope && precedingEnvelope.result.moves.length > 0) {
-            priorPasses.push({ tool: precedingTool, moves: precedingEnvelope.result.moves })
-          }
+    const precedingMeta = collectPrecedingStockPassMeta(project, operation, restDomain)
+    if (precedingMeta) {
+      const priorPasses: SurfaceStockSourcePass[] = []
+      for (const { op: precedingOp, tool: precedingTool } of precedingMeta.resolvedTools) {
+        const precedingEnvelope = computeTopDownToolpath(project, precedingOp, {})
+        if (precedingEnvelope && precedingEnvelope.result.moves.length > 0) {
+          priorPasses.push({ tool: precedingTool, moves: precedingEnvelope.result.moves })
         }
-        finishOptions.priorPasses = priorPasses
-        if (precedingStockToLeaveAxial !== undefined) {
-          finishOptions.precedingStockToLeaveAxial = precedingStockToLeaveAxial
-        }
+      }
+      finishOptions.priorPasses = priorPasses
+      if (precedingMeta.precedingStockToLeaveAxial !== undefined) {
+        finishOptions.precedingStockToLeaveAxial = precedingMeta.precedingStockToLeaveAxial
       }
     }
     const hasFinishOptions =
@@ -640,17 +1102,9 @@ function computeTopDownToolpath(
       restDomain?.surfaceRest,
       hasFinishOptions ? (finishOptions as FinishSurfaceOptions) : undefined,
     )
-    const warned = applyTabWarnings(project, operation, generated)
-    result = applyClampWarnings(project, optimizeAndCapture(applyTabsToEdgeRoute(project, operation, warned)), operation)
-    if (result.ballContactTelemetry && result.moves !== generated.moves) {
-      result = {
-        ...result,
-        ballContactTelemetry: refreshBallContactTelemetry(result.ballContactTelemetry, result.moves),
-      }
-    }
+    return finalizeTopDownFinishSurface(project, operation, generated, options.trace)
   } else if (operation.kind === 'finish_surface_cleanup') {
-    const warned = applyTabWarnings(project, operation, generateFinishSurfaceCleanupToolpath(project, operation))
-    result = applyClampWarnings(project, optimizeAndCapture(applyTabsToEdgeRoute(project, operation, warned)), operation)
+    return finalizeTopDownFinishCleanup(project, operation, generateFinishSurfaceCleanupToolpath(project, operation), options.trace)
   } else if (operation.kind === 'follow_line') {
     result = applyClampWarnings(project, optimizeAndCapture(generateFollowLineToolpath(project, operation, materials)), operation)
   } else if (operation.kind === 'drilling') {

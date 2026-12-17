@@ -66,6 +66,7 @@ Pure-logic CAM core. No React, no DOM. Everything here is testable in isolation.
 - `wasmLoader.test.ts` — unit tests for `wasmLoader.ts` (generation-guarded `reset()` / `initSync()` / `initAsync()` concurrency races, scratch arena retention/growth/ephemeral release, `setDisabledForTest`/`onReset`, sub-view loading, export validation, and base memory stats).
 
 ## Subfolders
+- [clipper2Wasm/](clipper2Wasm/INDEX.md) — vendored Boost-1.0 Clipper2 C++17 compiled to standalone WebAssembly SIMD128 (`clipper2_simd128.wasm`) for 2D polygon booleans, PolyTree nesting, offsetting, `PointInPolygon`, and signed area, with automatic `clipper-lib` fallback.
 - [computePool/](computePool/INDEX.md) — transport-agnostic bounded multi-worker `ComputePool` core (Seam 1), wire protocol, `512 MiB` memory governor, `AtomicsWorkQueue` / `SharedArrayBuffer` helpers, and Node `worker_threads` transport.
 - [meshSimdWasm/](meshSimdWasm/INDEX.md) — WebAssembly `simd128` mesh kernel (`mesh_kernel_simd128.wasm`) for resident SoA cutter-drop support (`ball`, `flat`, `v_bit`, `tapered_ball_endmill`), single-sweep multi-Z slicing, `#689` bidirectional `O(E)` stitching, and automatic TS fallback.
 - [toolpaths/](toolpaths/INDEX.md) — toolpath generation (pocket, profile, v-carve, surface rough/finish, drill, edge…). **The heart of CAM.**

@@ -27,17 +27,25 @@ import {
   type SketchFeature,
   type Tool,
 } from '../../types/project'
+import { createComputePool } from '../computePool/pool'
+import { createNodeComputeWorkerSource, registerNodeKernelModule } from '../computePool/nodeTransport'
+import { getRegisteredComputeKernel, type ComputeJob, type ComputeJobResult } from '../computePool/protocol'
+import { initMeshSimdWasm } from '../meshSimdWasm'
 import { verifyAgainstModel } from '../simulation/modelDeviation'
 import type { SimulationReplayItem } from '../simulation/types'
+import { buildExactCutterSupport } from './exactCutterSupport'
 import { generateFinishSurfaceToolpath } from './finishSurface'
-import { buildHeightMap, computeXYBounds } from './finishSurfaceParallel'
+import { buildHeightMap, computeXYBounds, queryHeightMapTopZ, safeToolTipZAt } from './finishSurfaceParallel'
 import { computeOperationToolpath } from './generateOperation'
 import { normalizeToolForProject } from './geometry'
-import { planSurfaceRest3d } from './surfaceRest3d'
+import { buildSurfaceFloorPredicates, SURFACE_KERNEL_IDS, type SurfaceComputePoolProvider } from './surfaceParallelKernels'
+import { planSurfaceRest3d, planSurfaceRest3dAsync } from './surfaceRest3d'
 import {
   computePeelStaggerOffset,
   generateSurfaceRest3dPeelMoves,
+  generateSurfaceRest3dPeelMovesAsync,
   isPeelAirPoint,
+  liftPeelMovesWithSupportBatch,
   PEEL_AIR_SKIP_EPSILON,
   peelLayerTargetZ,
   planSurfaceRest3dPeel,
@@ -47,7 +55,10 @@ import {
   type SurfaceStockMapLike,
 } from './surfaceRest3dPeel'
 import { buildSurfaceInProcessStockMap, createSurfaceStockMap } from './surfaceStockMap'
+import { clearWorkerGeometryCache, getWorkerGeometryCacheStats, resetWorkerGeometryCacheStats } from './workerGeometryCache'
 import type { NormalizedTool, PocketToolpathResult, ToolpathMove, ToolpathResult } from './types'
+
+registerNodeKernelModule(new URL('./surfaceParallelKernels.ts', import.meta.url).href)
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`Assertion failed: ${message}`)
@@ -1204,6 +1215,523 @@ function testFinishSurfaceRestPreservesHoles(): void {
   }
 }
 
+async function testAsyncRestPlanAndPeelZeroCoordinatorSupport(): Promise<void> {
+  await initMeshSimdWasm()
+
+  // Steep-walled grooved mesh so ExactCutterSupport activates on cliffs & lifts peel endpoints.
+  const xs = [0, 8, 8.05, 19.95, 20, 28]
+  const ys = [0, 8, 8.05, 19.95, 20, 28]
+  const topAt = (ix: number, iy: number): number =>
+    ix >= 2 && ix <= 3 && iy >= 2 && iy <= 3 ? 5.0 : 10.0
+  const posList: number[] = []
+  const idxList: number[] = []
+  const pushTri = (a: [number, number, number], b: [number, number, number], c: [number, number, number]): void => {
+    const base = posList.length / 3
+    posList.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2])
+    idxList.push(base, base + 1, base + 2)
+  }
+  for (let iy = 0; iy < ys.length - 1; iy += 1) {
+    for (let ix = 0; ix < xs.length - 1; ix += 1) {
+      const a: [number, number, number] = [xs[ix], ys[iy], topAt(ix, iy)]
+      const b: [number, number, number] = [xs[ix + 1], ys[iy], topAt(ix + 1, iy)]
+      const c: [number, number, number] = [xs[ix + 1], ys[iy + 1], topAt(ix + 1, iy + 1)]
+      const d: [number, number, number] = [xs[ix], ys[iy + 1], topAt(ix, iy + 1)]
+      pushTri(a, b, c)
+      pushTri(a, c, d)
+    }
+  }
+  const positions = new Float32Array(posList)
+  const index = new Uint32Array(idxList)
+  const heightMap = buildHeightMap(positions, index, { minX: 0, maxX: 28, minY: 0, maxY: 28 }, 0.4)
+  const stockMap = createSurfaceStockMap({
+    width: heightMap.width,
+    height: heightMap.height,
+    minX: heightMap.originX,
+    minY: heightMap.originY,
+    cellSize: heightMap.cellSize,
+    initialStockZ: 10.0,
+  })
+  const tool = makeTaperedBallTool({ diameter: 6.35, tipRadius: 0.79375, taperAngle: 5, cuttingLength: 15 })
+  const base = newProject('AsyncRest3dParity', 'mm')
+  const op: Operation = {
+    ...defaultOperationForTarget(base, 'finish_surface', 'finish', { source: 'stock' }, 0),
+    stepdown: 1.2,
+    stepover: 0.25,
+    finishScallopHeight: undefined,
+    stockToLeaveAxial: 0.2,
+  }
+  const axialLeave = 0.2
+  // Include a relatedSubtract floor covering [17..20] x [17..20] at Z = 9.0 so
+  // `hasMachinableSurface` is false inside part of the groove while `cellSurfaceZ`
+  // still preserves un-lifted `surfaceZ`.
+  const floor = {
+    stockFloor: 0,
+    effectiveBottom: 0,
+    tabFootprints: [],
+    relatedSubtracts: [{
+      paths: [[
+        { X: 170000, Y: 170000 },
+        { X: 200000, Y: 170000 },
+        { X: 200000, Y: 200000 },
+        { X: 170000, Y: 200000 },
+      ]],
+      bottomZ: 9.0,
+    }],
+  }
+  const floorPredicates = buildSurfaceFloorPredicates(floor)
+  const domain = [[{ X: 0, Y: 0 }, { X: 280000, Y: 0 }, { X: 280000, Y: 280000 }, { X: 0, Y: 280000 }]]
+
+  // Sync reference execution using the same cell-center bilinear cache as finishSurface.ts.
+  const syncSupport = buildExactCutterSupport({ positions, index }, heightMap, tool)
+  assert(syncSupport !== null, 'expected ExactCutterSupport on steep-walled mesh')
+  const w = heightMap.width
+  const h = heightMap.height
+  const syncCellCache = new Float64Array(w * h).fill(Number.NaN)
+  const syncCellSurfaceZ = (col: number, row: number): number => {
+    const idx = row * w + col
+    const cached = syncCellCache[idx]
+    if (!Number.isNaN(cached)) return cached
+    const cx = heightMap.originX + (col + 0.5) * heightMap.cellSize
+    const cy = heightMap.originY + (row + 0.5) * heightMap.cellSize
+    if (queryHeightMapTopZ(heightMap, cx, cy) === null) {
+      syncCellCache[idx] = Number.NEGATIVE_INFINITY
+      return Number.NEGATIVE_INFINITY
+    }
+    const mapped = safeToolTipZAt(cx, cy, heightMap, tool)
+    const val = syncSupport.tipZAt(cx, cy, mapped)
+    syncCellCache[idx] = val
+    return val
+  }
+  const syncFinalCutZ = (x: number, y: number): number => {
+    const gx = (x - heightMap.originX) / heightMap.cellSize - 0.5
+    const gy = (y - heightMap.originY) / heightMap.cellSize - 0.5
+    const nearCol = Math.round(gx)
+    const nearRow = Math.round(gy)
+    let surfaceZ: number
+    if (
+      nearCol >= 0 && nearCol < w && nearRow >= 0 && nearRow < h
+      && Math.abs(gx - nearCol) < 1e-6 && Math.abs(gy - nearRow) < 1e-6
+    ) {
+      surfaceZ = syncCellSurfaceZ(nearCol, nearRow)
+    } else {
+      const c0 = Math.max(0, Math.min(w - 1, Math.floor(gx)))
+      const r0 = Math.max(0, Math.min(h - 1, Math.floor(gy)))
+      const c1 = Math.min(w - 1, c0 + 1)
+      const r1 = Math.min(h - 1, r0 + 1)
+      const tx = Math.max(0, Math.min(1, gx - c0))
+      const ty = Math.max(0, Math.min(1, gy - r0))
+      const z00 = syncCellSurfaceZ(c0, r0)
+      const z10 = syncCellSurfaceZ(c1, r0)
+      const z01 = syncCellSurfaceZ(c0, r1)
+      const z11 = syncCellSurfaceZ(c1, r1)
+      let wSum = 0
+      let sum = 0
+      const w00 = (1 - tx) * (1 - ty)
+      const w10 = tx * (1 - ty)
+      const w01 = (1 - tx) * ty
+      const w11 = tx * ty
+      if (w00 > 1e-12 && Number.isFinite(z00)) { sum += w00 * z00; wSum += w00 }
+      if (w10 > 1e-12 && Number.isFinite(z10)) { sum += w10 * z10; wSum += w10 }
+      if (w01 > 1e-12 && Number.isFinite(z01)) { sum += w01 * z01; wSum += w01 }
+      if (w11 > 1e-12 && Number.isFinite(z11)) { sum += w11 * z11; wSum += w11 }
+      surfaceZ = wSum > 1e-12 ? sum / wSum : Number.NEGATIVE_INFINITY
+    }
+    if (!Number.isFinite(surfaceZ)) return Number.NEGATIVE_INFINITY
+    const lifted = surfaceZ + axialLeave
+    if (!floorPredicates.hasMachinableSurface({ x, y }, lifted)) return Number.NEGATIVE_INFINITY
+    return Math.max(lifted, floorPredicates.minCutZAtPoint({ x, y }))
+  }
+  const syncPlan = planSurfaceRest3d({
+    heightMap,
+    stockMap,
+    detailTool: tool,
+    prevToolTipRadius: 3.175,
+    operation: op,
+    units: 'mm',
+    machinableDomain: domain,
+    finalCutZAt: syncFinalCutZ,
+    minCutZAtPoint: floorPredicates.minCutZAtPoint,
+  })
+  assert(syncPlan.restRegions.length > 0 && syncPlan.peelPassCount > 1, 'expected multi-pass peel plan')
+  const syncPeel = generateSurfaceRest3dPeelMoves({
+    stockMap,
+    finalCutZ: syncFinalCutZ,
+    tool,
+    operation: op,
+    units: 'mm',
+    effectiveMaxStepdown: syncPlan.peelPlan?.effectiveMaxStepdown,
+    spacing: 0.4,
+    regions: syncPlan.restRegions,
+    rasterMask: syncPlan.rasterMask,
+    safeZ: 15,
+    angleDeg: 0,
+    minCutZAtPoint: floorPredicates.minCutZAtPoint,
+    maxResidualDepth: syncPlan.maxResidualDepth,
+    includeFinalPass: false,
+  })
+  liftPeelMovesWithSupportBatch(syncPeel.moves, syncSupport, axialLeave, floorPredicates.minCutZAtPoint, syncPeel.stepLevels)
+
+  // Async execution on real multi-worker ComputePool with zero coordinator support.
+  const source = createNodeComputeWorkerSource({ availableParallelism: 6 })
+  const dropPool = createComputePool(getRegisteredComputeKernel(SURFACE_KERNEL_IDS.restPlanDrops)!, source, { maxWorkers: 4 })
+  const peelPool = createComputePool(getRegisteredComputeKernel(SURFACE_KERNEL_IDS.restPeelScanlines)!, source, { maxWorkers: 4 })
+  const provider: SurfaceComputePoolProvider = {
+    async runKernelBatch<TSetup, TJob, TResult>(
+      kernelId: string,
+      setup: TSetup,
+      jobs: readonly ComputeJob<TJob>[],
+      batchOptions?: { readonly contextKey?: string; readonly signal?: AbortSignal },
+    ): Promise<readonly ComputeJobResult<TResult>[] | null> {
+      const pool = kernelId === SURFACE_KERNEL_IDS.restPlanDrops
+        ? dropPool
+        : kernelId === SURFACE_KERNEL_IDS.restPeelScanlines
+          ? peelPool
+          : null
+      if (!pool) return null
+      return await pool.runBatch(jobs as readonly ComputeJob<unknown>[], {
+        setup,
+        contextKey: batchOptions?.contextKey,
+        signal: batchOptions?.signal,
+      }) as readonly ComputeJobResult<TResult>[]
+    },
+  }
+
+  try {
+    clearWorkerGeometryCache()
+    resetWorkerGeometryCacheStats()
+
+    let uncachedFinalCutZCalls = 0
+    const asyncPlan = await planSurfaceRest3dAsync(
+      {
+        heightMap,
+        stockMap,
+        detailTool: tool,
+        prevToolTipRadius: 3.175,
+        operation: op,
+        units: 'mm',
+        machinableDomain: domain,
+        finalCutZAt: () => {
+          uncachedFinalCutZCalls += 1
+          return Number.NEGATIVE_INFINITY
+        },
+        minCutZAtPoint: floorPredicates.minCutZAtPoint,
+      },
+      {
+        surfaceBatchPool: provider,
+        surfaceMesh: { positions, index },
+        axialLeave,
+        floor,
+        contextKey: 'm1-test-ctx',
+      },
+    )
+
+    assert(asyncPlan.cellCutZ !== undefined && asyncPlan.cellSurfaceZ !== undefined, 'expected cellCutZ and cellSurfaceZ from planSurfaceRest3dAsync')
+    assert(asyncPlan.rasterMask !== undefined, 'expected rasterMask')
+
+    // Verify all restRegions +1 border cells are populated (zero NaN) and un-lifted surfaceZ is preserved
+    // even where hasMachinableSurface is false (cellCutZ === -Infinity).
+    let checkedCells = 0
+    let unmachinableWithSurface = 0
+    const cc = asyncPlan.rasterMask.cellClass
+    for (let r = 0; r < h; r += 1) {
+      for (let c = 0; c < w; c += 1) {
+        let nearRegion = false
+        for (let nr = Math.max(0, r - 1); nr <= Math.min(h - 1, r + 1) && !nearRegion; nr += 1) {
+          for (let nc = Math.max(0, c - 1); nc <= Math.min(w - 1, c + 1); nc += 1) {
+            if (cc[nr * w + nc] !== 0) {
+              nearRegion = true
+              break
+            }
+          }
+        }
+        if (!nearRegion) continue
+        checkedCells += 1
+        const idx = r * w + c
+        assert(!Number.isNaN(asyncPlan.cellCutZ[idx]), `cellCutZ[${r},${c}] must not be NaN inside restRegions +1 border`)
+        assert(!Number.isNaN(asyncPlan.cellSurfaceZ[idx]), `cellSurfaceZ[${r},${c}] must not be NaN inside restRegions +1 border`)
+        if (asyncPlan.cellCutZ[idx] === Number.NEGATIVE_INFINITY && Number.isFinite(asyncPlan.cellSurfaceZ[idx])) {
+          unmachinableWithSurface += 1
+          const cx = heightMap.originX + (c + 0.5) * heightMap.cellSize
+          const cy = heightMap.originY + (r + 0.5) * heightMap.cellSize
+          const expectedSurfaceZ = syncSupport.tipZAt(cx, cy, safeToolTipZAt(cx, cy, heightMap, tool))
+          assertClose(asyncPlan.cellSurfaceZ[idx], expectedSurfaceZ, 1e-9, 'unmachinable cellSurfaceZ must be un-lifted')
+        }
+      }
+    }
+    assert(checkedCells > 0, 'expected checkedCells > 0')
+    assert(unmachinableWithSurface > 0, 'expected unmachinable cells to retain un-lifted finite cellSurfaceZ')
+
+    // Pre-seed surfaceZ cache exactly as finishSurface.ts does.
+    const cellSurfaceZCache = new Float64Array(w * h)
+    cellSurfaceZCache.fill(Number.NaN)
+    for (let i = 0; i < cellSurfaceZCache.length; i += 1) {
+      if (!Number.isNaN(asyncPlan.cellSurfaceZ[i])) {
+        cellSurfaceZCache[i] = asyncPlan.cellSurfaceZ[i]
+      }
+    }
+    const cachedFinalCutZ = (x: number, y: number): number => {
+      const gx = (x - heightMap.originX) / heightMap.cellSize - 0.5
+      const gy = (y - heightMap.originY) / heightMap.cellSize - 0.5
+      const nearCol = Math.round(gx)
+      const nearRow = Math.round(gy)
+      let surfaceZ: number
+      if (
+        nearCol >= 0 && nearCol < w && nearRow >= 0 && nearRow < h
+        && Math.abs(gx - nearCol) < 1e-6 && Math.abs(gy - nearRow) < 1e-6
+      ) {
+        surfaceZ = cellSurfaceZCache[nearRow * w + nearCol]
+        if (Number.isNaN(surfaceZ)) {
+          uncachedFinalCutZCalls += 1
+          return Number.NEGATIVE_INFINITY
+        }
+      } else {
+        const c0 = Math.max(0, Math.min(w - 1, Math.floor(gx)))
+        const r0 = Math.max(0, Math.min(h - 1, Math.floor(gy)))
+        const c1 = Math.min(w - 1, c0 + 1)
+        const r1 = Math.min(h - 1, r0 + 1)
+        const tx = Math.max(0, Math.min(1, gx - c0))
+        const ty = Math.max(0, Math.min(1, gy - r0))
+        const z00 = cellSurfaceZCache[r0 * w + c0]
+        const z10 = cellSurfaceZCache[r0 * w + c1]
+        const z01 = cellSurfaceZCache[r1 * w + c0]
+        const z11 = cellSurfaceZCache[r1 * w + c1]
+        if (Number.isNaN(z00) || Number.isNaN(z10) || Number.isNaN(z01) || Number.isNaN(z11)) {
+          uncachedFinalCutZCalls += 1
+          return Number.NEGATIVE_INFINITY
+        }
+        let wSum = 0
+        let sum = 0
+        const w00 = (1 - tx) * (1 - ty)
+        const w10 = tx * (1 - ty)
+        const w01 = (1 - tx) * ty
+        const w11 = tx * ty
+        if (w00 > 1e-12 && Number.isFinite(z00)) { sum += w00 * z00; wSum += w00 }
+        if (w10 > 1e-12 && Number.isFinite(z10)) { sum += w10 * z10; wSum += w10 }
+        if (w01 > 1e-12 && Number.isFinite(z01)) { sum += w01 * z01; wSum += w01 }
+        if (w11 > 1e-12 && Number.isFinite(z11)) { sum += w11 * z11; wSum += w11 }
+        surfaceZ = wSum > 1e-12 ? sum / wSum : Number.NEGATIVE_INFINITY
+      }
+      if (!Number.isFinite(surfaceZ)) return Number.NEGATIVE_INFINITY
+      const lifted = surfaceZ + axialLeave
+      if (!floorPredicates.hasMachinableSurface({ x, y }, lifted)) return Number.NEGATIVE_INFINITY
+      return Math.max(lifted, floorPredicates.minCutZAtPoint({ x, y }))
+    }
+
+    let getSupportCalls = 0
+    const asyncPeel = await generateSurfaceRest3dPeelMovesAsync(
+      {
+        stockMap,
+        finalCutZ: cachedFinalCutZ,
+        tool,
+        operation: op,
+        units: 'mm',
+        effectiveMaxStepdown: asyncPlan.peelPlan?.effectiveMaxStepdown,
+        spacing: 0.4,
+        regions: asyncPlan.restRegions,
+        rasterMask: asyncPlan.rasterMask,
+        precomputedCellFinal: asyncPlan.cellCutZ,
+        safeZ: 15,
+        angleDeg: 0,
+        minCutZAtPoint: floorPredicates.minCutZAtPoint,
+        maxResidualDepth: asyncPlan.maxResidualDepth,
+        includeFinalPass: false,
+      },
+      {
+        surfaceBatchPool: provider,
+        surfaceMesh: { positions, index },
+        heightMap,
+        getSupport: () => {
+          getSupportCalls += 1
+          return buildExactCutterSupport({ positions, index }, heightMap, tool)
+        },
+        axialLeave,
+        floor,
+        contextKey: 'm1-test-ctx',
+      },
+    )
+
+    assert(asyncPeel.alreadySupportLifted === true, 'expected alreadySupportLifted=true on async peel')
+    assert(getSupportCalls === 0, `expected 0 coordinator getSupport() calls, got ${getSupportCalls}`)
+    assert(uncachedFinalCutZCalls === 0, `expected 0 uncached finalCutZ calls on coordinator, got ${uncachedFinalCutZCalls}`)
+    const cacheStats = getWorkerGeometryCacheStats()
+    assert(
+      cacheStats.misses === 0 && cacheStats.hits === 0,
+      `expected 0 coordinator buildExactCutterSupport cache accesses, got hits=${cacheStats.hits} misses=${cacheStats.misses}`,
+    )
+    assert(
+      peelPool.stats().installs === 1,
+      `expected scanlines + liftEndpoints to share warm worker context (1 install), got ${peelPool.stats().installs}`,
+    )
+
+    assert(asyncPeel.moves.length === syncPeel.moves.length, `move count mismatch: ${asyncPeel.moves.length} vs ${syncPeel.moves.length}`)
+    for (let i = 0; i < syncPeel.moves.length; i += 1) {
+      const a = asyncPeel.moves[i]
+      const s = syncPeel.moves[i]
+      assert(a.kind === s.kind, `move[${i}] kind mismatch: ${a.kind} vs ${s.kind}`)
+      assert(a.from.x === s.from.x && a.from.y === s.from.y && a.from.z === s.from.z,
+        `move[${i}].from mismatch: (${a.from.x},${a.from.y},${a.from.z}) vs (${s.from.x},${s.from.y},${s.from.z})`)
+      assert(a.to.x === s.to.x && a.to.y === s.to.y && a.to.z === s.to.z,
+        `move[${i}].to mismatch: (${a.to.x},${a.to.y},${a.to.z}) vs (${s.to.x},${s.to.y},${s.to.z})`)
+    }
+    const syncLevels = [...syncPeel.stepLevels].sort((x, y) => x - y)
+    const asyncLevels = [...asyncPeel.stepLevels].sort((x, y) => x - y)
+    assert(asyncLevels.length === syncLevels.length, `stepLevels count mismatch: ${asyncLevels.length} vs ${syncLevels.length}`)
+    for (let i = 0; i < syncLevels.length; i += 1) {
+      assert(asyncLevels[i] === syncLevels[i], `stepLevels[${i}] mismatch: ${asyncLevels[i]} vs ${syncLevels[i]}`)
+    }
+
+    // Also verify jobs.length < 2 fallback uses getSupport lazily and sets alreadySupportLifted.
+    let smallFallbackSupportCalls = 0
+    const smallRegion = [rectLoop(8.1, 8.1, 10.0, 8.3)]
+    const smallSync = generateSurfaceRest3dPeelMoves({
+      stockMap,
+      finalCutZ: syncFinalCutZ,
+      tool,
+      operation: op,
+      units: 'mm',
+      spacing: 2.0,
+      regions: smallRegion,
+      safeZ: 15,
+      minCutZAtPoint: floorPredicates.minCutZAtPoint,
+      includeFinalPass: false,
+    })
+    liftPeelMovesWithSupportBatch(smallSync.moves, syncSupport, axialLeave, floorPredicates.minCutZAtPoint, smallSync.stepLevels)
+    const smallAsync = await generateSurfaceRest3dPeelMovesAsync(
+      {
+        stockMap,
+        finalCutZ: syncFinalCutZ,
+        tool,
+        operation: op,
+        units: 'mm',
+        spacing: 2.0,
+        regions: smallRegion,
+        safeZ: 15,
+        minCutZAtPoint: floorPredicates.minCutZAtPoint,
+        includeFinalPass: false,
+      },
+      {
+        surfaceBatchPool: provider,
+        surfaceMesh: { positions, index },
+        heightMap,
+        getSupport: () => {
+          smallFallbackSupportCalls += 1
+          return syncSupport
+        },
+        axialLeave,
+        floor,
+        contextKey: 'm1-small-fallback',
+      },
+    )
+    assert(smallAsync.alreadySupportLifted === true, 'expected alreadySupportLifted=true on jobs.length < 2 fallback')
+    if (smallSync.moves.length > 0) {
+      assert(smallFallbackSupportCalls === 1, `expected 1 getSupport call on jobs.length < 2 fallback, got ${smallFallbackSupportCalls}`)
+    }
+    assert(smallAsync.moves.length === smallSync.moves.length, 'small fallback move count mismatch')
+    for (let i = 0; i < smallSync.moves.length; i += 1) {
+      assert(smallAsync.moves[i].from.z === smallSync.moves[i].from.z, `small fallback move[${i}].from.z mismatch`)
+      assert(smallAsync.moves[i].to.z === smallSync.moves[i].to.z, `small fallback move[${i}].to.z mismatch`)
+    }
+
+    // Regression 1: custom minCutZAtPoint closure without asyncOptions.floor falls back to sync peel;
+    // when asyncOptions.floor is provided, worker floor predicates derive directly from floor + retainedBands (T1.5).
+    const customFloorFn = (pt: { x: number; y: number }): number => (pt.x >= 9 && pt.x <= 15 ? 8.8 : 4.0)
+    const customClosureOpts = {
+      stockMap,
+      finalCutZ: cachedFinalCutZ,
+      tool,
+      operation: op,
+      units: 'mm' as const,
+      effectiveMaxStepdown: asyncPlan.peelPlan?.effectiveMaxStepdown,
+      spacing: 0.6,
+      regions: asyncPlan.restRegions,
+      rasterMask: asyncPlan.rasterMask,
+      precomputedCellFinal: asyncPlan.cellCutZ,
+      safeZ: 15,
+      angleDeg: 0,
+      minCutZAtPoint: customFloorFn,
+      maxResidualDepth: asyncPlan.maxResidualDepth,
+      includeFinalPass: false,
+    }
+    const customSync = generateSurfaceRest3dPeelMoves(customClosureOpts)
+    liftPeelMovesWithSupportBatch(customSync.moves, syncSupport, axialLeave, customFloorFn, customSync.stepLevels)
+    const customAsyncNoFloor = await generateSurfaceRest3dPeelMovesAsync(customClosureOpts, {
+      surfaceBatchPool: provider,
+      surfaceMesh: { positions, index },
+      heightMap,
+      support: syncSupport,
+      axialLeave,
+      contextKey: 'm1-custom-no-floor',
+    })
+    assert(
+      customAsyncNoFloor.moves.length === customSync.moves.length,
+      `custom minCutZAtPoint (no floor) move count mismatch: ${customAsyncNoFloor.moves.length} vs ${customSync.moves.length}`,
+    )
+    const syncWithFloor = generateSurfaceRest3dPeelMoves({
+      ...customClosureOpts,
+      minCutZAtPoint: floorPredicates.minCutZAtPoint,
+    })
+    liftPeelMovesWithSupportBatch(syncWithFloor.moves, syncSupport, axialLeave, floorPredicates.minCutZAtPoint, syncWithFloor.stepLevels)
+    const asyncFromProvidedFloor = await generateSurfaceRest3dPeelMovesAsync(customClosureOpts, {
+      surfaceBatchPool: provider,
+      surfaceMesh: { positions, index },
+      heightMap,
+      support: syncSupport,
+      axialLeave,
+      floor,
+      contextKey: 'm1-provided-floor',
+    })
+    assert(
+      asyncFromProvidedFloor.moves.length === syncWithFloor.moves.length,
+      `asyncOptions.floor should govern worker predicates when provided: ${asyncFromProvidedFloor.moves.length} vs ${syncWithFloor.moves.length}`,
+    )
+
+    // Regression 2: localized stockZ interior mutation between 64-stride samples must not poison peelContextKey
+    const mutatedStockMap = buildSurfaceInProcessStockMap({
+      heightMap,
+      initialStockZ: 10.0,
+      passes: [],
+    })
+    mutatedStockMap.stockZ.set(stockMap.stockZ)
+    const oldStockStride = Math.max(1, Math.floor(mutatedStockMap.stockZ.length / 64))
+    for (let i = 0; i < mutatedStockMap.stockZ.length; i += 1) {
+      if (i % oldStockStride === 0) continue
+      mutatedStockMap.stockZ[i] = 5.73
+    }
+    const installsBeforeStockMutate = peelPool.stats().installs
+    const mutatedAsync = await generateSurfaceRest3dPeelMovesAsync(
+      {
+        ...customClosureOpts,
+        stockMap: mutatedStockMap,
+        minCutZAtPoint: floorPredicates.minCutZAtPoint,
+      },
+      {
+        surfaceBatchPool: provider,
+        surfaceMesh: { positions, index },
+        heightMap,
+        support: syncSupport,
+        axialLeave,
+        floor,
+        contextKey: 'm1-test-ctx',
+      },
+    )
+    const mutatedSync = generateSurfaceRest3dPeelMoves({
+      ...customClosureOpts,
+      stockMap: mutatedStockMap,
+      minCutZAtPoint: floorPredicates.minCutZAtPoint,
+    })
+    liftPeelMovesWithSupportBatch(mutatedSync.moves, syncSupport, axialLeave, floorPredicates.minCutZAtPoint, mutatedSync.stepLevels)
+    if (mutatedAsync.moves.length > 0 && installsBeforeStockMutate > 0) {
+      assert(
+        mutatedAsync.moves.length === mutatedSync.moves.length,
+        `localized stockZ mutation poisoned peelContextKey: async=${mutatedAsync.moves.length} vs sync=${mutatedSync.moves.length}`,
+      )
+    }
+  } finally {
+    await dropPool.dispose()
+    await peelPool.dispose()
+  }
+}
+
 async function runAllTests(): Promise<void> {
   testZeroKnobEffectiveMaxStepdown()
   testDeepUnroughedPlugsOnlayScales()
@@ -1215,6 +1743,7 @@ async function runAllTests(): Promise<void> {
   testUnitAwareConvexRefineAndLocalizedPeel()
   testFinishSurfaceRestPreservesHoles()
   await testEndToEndFinishSurfaceRestDeepPocketPeeling()
+  await testAsyncRestPlanAndPeelZeroCoordinatorSupport()
   console.log('surfaceRest3d peel tests passed')
 }
 
