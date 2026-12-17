@@ -35,12 +35,14 @@ import { computeOperationToolpath } from './generateOperation'
 import { normalizeToolForProject } from './geometry'
 import { planSurfaceRest3d } from './surfaceRest3d'
 import {
+  computeConvexRefineEpsilon,
   computePeelStaggerOffset,
   generateSurfaceRest3dPeelMoves,
   isPeelAirPoint,
   PEEL_AIR_SKIP_EPSILON,
   peelLayerTargetZ,
   planSurfaceRest3dPeel,
+  refineConvexToolpathMoves,
   resolveEffectiveMaxStepdown,
   type PeelPoint2D,
   type SurfaceRest3dPeelLayerMoves,
@@ -393,17 +395,19 @@ function testDeepUnroughedPlugsOnlayScales(): void {
 function testAirSkippingAndPreviousLayerSkip(): void {
   const tool = makeTaperedBallTool()
   const stockMap = buildGridStockMap(0, 0, 100, 60, 0.25, () => 10.0)
-  // Three zones inside [1..24] x [1..14]:
-  // - x < 8: already roughed air plateau (residual = 5e-5 < 1e-4)
-  // - 8 <= x < 15: shallow unroughed slope (residual = 0.8 <= 1.5) -> cut only on layer 1, air on layer 2!
-  // - x >= 15: deep 4.27 mm unroughed plug -> cut on layers 1, 2, 3
+  // Four zones inside [1..28] x [1..14]:
+  // - x < 8: already roughed air plateau (residual = 5e-5 < 1e-4) -> 0 peel passes
+  // - 8 <= x < 14: shallow slope (residual = 0.8 <= 1.5 stepdown) -> 0 peel passes (cut in single final pass)
+  // - 14 <= x < 20: medium plug (residual = 2.2 in (1.5, 3.0]) -> cut on layer 1, air on layer 2
+  // - x >= 20: deep 4.27 mm plug -> cut on layers 1, 2, 3
   const finalCutZ = (x: number, _y: number): number => {
     void _y
     if (x < 8) return 10.0 - 5e-5
-    if (x < 15) return 10.0 - 0.8
+    if (x < 14) return 10.0 - 0.8
+    if (x < 20) return 10.0 - 2.2
     return 10.0 - 4.27
   }
-  const regions = [rectLoop(1, 1, 24, 14)]
+  const regions = [rectLoop(1, 1, 28, 14)]
 
   assert(isPeelAirPoint(10.0 - 5e-5, 10.0), 'residual 5e-5 must be skipped as air')
   assert(isPeelAirPoint(10.0 - PEEL_AIR_SKIP_EPSILON, 10.0), 'boundary z_peel == stockZ - 1e-4 must be air')
@@ -422,23 +426,20 @@ function testAirSkippingAndPreviousLayerSkip(): void {
   assert(res.plan.peelPassCount === 3, `expected K=3, got ${res.plan.peelPassCount}`)
   assert(res.layers.length === 2, `expected 2 peel layers with includeFinalPass=false, got ${res.layers.length}`)
 
-  for (const layer of res.layers) {
-    for (const move of layer.moves) {
-      if (move.kind !== 'cut') continue
-      assert(
-        move.from.x >= 8 - 1e-4 && move.to.x >= 8 - 1e-4,
-        `peel layer ${layer.layerIndex} cut into already-roughed air zone x<8: ${move.from.x} -> ${move.to.x}`,
-      )
-    }
-  }
-
-  // Layer 2 (depthBelowStock = 3.0) must skip the shallow zone [8, 15) already cleared to 9.2 by layer 1
   const layer1Cuts = res.layers[0].moves.filter((m) => m.kind === 'cut')
   const layer2Cuts = res.layers[1].moves.filter((m) => m.kind === 'cut')
-  assert(layer1Cuts.some((m) => m.from.x < 14.5), 'layer 1 should peel shallow zone [8, 15)')
+  assert(layer1Cuts.length > 0, 'expected cuts on layer 1 over medium+deep plugs')
   assert(
-    layer2Cuts.every((m) => m.from.x >= 15 - 1e-4 && m.to.x >= 15 - 1e-4),
-    'layer 2 must skip shallow zone already cut to final depth by layer 1',
+    layer1Cuts.every((m) => m.from.x >= 14 - 1e-4 && m.to.x >= 14 - 1e-4),
+    'layer 1 must skip already-roughed air zone x<8 and shallow zone [8, 14) within 1*stepdown',
+  )
+  assert(
+    layer1Cuts.some((m) => m.from.x < 19.5 || m.to.x < 19.5),
+    'layer 1 should peel medium plug [14, 20)',
+  )
+  assert(
+    layer2Cuts.every((m) => m.from.x >= 20 - 1e-4 && m.to.x >= 20 - 1e-4),
+    'layer 2 must skip medium plug [14, 20) already within final stepdown of layer 1 depth',
   )
 }
 
@@ -1204,6 +1205,56 @@ function testFinishSurfaceRestPreservesHoles(): void {
   }
 }
 
+function testRefineConvexToolpathMovesSplitsRidgeDip(): void {
+  const ridgeZAt = (x: number, _y: number, atLeast: number): number => {
+    void _y
+    if (x >= 3 && x <= 7) {
+      const ridge = 10.0 - Math.abs(x - 5)
+      return Math.max(ridge, atLeast)
+    }
+    // Valley below flat moves on [0..2]: returns atLeast unchanged
+    return atLeast
+  }
+  const flatMove: ToolpathMove = {
+    kind: 'cut',
+    from: { x: 0, y: 5, z: 9.0 },
+    to: { x: 2, y: 5, z: 9.0 },
+  }
+  const ridgeMove: ToolpathMove = {
+    kind: 'cut',
+    from: { x: 3, y: 5, z: 8.0 },
+    to: { x: 7, y: 5, z: 8.0 },
+  }
+  const plungeMove: ToolpathMove = {
+    kind: 'plunge',
+    from: { x: 5, y: 5, z: 12.0 },
+    to: { x: 5, y: 5, z: 8.0 },
+  }
+  const stepLevels = new Set<number>()
+  const eps = computeConvexRefineEpsilon(0.25, 1.5, 'mm')
+  const refined = refineConvexToolpathMoves(
+    [flatMove, ridgeMove, plungeMove],
+    ridgeZAt,
+    eps,
+    undefined,
+    stepLevels,
+  )
+  assert(refined[0] === flatMove, 'unrefined flat/concave move must preserve identity')
+  const ridgeSegments = refined.slice(1, refined.length - 1)
+  assert(ridgeSegments.length >= 2, `expected ridge chord to subdivide, got ${ridgeSegments.length}`)
+  for (const seg of ridgeSegments) {
+    for (const t of [0, 0.25, 0.5, 0.75, 1]) {
+      const x = seg.from.x + (seg.to.x - seg.from.x) * t
+      const z = seg.from.z + (seg.to.z - seg.from.z) * t
+      const exact = ridgeZAt(x, 5, z)
+      assert(z + eps + 1e-6 >= exact, `refined ridge chord dipped below target at x=${x.toFixed(2)}: ${z} < ${exact}`)
+    }
+  }
+  const refinedPlunge = refined[refined.length - 1]
+  assert(refinedPlunge.kind === 'plunge' && Math.abs(refinedPlunge.to.z - 10.0) <= 1e-6, 'plunge endpoint should lift to ridge floor')
+  assert(stepLevels.has(10.0), 'stepLevels should record lifted ridge Z')
+}
+
 async function runAllTests(): Promise<void> {
   testZeroKnobEffectiveMaxStepdown()
   testDeepUnroughedPlugsOnlayScales()
@@ -1214,6 +1265,7 @@ async function runAllTests(): Promise<void> {
   testPlanSurfaceRest3dPeelPassCount()
   testUnitAwareConvexRefineAndLocalizedPeel()
   testFinishSurfaceRestPreservesHoles()
+  testRefineConvexToolpathMovesSplitsRidgeDip()
   await testEndToEndFinishSurfaceRestDeepPocketPeeling()
   console.log('surfaceRest3d peel tests passed')
 }

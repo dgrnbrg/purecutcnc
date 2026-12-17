@@ -85,7 +85,12 @@ import {
   type SurfaceStockSourcePass,
 } from './surfaceStockMap'
 import { planSurfaceRest3d } from './surfaceRest3d'
-import { generateSurfaceRest3dPeelMoves } from './surfaceRest3dPeel'
+import {
+  computeConvexRefineEpsilon,
+  generateSurfaceRest3dPeelMoves,
+  refineConvexToolpathMoves,
+  resolveEffectiveMaxStepdown,
+} from './surfaceRest3dPeel'
 import {
   applyFinishSurfaceChipLoadFeed,
   CHIP_LOAD_MAX_RADIAL_BOOST,
@@ -734,6 +739,9 @@ export function generateFinishSurfaceToolpath(
   let generatedRestRegions: PocketToolpathResult['generatedRestRegions']
   let restHeightMap: HeightMap | undefined
   let restStockMap: SurfaceInProcessStockMap | undefined
+  let restMinCutZWithRetained: ((point: Point) => number) | undefined
+  let restExactSupport: ReturnType<typeof buildExactCutterSupport> = null
+  let restAxialLeave = axialLeave
 
   if (surfaceRest) {
     const modelBbox = computeXYBounds(transformedPos)
@@ -870,7 +878,8 @@ export function generateFinishSurfaceToolpath(
       if (w10 > 1e-12 && Number.isFinite(z10)) { sum += w10 * z10; wSum += w10 }
       if (w01 > 1e-12 && Number.isFinite(z01)) { sum += w01 * z01; wSum += w01 }
       if (w11 > 1e-12 && Number.isFinite(z11)) { sum += w11 * z11; wSum += w11 }
-      return wSum > 1e-12 ? sum / wSum : Number.NEGATIVE_INFINITY
+      const bilinearZ = wSum > 1e-12 ? sum / wSum : Number.NEGATIVE_INFINITY
+      return support && Number.isFinite(bilinearZ) ? support.tipZAt(x, y, bilinearZ) : bilinearZ
     }
     const minCutZWithRetained = (point: Point): number => {
       const floor = minCutZAtPoint(point)
@@ -883,6 +892,9 @@ export function generateFinishSurfaceToolpath(
       if (!hasMachinableSurface({ x, y }, lifted)) return Number.NEGATIVE_INFINITY
       return Math.max(lifted, minCutZWithRetained({ x, y }))
     }
+    restMinCutZWithRetained = minCutZWithRetained
+    restExactSupport = support
+    restAxialLeave = axialLeave
 
     const restPlan = planSurfaceRest3d({
       heightMap,
@@ -1024,11 +1036,38 @@ export function generateFinishSurfaceToolpath(
         options?.precomputedCurvature,
       )
 
+  const exactRestMinZAt = (x: number, y: number, currentZ: number): number => {
+    if (!restExactSupport || !restMinCutZWithRetained) return Number.NEGATIVE_INFINITY
+    const surfaceZ = restExactSupport.tipZAt(x, y, currentZ - restAxialLeave)
+    return Number.isFinite(surfaceZ)
+      ? Math.max(surfaceZ + restAxialLeave, restMinCutZWithRetained({ x, y }))
+      : Number.NEGATIVE_INFINITY
+  }
+
   let finalMoves: ToolpathMove[] = []
   if (peelMoves.length > 0) {
     appendAll(finalMoves, peelMoves)
   }
-  appendAll(finalMoves, strategyResult.moves)
+  const strategyMoves = surfaceRest && !isWaterline && restExactSupport && restHeightMap && restMinCutZWithRetained
+    ? refineConvexToolpathMoves(
+        strategyResult.moves,
+        (x, y, atLeast) => {
+          const minZ = exactRestMinZAt(x, y, atLeast)
+          return minZ > atLeast ? minZ : atLeast
+        },
+        computeConvexRefineEpsilon(
+          restHeightMap.cellSize,
+          resolveEffectiveMaxStepdown(operation, tool),
+          project.meta.units,
+        ),
+        restExactSupport.canExceedOnSegment
+          ? (ax, ay, bx, by, minZLimit) =>
+              restExactSupport!.canExceedOnSegment!(ax, ay, bx, by, minZLimit - restAxialLeave)
+          : undefined,
+        peelStepLevels,
+      )
+    : strategyResult.moves
+  appendAll(finalMoves, strategyMoves)
   const lastMove = finalMoves[finalMoves.length - 1]
   if (lastMove && lastMove.to.z !== safeZ) {
     retractToSafe(finalMoves, lastMove.to, safeZ)

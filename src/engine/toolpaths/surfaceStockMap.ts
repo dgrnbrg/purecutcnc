@@ -184,6 +184,31 @@ export function applyToolpathToSurfaceStockMap(
     blockMax[br * bCols + bc] = maxVal
   }
 
+  const cutterSurfaceOffsetAtDistSq = (distanceSq: number): number => {
+    if (isBall) {
+      const clampedSq = Math.min(toolRadiusSq, distanceSq)
+      return toolRadius - Math.sqrt(Math.max(0, toolRadiusSq - clampedSq))
+    }
+    if (isVBit) return Math.sqrt(distanceSq) * vBitInvSlope
+    if (bowlTray) return bowlTraySurfaceOffset(bowlTray, Math.sqrt(distanceSq))
+    if (isTaperedBall && taperedBall) {
+      return taperedBallSurfaceOffset(taperedBall, Math.min(toolRadius, Math.sqrt(distanceSq)))
+    }
+    if (isPointRoundover) return pointRoundoverSurfaceOffset(toolRadius, Math.sqrt(distanceSq))
+    return 0
+  }
+
+  const minBlockCutterOffset = (dMinSq: number): number => {
+    if (!isBall && !isVBit && !(isTaperedBall && taperedBall)) return 0
+    const dMin = Math.max(0, Math.sqrt(dMinSq) - 1e-9)
+    if (isBall) {
+      const cSq = Math.min(toolRadiusSq, dMin * dMin)
+      return toolRadius - Math.sqrt(Math.max(0, toolRadiusSq - cSq))
+    }
+    if (isVBit) return dMin * vBitInvSlope
+    return taperedBall ? taperedBallSurfaceOffset(taperedBall, Math.min(toolRadius, dMin)) : 0
+  }
+
   for (let moveIndex = 0; moveIndex < moves.length; moveIndex += 1) {
     const move = moves[moveIndex]
     if (!isMaterialRemovingMove(move)) continue
@@ -233,6 +258,121 @@ export function applyToolpathToSurfaceStockMap(
 
       const stepU = cellSize * segDx * invSegLength
       const stepC = cellSize * segDy * invSegLength
+
+      const stampSlopedRect = (
+        rStart: number,
+        rEnd: number,
+        cStart: number,
+        cEnd: number,
+        trackMax: boolean,
+        bm: number,
+      ): boolean => {
+        const firstRelX = originX + (cStart + 0.5) * cellSize - x0
+        let touchedMax = false
+        for (let row = rStart; row <= rEnd; row += 1) {
+          const y = originY + (row + 0.5) * cellSize
+          const relY = y - y0
+          const uRow0 = (firstRelX * segDx + relY * segDy) * invSegLength
+          const cRow0 = (firstRelX * segDy - relY * segDx) * invSegLength
+          const rowBase = row * width
+
+          for (let col = cStart; col <= cEnd; col += 1) {
+            const idx = rowBase + col
+            const curTopZ = stockZ[idx]
+            if (minMoveZRounded >= curTopZ) continue
+
+            const k = col - cStart
+            const c = cRow0 + k * stepC
+            const cSq = c * c
+            if (cSq > radiusSqWithTolerance) continue
+
+            const u = uRow0 + k * stepU
+            let distanceSq: number
+            if (u < 0) {
+              distanceSq = u * u + cSq
+            } else if (u > segLength) {
+              const uEnd = u - segLength
+              distanceSq = uEnd * uEnd + cSq
+            } else {
+              distanceSq = cSq
+            }
+            if (distanceSq > radiusSqWithTolerance) continue
+
+            const rSecSq = Math.max(0, toolRadiusSq - cSq)
+            let cutZ: number
+
+            if (isBall) {
+              const atStart = segDz > 0
+                ? (u <= 0 || u * u <= ballSlopeFactorSq * rSecSq)
+                : (u <= 0 && (rSecSq <= 0 || u * u >= ballSlopeFactorSq * rSecSq))
+              if (atStart) {
+                const sweptDistSq = u <= 0 ? Math.min(toolRadiusSq, distanceSq) : Math.min(toolRadiusSq, u * u + cSq)
+                cutZ = z0 + toolRadius - Math.sqrt(Math.max(0, toolRadiusSq - sweptDistSq))
+              } else {
+                const uEnd = u - segLength
+                const atEnd = segDz > 0
+                  ? (uEnd >= 0 && (rSecSq <= 0 || uEnd * uEnd >= ballSlopeFactorSq * rSecSq))
+                  : (uEnd >= 0 || uEnd * uEnd <= ballSlopeFactorSq * rSecSq)
+                if (atEnd) {
+                  const sweptDistSq = uEnd >= 0 ? Math.min(toolRadiusSq, distanceSq) : Math.min(toolRadiusSq, uEnd * uEnd + cSq)
+                  cutZ = z0 + segDz + toolRadius - Math.sqrt(Math.max(0, toolRadiusSq - sweptDistSq))
+                } else {
+                  const rSec = Math.sqrt(rSecSq)
+                  cutZ = z0 + slopeM * u + toolRadius - rSec * ballSqrt1PlusM2
+                }
+              }
+            } else if (isVBit) {
+              const rSec = Math.sqrt(rSecSq)
+              const tLo = clamp((u - rSec) * invSegLength, 0, 1)
+              const tHi = clamp((u + rSec) * invSegLength, tLo, 1)
+              let tStar: number
+              if (vBitSteep) {
+                tStar = segDz > 0 ? tLo : tHi
+              } else {
+                const sStar = clamp(vBitSlopeFactor * Math.abs(c), -rSec, rSec)
+                tStar = clamp((u - sStar) * invSegLength, tLo, tHi)
+              }
+              const du = u - segLength * tStar
+              const sweptDistSq = Math.min(toolRadiusSq, du * du + cSq)
+              cutZ = z0 + segDz * tStar + Math.sqrt(sweptDistSq) * vBitInvSlope
+            } else if (isTaperedBall && taperedBall) {
+              const rSec = Math.sqrt(rSecSq)
+              const tLo = clamp((u - rSec) * invSegLength, 0, 1)
+              const tHi = clamp((u + rSec) * invSegLength, tLo, 1)
+              let tStar: number
+              if (tbSteep) {
+                tStar = segDz > 0 ? tLo : tHi
+              } else {
+                const sStarRaw = cSq * tbCotBetaSq <= tbTanRadiusSq * (tbCotBetaSq - slopeM * slopeM)
+                  ? tbSphereSlopeFactor * Math.sqrt(Math.max(0, tbTipRadiusSq - cSq))
+                  : tbConeSlopeFactor * Math.abs(c)
+                const sStar = clamp(sStarRaw, -rSec, rSec)
+                tStar = clamp((u - sStar) * invSegLength, tLo, tHi)
+              }
+              const evalAtT = (t: number): number => {
+                const du = u - segLength * t
+                const d = Math.min(toolRadius, Math.sqrt(du * du + cSq))
+                return z0 + segDz * t + taperedBallSurfaceOffset(taperedBall, d)
+              }
+              cutZ = evalAtT(tStar)
+              if (tbCheckShank) {
+                cutZ = Math.min(cutZ, evalAtT(tLo), evalAtT(tHi))
+              }
+            } else {
+              const rSec = Math.sqrt(rSecSq)
+              const tStar = clamp((segDz > 0 ? u - rSec : u + rSec) * invSegLength, 0, 1)
+              cutZ = z0 + segDz * tStar
+            }
+
+            const nextZ = Math.fround(Math.max(stockFloorZ, cutZ))
+            if (nextZ < curTopZ) {
+              if (trackMax && curTopZ >= bm) touchedMax = true
+              stockZ[idx] = nextZ
+            }
+          }
+        }
+        return touchedMax
+      }
 
       if (blockMax !== null) {
         const ux = segDx * invSegLength
@@ -288,235 +428,60 @@ export function applyToolpathToSurfaceStockMap(
             const uReach = segDz > 0
               ? Math.max(0, uCenter - uHalf - toolRadius)
               : Math.min(segLength, uCenter + uHalf + toolRadius)
-            let blockMinCutZ = z0 + slopeM * uReach - 1e-9
-            if (isBall || isVBit || (isTaperedBall && taperedBall)) {
-              const dMin = Math.max(0, Math.sqrt(dSegBoxMinSq) - 1e-9)
-              if (isBall) {
-                const cSq = Math.min(toolRadiusSq, dMin * dMin)
-                blockMinCutZ += toolRadius - Math.sqrt(Math.max(0, toolRadiusSq - cSq))
-              } else if (isVBit) {
-                blockMinCutZ += dMin * vBitInvSlope
-              } else if (taperedBall) {
-                blockMinCutZ += taperedBallSurfaceOffset(taperedBall, Math.min(toolRadius, dMin))
-              }
-            }
+            const blockMinCutZ = z0 + slopeM * uReach - 1e-9 + minBlockCutterOffset(dSegBoxMinSq)
             const blockMinZ = Math.fround(Math.max(stockFloorZ, blockMinCutZ))
             if (blockMinZ >= bm) continue
 
-            const firstRelX = originX + (cStart + 0.5) * cellSize - x0
-            let touchedMax = false
-            for (let row = rStart; row <= rEnd; row += 1) {
-              const y = originY + (row + 0.5) * cellSize
-              const relY = y - y0
-              const uRow0 = (firstRelX * segDx + relY * segDy) * invSegLength
-              const cRow0 = (firstRelX * segDy - relY * segDx) * invSegLength
-              const rowBase = row * width
-
-              for (let col = cStart; col <= cEnd; col += 1) {
-                const idx = rowBase + col
-                const curTopZ = stockZ[idx]
-                if (minMoveZRounded >= curTopZ) continue
-
-                const k = col - cStart
-                const c = cRow0 + k * stepC
-                const cSq = c * c
-                if (cSq > radiusSqWithTolerance) continue
-
-                const u = uRow0 + k * stepU
-                let distanceSq: number
-                if (u < 0) {
-                  distanceSq = u * u + cSq
-                } else if (u > segLength) {
-                  const uEnd = u - segLength
-                  distanceSq = uEnd * uEnd + cSq
-                } else {
-                  distanceSq = cSq
-                }
-                if (distanceSq > radiusSqWithTolerance) continue
-
-                const rSecSq = Math.max(0, toolRadiusSq - cSq)
-                let cutZ: number
-
-                if (isBall) {
-                  const atStart = segDz > 0
-                    ? (u <= 0 || u * u <= ballSlopeFactorSq * rSecSq)
-                    : (u <= 0 && (rSecSq <= 0 || u * u >= ballSlopeFactorSq * rSecSq))
-                  if (atStart) {
-                    const sweptDistSq = u <= 0 ? Math.min(toolRadiusSq, distanceSq) : Math.min(toolRadiusSq, u * u + cSq)
-                    cutZ = z0 + toolRadius - Math.sqrt(Math.max(0, toolRadiusSq - sweptDistSq))
-                  } else {
-                    const uEnd = u - segLength
-                    const atEnd = segDz > 0
-                      ? (uEnd >= 0 && (rSecSq <= 0 || uEnd * uEnd >= ballSlopeFactorSq * rSecSq))
-                      : (uEnd >= 0 || uEnd * uEnd <= ballSlopeFactorSq * rSecSq)
-                    if (atEnd) {
-                      const sweptDistSq = uEnd >= 0 ? Math.min(toolRadiusSq, distanceSq) : Math.min(toolRadiusSq, uEnd * uEnd + cSq)
-                      cutZ = z0 + segDz + toolRadius - Math.sqrt(Math.max(0, toolRadiusSq - sweptDistSq))
-                    } else {
-                      const rSec = Math.sqrt(rSecSq)
-                      cutZ = z0 + slopeM * u + toolRadius - rSec * ballSqrt1PlusM2
-                    }
-                  }
-                } else if (isVBit) {
-                  const rSec = Math.sqrt(rSecSq)
-                  const tLo = clamp((u - rSec) * invSegLength, 0, 1)
-                  const tHi = clamp((u + rSec) * invSegLength, tLo, 1)
-                  let tStar: number
-                  if (vBitSteep) {
-                    tStar = segDz > 0 ? tLo : tHi
-                  } else {
-                    const sStar = clamp(vBitSlopeFactor * Math.abs(c), -rSec, rSec)
-                    tStar = clamp((u - sStar) * invSegLength, tLo, tHi)
-                  }
-                  const du = u - segLength * tStar
-                  const sweptDistSq = Math.min(toolRadiusSq, du * du + cSq)
-                  cutZ = z0 + segDz * tStar + Math.sqrt(sweptDistSq) * vBitInvSlope
-                } else if (isTaperedBall && taperedBall) {
-                  const rSec = Math.sqrt(rSecSq)
-                  const tLo = clamp((u - rSec) * invSegLength, 0, 1)
-                  const tHi = clamp((u + rSec) * invSegLength, tLo, 1)
-                  let tStar: number
-                  if (tbSteep) {
-                    tStar = segDz > 0 ? tLo : tHi
-                  } else {
-                    const sStarRaw = cSq * tbCotBetaSq <= tbTanRadiusSq * (tbCotBetaSq - slopeM * slopeM)
-                      ? tbSphereSlopeFactor * Math.sqrt(Math.max(0, tbTipRadiusSq - cSq))
-                      : tbConeSlopeFactor * Math.abs(c)
-                    const sStar = clamp(sStarRaw, -rSec, rSec)
-                    tStar = clamp((u - sStar) * invSegLength, tLo, tHi)
-                  }
-                  const evalAtT = (t: number): number => {
-                    const du = u - segLength * t
-                    const d = Math.min(toolRadius, Math.sqrt(du * du + cSq))
-                    return z0 + segDz * t + taperedBallSurfaceOffset(taperedBall, d)
-                  }
-                  cutZ = evalAtT(tStar)
-                  if (tbCheckShank) {
-                    cutZ = Math.min(cutZ, evalAtT(tLo), evalAtT(tHi))
-                  }
-                } else {
-                  const rSec = Math.sqrt(rSecSq)
-                  const tStar = clamp((segDz > 0 ? u - rSec : u + rSec) * invSegLength, 0, 1)
-                  cutZ = z0 + segDz * tStar
-                }
-
-                const nextZ = Math.fround(Math.max(stockFloorZ, cutZ))
-                if (nextZ < curTopZ) {
-                  if (curTopZ >= bm) touchedMax = true
-                  stockZ[idx] = nextZ
-                }
-              }
+            if (stampSlopedRect(rStart, rEnd, cStart, cEnd, true, bm)) {
+              recomputeBlockMax(br, bc)
             }
-            if (touchedMax) recomputeBlockMax(br, bc)
           }
         }
         continue
       }
 
-      const firstRelX = originX + (colStart + 0.5) * cellSize - x0
+      stampSlopedRect(rowStart, rowEnd, colStart, colEnd, false, Number.POSITIVE_INFINITY)
+      continue
+    }
 
-      for (let row = rowStart; row <= rowEnd; row += 1) {
+    const stampNonSlopedSegmentRect = (
+      rStart: number,
+      rEnd: number,
+      cStart: number,
+      cEnd: number,
+      trackMax: boolean,
+      bm: number,
+    ): boolean => {
+      let touchedMax = false
+      for (let row = rStart; row <= rEnd; row += 1) {
         const y = originY + (row + 0.5) * cellSize
         const relY = y - y0
-        const uRow0 = (firstRelX * segDx + relY * segDy) * invSegLength
-        const cRow0 = (firstRelX * segDy - relY * segDx) * invSegLength
+        const relYSegDy = relY * segDy
         const rowBase = row * width
 
-        for (let col = colStart; col <= colEnd; col += 1) {
+        for (let col = cStart; col <= cEnd; col += 1) {
           const idx = rowBase + col
           const curTopZ = stockZ[idx]
           if (minMoveZRounded >= curTopZ) continue
 
-          const k = col - colStart
-          const c = cRow0 + k * stepC
-          const cSq = c * c
-          if (cSq > radiusSqWithTolerance) continue
-
-          const u = uRow0 + k * stepU
-          let distanceSq: number
-          if (u < 0) {
-            distanceSq = u * u + cSq
-          } else if (u > segLength) {
-            const uEnd = u - segLength
-            distanceSq = uEnd * uEnd + cSq
-          } else {
-            distanceSq = cSq
-          }
+          const x = originX + (col + 0.5) * cellSize
+          const relX = x - x0
+          const t = xyStationary ? 0 : clamp((relX * segDx + relYSegDy) * invSegLengthSq, 0, 1)
+          const ddx = relX - segDx * t
+          const ddy = relY - segDy * t
+          const distanceSq = ddx * ddx + ddy * ddy
           if (distanceSq > radiusSqWithTolerance) continue
 
-          const rSecSq = Math.max(0, toolRadiusSq - cSq)
-          let cutZ: number
-
-          if (isBall) {
-            const atStart = segDz > 0
-              ? (u <= 0 || u * u <= ballSlopeFactorSq * rSecSq)
-              : (u <= 0 && (rSecSq <= 0 || u * u >= ballSlopeFactorSq * rSecSq))
-            if (atStart) {
-              const sweptDistSq = u <= 0 ? Math.min(toolRadiusSq, distanceSq) : Math.min(toolRadiusSq, u * u + cSq)
-              cutZ = z0 + toolRadius - Math.sqrt(Math.max(0, toolRadiusSq - sweptDistSq))
-            } else {
-              const uEnd = u - segLength
-              const atEnd = segDz > 0
-                ? (uEnd >= 0 && (rSecSq <= 0 || uEnd * uEnd >= ballSlopeFactorSq * rSecSq))
-                : (uEnd >= 0 || uEnd * uEnd <= ballSlopeFactorSq * rSecSq)
-              if (atEnd) {
-                const sweptDistSq = uEnd >= 0 ? Math.min(toolRadiusSq, distanceSq) : Math.min(toolRadiusSq, uEnd * uEnd + cSq)
-                cutZ = z0 + segDz + toolRadius - Math.sqrt(Math.max(0, toolRadiusSq - sweptDistSq))
-              } else {
-                const rSec = Math.sqrt(rSecSq)
-                cutZ = z0 + slopeM * u + toolRadius - rSec * ballSqrt1PlusM2
-              }
-            }
-          } else if (isVBit) {
-            const rSec = Math.sqrt(rSecSq)
-            const tLo = clamp((u - rSec) * invSegLength, 0, 1)
-            const tHi = clamp((u + rSec) * invSegLength, tLo, 1)
-            let tStar: number
-            if (vBitSteep) {
-              tStar = segDz > 0 ? tLo : tHi
-            } else {
-              const sStar = clamp(vBitSlopeFactor * Math.abs(c), -rSec, rSec)
-              tStar = clamp((u - sStar) * invSegLength, tLo, tHi)
-            }
-            const du = u - segLength * tStar
-            const sweptDistSq = Math.min(toolRadiusSq, du * du + cSq)
-            cutZ = z0 + segDz * tStar + Math.sqrt(sweptDistSq) * vBitInvSlope
-          } else if (isTaperedBall && taperedBall) {
-            const rSec = Math.sqrt(rSecSq)
-            const tLo = clamp((u - rSec) * invSegLength, 0, 1)
-            const tHi = clamp((u + rSec) * invSegLength, tLo, 1)
-            let tStar: number
-            if (tbSteep) {
-              tStar = segDz > 0 ? tLo : tHi
-            } else {
-              const sStarRaw = cSq * tbCotBetaSq <= tbTanRadiusSq * (tbCotBetaSq - slopeM * slopeM)
-                ? tbSphereSlopeFactor * Math.sqrt(Math.max(0, tbTipRadiusSq - cSq))
-                : tbConeSlopeFactor * Math.abs(c)
-              const sStar = clamp(sStarRaw, -rSec, rSec)
-              tStar = clamp((u - sStar) * invSegLength, tLo, tHi)
-            }
-            const evalAtT = (t: number): number => {
-              const du = u - segLength * t
-              const d = Math.min(toolRadius, Math.sqrt(du * du + cSq))
-              return z0 + segDz * t + taperedBallSurfaceOffset(taperedBall, d)
-            }
-            cutZ = evalAtT(tStar)
-            if (tbCheckShank) {
-              cutZ = Math.min(cutZ, evalAtT(tLo), evalAtT(tHi))
-            }
-          } else {
-            const rSec = Math.sqrt(rSecSq)
-            const tStar = clamp((segDz > 0 ? u - rSec : u + rSec) * invSegLength, 0, 1)
-            cutZ = z0 + segDz * tStar
-          }
-
+          const toolCenterZ = xyStationary ? stationaryZ : z0 + segDz * t
+          const cutZ = toolCenterZ + cutterSurfaceOffsetAtDistSq(distanceSq)
           const nextZ = Math.fround(Math.max(stockFloorZ, cutZ))
           if (nextZ < curTopZ) {
+            if (trackMax && curTopZ >= bm) touchedMax = true
             stockZ[idx] = nextZ
           }
         }
       }
-      continue
+      return touchedMax
     }
 
     if (blockMax !== null) {
@@ -557,16 +522,7 @@ export function applyToolpathToSurfaceStockMap(
             if (dMinSq > radiusSqWithTolerance + 1e-9) continue
 
             if (isBall || isVBit || (isTaperedBall && taperedBall)) {
-              const dMin = Math.max(0, Math.sqrt(dMinSq) - 1e-9)
-              let minOffset = 0
-              if (isBall) {
-                const cSq = Math.min(toolRadiusSq, dMin * dMin)
-                minOffset = toolRadius - Math.sqrt(Math.max(0, toolRadiusSq - cSq))
-              } else if (isVBit) {
-                minOffset = dMin * vBitInvSlope
-              } else if (taperedBall) {
-                minOffset = taperedBallSurfaceOffset(taperedBall, Math.min(toolRadius, dMin))
-              }
+              const minOffset = minBlockCutterOffset(dMinSq)
               if (Math.fround(Math.max(stockFloorZ, stationaryZ + minOffset - 1e-9)) >= bm) continue
             }
 
@@ -591,22 +547,7 @@ export function applyToolpathToSurfaceStockMap(
                 const distanceSq = relX * relX + relYSq
                 if (distanceSq > radiusSqWithTolerance) continue
 
-                let cutZ: number
-                if (isBall) {
-                  const clampedSq = Math.min(toolRadiusSq, distanceSq)
-                  cutZ = stationaryZ + toolRadius - Math.sqrt(Math.max(0, toolRadiusSq - clampedSq))
-                } else if (isVBit) {
-                  cutZ = stationaryZ + Math.sqrt(distanceSq) * vBitInvSlope
-                } else if (bowlTray) {
-                  cutZ = stationaryZ + bowlTraySurfaceOffset(bowlTray, Math.sqrt(distanceSq))
-                } else if (isTaperedBall && taperedBall) {
-                  cutZ = stationaryZ + taperedBallSurfaceOffset(taperedBall, Math.min(toolRadius, Math.sqrt(distanceSq)))
-                } else if (isPointRoundover) {
-                  cutZ = stationaryZ + pointRoundoverSurfaceOffset(toolRadius, Math.sqrt(distanceSq))
-                } else {
-                  cutZ = stationaryZ
-                }
-
+                const cutZ = stationaryZ + cutterSurfaceOffsetAtDistSq(distanceSq)
                 const nextZ = Math.fround(Math.max(stockFloorZ, cutZ))
                 if (nextZ < curTopZ) {
                   if (curTopZ >= bm) touchedMax = true
@@ -669,115 +610,19 @@ export function applyToolpathToSurfaceStockMap(
           if (dSegBoxMinSq > radiusSqWithTolerance + 1e-9) continue
 
           if (isBall || isVBit || (isTaperedBall && taperedBall)) {
-            const dMin = Math.max(0, Math.sqrt(dSegBoxMinSq) - 1e-9)
-            let minOffset = 0
-            if (isBall) {
-              const cSq = Math.min(toolRadiusSq, dMin * dMin)
-              minOffset = toolRadius - Math.sqrt(Math.max(0, toolRadiusSq - cSq))
-            } else if (isVBit) {
-              minOffset = dMin * vBitInvSlope
-            } else if (taperedBall) {
-              minOffset = taperedBallSurfaceOffset(taperedBall, Math.min(toolRadius, dMin))
-            }
+            const minOffset = minBlockCutterOffset(dSegBoxMinSq)
             if (Math.fround(Math.max(stockFloorZ, stationaryZ + minOffset - 1e-9)) >= bm) continue
           }
 
-          let touchedMax = false
-          for (let row = rStart; row <= rEnd; row += 1) {
-            const y = originY + (row + 0.5) * cellSize
-            const relY = y - y0
-            const relYSegDy = relY * segDy
-            const rowBase = row * width
-
-            for (let col = cStart; col <= cEnd; col += 1) {
-              const idx = rowBase + col
-              const curTopZ = stockZ[idx]
-              if (minMoveZRounded >= curTopZ) continue
-
-              const x = originX + (col + 0.5) * cellSize
-              const relX = x - x0
-              const t = clamp((relX * segDx + relYSegDy) * invSegLengthSq, 0, 1)
-              const ddx = relX - segDx * t
-              const ddy = relY - segDy * t
-              const distanceSq = ddx * ddx + ddy * ddy
-              if (distanceSq > radiusSqWithTolerance) continue
-
-              const toolCenterZ = z0 + segDz * t
-              let cutZ: number
-              if (isBall) {
-                const clampedSq = Math.min(toolRadiusSq, distanceSq)
-                cutZ = toolCenterZ + toolRadius - Math.sqrt(Math.max(0, toolRadiusSq - clampedSq))
-              } else if (isVBit) {
-                cutZ = toolCenterZ + Math.sqrt(distanceSq) * vBitInvSlope
-              } else if (bowlTray) {
-                cutZ = toolCenterZ + bowlTraySurfaceOffset(bowlTray, Math.sqrt(distanceSq))
-              } else if (isTaperedBall && taperedBall) {
-                cutZ = toolCenterZ + taperedBallSurfaceOffset(taperedBall, Math.min(toolRadius, Math.sqrt(distanceSq)))
-              } else if (isPointRoundover) {
-                cutZ = toolCenterZ + pointRoundoverSurfaceOffset(toolRadius, Math.sqrt(distanceSq))
-              } else {
-                cutZ = toolCenterZ
-              }
-
-              const nextZ = Math.fround(Math.max(stockFloorZ, cutZ))
-              if (nextZ < curTopZ) {
-                if (curTopZ >= bm) touchedMax = true
-                stockZ[idx] = nextZ
-              }
-            }
+          if (stampNonSlopedSegmentRect(rStart, rEnd, cStart, cEnd, true, bm)) {
+            recomputeBlockMax(br, bc)
           }
-          if (touchedMax) recomputeBlockMax(br, bc)
         }
       }
       continue
     }
 
-    for (let row = rowStart; row <= rowEnd; row += 1) {
-      const y = originY + (row + 0.5) * cellSize
-      const relY = y - y0
-      const relYSegDy = relY * segDy
-      const rowBase = row * width
-
-      for (let col = colStart; col <= colEnd; col += 1) {
-        const idx = rowBase + col
-        const curTopZ = stockZ[idx]
-        if (minMoveZRounded >= curTopZ) continue
-
-        const x = originX + (col + 0.5) * cellSize
-        const relX = x - x0
-
-        let t = 0
-        if (!xyStationary) {
-          t = clamp((relX * segDx + relYSegDy) * invSegLengthSq, 0, 1)
-        }
-        const ddx = relX - segDx * t
-        const ddy = relY - segDy * t
-        const distanceSq = ddx * ddx + ddy * ddy
-        if (distanceSq > radiusSqWithTolerance) continue
-
-        const toolCenterZ = xyStationary ? stationaryZ : z0 + segDz * t
-        let cutZ: number
-        if (isBall) {
-          const clampedSq = Math.min(toolRadiusSq, distanceSq)
-          cutZ = toolCenterZ + toolRadius - Math.sqrt(Math.max(0, toolRadiusSq - clampedSq))
-        } else if (isVBit) {
-          cutZ = toolCenterZ + Math.sqrt(distanceSq) * vBitInvSlope
-        } else if (bowlTray) {
-          cutZ = toolCenterZ + bowlTraySurfaceOffset(bowlTray, Math.sqrt(distanceSq))
-        } else if (isTaperedBall && taperedBall) {
-          cutZ = toolCenterZ + taperedBallSurfaceOffset(taperedBall, Math.min(toolRadius, Math.sqrt(distanceSq)))
-        } else if (isPointRoundover) {
-          cutZ = toolCenterZ + pointRoundoverSurfaceOffset(toolRadius, Math.sqrt(distanceSq))
-        } else {
-          cutZ = toolCenterZ
-        }
-
-        const nextZ = Math.fround(Math.max(stockFloorZ, cutZ))
-        if (nextZ < curTopZ) {
-          stockZ[idx] = nextZ
-        }
-      }
-    }
+    stampNonSlopedSegmentRect(rowStart, rowEnd, colStart, colEnd, false, Number.POSITIVE_INFINITY)
   }
 }
 

@@ -44,7 +44,7 @@ const MAX_SAMPLES_PER_INTERVAL = 20_000
 const MAX_CONVEX_REFINE_DEPTH = 8
 const STEPDOWN_EPSILON = 1e-6
 
-function computeConvexRefineEpsilon(
+export function computeConvexRefineEpsilon(
   cellSize: number,
   effectiveMaxStepdown: number,
   units: Units,
@@ -179,6 +179,27 @@ export function peelLayerTargetZ(
 export function isPeelAirPoint(peelZ: number, referenceStockZ: number): boolean {
   if (!Number.isFinite(peelZ) || !Number.isFinite(referenceStockZ)) return true
   return peelZ >= referenceStockZ - PEEL_AIR_SKIP_EPSILON
+}
+
+/**
+ * Per-layer active predicate for progressive 3D rest peel layer `k` (`1 <= k < K`):
+ * only cut where the raw layer slice `stockZ - k * stepdown` remains strictly above
+ * `finalZ + PEEL_AIR_SKIP_EPSILON` (so shallow areas with `stockZ - finalZ <= stepdown`
+ * receive 0 peel passes and are cut once by the final pass) and below `stockZ`.
+ */
+export function isPeelLayerSampleActive(
+  stockZ: number,
+  finalZ: number,
+  layerIndex: number,
+  effectiveMaxStepdown: number,
+): boolean {
+  if (!Number.isFinite(stockZ) || !Number.isFinite(finalZ) || !(effectiveMaxStepdown > 0)) {
+    return false
+  }
+  const rawPeelZ = stockZ - layerIndex * effectiveMaxStepdown
+  if (!Number.isFinite(rawPeelZ)) return false
+  if (rawPeelZ <= finalZ + PEEL_AIR_SKIP_EPSILON) return false
+  return !isPeelAirPoint(rawPeelZ, stockZ)
 }
 
 /**
@@ -391,7 +412,7 @@ function scanlineIntervalsForPeelContours(
 
 function refineConvexRunSegments(
   run: readonly SampledCutPoint[],
-  targetZAt: (x: number, y: number) => number,
+  targetZAt: (x: number, y: number, atLeast: number) => number,
   convexRefineEpsilon: number,
 ): SampledCutPoint[] {
   if (run.length < 2) return [...run]
@@ -410,7 +431,7 @@ function refineConvexRunSegments(
       const px = a.x + (b.x - a.x) * t
       const py = a.y + (b.y - a.y) * t
       const chordZ = a.z + (b.z - a.z) * t
-      const surfaceZ = targetZAt(px, py)
+      const surfaceZ = targetZAt(px, py, chordZ)
       if (Number.isFinite(surfaceZ)) {
         const deviation = Math.abs(surfaceZ - chordZ)
         if (deviation > maxAbsDeviation) maxAbsDeviation = deviation
@@ -426,13 +447,16 @@ function refineConvexRunSegments(
     if (bestViolation > convexRefineEpsilon || (isSteepCliff && maxAbsDeviation > convexRefineEpsilon)) {
       if (depth < MAX_CONVEX_REFINE_DEPTH) {
         const splitT = bestViolation > convexRefineEpsilon ? bestT : 0.5
+        const splitPx = a.x + (b.x - a.x) * splitT
+        const splitPy = a.y + (b.y - a.y) * splitT
+        const splitChordZ = a.z + (b.z - a.z) * splitT
         const splitZ = bestViolation > convexRefineEpsilon
           ? bestSurfaceZ
-          : targetZAt(a.x + (b.x - a.x) * splitT, a.y + (b.y - a.y) * splitT)
+          : targetZAt(splitPx, splitPy, splitChordZ)
         if (Number.isFinite(splitZ)) {
           const mid: SampledCutPoint = {
-            x: a.x + (b.x - a.x) * splitT,
-            y: a.y + (b.y - a.y) * splitT,
+            x: splitPx,
+            y: splitPy,
             z: splitZ,
             rotX: a.rotX + (b.rotX - a.rotX) * splitT,
           }
@@ -456,6 +480,102 @@ function refineConvexRunSegments(
 
   for (let i = 0; i + 1 < run.length; i += 1) {
     emitSpan(run[i], run[i + 1], 0)
+  }
+  return out
+}
+
+/**
+ * Refine linear `cut` move chords against an exact non-gouging surface Z floor
+ * (`targetZAt`), lifting any endpoint below the floor and subdividing convex ridge
+ * dips where intermediate chord samples fall below `targetZAt - convexRefineEpsilon`.
+ * Preserves move metadata (`kind`, `source`, `feedScale`, etc.) across split segments.
+ */
+export function refineConvexToolpathMoves(
+  moves: readonly ToolpathMove[],
+  targetZAt: (x: number, y: number, atLeast: number) => number,
+  convexRefineEpsilon: number,
+  canExceedOnSegment?: (ax: number, ay: number, bx: number, by: number, minZLimit: number) => boolean,
+  outStepLevels?: Set<number>,
+): ToolpathMove[] {
+  if (moves.length === 0) return []
+  const out: ToolpathMove[] = []
+
+  for (const move of moves) {
+    if (move.kind === 'rapid') {
+      out.push(move)
+      continue
+    }
+    if (move.kind === 'plunge') {
+      if (canExceedOnSegment && !canExceedOnSegment(move.from.x, move.from.y, move.to.x, move.to.y, move.to.z)) {
+        out.push(move)
+        continue
+      }
+      const floorTo = targetZAt(move.to.x, move.to.y, move.to.z)
+      if (Number.isFinite(floorTo) && floorTo > move.to.z) {
+        if (outStepLevels) outStepLevels.add(floorTo)
+        out.push({ ...move, to: { ...move.to, z: floorTo } })
+      } else {
+        out.push(move)
+      }
+      continue
+    }
+    const minEndpointZ = Math.min(move.from.z, move.to.z)
+    if (canExceedOnSegment && !canExceedOnSegment(move.from.x, move.from.y, move.to.x, move.to.y, minEndpointZ)) {
+      out.push(move)
+      continue
+    }
+    const floorFrom = targetZAt(move.from.x, move.from.y, move.from.z)
+    const floorTo = targetZAt(move.to.x, move.to.y, move.to.z)
+    const zFrom = Number.isFinite(floorFrom) && floorFrom > move.from.z ? floorFrom : move.from.z
+    const zTo = Number.isFinite(floorTo) && floorTo > move.to.z ? floorTo : move.to.z
+    if (outStepLevels) {
+      if (zFrom > move.from.z) outStepLevels.add(zFrom)
+      if (zTo > move.to.z) outStepLevels.add(zTo)
+    }
+
+    if (move.kind !== 'cut') {
+      if (zFrom === move.from.z && zTo === move.to.z) {
+        out.push(move)
+      } else {
+        out.push({
+          ...move,
+          from: { ...move.from, z: zFrom },
+          to: { ...move.to, z: zTo },
+        })
+      }
+      continue
+    }
+
+    const refined = refineConvexRunSegments(
+      [
+        { x: move.from.x, y: move.from.y, z: zFrom, rotX: 0 },
+        { x: move.to.x, y: move.to.y, z: zTo, rotX: 0 },
+      ],
+      targetZAt,
+      convexRefineEpsilon,
+    )
+    if (refined.length <= 2) {
+      if (zFrom === move.from.z && zTo === move.to.z) {
+        out.push(move)
+      } else {
+        out.push({
+          ...move,
+          from: { ...move.from, z: zFrom },
+          to: { ...move.to, z: zTo },
+        })
+      }
+      continue
+    }
+    for (let i = 0; i < refined.length - 1; i += 1) {
+      const a = refined[i]
+      const b = refined[i + 1]
+      if (outStepLevels) outStepLevels.add(b.z)
+      out.push({
+        ...move,
+        from: { ...move.from, x: a.x, y: a.y, z: a.z },
+        to: { ...move.to, x: b.x, y: b.y, z: b.z },
+      })
+    }
   }
   return out
 }
@@ -787,11 +907,16 @@ function generateSinglePassMoves(options: {
           continue
         }
 
+        if (!isPeelLayerSampleActive(stock, targetFinal, layerIndex, effectiveMaxStepdown)) {
+          if (currentRun.length >= 2) collectedRuns.push(currentRun)
+          currentRun = []
+          continue
+        }
         const zPeel = peelLayerTargetZ(stock, targetFinal, layerIndex, effectiveMaxStepdown)
         const refStock = layerIndex <= 1
           ? stock
           : peelLayerTargetZ(stock, targetFinal, layerIndex - 1, effectiveMaxStepdown)
-        if (isPeelAirPoint(zPeel, stock) || isPeelAirPoint(zPeel, refStock)) {
+        if (isPeelAirPoint(zPeel, refStock)) {
           if (currentRun.length >= 2) collectedRuns.push(currentRun)
           currentRun = []
           continue
@@ -1046,7 +1171,7 @@ export function generateSurfaceRest3dPeelMoves(
     const sourceTag = options.operation?.debugToolpath
       ? `rest3dPeel:layer_${layer.layerIndex}`
       : undefined
-    const minResidualForLayer = (layer.layerIndex - 1) * plan.effectiveMaxStepdown + PEEL_AIR_SKIP_EPSILON
+    const minResidualForLayer = layer.layerIndex * plan.effectiveMaxStepdown + PEEL_AIR_SKIP_EPSILON
     const activeWindow = residualGrid
       ? computeLayerActiveWindow(residualGrid, options.stockMap, minResidualForLayer, cosNeg, sinNeg)
       : null
