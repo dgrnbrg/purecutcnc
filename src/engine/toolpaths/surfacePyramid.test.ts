@@ -286,7 +286,7 @@ function buildReliefCliffGrid(width = 180, height = 180, cellSize = 0.08): Pyram
 
   const baseGrid = buildReliefCliffGrid(120, 120, 0.08)
   const heightMap: HeightMap = {
-    data: baseGrid.data,
+    data: baseGrid.data instanceof Float32Array ? baseGrid.data : new Float32Array(baseGrid.data),
     width: baseGrid.width,
     height: baseGrid.height,
     originX: baseGrid.originX,

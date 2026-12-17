@@ -346,6 +346,7 @@ test('local_infill achieves >= 35% cut-length reduction, cusp <= 1.10 * h_target
       if (dev > interiorMaxCusp) interiorMaxCusp = dev
     }
   }
+  assert.ok(verified.summary, 'expected verified.summary to be non-null')
   console.log(
     `[S5-B local_infill] verify gougeCells=${verified.summary.gougeCells} unintendedLeftoverCells=${verified.summary.unintendedLeftoverCells} interiorMaxCusp=${interiorMaxCusp.toFixed(4)}mm (limit=${(H_TARGET * 1.1).toFixed(4)}mm)`,
   )
