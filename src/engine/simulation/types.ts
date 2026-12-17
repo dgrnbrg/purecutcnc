@@ -113,13 +113,6 @@ export interface SimulationGrid {
   winners?: Uint32Array
   /** The moves `winners` indexes, in cut order (`moveTable.ts`). */
   moveTable?: import('./moveTable').SimulationMoveTable
-  /**
-   * Coarse-tile spatial segment index over `moveTable` (issue #1208). Present
-   * only on flat block grids; records every move index whose swept footprint
-   * overlaps each 16×16-cell tile for sub-cell exact surface queries and GPU
-   * zoom-tile stamping.
-   */
-  tileArena?: import('./tileSegmentArena').TileSegmentArena
 }
 
 export interface DirtyRegion {

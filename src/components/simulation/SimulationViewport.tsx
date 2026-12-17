@@ -24,7 +24,6 @@ import { buildClampMesh, buildOriginTriad } from '../../engine/csg'
 import { updateHeightfieldTexture, uploadHeightfieldRegion } from '../../engine/simulation/gpuMesh'
 import type { OutlineCorners } from '../../engine/simulation/outlineCorners'
 import type { WinnerShading } from '../../engine/simulation/winnerShading'
-import { createZoomTileCache, type ZoomTileCache } from '../../engine/simulation/zoomTileCache'
 import { buildSimulationStockScene } from '../../engine/simulation/simulationScene'
 import type { SimulationBar } from '../../app/simulationSetup'
 import type { AroundFrame } from '../../engine/aroundFrame'
@@ -456,8 +455,6 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       const camera = cameraRef.current
       if (renderer && scene && camera) {
         updateSimulationOutlines(renderer, staticOutlineRef, playbackOutlineRef, staticWinnersRef, playbackWinnersRef)
-        staticZoomCacheRef.current?.update(renderer, camera)
-        playbackZoomCacheRef.current?.update(renderer, camera)
         renderer.render(scene, camera)
       }
     }
@@ -490,9 +487,6 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
   // The winner-move shading data of the same two scenes (issue #1209).
   const staticWinnersRef = useRef<WinnerShading | null>(null)
   const playbackWinnersRef = useRef<WinnerShading | null>(null)
-  // View-dependent WebGL2 256×256 zoom tile caches (issue #1208).
-  const staticZoomCacheRef = useRef<ZoomTileCache | null>(null)
-  const playbackZoomCacheRef = useRef<ZoomTileCache | null>(null)
   // Boundary mesh color is fixed at build time — the shader-driven mesh stays
   // alive for the duration of playback and only the heightfield texture updates.
   const boundaryMeshRef = useRef<THREE.Object3D | null>(null)
@@ -547,8 +541,6 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
   zoomWindowBoxRef.current = zoomWindowBox
 
   const disposeCurrentMesh = useCallback(() => {
-    staticZoomCacheRef.current?.dispose()
-    staticZoomCacheRef.current = null
     if (staticSceneGroupRef.current) {
       staticSceneGroupRef.current.removeFromParent()
       disposeSceneObject(staticSceneGroupRef.current)
@@ -567,8 +559,6 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
   }, [])
 
   const disposePlaybackScene = useCallback(() => {
-    playbackZoomCacheRef.current?.dispose()
-    playbackZoomCacheRef.current = null
     if (playbackSceneGroupRef.current) {
       playbackSceneGroupRef.current.removeFromParent()
       disposeSceneObject(playbackSceneGroupRef.current)
@@ -725,8 +715,6 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
         playbackOutlineRef.current?.invalidate()
         staticWinnersRef.current?.invalidate()
         playbackWinnersRef.current?.invalidate()
-        staticZoomCacheRef.current?.invalidate()
-        playbackZoomCacheRef.current?.invalidate()
         needsRenderRef.current = true
         setWebglStatus('ok')
       },
@@ -742,8 +730,6 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       if (!needsRenderRef.current && !isPlayingRef.current) return
       needsRenderRef.current = false
       updateSimulationOutlines(renderer, staticOutlineRef, playbackOutlineRef, staticWinnersRef, playbackWinnersRef)
-      staticZoomCacheRef.current?.update(renderer, camera)
-      playbackZoomCacheRef.current?.update(renderer, camera)
       renderer.render(scene, camera)
     }
     animate()
@@ -840,13 +826,6 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
     // cannot represent. The static and playback views share it, so neither can
     // mount a bar without the half below its equator (issue #1049).
     const built = buildSimulationStockScene(grid, color, frame, flatRoundBarRef.current, squareBlankSideRef.current, tint ?? undefined)
-    const zoomCache = !frame && !flatRoundBarRef.current && squareBlankSideRef.current === undefined && !verifyDisplay && renderer
-      ? createZoomTileCache(renderer, grid, color, { surfaceObject: built.surface, winnerShading: built.winners })
-      : null
-    if (zoomCache) {
-      built.group.add(zoomCache.group)
-      staticZoomCacheRef.current = zoomCache
-    }
     parent.add(built.group)
     // The viewport attributes report what is actually in the scene, not only
     // what the builder returned, so a dropped mount cannot read as mounted.
@@ -926,7 +905,6 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
     // (issue #1209), whether or not this step changed a cell.
     const progress = controller.getWinnerProgress()
     playbackWinnersRef.current?.setProgress(progress.index, progress.fraction)
-    playbackZoomCacheRef.current?.setProgress(progress.index, progress.fraction)
     const region = controller.getDirtyRegion()
     if (!region) {
       return
@@ -1071,17 +1049,6 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       // lower half of a flat round bar; only the upper heightfield changes
       // during playback (issue #1049).
       const built = buildSimulationStockScene(grid, color, frame, flatRoundBarRef.current, squareBlankSideRef.current)
-      const progress = controller.getWinnerProgress()
-      built.winners?.setProgress(progress.index, progress.fraction)
-      const renderer = rendererRef.current
-      const zoomCache = !frame && !flatRoundBarRef.current && squareBlankSideRef.current === undefined && renderer
-        ? createZoomTileCache(renderer, grid, color, { surfaceObject: built.surface, winnerShading: built.winners })
-        : null
-      if (zoomCache) {
-        built.group.add(zoomCache.group)
-        zoomCache.setProgress(progress.index, progress.fraction)
-        playbackZoomCacheRef.current = zoomCache
-      }
       parent.add(built.group)
       // Same mounted-scene truth as the static view (issue #1049): the
       // playback attributes follow the group's real parent.
@@ -1090,6 +1057,8 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       playbackHeightfieldTextureRef.current = built.heightfieldTexture
       playbackOutlineRef.current = built.outline
       playbackWinnersRef.current = built.winners
+      const progress = controller.getWinnerProgress()
+      built.winners?.setProgress(progress.index, progress.fraction)
       playbackMaterialMeshRef.current = built.surface
       playbackBoundaryMeshRef.current = built.boundary
       playbackFlatRoundBarLowerHalfRef.current = built.lowerHalf
