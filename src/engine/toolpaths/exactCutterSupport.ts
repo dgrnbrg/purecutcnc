@@ -35,6 +35,7 @@
  */
 
 import type { HeightMap } from './finishSurfaceParallel'
+import { cutterOuterRadius, evaluateSmoothCutterCell, toPyramidCutterProfile } from './surfacePyramid'
 import type { NormalizedTool } from './types'
 import { taperedBallSurfaceOffset, type TaperedBallProfile } from '../../taperedBallGeometry'
 
@@ -98,7 +99,8 @@ export function buildExactCutterSupport(
     if (typeof angle !== 'number' || !Number.isFinite(angle) || angle <= 0 || angle >= 180) return null
     vBitInvSlope = 1 / Math.tan((angle * 0.5 * Math.PI) / 180)
   }
-  const radius = taperedBall ? taperedBall.outerRadius : tool.radius
+  const cutterProfile = toPyramidCutterProfile(tool)
+  const radius = cutterOuterRadius(cutterProfile)
   if (!(radius > 0)) return null
   const near = cliffReach(heightMap, radius)
   if (!near) return null
@@ -249,21 +251,8 @@ export function buildExactCutterSupport(
           if (bDSq > radiusSq) continue
           const topTriMaxZ = triangleMaxZ[members[start]]
           if (topTriMaxZ <= best) continue
-          if (bDSq > 0) {
-            let bucketBound: number
-            if (isBall) {
-              bucketBound = topTriMaxZ - radius + Math.sqrt(radiusSq - bDSq)
-            } else if (taperedBall) {
-              const bd = Math.sqrt(bDSq)
-              bucketBound = bd <= taperedBall.fluteTopRadius
-                ? topTriMaxZ - taperedBallSurfaceOffset(taperedBall, bd)
-                : topTriMaxZ - taperedBall.cuttingLength
-            } else if (isVBit) {
-              bucketBound = topTriMaxZ - vBitInvSlope * Math.sqrt(bDSq)
-            } else {
-              bucketBound = topTriMaxZ
-            }
-            if (bucketBound <= best) continue
+          if (bDSq > 0 && evaluateSmoothCutterCell(topTriMaxZ, bDSq, radiusSq, cutterProfile) <= best) {
+            continue
           }
           for (let k = start; k < end; k += 1) {
             const t = members[k]
@@ -277,20 +266,7 @@ export function buildExactCutterSupport(
             const dy = Math.max(box[t * 4 + 1] - y, 0, y - box[t * 4 + 3])
             const dSq = dx * dx + dy * dy
             if (dSq > radiusSq) continue
-            let bound: number
-            if (isBall) {
-              bound = triangleMaxZ[t] - radius + Math.sqrt(radiusSq - dSq)
-            } else if (taperedBall) {
-              const d = Math.sqrt(dSq)
-              bound = d <= taperedBall.fluteTopRadius
-                ? triangleMaxZ[t] - taperedBallSurfaceOffset(taperedBall, d)
-                : triangleMaxZ[t] - taperedBall.cuttingLength
-            } else if (isVBit) {
-              bound = triangleMaxZ[t] - vBitInvSlope * Math.sqrt(dSq)
-            } else {
-              bound = triangleMaxZ[t]
-            }
-            if (bound <= best) continue
+            if (evaluateSmoothCutterCell(triangleMaxZ[t], dSq, radiusSq, cutterProfile) <= best) continue
             const z = isBall
               ? ballContact(positions, index, t, x, y, radius)
               : taperedBall

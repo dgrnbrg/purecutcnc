@@ -31,9 +31,15 @@ import { normalizeToolForProject } from './geometry'
 import {
   buildHeightBlockPyramid,
   computeCircularRowChords,
+  cutterOuterRadius,
+  evaluateSmoothCutterCell,
+  latticeDipBoundForProfile,
   makeTaperedBallPyramidProfile,
+  queryBlockPyramidSmoothContact,
   safeToolTipZAtBruteForce,
   safeToolTipZAtWithPyramid,
+  taperedBallMinOffset,
+  toPyramidCutterProfile,
 } from './surfacePyramid'
 import type { PyramidCutterProfile, PyramidHeightGrid, PyramidQueryStats } from './surfacePyramid'
 import { applyToolpathToSurfaceStockMap, createSurfaceStockMap } from './surfaceStockMap'
@@ -369,6 +375,60 @@ function buildReliefCliffGrid(width = 180, height = 180, cellSize = 0.08): Pyram
       )
     }
   }
+
+  // Verify shared surfacePyramid exports: cutterOuterRadius, taperedBallMinOffset,
+  // toPyramidCutterProfile, evaluateSmoothCutterCell, latticeDipBoundForProfile,
+  // safeToolTipZAtWithPyramid shankTracker, and queryBlockPyramidSmoothContact tie-breaks.
+  const shortProfile = toPyramidCutterProfile(shortFluteTaperedTool)
+  assert.equal(cutterOuterRadius(shortProfile), shortFluteTaperedTool.taperedBall!.outerRadius)
+  assert.equal(cutterOuterRadius({ kind: 'ball', radius: 1.5 }), 1.5)
+  assert.ok(latticeDipBoundForProfile(0.08, shortProfile) > 0)
+  assert.equal(latticeDipBoundForProfile(0.08, { kind: 'flat', radius: 2 }), 0)
+  assert.equal(
+    taperedBallMinOffset(0, shortProfile as Extract<PyramidCutterProfile, { kind: 'tapered_ball' }>),
+    0,
+  )
+  assert.equal(evaluateSmoothCutterCell(5, 10, 4, { kind: 'ball', radius: 2 }), Number.NEGATIVE_INFINITY)
+
+  // Verify shankTracker detects shank clearance hit vs flute-only contact.
+  const shankGrid: PyramidHeightGrid = {
+    data: new Float32Array(120 * 120).fill(0),
+    width: 120,
+    height: 120,
+    originX: 0,
+    originY: 0,
+    cellSize: 0.08,
+  }
+  // Raise one cell 2.5 mm from center (beyond fluteTopRadius ~ 1.25 mm for cuttingLength=6) by 10 mm.
+  const shankCellRow = 60
+  const shankCellCol = 60 + Math.round(2.5 / 0.08)
+  ;(shankGrid.data as Float32Array)[shankCellRow * 120 + shankCellCol] = 10
+  const shankPyr = buildHeightBlockPyramid(shankGrid.data, shankGrid.width, shankGrid.height)
+  const shankChords = computeCircularRowChords(cutterOuterRadius(shortProfile), shankGrid.cellSize)
+  const qxCenter = (60 + 0.5) * 0.08
+  const qyCenter = (60 + 0.5) * 0.08
+  const shankHit = { hit: false }
+  const shankTip = safeToolTipZAtWithPyramid(qxCenter, qyCenter, shankGrid, shankPyr, shortProfile, 0, shankChords, undefined, shankHit)
+  assert.equal(shankHit.hit, true, 'shankTracker should detect shank hit beyond fluteTopRadius')
+  assert.equal(shankTip, 10 - shortFluteTaperedTool.taperedBall!.cuttingLength)
+  const smoothHit = { hit: false }
+  const smoothContact = queryBlockPyramidSmoothContact(qxCenter, qyCenter, shankGrid, shankPyr, shortProfile, smoothHit)
+  assert.ok(smoothContact.bestShankDirect > smoothContact.bestFluteDirect + 1e-9)
+
+  // Tie-break check for queryBlockPyramidSmoothContact: flat plateau picks lowest (row, col).
+  const flatPlateauGrid: PyramidHeightGrid = {
+    data: new Float32Array(16 * 16).fill(4),
+    width: 16,
+    height: 16,
+    originX: 0,
+    originY: 0,
+    cellSize: 0.25,
+  }
+  const flatPlateauPyr = buildHeightBlockPyramid(flatPlateauGrid.data, flatPlateauGrid.width, flatPlateauGrid.height)
+  const flatSmooth = queryBlockPyramidSmoothContact(2.0, 2.0, flatPlateauGrid, flatPlateauPyr, { kind: 'flat', radius: 0.5 })
+  assert.equal(flatSmooth.direct, 4)
+  assert.equal(flatSmooth.contactRow, 6)
+  assert.equal(flatSmooth.contactCol, 7)
 
   // Verify surfaceStockMap 4x4 block-max pruning matches unpruned single-move sequential application bit-for-bit.
   const sampleMoves: ToolpathMove[] = []
