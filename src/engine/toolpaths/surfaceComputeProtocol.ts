@@ -16,7 +16,7 @@
 
 /**
  * Wire protocol and pure tile kernel for `#675`-safe bounded surface-tile
- * worker execution (`surfaceComputePool.ts`).
+ * worker execution.
  *
  * Zero `SharedArrayBuffer`, zero DOM/Node dependencies: every worker receives
  * its own sliced `Transferable` copy of `heightData`, keeping the caller's
