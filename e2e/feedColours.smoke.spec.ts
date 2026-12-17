@@ -466,7 +466,7 @@ test.describe('Feed-coloured toolpath smoke', () => {
   })
 })
 
-function buildSurfaceFinishFeedProjectJson(mode: 'fixed' | 'engagement' | 'chip_load'): string {
+function buildSurfaceFinishFeedProjectJson(mode: 'fixed' | 'chip_load'): string {
   const project = JSON.parse(
     readFileSync(new URL('../src/engine/test-fixtures/3d-imported-block-test3.camj', import.meta.url), 'utf8'),
   ) as {

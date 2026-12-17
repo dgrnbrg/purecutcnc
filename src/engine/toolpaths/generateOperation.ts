@@ -606,7 +606,7 @@ function computeTopDownToolpath(
     if (options.machine !== undefined) {
       finishOptions.machine = options.machine
     }
-    if (!restDomain?.surfaceRest && (operation.finishFeedMode === 'engagement' || operation.finishFeedMode === 'chip_load')) {
+    if (!restDomain?.surfaceRest && operation.finishFeedMode === 'chip_load') {
       const precedingOps = precedingSurfaceStockOperations(project, operation)
       if (precedingOps.length > 0) {
         const priorPasses: SurfaceStockSourcePass[] = []

@@ -444,16 +444,17 @@ function cutMove(x0: number, y0: number, z0: number, x1: number, y1: number, z1:
   const ball = makeBallTool(6.35, 2)
   const machine = makeMachine(6000)
 
-  // Test both 'chip_load' (boosted -> 4x plug drop -> >= 3*cellSize recovery) and 'engagement'
-  for (const mode of ['chip_load', 'engagement'] as const) {
+  // Test both boosted (chipLoadAllowBoost: true) and downward-only (chipLoadAllowBoost: false)
+  for (const allowBoost of [true, false] as const) {
+    const label = allowBoost ? 'chip_load(boost)' : 'chip_load(no-boost)'
     const res = applyFinishSurfaceChipLoadFeed({
       moves,
       operation: makeFinishOp({
-        finishFeedMode: mode,
+        finishFeedMode: 'chip_load',
         targetChipLoad: 0.05,
         rpm: 18000,
         stepover: 0.15,
-        chipLoadAllowBoost: true,
+        chipLoadAllowBoost: allowBoost,
       }),
       tool: ball,
       units: 'mm',
@@ -470,18 +471,18 @@ function cutMove(x0: number, y0: number, z0: number, x1: number, y1: number, z1:
 
     // Moves before plug: cut index 2..10 (X ending <= 2.25)
     const prePlugScale = res.moves[2].feedScale ?? 1
-    if (mode === 'chip_load') {
-      assert.ok(prePlugScale > 1.0, `chip_load pre-plug should boost > 1.0, got ${prePlugScale}`)
+    if (allowBoost) {
+      assert.ok(prePlugScale > 1.0, `${label} pre-plug should boost > 1.0, got ${prePlugScale}`)
     } else {
-      assert.equal(prePlugScale, 1.0, 'engagement mode must never boost > 1.0')
+      assert.equal(prePlugScale, 1.0, `${label} must never boost > 1.0`)
     }
 
     // Move entering plug: s = 9 ends at X = 2.5 (col 10, stockZ = 2.0), move index = 2 + 9 = 11
     // Find first move whose midpoint or endpoint samples the 2.0 mm plug
     const firstPlugIdx = res.moves.findIndex((m, idx) => idx >= 2 && m.to.x >= 2.75)
     const entryScale = res.moves[firstPlugIdx].feedScale ?? 1
-    assert.ok(entryScale <= 0.5 + 1e-6, `${mode}: 4x plug entry must drop feedScale immediately to <= 0.5, got ${entryScale}`)
-    assert.ok(ratio[firstPlugIdx] < ratio[2], `${mode}: moveChipLoadRatio must reflect plug slowdown`)
+    assert.ok(entryScale <= 0.5 + 1e-6, `${label}: 4x plug entry must drop feedScale immediately to <= 0.5, got ${entryScale}`)
+    assert.ok(ratio[firstPlugIdx] < ratio[2], `${label}: moveChipLoadRatio must reflect plug slowdown`)
 
     // Exiting plug: first move after plug entry whose midpoint and endpoint are both back at nominal stock (<= 0.51)
     const exitIdx = res.moves.findIndex((m, idx) =>
@@ -490,12 +491,12 @@ function cutMove(x0: number, y0: number, z0: number, x1: number, y1: number, z1:
       && stockMap.sampleStockZ(m.to.x, m.to.y) <= 0.51,
     )
     assert.ok(exitIdx > firstPlugIdx, 'must find exit move back in nominal stock')
-    assert.ok((res.moves[exitIdx].feedScale ?? 1) <= 0.5 + 1e-6, `${mode}: exit move 0 must hold reduced feed`)
-    assert.ok((res.moves[exitIdx + 1].feedScale ?? 1) <= 0.5 + 1e-6, `${mode}: exit move 1 must hold reduced feed`)
-    assert.ok((res.moves[exitIdx + 2].feedScale ?? 1) <= 0.5 + 1e-6, `${mode}: exit move 2 must hold reduced feed`)
+    assert.ok((res.moves[exitIdx].feedScale ?? 1) <= 0.5 + 1e-6, `${label}: exit move 0 must hold reduced feed`)
+    assert.ok((res.moves[exitIdx + 1].feedScale ?? 1) <= 0.5 + 1e-6, `${label}: exit move 1 must hold reduced feed`)
+    assert.ok((res.moves[exitIdx + 2].feedScale ?? 1) <= 0.5 + 1e-6, `${label}: exit move 2 must hold reduced feed`)
     // After >= 3 * cellSize (0.75 mm) recovery, feed rises back up
     const recoveredScale = res.moves[exitIdx + 3].feedScale ?? 1
-    assert.ok(recoveredScale > entryScale, `${mode}: must recover after >= 3 * cellSize (${recoveredScale} vs ${entryScale})`)
+    assert.ok(recoveredScale > entryScale, `${label}: must recover after >= 3 * cellSize (${recoveredScale} vs ${entryScale})`)
   }
   console.log('4x plug immediate drop, >= 3*cellSize hysteresis & moveChipLoadRatio tests: PASSED')
 }
@@ -1108,33 +1109,35 @@ function cutMove(x0: number, y0: number, z0: number, x1: number, y1: number, z1:
     assert.ok(Number(fMatch[1]) <= 3810.001, `Waterline arc/cut F${fMatch[1]} exceeded 3810: ${line}`)
   }
 
-  // 10f. Unchained 'engagement' mode (downward-only, <= 1.0, 4x roughing plug drop + moveChipLoadRatio)
-  const engagementOpMm: Operation = {
+  // 10f. Unchained 'chip_load' with chipLoadAllowBoost: false (downward-only, <= 1.0, 4x roughing plug drop + moveChipLoadRatio)
+  const noBoostOpMm: Operation = {
     ...baseFinishOp,
-    id: 'op-finish-engagement',
-    finishFeedMode: 'engagement',
+    id: 'op-finish-no-boost',
+    finishFeedMode: 'chip_load',
+    targetChipLoad: baseFinishOp.feed / (2 * baseFinishOp.rpm),
+    chipLoadAllowBoost: false,
   }
-  const engagementProject: Project = {
+  const noBoostProject: Project = {
     ...limitedProject,
-    operations: [roughOp, engagementOpMm],
+    operations: [roughOp, noBoostOpMm],
   }
-  const engagementEnv = computeOperationToolpath(engagementProject, engagementOpMm)!
-  for (const m of engagementEnv.result.moves) {
-    assert.ok((m.feedScale ?? 1) <= 1.0 + 1e-9, `engagement mode must never boost > 1.0, got ${m.feedScale}`)
+  const noBoostEnv = computeOperationToolpath(noBoostProject, noBoostOpMm)!
+  for (const m of noBoostEnv.result.moves) {
+    assert.ok((m.feedScale ?? 1) <= 1.0 + 1e-9, `chipLoadAllowBoost: false must never boost > 1.0, got ${m.feedScale}`)
   }
-  const engagementPlugCuts = engagementEnv.result.moves.filter((m) => {
+  const noBoostPlugCuts = noBoostEnv.result.moves.filter((m) => {
     if (m.kind !== 'cut') return false
     const mx = 0.5 * (m.from.x + m.to.x)
     const my = 0.5 * (m.from.y + m.to.y)
     return mx >= 10 && mx <= 14 && my >= 10 && my <= 14
   })
   assert.ok(
-    engagementPlugCuts.some((m) => (m.feedScale ?? 1) <= 0.5 + 1e-6),
-    'engagement mode must drop feedScale on 4x roughing plug',
+    noBoostPlugCuts.some((m) => (m.feedScale ?? 1) <= 0.5 + 1e-6),
+    'chipLoadAllowBoost: false must drop feedScale on 4x roughing plug',
   )
   assert.equal(
-    (engagementEnv.result as PocketToolpathResult).ballContactTelemetry?.moveChipLoadRatio?.length,
-    engagementEnv.result.moves.length,
+    (noBoostEnv.result as PocketToolpathResult).ballContactTelemetry?.moveChipLoadRatio?.length,
+    noBoostEnv.result.moves.length,
   )
 
   // 10g. Chained rest finish_surface with finishFeedMode: 'chip_load' reads S2 restStockMap
@@ -1182,6 +1185,112 @@ function cutMove(x0: number, y0: number, z0: number, x1: number, y1: number, z1:
     }
   }
   console.log('End-to-end computeOperationToolpath + postprocessor/OpenSBP integration: PASSED')
+}
+
+// ── 11. Roughing-Terrace Envelope vs Deep Unroughed Plug & Semi-Finish ──
+
+{
+  const tapered = makeTaperedBallTool() // r_tip = 0.79375 mm, 5 deg taper
+  const machine = makeMachine(3810)
+  const moves = [
+    cutMove(0, 0, 5, 1, 0, 4.2),
+    cutMove(1, 0, 4.2, 2, 0, 3.4),
+  ]
+  const baseOp = makeFinishOp({
+    finishFeedMode: 'chip_load',
+    targetChipLoad: 600 / (2 * 18000),
+    rpm: 18000,
+    stepover: 0.12,
+    chipLoadAllowBoost: true,
+  })
+  const nominalSpacing = 0.12 * (2 * tapered.taperedBall!.tipRadius) // ~0.1905 mm
+
+  // Sloped cut (45 deg -> cosTheta = 0.707) after planar Z-roughing (stepdown = 3.175 mm, leave = 0.508 mm)
+  // Terrace riser apLocal = 3.5 mm (within leave + stepdown = 3.683 mm) with light stepover must NOT throttle
+  const slopedTerraceRes = applyFinishSurfaceChipLoadFeed({
+    moves,
+    operation: baseOp,
+    tool: tapered,
+    units: 'mm',
+    machine,
+    precedingStockToLeaveAxial: 0.508,
+    precedingRoughStepdown: 3.175,
+    nominalStepover: nominalSpacing,
+    sampleApLocal: () => 3.5,
+    sampleCosTheta: () => Math.SQRT1_2,
+  })
+  for (const m of slopedTerraceRes.moves) {
+    assert.ok((m.feedScale ?? 1) >= 1.0, `sloped roughing terrace must not over-throttle, got ${m.feedScale}`)
+  }
+
+  // Same sloped terrace with full-slot radial engagement (ae >= rEffChip) MUST still drop feed
+  const slottedTerraceRes = applyFinishSurfaceChipLoadFeed({
+    moves,
+    operation: baseOp,
+    tool: tapered,
+    units: 'mm',
+    machine,
+    precedingStockToLeaveAxial: 0.508,
+    precedingRoughStepdown: 3.175,
+    nominalStepover: 2.0, // > rEffChip
+    sampleApLocal: () => 2.5,
+    sampleCosTheta: () => Math.SQRT1_2,
+  })
+  for (const m of slottedTerraceRes.moves) {
+    assert.ok((m.feedScale ?? 1) < 1.0, `slotted terrace cut must still drop feed, got ${m.feedScale}`)
+  }
+
+  // Deep unroughed plug far exceeding terrace allowance (apEffective > 3.683) MUST still drop feed
+  const deepPlugOnSlopeRes = applyFinishSurfaceChipLoadFeed({
+    moves,
+    operation: baseOp,
+    tool: tapered,
+    units: 'mm',
+    machine,
+    precedingStockToLeaveAxial: 0.508,
+    precedingRoughStepdown: 3.175,
+    nominalStepover: nominalSpacing,
+    sampleApLocal: () => 12.0,
+    sampleCosTheta: () => Math.SQRT1_2,
+  })
+  for (const m of deepPlugOnSlopeRes.moves) {
+    assert.ok((m.feedScale ?? 1) < 1.0, `deep plug above terrace envelope must drop feed, got ${m.feedScale}`)
+  }
+
+  // Flat cut (cosTheta = 1.0 >= 0.996) with unroughed excess MUST still drop feed
+  const flatOverloadRes = applyFinishSurfaceChipLoadFeed({
+    moves,
+    operation: baseOp,
+    tool: tapered,
+    units: 'mm',
+    machine,
+    precedingStockToLeaveAxial: 0.508,
+    precedingRoughStepdown: 3.175,
+    nominalStepover: nominalSpacing,
+    sampleApLocal: () => 2.5,
+    sampleCosTheta: () => 1.0,
+  })
+  for (const m of flatOverloadRes.moves) {
+    assert.ok((m.feedScale ?? 1) <= 0.55 + 1e-6, `flat overload must drop feed, got ${m.feedScale}`)
+  }
+
+  // Semi-finished slope (precedingRoughStepdown = 0) with excess apLocal MUST still drop feed
+  const semiSlopeOverloadRes = applyFinishSurfaceChipLoadFeed({
+    moves,
+    operation: baseOp,
+    tool: tapered,
+    units: 'mm',
+    machine,
+    precedingStockToLeaveAxial: 0.38,
+    precedingRoughStepdown: 0,
+    nominalStepover: nominalSpacing,
+    sampleApLocal: () => 2.0,
+    sampleCosTheta: () => Math.SQRT1_2,
+  })
+  for (const m of semiSlopeOverloadRes.moves) {
+    assert.ok((m.feedScale ?? 1) <= 0.55 + 1e-6, `semi-finish corner overload must drop feed, got ${m.feedScale}`)
+  }
+  console.log('Roughing-terrace envelope vs plug/semi-finish tests: PASSED')
 }
 
 console.log('chipLoadFeed.test.ts: ALL PASSED')

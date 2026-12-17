@@ -15,15 +15,19 @@
  */
 
 /**
- * 3D finish-surface feed adaptation (`'engagement'` and `'chip_load'` modes, S7).
+ * 3D finish-surface feed adaptation (`'chip_load'` mode, S7).
  *
  * Pure O(1)-per-move physics pass reading live local axial stock `ap_local`
  * from `SurfaceInProcessStockMap` and slope `cos(theta)` from `HeightMap`:
  * - Computes `F_base = targetChipLoad * flutes * rpm` (never inventing feeds).
  * - Computes effective cutting radius `r_eff_chip` for spherical and tapered-ball
  *   cutters from contact height `h_chip = r_tip * (1 - cos(theta)) + ap_local`.
- * - Applies radial chip-thinning boost `CTF_radial <= 2.5` when enabled and `ae < r_eff_chip`.
- * - Suppresses boost and clamps overload `ap_local > ap_nominal` via `sqrt(ap_nominal / ap_local)`.
+ * - Applies radial chip-thinning boost `CTF_radial <= 2.5` when `chipLoadAllowBoost`
+ *   is enabled and `ae < r_eff_chip` (downward-only when `chipLoadAllowBoost: false`).
+ * - Allows the planar staircase terrace envelope `ap_nominal + precedingRoughStepdown`
+ *   on non-flat sloped cuts (`theta > ~5 deg`, `ae < r_eff_chip`) combined with radial
+ *   engagement scaling `sqrt(radialFrac / 0.5)` when preceded by roughing, while
+ *   clamping true overload (`ap_eff > ap_allowance`) via `sqrt(ap_allowance / ap_eff)`.
  * - Enforces Machine Max-Feed Ceiling Lock (`min(chipLoadMaxFeed, machineMaxFeedInUnits)`),
  *   capping `feedScale <= 1.0` with `chipLoadBoostNeedsMaxFeed` when no ceiling is configured.
  * - Quantizes onto `#498`/`#591` discrete rungs with immediate plug-entry drops,
@@ -41,12 +45,13 @@ import type { SurfaceInProcessStockMap } from './surfaceStockMap'
 import type { NormalizedTool, ToolpathMove } from './types'
 import type { ToolpathWarning } from './warningCodes'
 
-export type FinishFeedMode = 'fixed' | 'engagement' | 'chip_load'
+export type FinishFeedMode = 'fixed' | 'chip_load'
 
 export const CHIP_LOAD_MAX_RADIAL_BOOST = MAX_FEED_BOOST_SCALE
 export const DEFAULT_FINISH_SLOT_SCALE = 0.25
 export const CHIP_LOAD_HYSTERESIS_CELL_MULTIPLIER = 3
 const OVERLOAD_AP_NOISE_RATIO = 0.02
+const TERRACE_SLOPE_COS_THRESHOLD = 0.996
 
 export interface ChipLoadToolInput extends Pick<NormalizedTool, 'type' | 'radius' | 'flutes' | 'vBitAngle' | 'taperedBall'> {
   readonly defaultChipLoad?: number
@@ -82,6 +87,7 @@ export interface ApplyFinishSurfaceChipLoadFeedInput {
   readonly stockMap?: SurfaceInProcessStockMap
   readonly stockTopZ?: number
   readonly precedingStockToLeaveAxial?: number
+  readonly precedingRoughStepdown?: number
   readonly nominalAp?: number
   readonly nominalStepover?: number
   readonly slotScale?: number
@@ -358,7 +364,7 @@ function sampleMoveApLocal(
 }
 
 /**
- * Apply 3D `'engagement'` or `'chip_load'` feed adaptation to a finish-surface
+ * Apply 3D `'chip_load'` feed adaptation to a finish-surface
  * toolpath in strictly O(1) work per move.
  *
  * When `operation.finishFeedMode` is `'fixed'` or `undefined`, returns `moves`
@@ -367,7 +373,7 @@ function sampleMoveApLocal(
 export function applyFinishSurfaceChipLoadFeed(
   input: ApplyFinishSurfaceChipLoadFeedInput,
 ): FinishSurfaceChipLoadFeedResult {
-  const mode: FinishFeedMode = input.operation.finishFeedMode ?? 'fixed'
+  const mode: FinishFeedMode = input.operation.finishFeedMode === 'chip_load' ? 'chip_load' : 'fixed'
   const { moves, operation, tool, units } = input
   const warnings: ToolpathWarning[] = []
 
@@ -389,46 +395,37 @@ export function applyFinishSurfaceChipLoadFeed(
     }
   }
 
-  let baseFeed: number
+  const base = resolveChipLoadBaseFeed(operation, tool, input.toolDefaultChipLoad)
+  if (!base.valid) {
+    return {
+      valid: false,
+      applied: false,
+      mode,
+      baseFeed: 0,
+      effectiveMaxFeed: maxFeedResolution.effectiveMaxFeed,
+      moves: [],
+      warnings: [{ code: 'finishChipLoadInvalid' }],
+    }
+  }
+  const baseFeed = base.baseFeed
   let effectiveBoostEnabled = false
   let maxAllowedScale = 1.0
-
-  if (mode === 'chip_load') {
-    const base = resolveChipLoadBaseFeed(operation, tool, input.toolDefaultChipLoad)
-    if (!base.valid) {
-      return {
-        valid: false,
-        applied: false,
-        mode,
-        baseFeed: 0,
-        effectiveMaxFeed: maxFeedResolution.effectiveMaxFeed,
-        moves: [],
-        warnings: [{ code: 'finishChipLoadInvalid' }],
-      }
-    }
-    baseFeed = base.baseFeed
-    const requestedBoost = operation.chipLoadAllowBoost ?? true
-    if (requestedBoost && !Number.isFinite(maxFeedResolution.effectiveMaxFeed)) {
-      warnings.push({ code: 'chipLoadBoostNeedsMaxFeed' })
-      effectiveBoostEnabled = false
-      maxAllowedScale = 1.0
-    } else if (!requestedBoost) {
-      effectiveBoostEnabled = false
-      maxAllowedScale = Number.isFinite(maxFeedResolution.effectiveMaxFeed)
-        ? Math.min(1.0, maxFeedResolution.effectiveMaxFeed / baseFeed)
-        : 1.0
-    } else {
-      effectiveBoostEnabled = true
-      maxAllowedScale = Math.min(
-        CHIP_LOAD_MAX_RADIAL_BOOST,
-        maxFeedResolution.effectiveMaxFeed / baseFeed,
-      )
-    }
-  } else {
-    // 'engagement' mode: strictly downward-only adaptation relative to operation.feed.
-    baseFeed = operation.feed
+  const requestedBoost = operation.chipLoadAllowBoost ?? true
+  if (requestedBoost && !Number.isFinite(maxFeedResolution.effectiveMaxFeed)) {
+    warnings.push({ code: 'chipLoadBoostNeedsMaxFeed' })
     effectiveBoostEnabled = false
     maxAllowedScale = 1.0
+  } else if (!requestedBoost) {
+    effectiveBoostEnabled = false
+    maxAllowedScale = Number.isFinite(maxFeedResolution.effectiveMaxFeed)
+      ? Math.min(1.0, maxFeedResolution.effectiveMaxFeed / baseFeed)
+      : 1.0
+  } else {
+    effectiveBoostEnabled = true
+    maxAllowedScale = Math.min(
+      CHIP_LOAD_MAX_RADIAL_BOOST,
+      maxFeedResolution.effectiveMaxFeed / baseFeed,
+    )
   }
 
   const slotScale = Math.min(
@@ -446,6 +443,12 @@ export function applyFinishSurfaceChipLoadFeed(
     precedingStockToLeaveAxial: input.precedingStockToLeaveAxial,
     nominalAp: input.nominalAp,
   })
+  const precedingRoughStepdown =
+    input.precedingRoughStepdown !== undefined
+    && Number.isFinite(input.precedingRoughStepdown)
+    && input.precedingRoughStepdown > 0
+      ? input.precedingRoughStepdown
+      : 0
   const nominalStepover = input.nominalStepover !== undefined && Number.isFinite(input.nominalStepover)
     ? input.nominalStepover
     : operation.stepover
@@ -483,31 +486,41 @@ export function applyFinishSurfaceChipLoadFeed(
 
     const apLocal = sampleMoveApLocal(move, i, apNominal, stockMap, stockTopZ, sampleApLocal)
 
-    let rawContinuousScale: number
-    if (apLocal > apNominal * (1 + OVERLOAD_AP_NOISE_RATIO)) {
-      // Overload guard suppresses boost and drops immediately onto lower rung.
-      rawContinuousScale = axialOverloadScale(apLocal, apNominal, slotScale)
-    } else if (mode === 'chip_load' && effectiveBoostEnabled) {
-      let cosTheta: number
-      if (sampleCosTheta) {
-        cosTheta = Math.min(1, Math.max(0, sampleCosTheta(move, i)))
-      } else if (heightMap) {
-        const mx = 0.5 * (move.from.x + move.to.x)
-        const my = 0.5 * (move.from.y + move.to.y)
-        const hmCos = sampleHeightMapCosTheta(heightMap, mx, my)
-        if (hmCos !== null) {
-          cosTheta = hmCos
-        } else {
-          const dxy = Math.hypot(dx, dy)
-          cosTheta = dxy > 1e-9 ? dxy / Math.hypot(dxy, Math.abs(dz)) : 1
-        }
+    let cosTheta: number
+    if (sampleCosTheta) {
+      cosTheta = Math.min(1, Math.max(0, sampleCosTheta(move, i)))
+    } else if (heightMap) {
+      const mx = 0.5 * (move.from.x + move.to.x)
+      const my = 0.5 * (move.from.y + move.to.y)
+      const hmCos = sampleHeightMapCosTheta(heightMap, mx, my)
+      if (hmCos !== null) {
+        cosTheta = hmCos
       } else {
         const dxy = Math.hypot(dx, dy)
         cosTheta = dxy > 1e-9 ? dxy / Math.hypot(dxy, Math.abs(dz)) : 1
       }
+    } else {
+      const dxy = Math.hypot(dx, dy)
+      cosTheta = dxy > 1e-9 ? dxy / Math.hypot(dxy, Math.abs(dz)) : 1
+    }
 
-      const rEffChip = effectiveChipContactRadius(tool, cosTheta, apLocal)
-      const ae = aeAtMove ? (aeAtMove(move, i) ?? nominalStepover) : nominalStepover
+    const rEffChip = effectiveChipContactRadius(tool, cosTheta, apLocal)
+    const ae = aeAtMove ? (aeAtMove(move, i) ?? nominalStepover) : nominalStepover
+
+    let apEffective = apLocal
+    let apAllowance = apNominal
+    if (precedingRoughStepdown > 0 && cosTheta < TERRACE_SLOPE_COS_THRESHOLD) {
+      const safeAe = Number.isFinite(ae) && ae > 0 ? ae : 0
+      const radialFrac = Math.min(1, safeAe / (2 * rEffChip))
+      apEffective = apLocal * Math.sqrt(radialFrac / 0.5)
+      apAllowance = safeAe >= rEffChip ? apNominal : apNominal + precedingRoughStepdown
+    }
+
+    let rawContinuousScale: number
+    if (apEffective > apAllowance * (1 + OVERLOAD_AP_NOISE_RATIO)) {
+      // Overload guard suppresses boost and drops immediately onto lower rung.
+      rawContinuousScale = axialOverloadScale(apEffective, apAllowance, slotScale)
+    } else if (effectiveBoostEnabled) {
       rawContinuousScale = radialChipThinningFactor(ae, rEffChip, true)
     } else {
       rawContinuousScale = 1.0

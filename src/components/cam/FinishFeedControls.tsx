@@ -131,7 +131,7 @@ export function FinishFeedControls({
 }: FinishFeedControlsProps) {
   useI18n()
 
-  const mode: FinishFeedMode = operation.finishFeedMode ?? 'fixed'
+  const mode: FinishFeedMode = operation.finishFeedMode === 'chip_load' ? 'chip_load' : 'fixed'
   const unitLabel = units === 'inch' ? 'in' : 'mm'
   const allowBoost = operation.chipLoadAllowBoost ?? true
   const machineMaxFeedInUnits = machineMaxFeedInProjectUnits(machineMaxFeedMmPerMin, units)
@@ -211,7 +211,6 @@ export function FinishFeedControls({
           value={mode}
           options={[
             { value: 'fixed', label: camT('cam.operation.finishFeedModeFixed') },
-            { value: 'engagement', label: camT('cam.operation.finishFeedModeEngagement') },
             { value: 'chip_load', label: camT('cam.operation.finishFeedModeChipLoad') },
           ]}
           onChange={(nextMode) => onPatch(buildFinishFeedModePatch(operation, nextMode, tool, units))}

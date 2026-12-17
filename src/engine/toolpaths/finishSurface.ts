@@ -492,7 +492,7 @@ export function generateFinishSurfaceToolpath(
       stepLevels: [],
     }
   }
-  const feedMode = operation.finishFeedMode ?? 'fixed'
+  const feedMode = operation.finishFeedMode === 'chip_load' ? 'chip_load' : 'fixed'
   const toolDefaultChipLoad = toolRecord.defaultChipLoad !== undefined && toolRecord.defaultChipLoad > 0
     ? convertLength(toolRecord.defaultChipLoad, toolRecord.units, project.meta.units)
     : undefined
@@ -1116,6 +1116,14 @@ export function generateFinishSurfaceToolpath(
         }
       : undefined
 
+    let precedingRoughStepdown = 0
+    for (const precedingOp of precedingOpsForFeed) {
+      if (precedingOp.kind !== 'rough_surface' && precedingOp.kind !== 'surface_clean') continue
+      if (Number.isFinite(precedingOp.stepdown) && precedingOp.stepdown > precedingRoughStepdown) {
+        precedingRoughStepdown = precedingOp.stepdown
+      }
+    }
+
     const chipLoadRes = applyFinishSurfaceChipLoadFeed({
       moves: finalMoves,
       operation,
@@ -1126,6 +1134,7 @@ export function generateFinishSurfaceToolpath(
       heightMap: feedHeightMap,
       stockMap: feedStockMap,
       precedingStockToLeaveAxial: precedingAxialLeave,
+      precedingRoughStepdown,
       nominalStepover: nominalSpacing,
       aeAtMove,
     })
