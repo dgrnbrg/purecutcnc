@@ -57,6 +57,7 @@ import {
   computeOperationToolpath,
   computeOperationToolpathAsync,
 } from '../../engine/toolpaths/generateOperation'
+import { initMeshSimdWasm } from '../../engine/meshSimdWasm'
 import type { OperationToolpathEnvelope } from '../../engine/toolpaths/generateOperation'
 import { clearImportedModelCaches } from '../../engine/importedMesh'
 import { createRotaryAnglePool } from '../../engine/toolpaths/rotaryAnglePool'
@@ -104,6 +105,7 @@ interface InstalledSnapshot {
 }
 
 let installed: InstalledSnapshot | null = null
+const meshSimdWasmReady = initMeshSimdWasm()
 
 /**
  * Bumped by every generate and every snapshot install. A rotary generation
@@ -335,6 +337,8 @@ async function handleGenerate(identity: RequestIdentity, availableParallelism: n
   void releaseResources(takeCurrent())
 
   post({ kind: 'progress', identity, stage: 'generating' })
+  await meshSimdWasmReady
+  if (seq !== generation) return
 
   if (isRotaryOperationKind(operation.kind)) {
     await generateRotary(seq, identity, installed, operation, availableParallelism)

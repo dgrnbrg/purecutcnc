@@ -31,6 +31,8 @@ export interface BlockSummaryPyramid {
   readonly rows: number
   readonly minZ: Float32Array
   readonly maxZ: Float32Array
+  readonly minFiniteZ: number
+  readonly maxFiniteZ: number
 }
 
 export interface PyramidHeightGrid {
@@ -63,6 +65,14 @@ export interface PyramidQueryStats {
   visitedCells: number
   visitedBlocks: number
   prunedBlocks: number
+}
+
+export interface SmoothContactResult {
+  direct: number
+  contactCol: number
+  contactRow: number
+  bestFluteDirect: number
+  bestShankDirect: number
 }
 
 /**
@@ -180,6 +190,8 @@ export function buildHeightBlockPyramid(
       rows: 0,
       minZ: new Float32Array(0),
       maxZ: new Float32Array(0),
+      minFiniteZ: Number.POSITIVE_INFINITY,
+      maxFiniteZ: Number.NEGATIVE_INFINITY,
     }
   }
   const cols = (width + 3) >> 2
@@ -187,6 +199,8 @@ export function buildHeightBlockPyramid(
   const len = cols * rows
   const minZ = new Float32Array(len)
   const maxZ = new Float32Array(len)
+  let minFiniteZ = Number.POSITIVE_INFINITY
+  let maxFiniteZ = Number.NEGATIVE_INFINITY
 
   for (let br = 0; br < rows; br += 1) {
     const r0 = br << 2
@@ -235,13 +249,15 @@ export function buildHeightBlockPyramid(
       }
       minZ[bRowOff + bc] = bMin
       maxZ[bRowOff + bc] = bMax
+      if (bMin < minFiniteZ) minFiniteZ = bMin
+      if (bMax > maxFiniteZ) maxFiniteZ = bMax
     }
   }
 
-  return { blockSize: 4, cols, rows, minZ, maxZ }
+  return { blockSize: 4, cols, rows, minZ, maxZ, minFiniteZ, maxFiniteZ }
 }
 
-function cutterOuterRadius(cutter: PyramidCutterProfile): number {
+export function cutterOuterRadius(cutter: PyramidCutterProfile): number {
   return cutter.kind === 'tapered_ball' ? cutter.shankRadius : cutter.radius
 }
 
@@ -270,7 +286,7 @@ function evaluateCutterTipFromReachSq(
   }
 }
 
-function taperedBallMinOffset(reach: number, cutter: Extract<PyramidCutterProfile, { kind: 'tapered_ball' }>): number {
+export function taperedBallMinOffset(reach: number, cutter: Extract<PyramidCutterProfile, { kind: 'tapered_ball' }>): number {
   if (reach <= cutter.tanRadius) {
     return cutter.tipRadius - Math.sqrt(Math.max(0, cutter.tipRadius * cutter.tipRadius - reach * reach))
   }
@@ -278,6 +294,33 @@ function taperedBallMinOffset(reach: number, cutter: Extract<PyramidCutterProfil
     return cutter.coneOffset + cutter.cotTaperAngle * reach
   }
   return cutter.cuttingLength
+}
+
+export function evaluateSmoothCutterCell(
+  cellZ: number,
+  dSq: number,
+  outerRadiusSq: number,
+  cutter: PyramidCutterProfile,
+): number {
+  if (dSq > outerRadiusSq) return Number.NEGATIVE_INFINITY
+  switch (cutter.kind) {
+    case 'flat':
+      return cellZ
+    case 'ball':
+      return cellZ - cutter.radius + Math.sqrt(outerRadiusSq - dSq)
+    case 'v_bit':
+      return cutter.cotHalfAngle > 0 ? cellZ - Math.sqrt(dSq) * cutter.cotHalfAngle : cellZ
+    case 'tapered_ball': {
+      const d = Math.sqrt(dSq)
+      if (d <= cutter.fluteTopRadius) {
+        const offset = d <= cutter.tanRadius
+          ? cutter.tipRadius - Math.sqrt(Math.max(0, cutter.tipRadius * cutter.tipRadius - d * d))
+          : Math.min(cutter.cuttingLength, cutter.coneOffset + cutter.cotTaperAngle * d)
+        return cellZ - offset
+      }
+      return cellZ - cutter.cuttingLength
+    }
+  }
 }
 
 function evaluateCellContribution(
@@ -369,6 +412,7 @@ export function safeToolTipZAtWithPyramid(
   cellPad = 0,
   chords?: Int32Array,
   stats?: PyramidQueryStats,
+  shankTracker?: { hit: boolean },
 ): number {
   const { width, height, originX, originY, cellSize } = grid
   const outerRadius = cutterOuterRadius(cutter)
@@ -385,8 +429,10 @@ export function safeToolTipZAtWithPyramid(
   if (minC > maxC || minR > maxR) return Number.NEGATIVE_INFINITY
 
   const rowChords = chords ?? getCachedCircularRowChords(neighbourRadius, cellSize)
+  const checkShank = cutter.kind === 'tapered_ball' && cutter.fluteTopRadius < cutter.shankRadius - 1e-12
+  const trackShank = shankTracker !== undefined && checkShank
   let safeZ = Number.NEGATIVE_INFINITY
-  if (stats === undefined && neighborCells < 5) {
+  if (stats === undefined && neighborCells < 5 && !trackShank) {
     for (let nr = minR; nr <= maxR; nr += 1) {
       const dr = nr >= row ? nr - row : row - nr
       const dcMax = dr < rowChords.length ? rowChords[dr] : -1
@@ -400,13 +446,25 @@ export function safeToolTipZAtWithPyramid(
     return safeZ
   }
   let seededCenter = false
+  let bestFluteZ = Number.NEGATIVE_INFINITY
+  let bestShankZ = Number.NEGATIVE_INFINITY
 
   // Seed with the query's own cell first so flat/gentle areas prune all
   // surrounding blocks whose maxZ - minBlockOffset cannot exceed the center tip.
   if (row >= minR && row <= maxR && col >= minC && col <= maxC) {
     seededCenter = true
     if (stats !== undefined) stats.visitedCells += 1
+    const prevZ = safeZ
     safeZ = evaluateCellContribution(row, col, x, y, grid, cutter, outerRadiusSq, pad, safeZ)
+    if (trackShank && safeZ > prevZ) {
+      const cx = originX + (col + 0.5) * cellSize
+      const cy = originY + (row + 0.5) * cellSize
+      const d = pad > 0
+        ? Math.max(0, Math.sqrt((cx - x) * (cx - x) + (cy - y) * (cy - y)) - pad)
+        : Math.sqrt((cx - x) * (cx - x) + (cy - y) * (cy - y))
+      if (d <= cutter.fluteTopRadius) bestFluteZ = safeZ
+      else bestShankZ = safeZ
+    }
   }
 
   const bCols = pyramid.cols
@@ -416,6 +474,7 @@ export function safeToolTipZAtWithPyramid(
   const bc0 = minC >> 2
   const bc1 = maxC >> 2
   const eps = 1e-11
+  const slackFactor = trackShank ? 1e-9 : eps
 
   for (let br = br0; br <= br1; br += 1) {
     const rStart = (br << 2) < minR ? minR : (br << 2)
@@ -444,7 +503,8 @@ export function safeToolTipZAtWithPyramid(
 
     for (let bc = bcStart; bc <= bcEnd; bc += 1) {
       const bm = blockMaxZ[bOff + bc]
-      if (!Number.isFinite(bm) || bm <= safeZ) {
+      const epsScale = Number.isFinite(safeZ) ? slackFactor * (1 + (safeZ > 0 ? safeZ : -safeZ)) : 0
+      if (!Number.isFinite(bm) || (trackShank ? bm <= safeZ - epsScale : bm <= safeZ)) {
         if (stats !== undefined) stats.prunedBlocks += 1
         continue
       }
@@ -455,8 +515,6 @@ export function safeToolTipZAtWithPyramid(
       const xHi = originX + (cEnd + 0.5) * cellSize
       const dxMin = x < xLo ? xLo - x : x > xHi ? x - xHi : 0
       const dMinSq = dxMin * dxMin + dyMinSq
-
-      const epsScale = Number.isFinite(safeZ) ? eps * (1 + (safeZ > 0 ? safeZ : -safeZ)) : 0
 
       if (pad === 0) {
         if (dMinSq > outerRadiusSq + eps * outerRadiusSq) {
@@ -513,11 +571,208 @@ export function safeToolTipZAtWithPyramid(
         for (let nc = ncLo; nc <= ncHi; nc += 1) {
           if (seededCenter && nr === row && nc === col) continue
           if (stats !== undefined) stats.visitedCells += 1
-          safeZ = evaluateCellContribution(nr, nc, x, y, grid, cutter, outerRadiusSq, pad, safeZ)
+          if (trackShank) {
+            const z = evaluateCellContribution(nr, nc, x, y, grid, cutter, outerRadiusSq, pad, Number.NEGATIVE_INFINITY)
+            if (Number.isFinite(z)) {
+              const cx = originX + (nc + 0.5) * cellSize
+              const cy = originY + (nr + 0.5) * cellSize
+              const d = pad > 0
+                ? Math.max(0, Math.sqrt((cx - x) * (cx - x) + (cy - y) * (cy - y)) - pad)
+                : Math.sqrt((cx - x) * (cx - x) + (cy - y) * (cy - y))
+              if (d <= cutter.fluteTopRadius) {
+                if (z > bestFluteZ) bestFluteZ = z
+              } else if (z > bestShankZ) {
+                bestShankZ = z
+              }
+              if (z > safeZ) safeZ = z
+            }
+          } else {
+            safeZ = evaluateCellContribution(nr, nc, x, y, grid, cutter, outerRadiusSq, pad, safeZ)
+          }
         }
       }
     }
   }
 
+  if (trackShank && bestShankZ > bestFluteZ + 1e-9) {
+    shankTracker.hit = true
+  }
   return safeZ
+}
+
+/**
+ * Contact-cell variant of {@link safeToolTipZAtWithPyramid} for smooth tool-tip
+ * queries (`reach < 8`), preserving row-major `(contactRow, contactCol)`
+ * tie-breaking and exact `0-ULP` FP evaluation order.
+ */
+export function queryBlockPyramidSmoothContact(
+  x: number,
+  y: number,
+  grid: PyramidHeightGrid,
+  pyramid: BlockSummaryPyramid,
+  cutter: PyramidCutterProfile,
+  shankTracker?: { hit: boolean },
+): SmoothContactResult {
+  const { width, height, originX, originY, cellSize, data } = grid
+  if (width <= 0 || height <= 0 || !(cellSize > 0)) {
+    return {
+      direct: Number.NEGATIVE_INFINITY,
+      contactCol: -1,
+      contactRow: -1,
+      bestFluteDirect: Number.NEGATIVE_INFINITY,
+      bestShankDirect: Number.NEGATIVE_INFINITY,
+    }
+  }
+
+  const outerRadius = cutterOuterRadius(cutter)
+  const outerRadiusSq = outerRadius * outerRadius
+  const reach = Math.ceil(outerRadius / cellSize)
+  const col = Math.floor((x - originX) / cellSize)
+  const row = Math.floor((y - originY) / cellSize)
+  const minR = row - reach > 0 ? row - reach : 0
+  const maxR = row + reach < height - 1 ? row + reach : height - 1
+  const minC = col - reach > 0 ? col - reach : 0
+  const maxC = col + reach < width - 1 ? col + reach : width - 1
+  if (minR > maxR || minC > maxC) {
+    return {
+      direct: Number.NEGATIVE_INFINITY,
+      contactCol: -1,
+      contactRow: -1,
+      bestFluteDirect: Number.NEGATIVE_INFINITY,
+      bestShankDirect: Number.NEGATIVE_INFINITY,
+    }
+  }
+
+  const checkShank = cutter.kind === 'tapered_ball' && cutter.fluteTopRadius < cutter.shankRadius - 1e-12
+  const trackShank = shankTracker !== undefined && checkShank
+  const fluteTopSq = cutter.kind === 'tapered_ball' ? cutter.fluteTopRadius * cutter.fluteTopRadius : 0
+  const slackFactor = trackShank ? 1e-9 : 1e-11
+  const rowChords = getCachedCircularRowChords(outerRadius, cellSize)
+
+  let direct = Number.NEGATIVE_INFINITY
+  let bestFluteDirect = Number.NEGATIVE_INFINITY
+  let bestShankDirect = Number.NEGATIVE_INFINITY
+  let contactCol = -1
+  let contactRow = -1
+  let seededCenter = false
+
+  if (row >= minR && row <= maxR && col >= minC && col <= maxC) {
+    seededCenter = true
+    const centerZ = data[row * width + col]
+    if (Number.isFinite(centerZ)) {
+      const dx = originX + (col + 0.5) * cellSize - x
+      const dy = originY + (row + 0.5) * cellSize - y
+      const dSq = dx * dx + dy * dy
+      if (dSq <= outerRadiusSq) {
+        const z = evaluateSmoothCutterCell(centerZ, dSq, outerRadiusSq, cutter)
+        if (checkShank) {
+          if (dSq > fluteTopSq) {
+            bestShankDirect = z
+          } else {
+            bestFluteDirect = z
+          }
+        }
+        direct = z
+        contactCol = col
+        contactRow = row
+      }
+    }
+  }
+
+  const bCols = pyramid.cols
+  const blockMaxZ = pyramid.maxZ
+  const br0 = minR >> 2
+  const br1 = maxR >> 2
+  const bc0 = minC >> 2
+  const bc1 = maxC >> 2
+  const isBall = cutter.kind === 'ball'
+
+  for (let br = br0; br <= br1; br += 1) {
+    const rStart = (br << 2) < minR ? minR : (br << 2)
+    const rEnd = (br << 2) + 3 > maxR ? maxR : (br << 2) + 3
+    const minDr = row < rStart ? rStart - row : row > rEnd ? row - rEnd : 0
+    const maxDcInBlockRow = minDr < rowChords.length ? rowChords[minDr] : -1
+    if (maxDcInBlockRow < 0) continue
+
+    const bcStart = (col - maxDcInBlockRow) >> 2 > bc0 ? (col - maxDcInBlockRow) >> 2 : bc0
+    const bcEnd = (col + maxDcInBlockRow) >> 2 < bc1 ? (col + maxDcInBlockRow) >> 2 : bc1
+    if (bcStart > bcEnd) continue
+
+    const yLo = originY + (rStart + 0.5) * cellSize
+    const yHi = originY + (rEnd + 0.5) * cellSize
+    const dyMin = y < yLo ? yLo - y : y > yHi ? y - yHi : 0
+    const dyMinSq = dyMin * dyMin
+    const bOff = br * bCols
+
+    for (let bc = bcStart; bc <= bcEnd; bc += 1) {
+      const bm = blockMaxZ[bOff + bc]
+      const pruneSlack = Number.isFinite(direct) ? slackFactor * (1 + (direct > 0 ? direct : -direct)) : 0
+      if (!Number.isFinite(bm) || bm < direct - pruneSlack) continue
+
+      const cStart = (bc << 2) < minC ? minC : (bc << 2)
+      const cEnd = (bc << 2) + 3 > maxC ? maxC : (bc << 2) + 3
+      const xLo = originX + (cStart + 0.5) * cellSize
+      const xHi = originX + (cEnd + 0.5) * cellSize
+      const dxMin = x < xLo ? xLo - x : x > xHi ? x - xHi : 0
+      const dMinSq = dxMin * dxMin + dyMinSq
+      if (dMinSq > outerRadiusSq + 1e-11 * outerRadiusSq) continue
+
+      if (isBall) {
+        const u = outerRadius + direct - bm - pruneSlack
+        if (u > 0 && outerRadiusSq - dMinSq < u * u) continue
+      } else {
+        let minOffset = 0
+        if (cutter.kind === 'tapered_ball') {
+          minOffset = taperedBallMinOffset(Math.sqrt(dMinSq), cutter)
+        } else if (cutter.kind === 'v_bit' && cutter.cotHalfAngle > 0) {
+          minOffset = Math.sqrt(dMinSq) * cutter.cotHalfAngle
+        }
+        if (bm - minOffset < direct - pruneSlack) continue
+      }
+
+      let cellPruneSlack = pruneSlack
+      for (let r = rStart; r <= rEnd; r += 1) {
+        const dr = r >= row ? r - row : row - r
+        const dcMax = dr < rowChords.length ? rowChords[dr] : -1
+        if (dcMax < 0) continue
+        const ncLo = col - dcMax > cStart ? col - dcMax : cStart
+        const ncHi = col + dcMax < cEnd ? col + dcMax : cEnd
+        if (ncLo > ncHi) continue
+
+        const dy = originY + (r + 0.5) * cellSize - y
+        const dySq = dy * dy
+        const rowOff = r * width
+        for (let c = ncLo; c <= ncHi; c += 1) {
+          if (seededCenter && r === row && c === col) continue
+          const cellZ = data[rowOff + c]
+          if (!Number.isFinite(cellZ) || cellZ < direct - cellPruneSlack) continue
+          const dx = originX + (c + 0.5) * cellSize - x
+          const dSq = dx * dx + dySq
+          if (dSq > outerRadiusSq) continue
+          const z = evaluateSmoothCutterCell(cellZ, dSq, outerRadiusSq, cutter)
+          if (checkShank) {
+            if (dSq > fluteTopSq) {
+              if (z > bestShankDirect) bestShankDirect = z
+            } else if (z > bestFluteDirect) {
+              bestFluteDirect = z
+            }
+          }
+          if (z > direct || (z === direct && (r < contactRow || (r === contactRow && c < contactCol)))) {
+            direct = z
+            contactCol = c
+            contactRow = r
+            cellPruneSlack = slackFactor * (1 + (direct > 0 ? direct : -direct))
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    direct,
+    contactCol,
+    contactRow,
+    bestFluteDirect,
+    bestShankDirect,
+  }
 }

@@ -25,6 +25,10 @@ export interface MarkedRaster {
   rowFirst: Int32Array
   /** Last marked column of each row, -1 when the row has none. */
   rowLast: Int32Array
+  /** Optional 64x64 active-tile bitset (bit `tileRow * tileCols + tileCol`). */
+  activeTiles?: Uint32Array
+  tileCols?: number
+  tileRows?: number
 }
 
 /** Where the raster lies: cell (row, col) spans `origin + [col, col + 1] * cell` in X, likewise rows in Y. */
@@ -56,7 +60,7 @@ const SOUTH = 3
  * straight run.
  */
 export function rasterOutlinePaths(raster: MarkedRaster, frame: RasterFrame): ClipperPath[] {
-  const { marked, cols, rows, rowFirst, rowLast } = raster
+  const { marked, cols, rows, rowFirst, rowLast, activeTiles, tileCols, tileRows } = raster
   const { originX, originY, cell, scale } = frame
   const isMarked = (row: number, col: number): boolean =>
     row >= 0 && row < rows && col >= 0 && col < cols && marked[row * cols + col] !== 0
@@ -82,10 +86,44 @@ export function rasterOutlinePaths(raster: MarkedRaster, frame: RasterFrame): Cl
   // one, so scanning for them finds every ring exactly once.
   const tracedEast = new Set<number>()
   const paths: ClipperPath[] = []
-  for (let row = 0; row < rows; row += 1) {
-    for (let col = rowFirst[row]; col <= rowLast[row]; col += 1) {
-      if (!isMarked(row, col) || isMarked(row - 1, col) || tracedEast.has(row * cols + col)) continue
-      paths.push(traceRing(col, row))
+  if (activeTiles !== undefined && tileCols !== undefined && tileRows !== undefined) {
+    for (let tileRow = 0; tileRow < tileRows; tileRow += 1) {
+      const tileRowBase = tileRow * tileCols
+      let tileRowHasActive = false
+      for (let tc = 0; tc < tileCols; tc += 1) {
+        const bitIdx = tileRowBase + tc
+        if ((activeTiles[bitIdx >>> 5] & (1 << (bitIdx & 31))) !== 0) {
+          tileRowHasActive = true
+          break
+        }
+      }
+      if (!tileRowHasActive) continue
+      const rowStart = tileRow << 6
+      const rowEnd = Math.min(rows - 1, rowStart + 63)
+      for (let row = rowStart; row <= rowEnd; row += 1) {
+        const rf = rowFirst[row]
+        const rl = rowLast[row]
+        if (rf > rl) continue
+        const firstTileCol = rf >> 6
+        const lastTileCol = rl >> 6
+        for (let tileCol = firstTileCol; tileCol <= lastTileCol; tileCol += 1) {
+          const bitIdx = tileRowBase + tileCol
+          if ((activeTiles[bitIdx >>> 5] & (1 << (bitIdx & 31))) === 0) continue
+          const colStart = Math.max(rf, tileCol << 6)
+          const colEnd = Math.min(rl, (tileCol << 6) + 63)
+          for (let col = colStart; col <= colEnd; col += 1) {
+            if (!isMarked(row, col) || isMarked(row - 1, col) || tracedEast.has(row * cols + col)) continue
+            paths.push(traceRing(col, row))
+          }
+        }
+      }
+    }
+  } else {
+    for (let row = 0; row < rows; row += 1) {
+      for (let col = rowFirst[row]; col <= rowLast[row]; col += 1) {
+        if (!isMarked(row, col) || isMarked(row - 1, col) || tracedEast.has(row * cols + col)) continue
+        paths.push(traceRing(col, row))
+      }
     }
   }
   return paths

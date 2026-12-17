@@ -31,9 +31,12 @@ import { normalizeToolForProject } from './geometry'
 import {
   buildHeightBlockPyramid,
   computeCircularRowChords,
+  cutterOuterRadius,
   makeTaperedBallPyramidProfile,
+  queryBlockPyramidSmoothContact,
   safeToolTipZAtBruteForce,
   safeToolTipZAtWithPyramid,
+  taperedBallMinOffset,
 } from './surfacePyramid'
 import type { PyramidCutterProfile, PyramidHeightGrid, PyramidQueryStats } from './surfacePyramid'
 import { applyToolpathToSurfaceStockMap, createSurfaceStockMap } from './surfaceStockMap'
@@ -401,6 +404,58 @@ function buildReliefCliffGrid(width = 180, height = 180, cellSize = 0.08): Pyram
     }
   }
   console.log('wired safeToolTipZAt (2000 tapered + all cutters, pad=0/cellSize), smoothToolTipZAt, and surfaceStockMap: bit-exact parity')
+
+  // Verify shared surfacePyramid exports: cutterOuterRadius, taperedBallMinOffset,
+  // safeToolTipZAtWithPyramid shankTracker, and queryBlockPyramidSmoothContact.
+  const shortProfile = toPyramidProfile(shortFluteTaperedTool)
+  assert.equal(cutterOuterRadius(shortProfile), shortFluteTaperedTool.taperedBall!.outerRadius)
+  assert.equal(cutterOuterRadius({ kind: 'ball', radius: 1.5 }), 1.5)
+  assert.equal(taperedBallMinOffset(0, shortProfile as Extract<PyramidCutterProfile, { kind: 'tapered_ball' }>), 0)
+
+  const shortReachGrid = buildReliefCliffGrid(60, 60, 0.5)
+  const shortReachPyr = buildHeightBlockPyramid(shortReachGrid.data, shortReachGrid.width, shortReachGrid.height)
+  const shortChords = computeCircularRowChords(cutterOuterRadius(shortProfile), shortReachGrid.cellSize)
+  let shortShankHits = 0
+  for (let i = 0; i < 120; i += 1) {
+    const qx = 1 + rng() * (shortReachGrid.width * shortReachGrid.cellSize - 2)
+    const qy = 1 + rng() * (shortReachGrid.height * shortReachGrid.cellSize - 2)
+    const tracker = { hit: false }
+    const tip = safeToolTipZAtWithPyramid(qx, qy, shortReachGrid, shortReachPyr, shortProfile, 0, shortChords, undefined, tracker)
+    const bruteTip = safeToolTipZAtBruteForce(qx, qy, shortReachGrid, shortProfile, 0)
+    assert.ok(Object.is(tip, bruteTip), `shank-tracked tip parity: ${tip} !== ${bruteTip}`)
+    if (tracker.hit) shortShankHits += 1
+
+    const smooth = queryBlockPyramidSmoothContact(qx, qy, shortReachGrid, shortReachPyr, shortProfile, { hit: false })
+    assert.ok(Object.is(smooth.direct, bruteTip) || (!Number.isFinite(smooth.direct) && !Number.isFinite(bruteTip)))
+  }
+  assert.ok(shortShankHits > 0, 'expected shank hits for short-flute tapered ball in safeToolTipZAtWithPyramid')
+
+  // Tie-break test for queryBlockPyramidSmoothContact: flat plateau picks lowest (row, col),
+  // including at high |Z| (>= 100_000) where unscaled 1e-12 slack vanishes below 0.5*ulp(Z).
+  for (const plateauZ of [3.0, 100_000, -100_000]) {
+    const flatData = new Float32Array(16 * 16).fill(plateauZ)
+    const flatGrid: PyramidHeightGrid = { data: flatData, width: 16, height: 16, originX: 0, originY: 0, cellSize: 0.5 }
+    const flatPyr = buildHeightBlockPyramid(flatGrid.data, 16, 16)
+    const qx = 4.25
+    const qy = 4.25
+    const flatSmooth = queryBlockPyramidSmoothContact(qx, qy, flatGrid, flatPyr, { kind: 'flat', radius: 1.5 })
+    let expectedRow = -1
+    let expectedCol = -1
+    for (let r = 0; r < 16 && expectedRow < 0; r += 1) {
+      const dy = (r + 0.5) * 0.5 - qy
+      for (let c = 0; c < 16; c += 1) {
+        const dx = (c + 0.5) * 0.5 - qx
+        if (dx * dx + dy * dy <= 1.5 * 1.5) {
+          expectedRow = r
+          expectedCol = c
+          break
+        }
+      }
+    }
+    assert.equal(flatSmooth.direct, plateauZ, `plateauZ=${plateauZ} direct`)
+    assert.equal(flatSmooth.contactRow, expectedRow, `plateauZ=${plateauZ} contactRow`)
+    assert.equal(flatSmooth.contactCol, expectedCol, `plateauZ=${plateauZ} contactCol`)
+  }
 }
 
 // ── 4. Opt-in CPU ratio gate (`PURECUT_PERF=1`) ────────────────────────────

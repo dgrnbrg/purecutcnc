@@ -28,12 +28,17 @@ import {
   toClipperPath,
 } from './geometry'
 import { simplifyClosedRing } from './arcReconstruction'
-import { getMeshSliceIndex, sliceMeshAtZDetailed } from './meshSlicing'
+import { buildMeshSliceIndex, sliceMeshAtZDetailed, type MeshSliceIndex, type MeshSliceIndexHost } from './meshSlicing'
+import {
+  buildWorkerGeometryCacheKey,
+  exactMeshBufferFingerprint,
+  getOrBuildCachedArtifact,
+} from './workerGeometryCache'
 import { differenceClipperPaths, offsetClipperPaths, unionClipperPaths, unionClipperPathsEvenOdd } from './modelProtection'
-import { rasterOutlinePaths } from './rasterOutline'
+import { rasterOutlinePaths, type MarkedRaster, type RasterFrame } from './rasterOutline'
 import { significantSilhouettePaths } from './silhouette'
 
-type Vec3 = { x: number; y: number; z: number }
+export { exactMeshBufferFingerprint }
 
 export interface ModelSection {
   paths: ClipperPath[]
@@ -113,35 +118,92 @@ export function modelSilhouetteClipperPaths(modelFeature: SketchFeature): Clippe
  * separate from closed paths so callers can fall back to the whole silhouette
  * only when no usable cross-section exists (issue #781).
  */
+const IDENTITY_SECTION_MATRIX = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 } as const
+
+function estimateSliceIndexBytes(index: MeshSliceIndex): number {
+  let bucketBytes = 64
+  for (let i = 0; i < index.buckets.length; i += 1) {
+    bucketBytes += 32 + index.buckets[i].length * 8
+  }
+  return 256 + index.triangles.length * 192 + bucketBytes + index.wideTriangles.length * 8
+}
+
+function estimateModelSectionBytes(section: ModelSection): number {
+  let bytes = 96
+  for (let i = 0; i < section.paths.length; i += 1) {
+    bytes += 32 + section.paths[i].length * 32
+  }
+  return bytes
+}
+
+export function getCachedModelSliceIndex(model: MeshSliceIndexHost, meshHash?: string): MeshSliceIndex {
+  if (model.sliceIndex) return model.sliceIndex
+  const resolvedMeshHash = meshHash ?? exactMeshBufferFingerprint(model.positions, model.index)
+  const workerKey = buildWorkerGeometryCacheKey({
+    kind: 'meshBuckets',
+    definitionId: 'model-slice-index',
+    meshHash: resolvedMeshHash,
+    transform: IDENTITY_SECTION_MATRIX,
+    zTop: 0,
+    zBottom: 0,
+  })
+  const sliceIndex = getOrBuildCachedArtifact(
+    workerKey,
+    () => buildMeshSliceIndex(model.positions, model.index),
+    { estimateBytes: estimateSliceIndexBytes, freeze: false },
+  )
+  if (!Object.isFrozen(model)) {
+    model.sliceIndex = sliceIndex
+  }
+  return sliceIndex
+}
+
 export function resolveClosedModelSection(
-  model: STLTransformedData,
+  model: MeshSliceIndexHost,
   z: number,
   decimationTolerance: number,
+  meshHash?: string,
 ): ModelSection {
-  const index = getMeshSliceIndex(model)
-  const sampleEpsilon = Math.max(Math.abs(index.maxZ - index.minZ) * 1e-6, 1e-6)
-  const withinModel = z <= index.maxZ - sampleEpsilon && z >= index.minZ - sampleEpsilon
-  if (!withinModel) return EMPTY_MODEL_SECTION
+  const resolvedMeshHash = meshHash ?? exactMeshBufferFingerprint(model.positions, model.index)
+  const workerKey = buildWorkerGeometryCacheKey({
+    kind: 'zSliceContours',
+    definitionId: 'model-section',
+    meshHash: resolvedMeshHash,
+    transform: IDENTITY_SECTION_MATRIX,
+    zTop: 0,
+    zBottom: 0,
+    query: { zLevel: z, decimationTolerance },
+  })
+  return getOrBuildCachedArtifact(
+    workerKey,
+    () => {
+      const index = getCachedModelSliceIndex(model, resolvedMeshHash)
+      const sampleEpsilon = Math.max(Math.abs(index.maxZ - index.minZ) * 1e-6, 1e-6)
+      const withinModel = z <= index.maxZ - sampleEpsilon && z >= index.minZ - sampleEpsilon
+      if (!withinModel) return EMPTY_MODEL_SECTION
 
-  const sampleZ = Math.min(
-    index.maxZ - sampleEpsilon,
-    Math.max(index.minZ + sampleEpsilon, z + sampleEpsilon),
+      const sampleZ = Math.min(
+        index.maxZ - sampleEpsilon,
+        Math.max(index.minZ + sampleEpsilon, z + sampleEpsilon),
+      )
+      const slice = sliceMeshAtZDetailed(index, sampleZ)
+      let deviation = 0
+      const paths = slice.polygons
+        .filter((polygon) => polygon.length >= 3)
+        .map((polygon) => {
+          const simplified = simplifyClosedRing(polygon.map(([x, y]) => ({ x, y })), decimationTolerance)
+          if (simplified.deviation > deviation) deviation = simplified.deviation
+          return toClipperPath(normalizeWinding(simplified.points, false), DEFAULT_CLIPPER_SCALE)
+        })
+
+      return {
+        paths: unionClipperPathsEvenOdd(paths),
+        deviation,
+        openChainCount: slice.openChainCount,
+      }
+    },
+    { estimateBytes: estimateModelSectionBytes, freeze: false },
   )
-  const slice = sliceMeshAtZDetailed(index, sampleZ)
-  let deviation = 0
-  const paths = slice.polygons
-    .filter((polygon) => polygon.length >= 3)
-    .map((polygon) => {
-      const simplified = simplifyClosedRing(polygon.map(([x, y]) => ({ x, y })), decimationTolerance)
-      if (simplified.deviation > deviation) deviation = simplified.deviation
-      return toClipperPath(normalizeWinding(simplified.points, false), DEFAULT_CLIPPER_SCALE)
-    })
-
-  return {
-    paths: unionClipperPathsEvenOdd(paths),
-    deviation,
-    openChainCount: slice.openChainCount,
-  }
 }
 
 /**
@@ -154,6 +216,7 @@ function modelPathsAtLevel(
   warnings: ToolpathWarning[],
   sectionsByFeatureId?: Map<string, ModelSection>,
   growByDeviation = false,
+  modelHosts?: ReadonlyMap<string, { host: MeshSliceIndexHost; meshHash: string }>,
 ): ClipperPath[] {
   return modelSections.flatMap(({ featureId, geometry, silhouettePaths, decimationTolerance }) => {
     // `modelSilhouetteClipperPaths` normalizes outlines clockwise for direct
@@ -168,7 +231,13 @@ function modelPathsAtLevel(
       return cumulativeSilhouettePaths
     }
 
-    const section = resolveClosedModelSection(geometry, z, decimationTolerance)
+    const cached = modelHosts?.get(featureId)
+    const section = resolveClosedModelSection(
+      cached?.host ?? geometry,
+      z,
+      decimationTolerance,
+      cached?.meshHash,
+    )
     sectionsByFeatureId?.set(featureId, section)
     if (section.paths.length > 0) {
       // The simplified ring lies within `deviation` of the exact one on either
@@ -200,6 +269,13 @@ const MIN_UNDERCUT_CLIPPER_UNITS = 4
 /** Most raster cells one slab may use; past it the cells grow to fit. */
 const MAX_UNDERCUT_RASTER_CELLS = 16_000_000
 
+/** Active 64x64 tile summary recorded on {@link UndercutRasterScratch}. */
+export interface UndercutTileStats {
+  totalTiles: number
+  activeTiles: number
+  skippedTiles: number
+}
+
 /**
  * The two rasters a slab marks, reused by the slabs of one keep-out plan: a
  * slab of a large model rasterises up to {@link MAX_UNDERCUT_RASTER_CELLS}
@@ -208,25 +284,76 @@ const MAX_UNDERCUT_RASTER_CELLS = 16_000_000
  * held for the life of the worker.
  */
 export interface UndercutRasterScratch {
-  buffers: { marked: Uint8Array; covered: Uint8Array } | null
+  buffers: {
+    marked: Uint8Array
+    covered: Uint8Array
+    rowFirst?: Int32Array
+    rowLast?: Int32Array
+    activeTiles?: Uint32Array
+  } | null
+  tileStats?: UndercutTileStats
 }
 
-/** Two zeroed rasters of `cells` cells from `scratch`, grown when too small. */
-function rasterBuffers(scratch: UndercutRasterScratch, cells: number): { marked: Uint8Array; covered: Uint8Array } {
+const SLAB_CLIP_STRIDE = 3
+const slabClipA = new Float64Array(8 * SLAB_CLIP_STRIDE)
+const slabClipB = new Float64Array(8 * SLAB_CLIP_STRIDE)
+
+/** Two zeroed rasters + row/tile metadata from `scratch`, grown when too small. */
+function rasterBuffers(
+  scratch: UndercutRasterScratch,
+  cells: number,
+  rows: number,
+  cols: number,
+  tileWords: number,
+): {
+  marked: Uint8Array
+  covered: Uint8Array
+  rowFirst: Int32Array
+  rowLast: Int32Array
+  activeTiles: Uint32Array
+} {
   const held = scratch.buffers
   if (!held || held.marked.length < cells) {
-    const buffers = { marked: new Uint8Array(cells), covered: new Uint8Array(cells) }
-    scratch.buffers = buffers
-    return buffers
+    const rowFirst = new Int32Array(rows)
+    const rowLast = new Int32Array(rows)
+    const activeTiles = new Uint32Array(tileWords)
+    rowFirst.fill(cols, 0, rows)
+    rowLast.fill(-1, 0, rows)
+    const created = {
+      marked: new Uint8Array(cells),
+      covered: new Uint8Array(cells),
+      rowFirst,
+      rowLast,
+      activeTiles,
+    }
+    scratch.buffers = created
+    return created
   }
   held.marked.fill(0, 0, cells)
   held.covered.fill(0, 0, cells)
-  return held
+  const rowFirst = held.rowFirst && held.rowFirst.length >= rows ? held.rowFirst : new Int32Array(rows)
+  const rowLast = held.rowLast && held.rowLast.length >= rows ? held.rowLast : new Int32Array(rows)
+  const activeTiles = held.activeTiles && held.activeTiles.length >= tileWords
+    ? held.activeTiles
+    : new Uint32Array(tileWords)
+  held.rowFirst = rowFirst
+  held.rowLast = rowLast
+  held.activeTiles = activeTiles
+  activeTiles.fill(0, 0, tileWords)
+  rowFirst.fill(cols, 0, rows)
+  rowLast.fill(-1, 0, rows)
+  return {
+    marked: held.marked,
+    covered: held.covered,
+    rowFirst,
+    rowLast,
+    activeTiles,
+  }
 }
 
-const modelPlanBounds = new WeakMap<STLTransformedData, { minX: number; minY: number; maxX: number; maxY: number }>()
+const modelPlanBounds = new WeakMap<MeshSliceIndexHost, { minX: number; minY: number; maxX: number; maxY: number }>()
 
-function planBounds(model: STLTransformedData): { minX: number; minY: number; maxX: number; maxY: number } {
+function planBounds(model: MeshSliceIndexHost): { minX: number; minY: number; maxX: number; maxY: number } {
   let bounds = modelPlanBounds.get(model)
   if (!bounds) {
     bounds = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity }
@@ -262,20 +389,67 @@ function planBounds(model: STLTransformedData): { minX: number; minY: number; ma
  * to, then grown by one and a half, so it stays outside the true shadow. Where
  * the model has no undercut nothing is left and the keep-out is unchanged.
  */
+export interface SlabUndercutShadow {
+  shadow: ClipperPath[]
+  margin: number
+}
+
+export function finishModelSlabUndercutFromShadow(
+  shadow: ClipperPath[],
+  keepOut: ClipperPath[],
+  margin: number,
+): ClipperPath[] {
+  if (shadow.length === 0) return []
+  const outside = keepOut.length > 0
+    ? differenceClipperPaths(shadow, offsetClipperPaths(keepOut, margin))
+    : shadow
+  if (outside.length === 0) return []
+  const opened = offsetClipperPaths(outside, -margin / 2)
+  return opened.length > 0 ? offsetClipperPaths(opened, margin * 1.5) : []
+}
+
+export function modelSlabUndercutShadowPaths(
+  model: MeshSliceIndexHost,
+  zLow: number,
+  zHigh: number,
+  decimationTolerance: number,
+  scratch: UndercutRasterScratch = { buffers: null },
+  units: Units = 'mm',
+  keepOut: ClipperPath[] | null = null,
+  meshHash?: string,
+): SlabUndercutShadow {
+  return rasterizeSlabUndercutShadow(model, zLow, zHigh, keepOut, decimationTolerance, scratch, units, meshHash)
+}
+
 export function modelSlabUndercutPaths(
-  model: STLTransformedData,
+  model: MeshSliceIndexHost,
   zLow: number,
   zHigh: number,
   keepOut: ClipperPath[],
   decimationTolerance: number,
   scratch: UndercutRasterScratch = { buffers: null },
   units: Units = 'mm',
+  meshHash?: string,
 ): ClipperPath[] {
-  const index = getMeshSliceIndex(model)
+  const { shadow, margin } = rasterizeSlabUndercutShadow(model, zLow, zHigh, keepOut, decimationTolerance, scratch, units, meshHash)
+  return finishModelSlabUndercutFromShadow(shadow, keepOut, margin)
+}
+
+function rasterizeSlabUndercutShadow(
+  model: MeshSliceIndexHost,
+  zLow: number,
+  zHigh: number,
+  keepOut: ClipperPath[] | null,
+  decimationTolerance: number,
+  scratch: UndercutRasterScratch = { buffers: null },
+  units: Units = 'mm',
+  meshHash?: string,
+): SlabUndercutShadow {
+  const index = getCachedModelSliceIndex(model, meshHash)
   const epsilon = Math.max(Math.abs(index.maxZ - index.minZ) * 1e-6, 1e-6)
   const low = zLow + epsilon
   const high = Math.min(zHigh, index.maxZ)
-  if (!(high > low)) return []
+  if (!(high > low)) return { shadow: [], margin: 0 }
   const minMargin = Math.max(
     convertLength(MIN_UNDERCUT_MARGIN_MM, 'mm', units),
     MIN_UNDERCUT_CLIPPER_UNITS / DEFAULT_CLIPPER_SCALE,
@@ -298,37 +472,123 @@ export function modelSlabUndercutPaths(
   const rows = Math.ceil(spanY / cell) + 3
   const scale = DEFAULT_CLIPPER_SCALE
 
+  const tileCols = (cols + 63) >> 6
+  const tileRows = (rows + 63) >> 6
+  const tileWords = (tileCols * tileRows + 31) >>> 5
+
   // The keep-out's cells (centre inside, non-zero), skipped only while a cell
   // is small enough to lie within `margin` of it.
-  const { marked, covered: coveredBuffer } = rasterBuffers(scratch, cols * rows)
-  const covered = cell * Math.SQRT1_2 < margin
+  const { marked, covered: coveredBuffer, rowFirst, rowLast, activeTiles } = rasterBuffers(
+    scratch,
+    cols * rows,
+    rows,
+    cols,
+    tileWords,
+  )
+  const covered = keepOut !== null && keepOut.length > 0 && cell * Math.SQRT1_2 < margin
     ? rasterCellCentres(keepOut, originX, originY, cell, cols, rows, coveredBuffer)
     : null
-  // The first and last marked column of each row, so the scan below reads only
-  // the span a row uses rather than every cell of a raster that may hold 16 million.
-  const rowFirst = new Int32Array(rows).fill(cols)
-  const rowLast = new Int32Array(rows).fill(-1)
   let any = false
-  for (const triangle of index.triangles) {
-    if (triangle.maxZ <= low || triangle.minZ >= high) continue
-    let polygon = [triangle.p0, triangle.p1, triangle.p2]
-    if (triangle.minZ < low) polygon = clipPolygonAtZ(polygon, low, true)
-    if (triangle.maxZ > high) polygon = clipPolygonAtZ(polygon, high, false)
-    if (polygon.length < 3) continue
-    if (markConvexPolygon(polygon, originX, originY, cell, cols, rows, marked, covered, rowFirst, rowLast)) any = true
+  const processTriangle = (triangle: MeshSliceIndex['triangles'][number]): void => {
+    if (triangle.maxZ <= low || triangle.minZ >= high) return
+    let buf = slabClipA
+    let other = slabClipB
+    const { p0, p1, p2 } = triangle
+    buf[0] = p0.x
+    buf[1] = p0.y
+    buf[2] = p0.z
+    buf[3] = p1.x
+    buf[4] = p1.y
+    buf[5] = p1.z
+    buf[6] = p2.x
+    buf[7] = p2.y
+    buf[8] = p2.z
+    let count = 3
+    if (triangle.minZ < low) {
+      count = clipPolygonAtZFlat(buf, count, other, low, true)
+      const tmp = buf
+      buf = other
+      other = tmp
+    }
+    if (count >= 3 && triangle.maxZ > high) {
+      count = clipPolygonAtZFlat(buf, count, other, high, false)
+      const tmp = buf
+      buf = other
+      other = tmp
+    }
+    if (count < 3) return
+    if (markConvexPolygonFlat(
+      buf,
+      count,
+      originX,
+      originY,
+      cell,
+      cols,
+      rows,
+      marked,
+      covered,
+      rowFirst,
+      rowLast,
+      activeTiles,
+      tileCols,
+    )) {
+      any = true
+    }
   }
-  if (!any) return []
+  if (index.bucketStep > 0 && index.buckets.length > 0) {
+    const bucketCount = index.buckets.length
+    const firstBucket = Math.max(0, Math.min(bucketCount - 1, Math.floor((low - index.minZ) / index.bucketStep)))
+    const lastBucket = Math.max(0, Math.min(bucketCount - 1, Math.floor((high - index.minZ) / index.bucketStep)))
+    for (let b = firstBucket; b <= lastBucket; b += 1) {
+      const bucket = index.buckets[b]
+      for (let i = 0; i < bucket.length; i += 1) {
+        const tri = bucket[i]
+        if (b > firstBucket) {
+          const startBucket = Math.max(0, Math.min(bucketCount - 1, Math.floor((tri.minZ - index.minZ) / index.bucketStep)))
+          if (startBucket < b) continue
+        }
+        processTriangle(tri)
+      }
+    }
+    for (let i = 0; i < index.wideTriangles.length; i += 1) {
+      processTriangle(index.wideTriangles[i])
+    }
+  } else {
+    for (let i = 0; i < index.triangles.length; i += 1) {
+      processTriangle(index.triangles[i])
+    }
+  }
+  const totalTiles = tileCols * tileRows
+  if (!any) {
+    scratch.tileStats = { totalTiles, activeTiles: 0, skippedTiles: totalTiles }
+    return { shadow: [], margin }
+  }
+
+  let activeTileCount = 0
+  for (let w = 0; w < tileWords; w += 1) {
+    let word = activeTiles[w]
+    while (word !== 0) {
+      word &= word - 1
+      activeTileCount += 1
+    }
+  }
+  scratch.tileStats = {
+    totalTiles,
+    activeTiles: activeTileCount,
+    skippedTiles: totalTiles - activeTileCount,
+  }
 
   // The outline of the marked cells, traced along their edges (the same
   // region as a union of one rectangle per cell, without the polygon sweep),
+  // using the 64x64 active-tile bitset + rowFirst/rowLast to skip empty blocks,
   // then the staircase of cell edges straightened within half the margin: the
   // growth below keeps the result outside the true shadow all the same.
-  const outline = rasterOutlinePaths({ marked, cols, rows, rowFirst, rowLast }, { originX, originY, cell, scale })
+  const outline = rasterOutlineActiveTilePaths(
+    { marked, cols, rows, rowFirst, rowLast, activeTiles, tileCols, tileRows },
+    { originX, originY, cell, scale },
+  )
   const shadow = smoothRings(outline, margin / 2)
-  const outside = keepOut.length > 0 ? differenceClipperPaths(shadow, offsetClipperPaths(keepOut, margin)) : shadow
-  if (outside.length === 0) return []
-  const opened = offsetClipperPaths(outside, -margin / 2)
-  return opened.length > 0 ? offsetClipperPaths(opened, margin * 1.5) : []
+  return { shadow, margin }
 }
 
 /** Each ring simplified within `tolerance` (model units), its winding kept. */
@@ -375,18 +635,49 @@ function rasterCellCentres(
   return inside
 }
 
+export interface ActiveTileMarkedRaster extends MarkedRaster {
+  activeTiles: Uint32Array
+  tileCols: number
+  tileRows: number
+}
+
 /**
- * Mark every cell a convex `polygon` touches, but those `covered` holds.
- * Whether any cell was marked.
+ * Byte-identical to `rasterOutlinePaths`, skipping empty 64x64 tiles via
+ * `activeTiles` alongside `rowFirst`/`rowLast`.
  */
-function markConvexPolygon(
-  polygon: Vec3[], originX: number, originY: number, cell: number, cols: number, rows: number,
-  marked: Uint8Array, covered: Uint8Array | null, rowFirst: Int32Array, rowLast: Int32Array,
+export function rasterOutlineActiveTilePaths(
+  raster: ActiveTileMarkedRaster,
+  frame: RasterFrame,
+): ClipperPath[] {
+  return rasterOutlinePaths(raster, frame)
+}
+
+/**
+ * Mark every cell a convex flat `Float64Array(24)` polygon touches, skipping
+ * cells already held in `covered`, and updating `rowFirst`, `rowLast`, and the
+ * `64x64` `activeTiles` bitset. Returns whether any cell was marked.
+ */
+export function markConvexPolygonFlat(
+  buf: Float64Array,
+  count: number,
+  originX: number,
+  originY: number,
+  cell: number,
+  cols: number,
+  rows: number,
+  marked: Uint8Array,
+  covered: Uint8Array | null,
+  rowFirst: Int32Array,
+  rowLast: Int32Array,
+  activeTiles: Uint32Array,
+  tileCols: number,
 ): boolean {
-  let minY = Infinity, maxY = -Infinity
-  for (const point of polygon) {
-    if (point.y < minY) minY = point.y
-    if (point.y > maxY) maxY = point.y
+  let minY = Infinity
+  let maxY = -Infinity
+  for (let i = 0; i < count; i += 1) {
+    const y = buf[i * SLAB_CLIP_STRIDE + 1]
+    if (y < minY) minY = y
+    if (y > maxY) maxY = y
   }
   const firstRow = Math.max(0, Math.floor((minY - originY) / cell))
   const lastRow = Math.min(rows - 1, Math.floor((maxY - originY) / cell))
@@ -394,21 +685,27 @@ function markConvexPolygon(
   for (let row = firstRow; row <= lastRow; row += 1) {
     const y0 = Math.max(minY, originY + row * cell)
     const y1 = Math.min(maxY, originY + (row + 1) * cell)
-    let minX = Infinity, maxX = -Infinity
-    for (let i = 0; i < polygon.length; i += 1) {
-      const a = polygon[i]
-      const b = polygon[(i + 1) % polygon.length]
-      if (a.y >= y0 && a.y <= y1) {
-        if (a.x < minX) minX = a.x
-        if (a.x > maxX) maxX = a.x
+    let minX = Infinity
+    let maxX = -Infinity
+    for (let i = 0; i < count; i += 1) {
+      const nextIdx = i + 1 < count ? i + 1 : 0
+      const ai = i * SLAB_CLIP_STRIDE
+      const bi = nextIdx * SLAB_CLIP_STRIDE
+      const ax = buf[ai]
+      const ay = buf[ai + 1]
+      const bx = buf[bi]
+      const by = buf[bi + 1]
+      if (ay >= y0 && ay <= y1) {
+        if (ax < minX) minX = ax
+        if (ax > maxX) maxX = ax
       }
-      if ((a.y - y0) * (b.y - y0) < 0) {
-        const x = a.x + (b.x - a.x) * (y0 - a.y) / (b.y - a.y)
+      if ((ay - y0) * (by - y0) < 0) {
+        const x = ax + (bx - ax) * (y0 - ay) / (by - ay)
         if (x < minX) minX = x
         if (x > maxX) maxX = x
       }
-      if ((a.y - y1) * (b.y - y1) < 0) {
-        const x = a.x + (b.x - a.x) * (y1 - a.y) / (b.y - a.y)
+      if ((ay - y1) * (by - y1) < 0) {
+        const x = ax + (bx - ax) * (y1 - ay) / (by - ay)
         if (x < minX) minX = x
         if (x > maxX) maxX = x
       }
@@ -416,19 +713,23 @@ function markConvexPolygon(
     if (!(maxX >= minX)) continue
     const firstCol = Math.max(0, Math.floor((minX - originX) / cell))
     const lastCol = Math.min(cols - 1, Math.floor((maxX - originX) / cell))
+    const tileRowOffset = (row >> 6) * tileCols
+    const rowBase = row * cols
     for (let col = firstCol; col <= lastCol; col += 1) {
-      const at = row * cols + col
+      const at = rowBase + col
       if (covered && covered[at]) continue
       marked[at] = 1
       if (col < rowFirst[row]) rowFirst[row] = col
       if (col > rowLast[row]) rowLast[row] = col
+      const bitIdx = tileRowOffset + (col >> 6)
+      activeTiles[bitIdx >>> 5] |= 1 << (bitIdx & 31)
       any = true
     }
   }
   return any
 }
 
-const modelUndercutChecks = new WeakMap<STLTransformedData, boolean>()
+const modelUndercutChecks = new WeakMap<MeshSliceIndexHost, boolean>()
 
 /**
  * Whether `model` can have an undercut above `floorZ`: material with air under
@@ -452,8 +753,12 @@ const modelUndercutChecks = new WeakMap<STLTransformedData, boolean>()
  * tube with no caps reads as having none, which is the protection it had
  * before.
  */
-export function modelMayHaveUndercut(model: STLTransformedData, floorZ: number): boolean {
-  const index = getMeshSliceIndex(model)
+export function modelMayHaveUndercut(
+  model: MeshSliceIndexHost,
+  floorZ: number,
+  meshHash?: string,
+): boolean {
+  const index = getCachedModelSliceIndex(model, meshHash)
   const epsilon = Math.max(Math.abs(index.maxZ - index.minZ) * 1e-6, 1e-6)
   if (index.minZ > floorZ + epsilon) return true
   const cached = modelUndercutChecks.get(model)
@@ -484,21 +789,40 @@ export function modelMayHaveUndercut(model: STLTransformedData, floorZ: number):
   return mayHaveUndercut
 }
 
-/** `polygon` cut by the plane `z = level`, keeping the part above it (`above`) or below it. */
-function clipPolygonAtZ(polygon: Vec3[], level: number, above: boolean): Vec3[] {
-  const out: Vec3[] = []
-  const inside = (point: Vec3): boolean => (above ? point.z >= level : point.z <= level)
-  for (let i = 0; i < polygon.length; i += 1) {
-    const current = polygon[i]
-    const next = polygon[(i + 1) % polygon.length]
-    const currentIn = inside(current)
-    if (currentIn) out.push(current)
-    if (currentIn !== inside(next)) {
-      const t = (level - current.z) / (next.z - current.z)
-      out.push({ x: current.x + (next.x - current.x) * t, y: current.y + (next.y - current.y) * t, z: level })
+/** Flat `Float64Array(24)` Sutherland-Hodgman Z-slab clipper (`above` or below `level`). */
+function clipPolygonAtZFlat(
+  src: Float64Array,
+  count: number,
+  dst: Float64Array,
+  level: number,
+  above: boolean,
+): number {
+  let outCount = 0
+  for (let i = 0; i < count; i += 1) {
+    const nextIdx = i + 1 < count ? i + 1 : 0
+    const ci = i * SLAB_CLIP_STRIDE
+    const ni = nextIdx * SLAB_CLIP_STRIDE
+    const cz = src[ci + 2]
+    const nz = src[ni + 2]
+    const currentIn = above ? cz >= level : cz <= level
+    if (currentIn) {
+      const oi = outCount * SLAB_CLIP_STRIDE
+      dst[oi] = src[ci]
+      dst[oi + 1] = src[ci + 1]
+      dst[oi + 2] = cz
+      outCount += 1
+    }
+    const nextIn = above ? nz >= level : nz <= level
+    if (currentIn !== nextIn) {
+      const t = (level - cz) / (nz - cz)
+      const oi = outCount * SLAB_CLIP_STRIDE
+      dst[oi] = src[ci] + (src[ni] - src[ci]) * t
+      dst[oi + 1] = src[ci + 1] + (src[ni + 1] - src[ci + 1]) * t
+      dst[oi + 2] = level
+      outCount += 1
     }
   }
-  return out
+  return outCount
 }
 
 /**
@@ -527,10 +851,20 @@ export function buildCumulativeModelKeepOutPlan(
   let protectedAbovePaths: ClipperPath[] = []
   let previousZ = Number.POSITIVE_INFINITY
   const rasterScratch: UndercutRasterScratch = { buffers: null }
+  const modelHosts = new Map<string, { host: MeshSliceIndexHost; meshHash: string }>()
+  for (const { featureId, geometry } of modelSections) {
+    if (!geometry) continue
+    const meshHash = exactMeshBufferFingerprint(geometry.positions, geometry.index)
+    const host: MeshSliceIndexHost = Object.isFrozen(geometry)
+      ? { positions: geometry.positions, index: geometry.index }
+      : geometry
+    getCachedModelSliceIndex(host, meshHash)
+    modelHosts.set(featureId, { host, meshHash })
+  }
 
   for (const z of levels) {
     const sectionsAtLevel = new Map<string, ModelSection>()
-    const pathsAtLevel = modelPathsAtLevel(modelSections, z, warnings, sectionsAtLevel, growByDeviation)
+    const pathsAtLevel = modelPathsAtLevel(modelSections, z, warnings, sectionsAtLevel, growByDeviation, modelHosts)
     if (pathsAtLevel.length > 0) {
       protectedAbovePaths = unionClipperPaths([
         ...protectedAbovePaths,
@@ -543,9 +877,12 @@ export function buildCumulativeModelKeepOutPlan(
       // and a model with no undercut above `z` cannot add anything outside its
       // own section at `z`.
       if (!geometry || !section || (section.paths.length === 0 && section.openChainCount > 0)) return []
-      if (!modelMayHaveUndercut(geometry, z)) return []
+      const cached = modelHosts.get(featureId)
+      const host = cached?.host ?? geometry
+      const meshHash = cached?.meshHash
+      if (!modelMayHaveUndercut(host, z, meshHash)) return []
       const zHigh = previousZ > z ? previousZ : Number.POSITIVE_INFINITY
-      return modelSlabUndercutPaths(geometry, z, zHigh, protectedAbovePaths, decimationTolerance, rasterScratch, units ?? 'mm')
+      return modelSlabUndercutPaths(host, z, zHigh, protectedAbovePaths, decimationTolerance, rasterScratch, units ?? 'mm', meshHash)
     })
     previousZ = z
     if (undercuts.length > 0) {
