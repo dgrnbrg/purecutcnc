@@ -68,6 +68,10 @@ const move = (x0: number, y0: number, z0: number, x1: number, y1: number, z1: nu
   to: { x: x1, y: y1, z: z1 },
 })
 
+function makeTestGrid(originX: number, originY: number, cellSize: number, cols: number, rows: number, stockTopZ: number, stockBottomZ = 0): SimulationGrid {
+  return { originX, originY, cellSize, cols, rows, stockBottomZ, stockTopZ, topZ: new Float32Array(cols * rows).fill(stockTopZ) }
+}
+
 function near(actual: number, expected: number, tolerance: number, label: string): void {
   ok(
     Math.abs(actual - expected) <= tolerance,
@@ -222,10 +226,7 @@ function testReplayKernelAndSubdivision(): void {
   ]
 
   for (const m of testMoves) {
-    const singleGrid: SimulationGrid = {
-      originX: 0, originY: 0, cellSize: 0.5, cols: 64, rows: 64, stockBottomZ: 0, stockTopZ: 25,
-      topZ: new Float32Array(64 * 64).fill(25),
-    }
+    const singleGrid = makeTestGrid(0, 0, 0.5, 64, 64, 25)
     applyMoveToGrid(singleGrid, m, profile.outerRadius, 'tapered_ball_endmill', null, m, 1, undefined, undefined, profile)
     equal(singleGrid.profiledCutterReplay, undefined, 'tapered_ball_endmill must keep profiledCutterReplay false/undefined')
 
@@ -245,10 +246,7 @@ function testReplayKernelAndSubdivision(): void {
 
     // Verify subdivision invariance across 7 and 53 pieces.
     for (const parts of [7, 53]) {
-      const subGrid: SimulationGrid = {
-        originX: 0, originY: 0, cellSize: 0.5, cols: 64, rows: 64, stockBottomZ: 0, stockTopZ: 25,
-        topZ: new Float32Array(64 * 64).fill(25),
-      }
+      const subGrid = makeTestGrid(0, 0, 0.5, 64, 64, 25)
       for (let i = 0; i < parts; i += 1) {
         const t0 = i / parts
         const t1 = (i + 1) / parts
@@ -414,10 +412,7 @@ function testVec4ShaderParityAndWinnerShading(): void {
           },
         }
         const stockTop = Math.fround(100 * scale)
-        const cell: SimulationGrid = {
-          originX: px - 0.5, originY: py - 0.5, cellSize: 1, cols: 1, rows: 1, stockBottomZ: 0, stockTopZ: stockTop,
-          topZ: new Float32Array([stockTop]),
-        }
+        const cell = makeTestGrid(px - 0.5, py - 0.5, 1, 1, 1, stockTop)
         applyMoveToGrid(cell, truncated, profile.outerRadius, 'tapered_ball_endmill', null, truncated, 1, undefined, undefined, profile)
         const tool = moveToolUniform({
           toolType: 'tapered_ball_endmill',

@@ -98,21 +98,16 @@ function cutLengthInRegion(
   return total
 }
 
-test('2-level Dial Radix Queue matches binary DistanceHeap within 1e-9 with deterministic pops', () => {
-  const { grid, localSpacing, validCount } = buildCurvedScallopGrid(110, 0.25)
-
+function assertDialMatchesHeap(
+  grid: ConstantScallopGrid,
+  validCount: number,
+  localSpacing?: Float32Array,
+  label = 'weighted',
+): ReturnType<typeof buildGeodesicDistanceField> {
   const dialStats = { pops: 0 }
   const heapStats = { pops: 0 }
-  const dialField = buildGeodesicDistanceField(grid, {
-    localSpacing,
-    queueMode: 'dial',
-    stats: dialStats,
-  })
-  const heapField = buildGeodesicDistanceField(grid, {
-    localSpacing,
-    queueMode: 'heap',
-    stats: heapStats,
-  })
+  const dialField = buildGeodesicDistanceField(grid, { localSpacing, queueMode: 'dial', stats: dialStats })
+  const heapField = buildGeodesicDistanceField(grid, { localSpacing, queueMode: 'heap', stats: heapStats })
   assert.ok(dialField && heapField)
   assert.equal(dialStats.pops, heapStats.pops)
   assert.equal(dialStats.pops, validCount)
@@ -123,32 +118,19 @@ test('2-level Dial Radix Queue matches binary DistanceHeap within 1e-9 with dete
     const diff = Math.abs(dialField.distance[i] - heapField.distance[i])
     if (diff > maxDiff) maxDiff = diff
   }
-  assert.ok(maxDiff < 1e-9, `expected Dial vs Heap distance diff < 1e-9, got ${maxDiff}`)
+  assert.ok(maxDiff < 1e-9, `expected ${label} Dial vs Heap distance diff < 1e-9, got ${maxDiff}`)
+  return dialField
+}
+
+test('2-level Dial Radix Queue matches binary DistanceHeap within 1e-9 with deterministic pops', () => {
+  const { grid, localSpacing, validCount } = buildCurvedScallopGrid(110, 0.25)
+  assertDialMatchesHeap(grid, validCount, localSpacing, 'weighted')
 
   // Uniform (physical-length) mode parity & determinism check.
-  const dialUniformStats = { pops: 0 }
-  const heapUniformStats = { pops: 0 }
-  const dialUniform = buildGeodesicDistanceField(grid, {
-    queueMode: 'dial',
-    stats: dialUniformStats,
-  })
-  const dialUniformRepeat = buildGeodesicDistanceField(grid, {
-    queueMode: 'dial',
-  })
-  const heapUniform = buildGeodesicDistanceField(grid, {
-    queueMode: 'heap',
-    stats: heapUniformStats,
-  })
-  assert.ok(dialUniform && dialUniformRepeat && heapUniform)
+  const dialUniform = assertDialMatchesHeap(grid, validCount, undefined, 'uniform')
+  const dialUniformRepeat = buildGeodesicDistanceField(grid, { queueMode: 'dial' })
+  assert.ok(dialUniform && dialUniformRepeat)
   assert.deepStrictEqual(dialUniform.distance, dialUniformRepeat.distance)
-  assert.equal(dialUniformStats.pops, heapUniformStats.pops)
-  let maxUniformDiff = 0
-  for (let i = 0; i < grid.valid.length; i += 1) {
-    if (grid.valid[i] === 0) continue
-    const diff = Math.abs(dialUniform.distance[i] - heapUniform.distance[i])
-    if (diff > maxUniformDiff) maxUniformDiff = diff
-  }
-  assert.ok(maxUniformDiff < 1e-9, `expected uniform Dial vs Heap diff < 1e-9, got ${maxUniformDiff}`)
 })
 
 test('Dial Radix Queue cpuRatio speedup and unconditional pop-count check', () => {

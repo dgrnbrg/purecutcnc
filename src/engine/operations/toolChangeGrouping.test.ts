@@ -135,29 +135,30 @@ function assertDependenciesRespected(drafts: readonly CamPlanOperationDraft[]): 
   }
 }
 
+const TOOL_QUARTER = makeTool('quarter', 0.25)
+const TOOL_EIGHTH = makeTool('eighth', 0.125)
+const TOOL_SIXTEENTH = makeTool('sixteenth', 0.0625)
+
 function testSetupDependencyPreservation(): void {
-  const quarter = makeTool('quarter', 0.25)
-  const eighth = makeTool('eighth', 0.125)
-  const sixteenth = makeTool('sixteenth', 0.0625)
-  const tools = [quarter, eighth, sixteenth].map(makeCamPlanTool)
+  const tools = [TOOL_QUARTER, TOOL_EIGHTH, TOOL_SIXTEENTH].map(makeCamPlanTool)
 
   // Diamond + final outside-separation gate: even though outside-rough uses 1/4"
   // (largest diameter and matching initial surface rough), it depends on all
   // internal operations and must remain last before outside-finish.
   const drafts = [
-    makeDraft({ key: 'surface-rough', tool: quarter }),
-    makeDraft({ key: 'pocket-rough', tool: eighth }),
-    makeDraft({ key: 'pocket-finish', tool: quarter, dependencies: ['pocket-rough'], pass: 'finish' }),
-    makeDraft({ key: 'model-finish', tool: sixteenth, dependencies: ['surface-rough'], kind: 'finish_surface', pass: 'finish' }),
+    makeDraft({ key: 'surface-rough', tool: TOOL_QUARTER }),
+    makeDraft({ key: 'pocket-rough', tool: TOOL_EIGHTH }),
+    makeDraft({ key: 'pocket-finish', tool: TOOL_QUARTER, dependencies: ['pocket-rough'], pass: 'finish' }),
+    makeDraft({ key: 'model-finish', tool: TOOL_SIXTEENTH, dependencies: ['surface-rough'], kind: 'finish_surface', pass: 'finish' }),
     makeDraft({
       key: 'outside-rough',
-      tool: quarter,
+      tool: TOOL_QUARTER,
       kind: 'edge_route_outside',
       dependencies: ['surface-rough', 'pocket-rough', 'pocket-finish', 'model-finish'],
     }),
     makeDraft({
       key: 'outside-finish',
-      tool: quarter,
+      tool: TOOL_QUARTER,
       kind: 'edge_route_outside',
       pass: 'finish',
       dependencies: ['outside-rough'],
@@ -183,19 +184,17 @@ function testSetupDependencyPreservation(): void {
 }
 
 function testAtomicOperationChainBlocks(): void {
-  const quarter = makeTool('quarter', 0.25)
-  const eighth = makeTool('eighth', 0.125)
   const vBit = makeTool('vbit', 0.125, 'v_bit')
-  const tools = [quarter, eighth, vBit].map(makeCamPlanTool)
+  const tools = [TOOL_QUARTER, TOOL_EIGHTH, vBit].map(makeCamPlanTool)
 
   // Linked pocket chain: [pocket-a-rough (1/4"), pocket-a-rest (1/8"), pocket-a-vcarve (vbit)]
   // plus independent operations wanting 1/4", 1/8", and vbit.
   // Nothing may be inserted inside the [pocket-a-rough, pocket-a-rest, pocket-a-vcarve] block.
   const drafts = [
-    makeDraft({ key: 'pocket-a-rough', tool: quarter, flatBottomVCarve: true }),
+    makeDraft({ key: 'pocket-a-rough', tool: TOOL_QUARTER, flatBottomVCarve: true }),
     makeDraft({
       key: 'pocket-a-rest',
-      tool: eighth,
+      tool: TOOL_EIGHTH,
       dependencies: ['pocket-a-rough'],
       chain: { rootKey: 'pocket-a-rough', role: 'rest' },
     }),
@@ -207,9 +206,9 @@ function testAtomicOperationChainBlocks(): void {
       dependencies: ['pocket-a-rough'],
       chain: { rootKey: 'pocket-a-rough', role: 'required' },
     }),
-    makeDraft({ key: 'pocket-b-rough', tool: eighth }),
+    makeDraft({ key: 'pocket-b-rough', tool: TOOL_EIGHTH }),
     makeDraft({ key: 'engrave-other', tool: vBit, kind: 'v_carve_medial', pass: 'finish' }),
-    makeDraft({ key: 'surface-clean', tool: quarter, kind: 'surface_clean' }),
+    makeDraft({ key: 'surface-clean', tool: TOOL_QUARTER, kind: 'surface_clean' }),
   ]
 
   const ordered = groupCamPlanOperationsByTool(drafts, tools)
@@ -245,19 +244,17 @@ function testAtomicOperationChainBlocks(): void {
 }
 
 function testAtomicChainExitToolContinuationAndNonChainedFinish(): void {
-  const quarter = makeTool('quarter', 0.25)
-  const eighth = makeTool('eighth', 0.125)
-  const tools = [quarter, eighth].map(makeCamPlanTool)
+  const tools = [TOOL_QUARTER, TOOL_EIGHTH].map(makeCamPlanTool)
 
   // Mirrors createCamPlan + reconcileLinkedPocket:
   // pocket-1: rough (1/4") -> rest (1/8", chained) ; pocket-1-finish (1/4", depends on rough, NOT chained)
   // pocket-2: rough (1/8") -> finish (1/8", depends on rough)
   const drafts = [
-    makeDraft({ key: 'p1-rough', tool: quarter }),
-    makeDraft({ key: 'p1-rest', tool: eighth, dependencies: ['p1-rough'], chain: { rootKey: 'p1-rough', role: 'rest' } }),
-    makeDraft({ key: 'p1-finish', tool: quarter, pass: 'finish', dependencies: ['p1-rough'] }),
-    makeDraft({ key: 'p2-rough', tool: eighth }),
-    makeDraft({ key: 'p2-finish', tool: eighth, pass: 'finish', dependencies: ['p2-rough'] }),
+    makeDraft({ key: 'p1-rough', tool: TOOL_QUARTER }),
+    makeDraft({ key: 'p1-rest', tool: TOOL_EIGHTH, dependencies: ['p1-rough'], chain: { rootKey: 'p1-rough', role: 'rest' } }),
+    makeDraft({ key: 'p1-finish', tool: TOOL_QUARTER, pass: 'finish', dependencies: ['p1-rough'] }),
+    makeDraft({ key: 'p2-rough', tool: TOOL_EIGHTH }),
+    makeDraft({ key: 'p2-finish', tool: TOOL_EIGHTH, pass: 'finish', dependencies: ['p2-rough'] }),
   ]
 
   const ordered = groupCamPlanOperationsByTool(drafts, tools)
@@ -270,23 +267,21 @@ function testAtomicChainExitToolContinuationAndNonChainedFinish(): void {
 }
 
 function testChainLinkFallbackAndDisabledChainMember(): void {
-  const quarter = makeTool('quarter', 0.25)
-  const eighth = makeTool('eighth', 0.125)
-  const tools = [quarter, eighth].map(makeCamPlanTool)
+  const tools = [TOOL_QUARTER, TOOL_EIGHTH].map(makeCamPlanTool)
 
   // Uses operation.chainLink instead of draft.chain, and marks the rest pass disabled (restExcluded).
   // Effective exit tool of the atomic block is 1/4" (last enabled op), so p2-quarter runs next!
   const drafts = [
-    makeDraft({ key: 'p1-rough', tool: quarter }),
+    makeDraft({ key: 'p1-rough', tool: TOOL_QUARTER }),
     makeDraft({
       key: 'p1-rest',
-      tool: eighth,
+      tool: TOOL_EIGHTH,
       enabled: false,
       dependencies: ['p1-rough'],
       chainLink: { rootId: 'p1-rough', role: 'rest' },
     }),
-    makeDraft({ key: 'p2-eighth', tool: eighth }),
-    makeDraft({ key: 'p2-quarter', tool: quarter }),
+    makeDraft({ key: 'p2-eighth', tool: TOOL_EIGHTH }),
+    makeDraft({ key: 'p2-quarter', tool: TOOL_QUARTER }),
   ]
 
   const ordered = groupCamPlanOperationsByTool(drafts, tools)
@@ -332,18 +327,15 @@ function testActiveToolRefGroupingAndSameDiameterDistinction(): void {
 
 function testCoarseToFineAndUnitAwareTieBreaking(): void {
   const half = makeTool('half', 0.5)
-  const quarter = makeTool('quarter', 0.25)
-  const eighth = makeTool('eighth', 0.125)
-  const sixteenth = makeTool('sixteenth', 0.0625)
-  const tools = [half, quarter, eighth, sixteenth].map(makeCamPlanTool)
+  const tools = [half, TOOL_QUARTER, TOOL_EIGHTH, TOOL_SIXTEENTH].map(makeCamPlanTool)
 
   const drafts = [
-    makeDraft({ key: 'fine-16', tool: sixteenth }),
-    makeDraft({ key: 'mid-8', tool: eighth }),
+    makeDraft({ key: 'fine-16', tool: TOOL_SIXTEENTH }),
+    makeDraft({ key: 'mid-8', tool: TOOL_EIGHTH }),
     makeDraft({ key: 'coarse-2', tool: half }),
     makeDraft({ key: 'unassigned-1', tool: null }),
     makeDraft({ key: 'unassigned-2', tool: null }),
-    makeDraft({ key: 'mid-4', tool: quarter }),
+    makeDraft({ key: 'mid-4', tool: TOOL_QUARTER }),
   ]
 
   const ordered = groupCamPlanOperationsByTool(drafts, tools)
@@ -355,7 +347,7 @@ function testCoarseToFineAndUnitAwareTieBreaking(): void {
   // Null toolRef must not count as active tool match even when active is null or after null
   const mixedNull = [
     makeDraft({ key: 'null-first', tool: null }),
-    makeDraft({ key: 'q-op', tool: quarter }),
+    makeDraft({ key: 'q-op', tool: TOOL_QUARTER }),
     makeDraft({ key: 'null-second', tool: null }),
   ]
   assert(
@@ -380,21 +372,19 @@ function testCoarseToFineAndUnitAwareTieBreaking(): void {
 }
 
 function testCycleAndNoOpSafety(): void {
-  const quarter = makeTool('quarter', 0.25)
-  const eighth = makeTool('eighth', 0.125)
-  const tools = [quarter, eighth].map(makeCamPlanTool)
+  const tools = [TOOL_QUARTER, TOOL_EIGHTH].map(makeCamPlanTool)
 
   // Empty and single-item no-ops
   assert(groupCamPlanOperationsByTool([], tools).length === 0, 'empty list returns empty list')
-  const single = [makeDraft({ key: 'only', tool: quarter })]
+  const single = [makeDraft({ key: 'only', tool: TOOL_QUARTER })]
   const singleOut = groupCamPlanOperationsByTool(single, tools)
   assert(singleOut.length === 1 && singleOut[0] === single[0], 'single item returns shallow copy')
 
   // Strictly linear dependency chain where coarse-to-fine would invert if ignored -> no-op
   const linear = [
-    makeDraft({ key: 'step-1', tool: eighth }),
-    makeDraft({ key: 'step-2', tool: quarter, dependencies: ['step-1'] }),
-    makeDraft({ key: 'step-3', tool: eighth, dependencies: ['step-2'] }),
+    makeDraft({ key: 'step-1', tool: TOOL_EIGHTH }),
+    makeDraft({ key: 'step-2', tool: TOOL_QUARTER, dependencies: ['step-1'] }),
+    makeDraft({ key: 'step-3', tool: TOOL_EIGHTH, dependencies: ['step-2'] }),
   ]
   const linearSnapshot = JSON.stringify(linear)
   assert(
@@ -405,8 +395,8 @@ function testCycleAndNoOpSafety(): void {
 
   // Unknown dependency + self-dependency
   const missingDep = [
-    makeDraft({ key: 'a', tool: eighth, dependencies: ['does-not-exist', 'a'] }),
-    makeDraft({ key: 'b', tool: quarter }),
+    makeDraft({ key: 'a', tool: TOOL_EIGHTH, dependencies: ['does-not-exist', 'a'] }),
+    makeDraft({ key: 'b', tool: TOOL_QUARTER }),
   ]
   assert(
     keysOf(groupCamPlanOperationsByTool(missingDep, tools)).join(',') === 'b,a',
@@ -415,10 +405,10 @@ function testCycleAndNoOpSafety(): void {
 
   // 2-node cycle with acyclic prefix and suffix
   const cyclic = [
-    makeDraft({ key: 'pre', tool: eighth }),
-    makeDraft({ key: 'cyc-a', tool: quarter, dependencies: ['pre', 'cyc-b'] }),
-    makeDraft({ key: 'cyc-b', tool: eighth, dependencies: ['cyc-a'] }),
-    makeDraft({ key: 'post', tool: quarter, dependencies: ['cyc-b'] }),
+    makeDraft({ key: 'pre', tool: TOOL_EIGHTH }),
+    makeDraft({ key: 'cyc-a', tool: TOOL_QUARTER, dependencies: ['pre', 'cyc-b'] }),
+    makeDraft({ key: 'cyc-b', tool: TOOL_EIGHTH, dependencies: ['cyc-a'] }),
+    makeDraft({ key: 'post', tool: TOOL_QUARTER, dependencies: ['cyc-b'] }),
   ]
   const cyclicOut = groupCamPlanOperationsByTool(cyclic, tools)
   const cyclicKeys = keysOf(cyclicOut)
@@ -428,10 +418,10 @@ function testCycleAndNoOpSafety(): void {
 
   // Cycle crossing an atomic #1316 chain block + orphaned/nested chain edge cases
   const chainCycle = [
-    makeDraft({ key: 'root', tool: quarter, dependencies: ['interleaved'] }),
-    makeDraft({ key: 'child', tool: eighth, dependencies: ['root'], chain: { rootKey: 'root', role: 'rest' } }),
-    makeDraft({ key: 'interleaved', tool: quarter, dependencies: ['root'] }),
-    makeDraft({ key: 'orphan', tool: eighth, chain: { rootKey: 'missing-root', role: 'rest' } }),
+    makeDraft({ key: 'root', tool: TOOL_QUARTER, dependencies: ['interleaved'] }),
+    makeDraft({ key: 'child', tool: TOOL_EIGHTH, dependencies: ['root'], chain: { rootKey: 'root', role: 'rest' } }),
+    makeDraft({ key: 'interleaved', tool: TOOL_QUARTER, dependencies: ['root'] }),
+    makeDraft({ key: 'orphan', tool: TOOL_EIGHTH, chain: { rootKey: 'missing-root', role: 'rest' } }),
   ]
   const chainCycleOut = groupCamPlanOperationsByTool(chainCycle, tools)
   const chainCycleKeys = keysOf(chainCycleOut)

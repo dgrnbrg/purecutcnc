@@ -165,45 +165,68 @@ function makeTaperedBallTool(
   }
 }
 
-function makeModelProject(
-  stlDataUrl: string,
-  span: number,
-  stockTopZ: number,
-  tool: Tool,
-  extraFeatures: SketchFeature[] = [],
-): { project: Project; modelId: string } {
-  const modelFeature: SketchFeature = {
-    id: 'model-1',
-    name: 'ReliefModel',
-    kind: 'stl',
-    operation: 'model',
+function makeRectFeature(
+  id: string,
+  name: string,
+  operation: SketchFeature['operation'],
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  zTop: number,
+  zBottom: number,
+): SketchFeature {
+  return {
+    id,
+    name,
+    kind: 'rect',
+    operation,
     visible: true,
     locked: false,
     folderId: null,
     sketch: {
-      profile: rectProfile(0, 0, span, span),
+      profile: rectProfile(x, y, w, h),
       origin: { x: 0, y: 0 },
       orientationAngle: 0,
       constraints: [],
       dimensions: [],
     },
-    z_top: stockTopZ,
-    z_bottom: 0,
+    z_top: zTop,
+    z_bottom: zBottom,
     authoringFace: 'top',
+  }
+}
+
+function makeModelProject(
+  stlDataUrl: string,
+  span: number,
+  stockTopZ: number,
+  tool: Tool,
+  options: {
+    extraFeatures?: SketchFeature[]
+    modelRect?: readonly [number, number, number, number]
+    modelTopZ?: number
+    projectName?: string
+  } = {},
+): { project: Project; modelId: string } {
+  const [mx, my, mw, mh] = options.modelRect ?? [0, 0, span, span]
+  const modelFeature: SketchFeature = {
+    ...makeRectFeature('model-1', 'ReliefModel', 'model', mx, my, mw, mh, options.modelTopZ ?? stockTopZ, 0),
+    kind: 'stl',
     stl: {
       format: 'stl',
       fileData: stlDataUrl,
       scale: 1,
       axisSwap: 'none',
       silhouettePaths: [[
-        { x: 0, y: 0 },
-        { x: span, y: 0 },
-        { x: span, y: span },
-        { x: 0, y: span },
+        { x: mx, y: my },
+        { x: mx + mw, y: my },
+        { x: mx + mw, y: my + mh },
+        { x: mx, y: my + mh },
       ]],
     },
   }
-  const base = newProject('tapered-ball-test', 'mm')
+  const base = newProject(options.projectName ?? 'tapered-ball-test', 'mm')
   const withFeatures = {
     ...projectWithFeatures(
       {
@@ -215,11 +238,23 @@ function makeModelProject(
         },
         tools: [tool],
       },
-      [...extraFeatures, modelFeature],
+      [...(options.extraFeatures ?? []), modelFeature],
     ),
     tools: [tool],
   }
   return { project: withFeatures, modelId: 'model-1' }
+}
+
+function makeRetainedWallProject(stl: string, tool: Tool, projectName = 'retained-tapered'): { project: Project; modelId: string } {
+  return makeModelProject(stl, 30, 10, tool, {
+    projectName,
+    modelRect: [7, 7, 16, 16],
+    modelTopZ: 5,
+    extraFeatures: [
+      makeRectFeature('plate', 'Plate', 'add', 0, 0, 30, 30, 10, 0),
+      makeRectFeature('pocket', 'Pocket', 'subtract', 5, 5, 20, 20, 10, 0),
+    ],
+  })
 }
 
 function makeFinishOp(
@@ -424,71 +459,12 @@ test('Parallel, Constant Scallop, and Waterline protect sub-cell sharp ridges', 
 })
 
 test('Retained 2.5D pocket walls enforce taperedBallReach clearance (#773)', () => {
-  const span = 30
   const stl = steepWallMesaStl(16, 0, 5, 3, 0, 7, 7)
   const tool = makeTaperedBallTool(6.35, 0.79375, 5, 25)
   const profile = taperedBallGeometry(tool)!
 
   // Base plate covers 0..30 at Z=0..10; pocket subtract opens [5, 25] x [5, 25] at Z=0..10.
-  const plate: SketchFeature = {
-    id: 'plate',
-    name: 'Plate',
-    kind: 'rect',
-    operation: 'add',
-    visible: true,
-    locked: false,
-    folderId: null,
-    sketch: { profile: rectProfile(0, 0, span, span), origin: { x: 0, y: 0 }, orientationAngle: 0, constraints: [], dimensions: [] },
-    z_top: 10,
-    z_bottom: 0,
-    authoringFace: 'top',
-  }
-  const pocket: SketchFeature = {
-    id: 'pocket',
-    name: 'Pocket',
-    kind: 'rect',
-    operation: 'subtract',
-    visible: true,
-    locked: false,
-    folderId: null,
-    sketch: { profile: rectProfile(5, 5, 20, 20), origin: { x: 0, y: 0 }, orientationAngle: 0, constraints: [], dimensions: [] },
-    z_top: 10,
-    z_bottom: 0,
-    authoringFace: 'top',
-  }
-  const model: SketchFeature = {
-    id: 'model-1',
-    name: 'ReliefModel',
-    kind: 'stl',
-    operation: 'model',
-    visible: true,
-    locked: false,
-    folderId: null,
-    sketch: { profile: rectProfile(7, 7, 16, 16), origin: { x: 0, y: 0 }, orientationAngle: 0, constraints: [], dimensions: [] },
-    z_top: 5,
-    z_bottom: 0,
-    authoringFace: 'top',
-    stl: {
-      format: 'stl',
-      fileData: stl,
-      scale: 1,
-      axisSwap: 'none',
-      silhouettePaths: [[
-        { x: 7, y: 7 },
-        { x: 23, y: 7 },
-        { x: 23, y: 23 },
-        { x: 7, y: 23 },
-      ]],
-    },
-  }
-  const base = newProject('retained-tapered', 'mm')
-  const project = {
-    ...projectWithFeatures(
-      { ...base, stock: { ...base.stock, profile: rectProfile(0, 0, span, span), thickness: 10 }, tools: [tool] },
-      [plate, pocket, model],
-    ),
-    tools: [tool],
-  }
+  const { project } = makeRetainedWallProject(stl, tool)
 
   for (const pattern of ['parallel', 'constant_scallop', 'waterline'] as const) {
     const op = makeFinishOp(project, 'model-1', pattern, { stepdown: 1.0 })
@@ -792,50 +768,9 @@ test('4,000-point sampled 3D solid oracle parity (< 1e-4) across exactCutterSupp
       )
     }
 
-    const extraFeatures: SketchFeature[] = scenario.retained
-      ? [
-          {
-            id: 'plate', name: 'Plate', kind: 'rect', operation: 'add', visible: true, locked: false, folderId: null,
-            sketch: { profile: rectProfile(0, 0, 30, 30), origin: { x: 0, y: 0 }, orientationAngle: 0, constraints: [], dimensions: [] },
-            z_top: 10, z_bottom: 0, authoringFace: 'top',
-          },
-          {
-            id: 'pocket', name: 'Pocket', kind: 'rect', operation: 'subtract', visible: true, locked: false, folderId: null,
-            sketch: { profile: rectProfile(5, 5, 20, 20), origin: { x: 0, y: 0 }, orientationAngle: 0, constraints: [], dimensions: [] },
-            z_top: 10, z_bottom: 0, authoringFace: 'top',
-          },
-        ]
-      : []
-
-    const modelFeature: SketchFeature = {
-      id: 'model-1', name: 'ReliefModel', kind: 'stl', operation: 'model', visible: true, locked: false, folderId: null,
-      sketch: {
-        profile: scenario.retained ? rectProfile(7, 7, 16, 16) : rectProfile(0, 0, scenario.span, scenario.span),
-        origin: { x: 0, y: 0 }, orientationAngle: 0, constraints: [], dimensions: [],
-      },
-      z_top: scenario.retained ? 5 : scenario.stockTopZ,
-      z_bottom: 0,
-      authoringFace: 'top',
-      stl: {
-        format: 'stl',
-        fileData: scenario.stl,
-        scale: 1,
-        axisSwap: 'none',
-        silhouettePaths: [
-          scenario.retained
-            ? [{ x: 7, y: 7 }, { x: 23, y: 7 }, { x: 23, y: 23 }, { x: 7, y: 23 }]
-            : [{ x: 0, y: 0 }, { x: scenario.span, y: 0 }, { x: scenario.span, y: scenario.span }, { x: 0, y: scenario.span }],
-        ],
-      },
-    }
-    const base = newProject('oracle-4000', 'mm')
-    const project: Project = {
-      ...projectWithFeatures(
-        { ...base, stock: { ...base.stock, profile: rectProfile(0, 0, scenario.span, scenario.span), thickness: scenario.stockTopZ }, tools: [tool] },
-        [...extraFeatures, modelFeature],
-      ),
-      tools: [tool],
-    }
+    const { project } = scenario.retained
+      ? makeRetainedWallProject(scenario.stl, tool, 'oracle-4000')
+      : makeModelProject(scenario.stl, scenario.span, scenario.stockTopZ, tool, { projectName: 'oracle-4000' })
 
     for (const pattern of ['parallel', 'constant_scallop', 'waterline'] as const) {
       const op = makeFinishOp(project, 'model-1', pattern, { stepdown: scenario.stepdown })

@@ -243,23 +243,24 @@ function makeFlatHeightMap(minX: number, minY: number, width: number, height: nu
   const seg0: ToolpathPoint[] = [{ x: 0, y: 0, z: 0 }, { x: 4, y: 0, z: 0 }]
   const seg1: ToolpathPoint[] = [{ x: 0, y: 2, z: 0 }, { x: 4, y: 2, z: 0 }]
 
-  // 5a: Surface crest at z = 3 (< safeZ = 10) between seg0 and seg1 -> liftedLink routes over crest without retract
-  const crestLifted = buildLiftedLink({
-    surfaceTipZ: (_x, y) => (y > 0.2 && y < 1.8 ? 3.0 : 0.0),
-    spacing: 0.25,
-    linkInside: () => true,
-    retainedCheck: null,
-    safeZ: 10,
-    maxDistance: 5,
-  })
-  const crestRes = optimizeSurfaceLinks({
+  const runLiftedObstacle = (surfaceTipZ: (x: number, y: number) => number) => optimizeSurfaceLinks({
     segments: [seg0, seg1],
     maxStepover: 1,
     maxLinkDistance: 5,
     safeZ: 10,
-    liftedLink: crestLifted,
+    liftedLink: buildLiftedLink({
+      surfaceTipZ,
+      spacing: 0.25,
+      linkInside: () => true,
+      retainedCheck: null,
+      safeZ: 10,
+      maxDistance: 5,
+    }),
     straightLinkCheck: () => false,
   })
+
+  // 5a: Surface crest at z = 3 (< safeZ = 10) between seg0 and seg1 -> liftedLink routes over crest without retract
+  const crestRes = runLiftedObstacle((_x, y) => (y > 0.2 && y < 1.8 ? 3.0 : 0.0))
   assert.equal(crestRes.stats.liftedLinkCount, 1)
   assert.equal(crestRes.stats.retractCount, 0)
   const liftedMoves = crestRes.moves.filter((m) => m.source === LIFTED_LINK_SOURCE)
@@ -268,22 +269,7 @@ function makeFlatHeightMap(minX: number, minY: number, width: number, height: nu
   assertMoveChainContinuous(crestRes.moves)
 
   // 5b: Wall obstacle exceeding safeZ (z = 12 >= safeZ = 10) -> liftedLink returns null, falls back to Safe-Z retract
-  const wallLifted = buildLiftedLink({
-    surfaceTipZ: (_x, y) => (y > 0.5 && y < 1.5 ? 12.0 : 0.0),
-    spacing: 0.25,
-    linkInside: () => true,
-    retainedCheck: null,
-    safeZ: 10,
-    maxDistance: 5,
-  })
-  const wallRes = optimizeSurfaceLinks({
-    segments: [seg0, seg1],
-    maxStepover: 1,
-    maxLinkDistance: 5,
-    safeZ: 10,
-    liftedLink: wallLifted,
-    straightLinkCheck: () => false,
-  })
+  const wallRes = runLiftedObstacle((_x, y) => (y > 0.5 && y < 1.5 ? 12.0 : 0.0))
   assert.equal(wallRes.stats.liftedLinkCount, 0)
   assert.equal(wallRes.stats.straightLinkCount, 0)
   assert.equal(wallRes.stats.retractCount, 1)

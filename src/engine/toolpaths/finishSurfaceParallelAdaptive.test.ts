@@ -203,6 +203,44 @@ function makeReplayItem(
   }
 }
 
+function makeUniformWorstOp(operation: Operation, id: string): Operation {
+  // Uniform baseline sized to satisfy h_target on the 75-degree wall: s_worst = s_flat * cos(75 deg)
+  const sWorst = scallopHeightToSpacing(BALL_RADIUS, H_TARGET)! * Math.cos((75 * Math.PI) / 180)
+  return { ...operation, id, stepover: sWorst / BALL_DIAMETER, finishScallopHeight: undefined }
+}
+
+function assertMoveStepoverRatioValid(moves: readonly ToolpathMove[], ratioBuf: Uint8Array | undefined, label: string): Set<number> {
+  assert(ratioBuf !== undefined, `${label} must populate ballContactTelemetry.moveStepoverRatio`)
+  assert.equal(ratioBuf.length, moves.length, `${label} moveStepoverRatio length must match moves.length`)
+  const distinctCutValues = new Set<number>()
+  for (let i = 0; i < moves.length; i += 1) {
+    const m = moves[i]
+    if (m.kind === 'rapid' || m.kind === 'plunge') {
+      assert.equal(ratioBuf[i], RAPID_CONTACT_SENTINEL, `non-cut move ${i} must use RAPID_CONTACT_SENTINEL`)
+    } else {
+      assert(ratioBuf[i] < RAPID_CONTACT_SENTINEL, `cut move ${i} must have stepover ratio in 0..254`)
+      distinctCutValues.add(ratioBuf[i])
+    }
+  }
+  return distinctCutValues
+}
+
+async function verifyAdaptiveResult(
+  project: Project, operation: Operation, tool: Tool, moves: ToolpathMove[],
+  label: string, detailCells = 320, checkUnintendedLeftover = true,
+): Promise<Awaited<ReturnType<typeof verifyAgainstModel>>> {
+  const verified = await verifyAgainstModel({
+    project: { ...project, operations: [operation] }, setup: project.setups[0],
+    items: [makeReplayItem(project, operation, tool, moves)], detailCells,
+  })
+  assert.equal(verified.status, 'verified', `verifyAgainstModel must verify ${label}`)
+  assert.equal(verified.summary.gougeCells, 0, `expected 0 gougeCells on ${label}, got ${verified.summary.gougeCells}`)
+  if (checkUnintendedLeftover) {
+    assert.equal(verified.summary.unintendedLeftoverCells, 0, `expected 0 unintendedLeftoverCells on ${label}, got ${verified.summary.unintendedLeftoverCells}`)
+  }
+  return verified
+}
+
 test('legacy byte-identity: omitted or zero finishScallopHeight is 100% byte-identical regardless of adaptive style', () => {
   const { project, operation } = makeReliefFixture()
   const opUndefined: Operation = {
@@ -236,16 +274,7 @@ test('legacy byte-identity: omitted or zero finishScallopHeight is 100% byte-ide
 test('local_infill achieves >= 35% cut-length reduction, cusp <= 1.10 * h_target, 0 gouges, and lights up moveStepoverRatio', async () => {
   const { project, operation, tool } = makeReliefFixture()
 
-  // Uniform baseline sized to satisfy h_target on the 75-degree wall:
-  // s_worst = s_flat * cos(75 deg)
-  const sFlat = scallopHeightToSpacing(BALL_RADIUS, H_TARGET)!
-  const sWorst = sFlat * Math.cos((75 * Math.PI) / 180)
-  const opUniformWorst: Operation = {
-    ...operation,
-    id: 'op-uniform-worst',
-    stepover: sWorst / BALL_DIAMETER,
-    finishScallopHeight: undefined,
-  }
+  const opUniformWorst = makeUniformWorstOp(operation, 'op-uniform-worst')
   const opLocalInfill: Operation = {
     ...operation,
     id: 'op-local-infill',
@@ -269,19 +298,11 @@ test('local_infill achieves >= 35% cut-length reduction, cusp <= 1.10 * h_target
   )
 
   // Verify moveStepoverRatio populated and spans multiple values (bowl vs wall)
-  const ratioBuf = localRes.ballContactTelemetry?.moveStepoverRatio
-  assert(ratioBuf !== undefined, 'local_infill must populate ballContactTelemetry.moveStepoverRatio')
-  assert.equal(ratioBuf.length, localRes.moves.length, 'moveStepoverRatio length must match moves.length')
-  const distinctCutValues = new Set<number>()
-  for (let i = 0; i < localRes.moves.length; i += 1) {
-    const m = localRes.moves[i]
-    if (m.kind === 'rapid' || m.kind === 'plunge') {
-      assert.equal(ratioBuf[i], RAPID_CONTACT_SENTINEL, `non-cut move ${i} must use RAPID_CONTACT_SENTINEL`)
-    } else {
-      assert(ratioBuf[i] < RAPID_CONTACT_SENTINEL, `cut move ${i} must have stepover ratio in 0..254`)
-      distinctCutValues.add(ratioBuf[i])
-    }
-  }
+  const distinctCutValues = assertMoveStepoverRatioValid(
+    localRes.moves,
+    localRes.ballContactTelemetry?.moveStepoverRatio,
+    'local_infill',
+  )
   assert(
     distinctCutValues.size >= 2,
     `expected varied moveStepoverRatio across Bowl/Flat/Ridge/Wall, got ${distinctCutValues.size} distinct value(s)`,
@@ -289,14 +310,7 @@ test('local_infill achieves >= 35% cut-length reduction, cusp <= 1.10 * h_target
 
   // Replay through replayItemsIntoGrid() + modelDeviation.ts
   const item = makeReplayItem(project, opLocalInfill, tool, localRes.moves)
-  const verified = await verifyAgainstModel({
-    project: { ...project, operations: [opLocalInfill] },
-    setup: project.setups[0],
-    items: [item],
-    detailCells: 320,
-  })
-  assert.equal(verified.status, 'verified', 'verifyAgainstModel must verify local_infill')
-  assert.equal(verified.summary.gougeCells, 0, `expected 0 gougeCells, got ${verified.summary.gougeCells}`)
+  const verified = await verifyAdaptiveResult(project, opLocalInfill, tool, localRes.moves, 'local_infill', 320, false)
 
   // Direct replayItemsIntoGrid() + classifyModelDeviation cusp oracle check (interior away from outer skirt edges)
   const module = await getManifoldModule()
@@ -349,14 +363,7 @@ test('local_infill achieves >= 35% cut-length reduction, cusp <= 1.10 * h_target
 test('variable_pitch emits 0 mid-scanline retract/plunge hops across unmasked rows while reducing pass count', async () => {
   const { project, operation, tool } = makeReliefFixture()
 
-  const sFlat = scallopHeightToSpacing(BALL_RADIUS, H_TARGET)!
-  const sWorst = sFlat * Math.cos((75 * Math.PI) / 180)
-  const opUniformWorst: Operation = {
-    ...operation,
-    id: 'op-uniform-worst-vp',
-    stepover: sWorst / BALL_DIAMETER,
-    finishScallopHeight: undefined,
-  }
+  const opUniformWorst = makeUniformWorstOp(operation, 'op-uniform-worst-vp')
   const opVariablePitch: Operation = {
     ...operation,
     id: 'op-variable-pitch',
@@ -384,23 +391,8 @@ test('variable_pitch emits 0 mid-scanline retract/plunge hops across unmasked ro
   assert.equal(vpRes.moves[0]?.kind, 'rapid', 'first move must be opening positioning rapid')
   assert.equal(vpRes.moves[vpRes.moves.length - 1]?.kind, 'rapid', 'last move must be closing retract rapid')
 
-  const ratioBuf = vpRes.ballContactTelemetry?.moveStepoverRatio
-  assert(ratioBuf !== undefined, 'variable_pitch must populate ballContactTelemetry.moveStepoverRatio')
-  assert.equal(ratioBuf.length, vpRes.moves.length)
-
-  const verified = await verifyAgainstModel({
-    project: { ...project, operations: [opVariablePitch] },
-    setup: project.setups[0],
-    items: [makeReplayItem(project, opVariablePitch, tool, vpRes.moves)],
-    detailCells: 320,
-  })
-  assert.equal(verified.status, 'verified')
-  assert.equal(verified.summary.gougeCells, 0, `expected 0 gougeCells on variable_pitch, got ${verified.summary.gougeCells}`)
-  assert.equal(
-    verified.summary.unintendedLeftoverCells,
-    0,
-    `expected 0 unintendedLeftoverCells on variable_pitch, got ${verified.summary.unintendedLeftoverCells}`,
-  )
+  assertMoveStepoverRatioValid(vpRes.moves, vpRes.ballContactTelemetry?.moveStepoverRatio, 'variable_pitch')
+  await verifyAdaptiveResult(project, opVariablePitch, tool, vpRes.moves, 'variable_pitch')
 })
 
 test('computeOperationToolpath refreshes moveStepoverRatio after optimizeLinearMoves and honors precomputedCurvature', () => {
@@ -450,15 +442,7 @@ test('tapered_ball_endmill and rotated pocketAngle honor tipRadius bounds with z
   const projectTapered: Project = { ...project, operations: [opTapered] }
   const res = generateFinishSurfaceToolpath(projectTapered, opTapered)
   assert(res.moves.length > 0, 'tapered_ball_endmill adaptive parallel must emit moves')
-  assert(res.ballContactTelemetry?.moveStepoverRatio !== undefined, 'tapered_ball_endmill must populate moveStepoverRatio')
-  assert.equal(res.ballContactTelemetry.moveStepoverRatio.length, res.moves.length)
+  assertMoveStepoverRatioValid(res.moves, res.ballContactTelemetry?.moveStepoverRatio, 'tapered_ball_endmill')
 
-  const verified = await verifyAgainstModel({
-    project: projectTapered,
-    setup: projectTapered.setups[0],
-    items: [makeReplayItem(projectTapered, opTapered, tool, res.moves)],
-    detailCells: 280,
-  })
-  assert.equal(verified.status, 'verified')
-  assert.equal(verified.summary.gougeCells, 0, `expected 0 gougeCells on rotated tapered_ball_endmill, got ${verified.summary.gougeCells}`)
+  await verifyAdaptiveResult(projectTapered, opTapered, tool, res.moves, 'rotated tapered_ball_endmill', 280, false)
 })
