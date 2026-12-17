@@ -66,12 +66,6 @@ import type { MachineDefinition } from '../gcode/types'
 import { findOperationTool } from '../../toolPolicy'
 import { precedingSurfaceStockOperations, type SurfaceStockSourcePass } from './surfaceStockMap'
 import {
-  buildSurfaceCurvatureFieldAsync,
-  type SurfaceComputePoolOptions,
-  type SurfaceComputePoolStats,
-  type SurfaceComputeWorkerSource,
-} from './surfaceComputePool'
-import {
   probeSurfaceWebGL2Capabilities,
   runCurvatureShaderTiled,
   type CurvatureShaderRunOptions,
@@ -133,9 +127,8 @@ export interface ComputeOperationOptions {
 }
 
 export interface SurfaceCurvatureComputeInfo {
-  readonly backend: 'webgl2' | 'injected-evaluator' | 'pool-parallel' | 'pool-serial' | 'cpu-fallback'
+  readonly backend: 'webgl2' | 'injected-evaluator' | 'cpu-fallback'
   readonly field: SurfaceCurvatureField
-  readonly poolStats?: SurfaceComputePoolStats
 }
 
 /** The asynchronous entry's options: the synchronous ones plus the batch/compute seams. */
@@ -146,21 +139,11 @@ export interface ComputeOperationAsyncOptions extends ComputeOperationOptions {
    * with an `await` in the middle; a worker pool supplies its own (p-d2).
    */
   rotaryRunBatch?: RotaryBatchFactory
-  /**
-   * Optional `#675`-safe tile worker source for asynchronous curvature field
-   * pre-computation on `finish_surface` operations (S4b).
-   */
-  surfaceComputeSource?: SurfaceComputeWorkerSource
-  /** Optional pool tuning for `surfaceComputePool` (S4b Tier 2). */
-  surfacePoolOptions?: SurfaceComputePoolOptions & {
-    readonly tileSize?: number
-    readonly haloOverride?: number
-  }
   /** Optional `OffscreenCanvas` WebGL2 shader options (S4b Tier 1). */
   surfaceShaderOptions?: CurvatureShaderRunOptions
   /**
    * Set `false` to bypass Tier 1 `OffscreenCanvas` WebGL2 probing and evaluate
-   * Tier 2 (`surfaceComputeSource`) or Tier 3 CPU directly.
+   * CPU directly.
    */
   surfaceUseWebGL2?: boolean
   /** Optional diagnostic callback reporting which curvature tier executed. */
@@ -492,23 +475,7 @@ async function precomputeFinishSurfaceCurvatureAsync(
     }
   }
 
-  // Tier 2: Bounded #675-safe tile worker pool when a worker source is supplied.
-  if (options.surfaceComputeSource !== undefined) {
-    const { field, stats } = await buildSurfaceCurvatureFieldAsync(
-      grid,
-      effectiveTipRadius,
-      options.surfaceComputeSource,
-      options.surfacePoolOptions,
-    )
-    options.onSurfaceCurvatureComputed?.({
-      backend: stats.mode === 'parallel' ? 'pool-parallel' : 'pool-serial',
-      field,
-      poolStats: stats,
-    })
-    return field
-  }
-
-  // Tier 3: Synchronous CPU fallback (`buildSurfaceCurvatureField`).
+  // Synchronous CPU fallback (`buildSurfaceCurvatureField`).
   const field = buildSurfaceCurvatureField(grid, effectiveTipRadius)
   options.onSurfaceCurvatureComputed?.({
     backend: 'cpu-fallback',
@@ -523,9 +490,9 @@ async function precomputeFinishSurfaceCurvatureAsync(
  *
  * Rotary kinds dispatch angle sampling through `options.rotaryRunBatch`.
  * `finish_surface` operations pre-compute their `SurfaceCurvatureField` via
- * Tier 1 (`OffscreenCanvas` WebGL2) -> Tier 2 (`surfaceComputePool`) ->
- * Tier 3 (`buildSurfaceCurvatureField`) and pass it to the pure synchronous
- * core. Every other kind stays on the synchronous path untouched.
+ * Tier 1 (`OffscreenCanvas` WebGL2) -> CPU fallback (`buildSurfaceCurvatureField`)
+ * and pass it to the pure synchronous core. Every other kind stays on the
+ * synchronous path untouched.
  */
 export async function computeOperationToolpathAsync(
   project: Project,
