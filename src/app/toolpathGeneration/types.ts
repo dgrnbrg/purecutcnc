@@ -124,3 +124,25 @@ export interface GenerationStatusSnapshot {
 }
 
 export type ExecutorKind = 'inline' | 'worker'
+
+export interface LanPeerEndpoint {
+  readonly id: string
+  readonly name: string
+  readonly url: string
+  readonly token: string
+}
+
+export type LanPeerTelemetryTransport = 'ws' | 'webrtc'
+export type LanPeerTelemetryStatus = 'connected' | 'connecting' | 'disconnected' | 'error'
+
+export interface LanPeerTelemetryReport {
+  readonly peerId: string
+  readonly label: string
+  readonly transport: LanPeerTelemetryTransport
+  readonly status: LanPeerTelemetryStatus
+  readonly cores: number
+  readonly rttMs: number
+  readonly meshBlobHits: number
+  readonly meshBytesSaved: number
+  readonly error?: string
+}

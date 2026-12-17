@@ -33,7 +33,13 @@
 import type { Operation, Project } from '../../types/project'
 import type { ToolpathResult } from '../../engine/toolpaths'
 import { isPackedMoves, type TransportedResult } from './moveTransport'
-import type { GenerationFailure, GenerationStage, RequestIdentity } from './types'
+import type {
+  GenerationFailure,
+  GenerationStage,
+  LanPeerEndpoint,
+  LanPeerTelemetryReport,
+  RequestIdentity,
+} from './types'
 
 /**
  * Bumped whenever a message shape changes. The handshake compares it, so a
@@ -173,6 +179,11 @@ export interface RotaryCancelledMessage {
   identity: RequestIdentity
 }
 
+export interface LanTelemetryMessage {
+  kind: 'lanTelemetry'
+  peers: readonly LanPeerTelemetryReport[]
+}
+
 export type WorkerToMain =
   | ReadyMessage
   | SnapshotReadyMessage
@@ -182,6 +193,7 @@ export type WorkerToMain =
   | RotaryWorkerRequestMessage
   | RotaryReleaseMessage
   | RotaryCancelledMessage
+  | LanTelemetryMessage
 
 // ── Main → worker ────────────────────────────────────────────────────
 
@@ -218,6 +230,7 @@ export interface GenerateMessage {
    * more workers than the machine can hold.
    */
   rotary?: { availableParallelism?: number }
+  readonly lanPeers?: readonly LanPeerEndpoint[]
 }
 
 /**
@@ -235,7 +248,26 @@ export interface RotaryWorkerFailedMessage {
   message: string
 }
 
-export type MainToWorker = LoadSnapshotMessage | GenerateMessage | RotaryWorkerFailedMessage
+export interface LanRtcPeerMessage {
+  kind: 'lanRtcPeer'
+  peerId: string
+  label: string
+  cores: number
+  benchmarkScore?: number
+  port: MessagePort
+}
+
+export interface LanRtcReleaseMessage {
+  kind: 'lanRtcRelease'
+  peerId: string
+}
+
+export type MainToWorker =
+  | LoadSnapshotMessage
+  | GenerateMessage
+  | RotaryWorkerFailedMessage
+  | LanRtcPeerMessage
+  | LanRtcReleaseMessage
 
 // ── Validation ───────────────────────────────────────────────────────
 
@@ -293,6 +325,22 @@ export function isTransportedResultShape(value: unknown): value is TransportedRe
     && (value.bounds === null || isRecord(value.bounds))
 }
 
+function isLanPeerTelemetryReport(value: unknown): value is LanPeerTelemetryReport {
+  if (!isRecord(value)) return false
+  return typeof value.peerId === 'string'
+    && typeof value.label === 'string'
+    && (value.transport === 'ws' || value.transport === 'webrtc')
+    && (value.status === 'connected'
+      || value.status === 'connecting'
+      || value.status === 'disconnected'
+      || value.status === 'error')
+    && isFiniteNumber(value.cores)
+    && isFiniteNumber(value.rttMs)
+    && isFiniteNumber(value.meshBlobHits)
+    && isFiniteNumber(value.meshBytesSaved)
+    && (value.error === undefined || typeof value.error === 'string')
+}
+
 export function isWorkerToMain(value: unknown): value is WorkerToMain {
   if (!isRecord(value)) return false
   switch (value.kind) {
@@ -323,6 +371,8 @@ export function isWorkerToMain(value: unknown): value is WorkerToMain {
       return isFiniteNumber(value.slot)
     case 'rotaryCancelled':
       return isRequestIdentity(value.identity)
+    case 'lanTelemetry':
+      return Array.isArray(value.peers) && value.peers.every(isLanPeerTelemetryReport)
     default:
       return false
   }
@@ -347,6 +397,20 @@ export function isMainToWorker(value: unknown): value is MainToWorker {
         && Array.isArray((value.project as Partial<Project>).operations)
     case 'generate': {
       if (!isRequestIdentity(value.identity)) return false
+      if (value.lanPeers !== undefined) {
+        if (!Array.isArray(value.lanPeers)) return false
+        for (const peer of value.lanPeers) {
+          if (
+            !isRecord(peer)
+            || typeof peer.id !== 'string'
+            || typeof peer.name !== 'string'
+            || typeof peer.url !== 'string'
+            || typeof peer.token !== 'string'
+          ) {
+            return false
+          }
+        }
+      }
       if (value.rotary === undefined) return true
       if (!isRecord(value.rotary)) return false
       return value.rotary.availableParallelism === undefined
@@ -354,6 +418,15 @@ export function isMainToWorker(value: unknown): value is MainToWorker {
     }
     case 'rotaryWorkerFailed':
       return isFiniteNumber(value.slot) && typeof value.message === 'string'
+    case 'lanRtcPeer':
+      return typeof value.peerId === 'string'
+        && typeof value.label === 'string'
+        && isFiniteNumber(value.cores)
+        && (value.benchmarkScore === undefined || (isFiniteNumber(value.benchmarkScore) && value.benchmarkScore > 0))
+        && isRecord(value.port)
+        && typeof (value.port as { postMessage?: unknown }).postMessage === 'function'
+    case 'lanRtcRelease':
+      return typeof value.peerId === 'string'
     default:
       return false
   }
