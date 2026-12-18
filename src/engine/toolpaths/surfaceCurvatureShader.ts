@@ -41,6 +41,9 @@ export const DEFAULT_SHADER_TILE_SIZE = 512
 export const MIN_WEBGL2_TEXTURE_SIZE = 2048
 export const SHADER_EMPTY_CELL_SENTINEL = -1e38
 
+const SOFTWARE_RENDERER_RE =
+  /swiftshader|llvmpipe|microsoft basic render driver|basic render driver|software rasterizer|softpipe/i
+
 export interface WebGL2ProbeResult {
   readonly available: boolean
   readonly maxTextureSize: number
@@ -50,7 +53,29 @@ export interface WebGL2ProbeResult {
 export interface OffscreenCanvasLike {
   width: number
   height: number
-  getContext(contextId: 'webgl2'): WebGL2RenderingContext | null
+  getContext(contextId: 'webgl2', options?: WebGLContextAttributes): WebGL2RenderingContext | null
+}
+
+function isSoftwareWebGLRenderer(gl: WebGL2RenderingContext): boolean {
+  if (typeof globalThis === 'object' && (globalThis as Record<string, unknown>).__pcForceGpuCompute === true) {
+    return false
+  }
+  const debugInfo = gl.getExtension('WEBGL_debug_renderer_info') as
+    | { readonly UNMASKED_RENDERER_WEBGL: number }
+    | null
+  if (!debugInfo) return false
+  const renderer = gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL)
+  return typeof renderer === 'string' && SOFTWARE_RENDERER_RE.test(renderer)
+}
+
+function loseWebGLContext(gl: WebGL2RenderingContext | null): void {
+  if (!gl) return
+  try {
+    const ext = gl.getExtension('WEBGL_lose_context') as { loseContext?: () => void } | null
+    ext?.loseContext?.()
+  } catch {
+    // Best-effort context release against #683 browser limits.
+  }
 }
 
 /**
@@ -78,23 +103,30 @@ export function probeSurfaceWebGL2Capabilities(
     }
   }
 
-  const gl = canvas.getContext('webgl2')
+  const gl = canvas.getContext('webgl2', { powerPreference: 'high-performance' })
   if (gl === null) {
     return { available: false, maxTextureSize: 0, reason: 'webgl2 context unavailable' }
   }
-  const floatExt = gl.getExtension('EXT_color_buffer_float')
-  if (floatExt === null) {
-    return { available: false, maxTextureSize: 0, reason: 'EXT_color_buffer_float unsupported' }
-  }
-  const maxTex = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE))
-  if (!Number.isFinite(maxTex) || maxTex < MIN_WEBGL2_TEXTURE_SIZE) {
-    return {
-      available: false,
-      maxTextureSize: Number.isFinite(maxTex) ? maxTex : 0,
-      reason: `MAX_TEXTURE_SIZE ${maxTex} < ${MIN_WEBGL2_TEXTURE_SIZE}`,
+  try {
+    if (isSoftwareWebGLRenderer(gl)) {
+      return { available: false, maxTextureSize: 0, reason: 'software WebGL2 renderer skipped' }
     }
+    const floatExt = gl.getExtension('EXT_color_buffer_float')
+    if (floatExt === null) {
+      return { available: false, maxTextureSize: 0, reason: 'EXT_color_buffer_float unsupported' }
+    }
+    const maxTex = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE))
+    if (!Number.isFinite(maxTex) || maxTex < MIN_WEBGL2_TEXTURE_SIZE) {
+      return {
+        available: false,
+        maxTextureSize: Number.isFinite(maxTex) ? maxTex : 0,
+        reason: `MAX_TEXTURE_SIZE ${maxTex} < ${MIN_WEBGL2_TEXTURE_SIZE}`,
+      }
+    }
+    return { available: true, maxTextureSize: maxTex }
+  } finally {
+    loseWebGLContext(gl)
   }
-  return { available: true, maxTextureSize: maxTex }
 }
 
 /**
@@ -581,20 +613,24 @@ export function runCurvatureShaderTiled(
   if (probe.available && width > 0 && height > 0) {
     const maxPadded = tileSize + 2 * halo
     if (maxPadded <= probe.maxTextureSize) {
+      let gl: WebGL2RenderingContext | null = null
       try {
         const canvas = options.createCanvas !== undefined
           ? options.createCanvas(maxPadded, maxPadded)
           : (new OffscreenCanvas(maxPadded, maxPadded) as unknown as OffscreenCanvasLike)
-        const gl = canvas.getContext('webgl2')
-        if (gl !== null && gl.getExtension('EXT_color_buffer_float') !== null) {
-          const programs = {
-            horiz: compileProgram(gl, FULLSCREEN_QUAD_VERTEX_SHADER, buildHorizBlurFragmentShader()),
-            vert: compileProgram(gl, FULLSCREEN_QUAD_VERTEX_SHADER, buildVertBlurFragmentShader()),
-            curv: compileProgram(gl, FULLSCREEN_QUAD_VERTEX_SHADER, buildCurvatureFragmentShader()),
-          }
-          const vao = gl.createVertexArray()
-          gl.bindVertexArray(vao)
+        gl = canvas.getContext('webgl2', { powerPreference: 'high-performance' })
+        if (gl !== null && !isSoftwareWebGLRenderer(gl) && gl.getExtension('EXT_color_buffer_float') !== null) {
+          let horiz: WebGLProgram | null = null
+          let vert: WebGLProgram | null = null
+          let curv: WebGLProgram | null = null
+          let vao: WebGLVertexArrayObject | null = null
           try {
+            horiz = compileProgram(gl, FULLSCREEN_QUAD_VERTEX_SHADER, buildHorizBlurFragmentShader())
+            vert = compileProgram(gl, FULLSCREEN_QUAD_VERTEX_SHADER, buildVertBlurFragmentShader())
+            curv = compileProgram(gl, FULLSCREEN_QUAD_VERTEX_SHADER, buildCurvatureFragmentShader())
+            const programs = { horiz, vert, curv }
+            vao = gl.createVertexArray()
+            gl.bindVertexArray(vao)
             const results: CurvatureTileResult[] = []
             for (const job of jobs) {
               const patch = extractPaddedCurvatureTile(grid, job, halo)
@@ -608,13 +644,15 @@ export function runCurvatureShaderTiled(
             }
           } finally {
             if (vao) gl.deleteVertexArray(vao)
-            gl.deleteProgram(programs.horiz)
-            gl.deleteProgram(programs.vert)
-            gl.deleteProgram(programs.curv)
+            if (horiz) gl.deleteProgram(horiz)
+            if (vert) gl.deleteProgram(vert)
+            if (curv) gl.deleteProgram(curv)
           }
         }
       } catch {
         // Any WebGL2 driver/FBO failure falls through transparently to CPU.
+      } finally {
+        loseWebGLContext(gl)
       }
     }
   }

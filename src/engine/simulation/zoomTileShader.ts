@@ -27,7 +27,12 @@ import * as THREE from 'three'
 import { sceneLightUniforms } from '../sceneLighting'
 import { DEPTH_DARKEN_GLSL, LIGHTING_GLSL } from './heightfieldShader'
 import { MOVE_TABLE_MAX_TOOLS } from './moveTable'
-import { MOVE_TABLE_TEXTURE_WIDTH, WINNER_CUT_GLSL } from './winnerShader'
+import {
+  FULLSCREEN_QUAD_VS_GLSL,
+  MOVE_CUT_UNPACK_GLSL,
+  MOVE_TABLE_LOOKUP_GLSL,
+  WINNER_CUT_GLSL,
+} from './winnerShader'
 
 /** Resolution along each axis of one GPU zoom tile (`256 × 256` texels). */
 export const ZOOM_TILE_RESOLUTION = 256
@@ -79,13 +84,6 @@ export const ZOOM_TILE_SCALAR_GLSL = /* glsl */ `
   }
 `
 
-const MOVE_TABLE_LOOKUP_GLSL = /* glsl */ `
-  vec4 zoomMoveTableTexel(int texel) {
-    int row = texel / ${MOVE_TABLE_TEXTURE_WIDTH};
-    return texelFetch(uMoveTable, ivec2(texel - row * ${MOVE_TABLE_TEXTURE_WIDTH}, row), 0);
-  }
-`
-
 /** Instanced per-move quad vertex shader for the WebGL2 FBO stamper. */
 export const ZOOM_TILE_STAMP_VERTEX_GLSL = /* glsl */ `#version 300 es
   precision highp float;
@@ -114,8 +112,8 @@ export const ZOOM_TILE_STAMP_VERTEX_GLSL = /* glsl */ `#version 300 es
       return;
     }
 
-    vec4 from = zoomMoveTableTexel(2 * moveIdx);
-    vec4 to = zoomMoveTableTexel(2 * moveIdx + 1);
+    vec4 from = moveTableTexel(2 * moveIdx);
+    vec4 to = moveTableTexel(2 * moveIdx + 1);
     vec4 tool = uMoveTools[clamp(int(from.w + 0.5), 0, ${MOVE_TABLE_MAX_TOOLS - 1})];
     float maxT = moveIdx == uMoveCurrent ? uMoveElapsed : 1.0;
 
@@ -142,6 +140,7 @@ export const ZOOM_TILE_STAMP_FRAGMENT_GLSL = /* glsl */ `#version 300 es
 
   uniform highp sampler2D uMoveTable;
   uniform vec4 uMoveTools[${MOVE_TABLE_MAX_TOOLS}];
+  uniform vec4 uMoveToolAux[${MOVE_TABLE_MAX_TOOLS}];
   uniform int uMoveCurrent;
   uniform float uMoveElapsed;
   uniform vec2 uTileOrigin;
@@ -158,6 +157,7 @@ export const ZOOM_TILE_STAMP_FRAGMENT_GLSL = /* glsl */ `#version 300 es
   ${MOVE_TABLE_LOOKUP_GLSL}
   ${ZOOM_TILE_SCALAR_GLSL}
   ${WINNER_CUT_GLSL}
+  ${MOVE_CUT_UNPACK_GLSL}
 
   void main() {
     if (vMoveIndex < 0 || vMoveIndex > uMoveCurrent) {
@@ -167,17 +167,12 @@ export const ZOOM_TILE_STAMP_FRAGMENT_GLSL = /* glsl */ `#version 300 es
     float px = zoomTileTexelWorldCoord(texel.x, uTileResolution, uTileOrigin.x, uTileActiveSize.x);
     float py = zoomTileTexelWorldCoord(texel.y, uTileResolution, uTileOrigin.y, uTileActiveSize.y);
 
-    vec4 from = zoomMoveTableTexel(2 * vMoveIndex);
-    vec4 to = zoomMoveTableTexel(2 * vMoveIndex + 1);
-    vec4 tool = uMoveTools[clamp(int(from.w + 0.5), 0, ${MOVE_TABLE_MAX_TOOLS - 1})];
-    float maxT = vMoveIndex == uMoveCurrent ? uMoveElapsed : 1.0;
-
-    float cut = winnerCutZ(
-      from.x, from.y, from.z,
-      to.x, to.y, to.z,
-      tool.x, tool.y, tool.z, tool.w,
-      px, py, uStockBottomZ, maxT
-    );
+    vec4 from;
+    vec4 to;
+    vec4 tool;
+    vec4 aux;
+    float maxT;
+    float cut = evalMoveCutAt(vMoveIndex, vec2(px, py), uStockBottomZ, from, to, tool, aux, maxT);
     if (!zoomTileShouldCut(cut, uStockTopZ)) {
       discard;
     }
@@ -188,15 +183,7 @@ export const ZOOM_TILE_STAMP_FRAGMENT_GLSL = /* glsl */ `#version 300 es
 `
 
 /** Fullscreen quad vertex shader used to seed the shared depth buffer on incremental stamps. */
-export const ZOOM_TILE_DEPTH_SEED_VERTEX_GLSL = /* glsl */ `#version 300 es
-  precision highp float;
-
-  in vec2 aCorner;
-
-  void main() {
-    gl_Position = vec4(aCorner * 2.0 - 1.0, 0.0, 1.0);
-  }
-`
+export const ZOOM_TILE_DEPTH_SEED_VERTEX_GLSL = FULLSCREEN_QUAD_VS_GLSL
 
 /** Restores `gl_FragDepth` from a resident tile's `R32F` height texture for incremental `GL_LESS` stamping. */
 export const ZOOM_TILE_DEPTH_SEED_FRAGMENT_GLSL = /* glsl */ `#version 300 es
@@ -265,6 +252,7 @@ const ZOOM_TILE_DISPLAY_FRAGMENT_GLSL = /* glsl */ `
   uniform highp usampler2D uTileWinner;
   uniform highp sampler2D uMoveTable;
   uniform vec4 uMoveTools[${MOVE_TABLE_MAX_TOOLS}];
+  uniform vec4 uMoveToolAux[${MOVE_TABLE_MAX_TOOLS}];
   uniform int uMoveCount;
   uniform int uMoveCurrent;
   uniform float uMoveElapsed;
@@ -289,21 +277,25 @@ const ZOOM_TILE_DISPLAY_FRAGMENT_GLSL = /* glsl */ `
   ${MOVE_TABLE_LOOKUP_GLSL}
 
   float zoomTileEntryCut(int entry, vec2 p, float bottom) {
-    vec4 from = zoomMoveTableTexel(2 * entry);
-    vec4 to = zoomMoveTableTexel(2 * entry + 1);
-    vec4 tool = uMoveTools[clamp(int(from.w + 0.5), 0, ${MOVE_TABLE_MAX_TOOLS - 1})];
+    vec4 from = moveTableTexel(2 * entry);
+    vec4 to = moveTableTexel(2 * entry + 1);
+    int slot = clamp(int(from.w + 0.5), 0, ${MOVE_TABLE_MAX_TOOLS - 1});
+    vec4 tool = uMoveTools[slot];
+    vec4 aux = uMoveToolAux[slot];
     float maxT = entry == uMoveCurrent ? uMoveElapsed : 1.0;
-    return winnerCutZ(from.x, from.y, from.z, to.x, to.y, to.z, tool.x, tool.y, tool.z, tool.w, p.x, p.y, bottom, maxT);
+    return winnerCutZAux(from.x, from.y, from.z, to.x, to.y, to.z, tool.x, tool.y, tool.z, tool.w, aux.x, aux.y, p.x, p.y, bottom, maxT);
   }
 
   vec2 zoomTileEntrySlope(int entry, vec2 p, float bottom) {
-    vec4 from = zoomMoveTableTexel(2 * entry);
-    vec4 to = zoomMoveTableTexel(2 * entry + 1);
-    vec4 tool = uMoveTools[clamp(int(from.w + 0.5), 0, ${MOVE_TABLE_MAX_TOOLS - 1})];
+    vec4 from = moveTableTexel(2 * entry);
+    vec4 to = moveTableTexel(2 * entry + 1);
+    int slot = clamp(int(from.w + 0.5), 0, ${MOVE_TABLE_MAX_TOOLS - 1});
+    vec4 tool = uMoveTools[slot];
+    vec4 aux = uMoveToolAux[slot];
     float maxT = entry == uMoveCurrent ? uMoveElapsed : 1.0;
     return vec2(
-      winnerCutSlope(from.x, from.y, from.z, to.x, to.y, to.z, tool.x, tool.y, tool.z, tool.w, p.x, p.y, bottom, maxT, true),
-      winnerCutSlope(from.x, from.y, from.z, to.x, to.y, to.z, tool.x, tool.y, tool.z, tool.w, p.x, p.y, bottom, maxT, false)
+      winnerCutSlopeAux(from.x, from.y, from.z, to.x, to.y, to.z, tool.x, tool.y, tool.z, tool.w, aux.x, aux.y, p.x, p.y, bottom, maxT, true),
+      winnerCutSlopeAux(from.x, from.y, from.z, to.x, to.y, to.z, tool.x, tool.y, tool.z, tool.w, aux.x, aux.y, p.x, p.y, bottom, maxT, false)
     );
   }
 
@@ -362,13 +354,13 @@ const ZOOM_TILE_DISPLAY_FRAGMENT_GLSL = /* glsl */ `
       }
       seen[seenCount] = entry;
       seenCount += 1;
-      float slot = zoomMoveTableTexel(2 * entry).w;
+      float slot = moveTableTexel(2 * entry).w;
       for (int step = -1; step <= 1; step += 1) {
         int candidate = entry + step;
         if (candidate < 0 || candidate >= uMoveCount || candidate > uMoveCurrent) {
           continue;
         }
-        if (step != 0 && zoomMoveTableTexel(2 * candidate).w != slot) {
+        if (step != 0 && moveTableTexel(2 * candidate).w != slot) {
           continue;
         }
         float cut = zoomTileEntryCut(candidate, p, bottom);
@@ -426,6 +418,7 @@ export interface ZoomTileDisplayMaterialUniforms {
   uTileWinner: THREE.IUniform<THREE.Texture | null>
   uMoveTable: THREE.IUniform<THREE.Texture | null>
   uMoveTools: THREE.IUniform<THREE.Vector4[]>
+  uMoveToolAux: THREE.IUniform<THREE.Vector4[]>
   uMoveCount: THREE.IUniform<number>
   uMoveCurrent: THREE.IUniform<number>
   uMoveElapsed: THREE.IUniform<number>
@@ -443,18 +436,22 @@ export function createZoomTileDisplayMaterial(params: {
   winnerTexture: THREE.Texture
   moveTableTexture: THREE.Texture
   moveTools: THREE.Vector4[]
+  moveToolAux?: THREE.Vector4[]
   moveCount: number
   stockColor: THREE.Color
   stockBottomZ: number
   stockTopZ: number
   skirtDepth: number
 }): THREE.ShaderMaterial {
+  const moveToolAux = params.moveToolAux
+    ?? Array.from({ length: MOVE_TABLE_MAX_TOOLS }, (_, i) => new THREE.Vector4(1e30, params.moveTools[i]?.y ?? 0, 0, 0))
   const uniforms: Record<string, THREE.IUniform> = {
     ...sceneLightUniforms,
     uTileHeight: { value: params.heightTexture },
     uTileWinner: { value: params.winnerTexture },
     uMoveTable: { value: params.moveTableTexture },
     uMoveTools: { value: params.moveTools },
+    uMoveToolAux: { value: moveToolAux },
     uMoveCount: { value: params.moveCount },
     uMoveCurrent: { value: params.moveCount },
     uMoveElapsed: { value: 1 },

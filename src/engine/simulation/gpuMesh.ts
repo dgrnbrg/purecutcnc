@@ -18,7 +18,27 @@ import * as THREE from 'three'
 import type { AroundFrame } from '../aroundFrame'
 import { cloneToNonShared, isSharedArrayBufferView } from '../computePool/sharedMemory'
 import { aroundBounds } from './aroundWrap'
+import {
+  canUseGpuSimulation,
+  createGpuPlaybackDriver,
+  createGpuReplaySession,
+  disposeCachedGpuReplayResources,
+  getCachedGpuReplayProgramCount,
+  type GpuReplayResourceCounts,
+  type GpuReplaySession,
+} from './gpuReplay'
+import { createSimulationGrid } from './grid'
 import type { DirtyRegion, SimulationGrid } from './types'
+
+export {
+  canUseGpuSimulation,
+  createGpuPlaybackDriver,
+  createGpuReplaySession,
+  disposeCachedGpuReplayResources,
+  getCachedGpuReplayProgramCount,
+}
+
+export const gpuTestCreateSimulationGrid = createSimulationGrid
 
 /**
  * Build a `DataTexture` backed by the grid's `topZ` Float32Array. The texture
@@ -166,46 +186,18 @@ export function copyDirtyRectToNonSharedStaging(
   const neededBytes = rowBytes * height
   const stagingBuf = acquireNonSharedStagingBytes(neededBytes)
 
-  if (data instanceof Float32Array) {
-    const components = Math.max(1, Math.round(data.length / totalCells))
-    const out = new Float32Array(stagingBuf, 0, width * height * components)
-    const rowStride = width * components
-    for (let r = 0; r < height; r += 1) {
-      const srcStart = ((rowMin + r) * cols + colMin) * components
-      out.set(data.subarray(srcStart, srcStart + rowStride), r * rowStride)
-    }
-    return { view: out, colMin, rowMin, width, height, bytesPerTexel }
-  }
-
-  if (data instanceof Uint8Array) {
-    const components = Math.max(1, Math.round(data.length / totalCells))
-    const out = new Uint8Array(stagingBuf, 0, width * height * components)
-    const rowStride = width * components
-    for (let r = 0; r < height; r += 1) {
-      const srcStart = ((rowMin + r) * cols + colMin) * components
-      out.set(data.subarray(srcStart, srcStart + rowStride), r * rowStride)
-    }
-    return { view: out, colMin, rowMin, width, height, bytesPerTexel }
-  }
-
-  if (data instanceof Uint32Array) {
-    const components = Math.max(1, Math.round(data.length / totalCells))
-    const out = new Uint32Array(stagingBuf, 0, width * height * components)
-    const rowStride = width * components
-    for (let r = 0; r < height; r += 1) {
-      const srcStart = ((rowMin + r) * cols + colMin) * components
-      out.set(data.subarray(srcStart, srcStart + rowStride), r * rowStride)
-    }
-    return { view: out, colMin, rowMin, width, height, bytesPerTexel }
-  }
-
   const srcBytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
   const outBytes = new Uint8Array(stagingBuf, 0, neededBytes)
   for (let r = 0; r < height; r += 1) {
     const srcStart = ((rowMin + r) * cols + colMin) * bytesPerTexel
     outBytes.set(srcBytes.subarray(srcStart, srcStart + rowBytes), r * rowBytes)
   }
-  return { view: outBytes, colMin, rowMin, width, height, bytesPerTexel }
+  const view: ArrayBufferView = data instanceof Float32Array
+    ? new Float32Array(stagingBuf, 0, neededBytes / Float32Array.BYTES_PER_ELEMENT)
+    : data instanceof Uint32Array
+      ? new Uint32Array(stagingBuf, 0, neededBytes / Uint32Array.BYTES_PER_ELEMENT)
+      : outBytes
+  return { view, colMin, rowMin, width, height, bytesPerTexel }
 }
 
 /**
@@ -266,4 +258,59 @@ export function uploadTextureRegion(
   }
   gl.bindTexture(gl.TEXTURE_2D, previousBinding)
   return true
+}
+
+export interface GpuBoundStockTextures {
+  readonly heightTexture: THREE.ExternalTexture
+  readonly outlineTexture: THREE.ExternalTexture | null
+  readonly winnerTexture: THREE.ExternalTexture | null
+  readonly moveTableTexture: THREE.ExternalTexture | null
+  dispose(): void
+}
+
+export function makeNearestExternalTexture(glTex: WebGLTexture, name: string): THREE.ExternalTexture {
+  const tex = new THREE.ExternalTexture(glTex)
+  tex.minFilter = THREE.NearestFilter
+  tex.magFilter = THREE.NearestFilter
+  tex.generateMipmaps = false
+  tex.name = name
+  return tex
+}
+
+export function disposeGpuBoundStockTextures(textures: GpuBoundStockTextures | null | undefined): void {
+  if (!textures) return
+  textures.heightTexture.dispose()
+  textures.outlineTexture?.dispose()
+  textures.winnerTexture?.dispose()
+  textures.moveTableTexture?.dispose()
+}
+
+export interface SimulationViewportDebugHooks {
+  readonly getRenderer: () => THREE.WebGLRenderer | null
+  readonly getStaticSession: () => GpuReplaySession | null
+  readonly getPlaybackSession: () => GpuReplaySession | null
+}
+
+export interface SimulationGpuDebugSnapshot {
+  readonly rendererTextures: number
+  readonly rendererGeometries: number
+  readonly staticResources: GpuReplayResourceCounts | null
+  readonly playbackResources: GpuReplayResourceCounts | null
+}
+
+let activeViewportDebugHooks: SimulationViewportDebugHooks | null = null
+
+export function registerSimulationViewportDebug(hooks: SimulationViewportDebugHooks | null): void {
+  activeViewportDebugHooks = hooks
+}
+
+export function getSimulationGpuDebugSnapshot(): SimulationGpuDebugSnapshot | null {
+  if (!activeViewportDebugHooks) return null
+  const renderer = activeViewportDebugHooks.getRenderer()
+  return {
+    rendererTextures: renderer ? renderer.info.memory.textures : 0,
+    rendererGeometries: renderer ? renderer.info.memory.geometries : 0,
+    staticResources: activeViewportDebugHooks.getStaticSession()?.getLiveResourceCounts() ?? null,
+    playbackResources: activeViewportDebugHooks.getPlaybackSession()?.getLiveResourceCounts() ?? null,
+  }
 }
