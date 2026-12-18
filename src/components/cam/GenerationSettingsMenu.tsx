@@ -42,6 +42,7 @@ import { usePortalPosition } from '../../hooks/usePortalPosition'
 import { useI18n } from '../../i18n/i18nContext'
 import { Icon } from '../Icon'
 import { useToolpathRendererStore } from '../../store/toolpathRendererStore'
+import { LanComputeDialog } from '../settings/LanComputeDialog'
 import { gearFlagged, rendererNotice } from './generationGearState'
 import type { GenerationStatusSnapshot } from '../../app/toolpathGeneration/types'
 
@@ -52,6 +53,7 @@ export interface GenerationSettingsMenuProps {
   onStop: () => void
   onResume: () => void
   onRetry: () => void
+  onOpenLanCompute?: () => void
 }
 
 export function GenerationSettingsMenu({
@@ -60,9 +62,11 @@ export function GenerationSettingsMenu({
   onStop,
   onResume,
   onRetry,
+  onOpenLanCompute,
 }: GenerationSettingsMenuProps) {
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
+  const [localLanOpen, setLocalLanOpen] = useState(false)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
   const menuId = useId()
@@ -222,6 +226,18 @@ export function GenerationSettingsMenu({
                 {t('appShell.generation.retry')}
               </button>
             )}
+            <button
+              className="cam-header-action"
+              type="button"
+              data-testid="lan-compute-menu-btn"
+              onClick={() => {
+                setOpen(false)
+                if (onOpenLanCompute) onOpenLanCompute()
+                else setLocalLanOpen(true)
+              }}
+            >
+              {t('lanCompute.menuAction')}
+            </button>
           </div>
 
           {/*
@@ -271,6 +287,9 @@ export function GenerationSettingsMenu({
           )}
         </div>,
         document.body,
+      )}
+      {!onOpenLanCompute && localLanOpen && (
+        <LanComputeDialog open={localLanOpen} onClose={() => setLocalLanOpen(false)} />
       )}
     </>
   )

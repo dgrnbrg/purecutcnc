@@ -75,6 +75,10 @@ export interface NestedWorkerTransport {
     kernel: ComputeKernel<TSetup, TJob, TResult>,
     options?: ComputePoolOptions,
   ): ComputePool<TSetup, TJob, TResult>
+  createLogicalPool?<TSetup, TJob, TResult>(
+    kernel: ComputeKernel<TSetup, TJob, TResult>,
+    options?: ComputePoolOptions,
+  ): ComputePool<TSetup, TJob, TResult>
   evictContext(): void
   stats(): NestedWorkerTransportStats
   probe(timeoutMs?: number): Promise<{ readonly ok: boolean; readonly detail: string }>
@@ -159,6 +163,22 @@ export function createNestedWorkerTransport(
       })
       poolsByKernel.set(kernel.kernelId, pool as ComputePool<unknown, unknown, unknown>)
       return pool
+    },
+
+    createLogicalPool<TSetup, TJob, TResult>(
+      kernel: ComputeKernel<TSetup, TJob, TResult>,
+      poolOptions?: ComputePoolOptions,
+    ): ComputePool<TSetup, TJob, TResult> {
+      const cappedMax = Math.max(
+        1,
+        Math.min(MAX_NESTED_COMPUTE_WORKERS, Math.floor(poolOptions?.maxWorkers ?? MAX_NESTED_COMPUTE_WORKERS)),
+      )
+      const logicalSource = supported ? mux.createLogicalSource(kernel) : null
+      return createComputePool(kernel, logicalSource, {
+        ...poolOptions,
+        maxWorkers: cappedMax,
+        maxBufferBytes: poolOptions?.maxBufferBytes ?? maxBudgetBytes,
+      })
     },
 
     evictContext() {

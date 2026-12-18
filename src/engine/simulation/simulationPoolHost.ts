@@ -64,6 +64,7 @@ interface SimulationMuxEntry {
 }
 
 let defaultSimulationWorkerSource: GenericComputeWorkerSource | null = null
+let defaultSimulationLanBridge: SimulationLanBatchBridge | null = null
 
 const simulationMuxCache = new WeakMap<GenericComputeWorkerSource, SimulationMuxEntry>()
 const activeMuxEntries = new Set<SimulationMuxEntry>()
@@ -200,6 +201,32 @@ export function getDefaultSimulationWorkerSource(): ComputeWorkerSource<unknown,
   return defaultSimulationWorkerSource
 }
 
+export interface SimulationLanBatchBridge {
+  hasActivePeers(): boolean
+  getRecommendedStripCount?(axisLength: number): number
+  runSimulationTiledBatch<TSetup, TJob, TResult>(
+    subKernelId: SimulationTiledSubKernelId,
+    subSetup: TSetup,
+    jobs: readonly ComputeJob<TJob>[],
+    options: {
+      readonly kernel: ComputeKernel<TSetup, TJob, TResult>
+      readonly localPool?: ComputePool<TSetup, TJob, TResult> | null
+      readonly localSource: GenericComputeWorkerSource | null
+      readonly poolOptions?: ComputePoolOptions
+      readonly contextKey?: string
+      readonly signal?: AbortSignal
+    },
+  ): Promise<readonly ComputeJobResult<TResult>[] | null>
+}
+
+export function setDefaultSimulationLanBridge(bridge: SimulationLanBatchBridge | null): void {
+  defaultSimulationLanBridge = bridge
+}
+
+export function getDefaultSimulationLanBridge(): SimulationLanBatchBridge | null {
+  return defaultSimulationLanBridge
+}
+
 function getOrCreateSimulationSubPool<TSetup, TJob, TResult>(
   source: GenericComputeWorkerSource,
   subKernel: ComputeKernel<TSetup, TJob, TResult>,
@@ -239,6 +266,7 @@ function getOrCreateSimulationSubPool<TSetup, TJob, TResult>(
 export interface SimulationBatchDispatchOptions {
   readonly contextKey?: string
   readonly signal?: AbortSignal
+  readonly lanBridge?: SimulationLanBatchBridge | null
 }
 
 export async function runSimulationTiledBatch<TSetup, TJob, TResult>(
@@ -252,6 +280,23 @@ export async function runSimulationTiledBatch<TSetup, TJob, TResult>(
   const subKernel = getRegisteredComputeKernel(subKernelId) as ComputeKernel<TSetup, TJob, TResult> | undefined
   if (!subKernel) {
     throw new Error(`simulation tiled batch: sub-kernel ${subKernelId} is not registered`)
+  }
+  const lanBridge = dispatchOptions.lanBridge !== undefined
+    ? dispatchOptions.lanBridge
+    : defaultSimulationLanBridge
+  if (lanBridge && lanBridge.hasActivePeers() && jobs.length >= 2) {
+    const localPool = source !== null ? getOrCreateSimulationSubPool(source, subKernel, poolOptions) : null
+    const routed = await lanBridge.runSimulationTiledBatch<TSetup, TJob, TResult>(subKernelId, subSetup, jobs, {
+      kernel: subKernel,
+      localPool,
+      localSource: source,
+      poolOptions,
+      contextKey: dispatchOptions.contextKey,
+      signal: dispatchOptions.signal,
+    })
+    if (routed !== null) {
+      return routed
+    }
   }
   const batchContext = {
     setup: subSetup,

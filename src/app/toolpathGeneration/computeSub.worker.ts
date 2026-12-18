@@ -30,6 +30,7 @@ import {
 } from '../../engine/computePool/subWorkerRunner'
 import { initMeshSimdWasm, isMeshSimdWasmReady } from '../../engine/meshSimdWasm'
 import { initClipper2Wasm, isClipper2WasmReady } from '../../engine/clipper2Wasm'
+import { registerAllSimulationKernels } from '../../engine/simulation/tiledReplay'
 import { registerAllSurfaceParallelKernels } from '../../engine/toolpaths/surfaceParallelKernels'
 import { clearWorkerGeometryCache } from '../../engine/toolpaths/workerGeometryCache'
 
@@ -45,6 +46,7 @@ export const COMPUTE_SUB_WORKER_ECHO_KERNEL_ID = 'compute-pool:echo'
 
 registerComputeKernel(createEchoComputeKernel(COMPUTE_SUB_WORKER_ECHO_KERNEL_ID))
 registerAllSurfaceParallelKernels()
+registerAllSimulationKernels()
 
 export function attachComputeSubWorker(
   scope: ComputeSubWorkerScope,

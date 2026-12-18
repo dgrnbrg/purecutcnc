@@ -75,6 +75,11 @@ import {
   type StripDeviationComponent,
 } from './tiledReplay'
 import {
+  getDefaultSimulationLanBridge,
+  setDefaultSimulationLanBridge,
+  type SimulationLanBatchBridge,
+} from './simulationPoolHost'
+import {
   classifyModelDeviationWindow,
   dilateCells,
   extractStripDeviationComponents,
@@ -240,8 +245,38 @@ export type ModelVerificationResult =
 export interface ModelVerifyTiledOptions {
   readonly stripCount?: number
   readonly workerSource?: ComputeWorkerSource<unknown, unknown, unknown> | null
+  readonly lanBridge?: SimulationLanBatchBridge | null
   readonly contextKey?: string
   readonly signal?: AbortSignal
+}
+
+async function withScopedLanTiledOptions<T>(
+  axisLength: number,
+  options: ModelVerifyTiledOptions,
+  fn: (resolvedOptions: ModelVerifyTiledOptions) => Promise<T>,
+): Promise<T> {
+  const explicitBridge = options.lanBridge
+  const activeBridge = explicitBridge !== undefined ? explicitBridge : getDefaultSimulationLanBridge()
+  const resolvedOptions: ModelVerifyTiledOptions =
+    activeBridge && activeBridge.hasActivePeers() && options.stripCount === undefined
+      ? {
+          ...options,
+          stripCount: activeBridge.getRecommendedStripCount
+            ? activeBridge.getRecommendedStripCount(axisLength)
+            : Math.max(1, Math.min(axisLength, 8)),
+        }
+      : options
+
+  if (explicitBridge === undefined) {
+    return await fn(resolvedOptions)
+  }
+  const previous = getDefaultSimulationLanBridge()
+  setDefaultSimulationLanBridge(explicitBridge)
+  try {
+    return await fn(resolvedOptions)
+  } finally {
+    setDefaultSimulationLanBridge(previous)
+  }
 }
 
 export interface VerifyAgainstModelInput {
@@ -318,10 +353,12 @@ export async function replayItemsWithRemovalAttributionTiled(
   options: ModelVerifyTiledOptions = {},
 ): Promise<RemovalAttribution> {
   assertCpuTopZAllocated(grid, 'replayItemsWithRemovalAttributionTiled')
-  const outcome = await tiledReplayItemsIntoGridAsync(grid, items, {
-    ...options,
-    trackAttribution: true,
-  })
+  const outcome = await withScopedLanTiledOptions(Math.max(grid.rows, grid.cols), options, (resolved) =>
+    tiledReplayItemsIntoGridAsync(grid, items, {
+      ...resolved,
+      trackAttribution: true,
+    }),
+  )
   if (!outcome || !outcome.lastItem) {
     return replayItemsWithRemovalAttribution(grid, items)
   }
@@ -708,9 +745,11 @@ export async function classifyModelDeviationTiled(
   const { topZ, cols, rows, cellSize, lat, vert } = parseClassifyInputs(
     simulated, target, allowances, tolerance, 'classifyModelDeviationTiled',
   )
-  return classifyModelDeviationTiledAsync(
-    cols, rows, cellSize, lat, vert, topZ, target,
-    allowances.radial, allowances.axial, intendedCeilings, options,
+  return withScopedLanTiledOptions(rows, options, (resolved) =>
+    classifyModelDeviationTiledAsync(
+      cols, rows, cellSize, lat, vert, topZ, target,
+      allowances.radial, allowances.axial, intendedCeilings, resolved,
+    ),
   )
 }
 
@@ -893,18 +932,20 @@ export async function modelDeviationRegionsTiled(
   options: ModelVerifyTiledOptions = {},
 ): Promise<ModelDeviationRegion[]> {
   assertCpuTopZAllocated(grid, 'modelDeviationRegionsTiled')
-  const stripResults = await extractDeviationStripComponentsAsync(
-    {
-      cols: grid.cols,
-      rows: grid.rows,
-      cellSize: grid.cellSize,
-      topZ: grid.topZ,
-      target,
-      cellClasses: classification.cellClasses,
-      deviation: classification.deviation,
-      cellOperation,
-    },
-    options,
+  const stripResults = await withScopedLanTiledOptions(grid.rows, options, (resolved) =>
+    extractDeviationStripComponentsAsync(
+      {
+        cols: grid.cols,
+        rows: grid.rows,
+        cellSize: grid.cellSize,
+        topZ: grid.topZ,
+        target,
+        cellClasses: classification.cellClasses,
+        deviation: classification.deviation,
+        cellOperation,
+      },
+      resolved,
+    ),
   )
   return mergeStripDeviationRegionsAtSeams(
     grid, target, classification.cellClasses, cellOperation, operationIds, stripResults, groupReach,
@@ -1159,89 +1200,101 @@ export async function verifyAgainstModel(input: VerifyAgainstModelInput): Promis
   const grid = createSimulationGrid(view.localProject, modelVerificationGridOptions(view.localProject, input.detailCells))
   const module = await getManifoldModule()
   const defaultSource = getDefaultSimulationWorkerSource()
-  const useTiled = input.tiled !== undefined || (defaultSource !== null && grid.cols * grid.rows >= 4096)
-  const baseTiledOptions: ModelVerifyTiledOptions = input.tiled ?? (defaultSource ? { workerSource: defaultSource } : {})
+  const defaultLanBridge = getDefaultSimulationLanBridge()
+  const activeLanBridge = input.tiled?.lanBridge !== undefined ? input.tiled.lanBridge : defaultLanBridge
+  const hasActiveLanBridge = activeLanBridge?.hasActivePeers() ?? false
+  const useTiled = input.tiled !== undefined || ((defaultSource !== null || hasActiveLanBridge) && grid.cols * grid.rows >= 4096)
+  const baseTiledOptions: ModelVerifyTiledOptions = input.tiled ?? {
+    ...(defaultSource ? { workerSource: defaultSource } : {}),
+    ...(defaultLanBridge ? { lanBridge: defaultLanBridge } : {}),
+  }
   const tiledOptions: ModelVerifyTiledOptions = input.signal
     ? { ...baseTiledOptions, signal: baseTiledOptions.signal ?? input.signal }
     : baseTiledOptions
 
-  const target = useTiled
-    ? await rasterModelTargetHeightsTiled(module, grid, project, setup, tiledOptions)
-    : rasterModelTargetHeights(module, grid, project, setup)
-  if (!target) return unverified('noModel', warnings, operationIds)
-  const flatBottomPasses = applyFlatBottomModelTarget(grid, target, view.localProject, view.face, operationIds)
+  const runStages = async (resolvedTiledOptions: ModelVerifyTiledOptions): Promise<ModelVerificationResult> => {
+    const target = useTiled
+      ? await rasterModelTargetHeightsTiled(module, grid, project, setup, resolvedTiledOptions)
+      : rasterModelTargetHeights(module, grid, project, setup)
+    if (!target) return unverified('noModel', warnings, operationIds)
+    const flatBottomPasses = applyFlatBottomModelTarget(grid, target, view.localProject, view.face, operationIds)
 
-  const localItems = items.map((item) => ({ ...item, toolpath: toolpathInSetupFrame(item.toolpath, view.frame) }))
-  const { lastItem } = useTiled
-    ? await replayItemsWithRemovalAttributionTiled(grid, localItems, tiledOptions)
-    : replayItemsWithRemovalAttribution(grid, localItems)
+    const localItems = items.map((item) => ({ ...item, toolpath: toolpathInSetupFrame(item.toolpath, view.frame) }))
+    const { lastItem } = useTiled
+      ? await replayItemsWithRemovalAttributionTiled(grid, localItems, resolvedTiledOptions)
+      : replayItemsWithRemovalAttribution(grid, localItems)
 
-  const floor = modelDeviationToleranceFloor(grid, view.localProject)
-  const requested = input.tolerance ?? defaultModelVerticalTolerance(view.localProject.meta.units)
-  const tolerance: ModelDeviationTolerance = {
-    lateral: Math.max(requested, floor.lateral),
-    vertical: Math.max(requested, floor.vertical),
-  }
-  const count = grid.cols * grid.rows
-  const allowances: ModelCellAllowances = { radial: new Float32Array(count), axial: new Float32Array(count) }
-  const itemRadial = items.map(({ operationId }) => (
-    flatBottomPasses.has(operationId) ? 0 : Math.max(0, operations.get(operationId)?.stockToLeaveRadial ?? 0)
-  ))
-  const itemAxial = items.map((item) => {
-    if (flatBottomPasses.has(item.operationId)) return 0
-    const operation = operations.get(item.operationId)
-    return Math.max(0, operation?.stockToLeaveAxial ?? 0) + expectedScallopHeight(operation, item)
-  })
-  for (let cell = 0; cell < count; cell += 1) {
-    const item = lastItem[cell]
-    if (item < 0) continue
-    allowances.radial[cell] = itemRadial[item]
-    allowances.axial[cell] = itemAxial[item]
+    const floor = modelDeviationToleranceFloor(grid, view.localProject)
+    const requested = input.tolerance ?? defaultModelVerticalTolerance(view.localProject.meta.units)
+    const tolerance: ModelDeviationTolerance = {
+      lateral: Math.max(requested, floor.lateral),
+      vertical: Math.max(requested, floor.vertical),
+    }
+    const count = grid.cols * grid.rows
+    const allowances: ModelCellAllowances = { radial: new Float32Array(count), axial: new Float32Array(count) }
+    const itemRadial = items.map(({ operationId }) => (
+      flatBottomPasses.has(operationId) ? 0 : Math.max(0, operations.get(operationId)?.stockToLeaveRadial ?? 0)
+    ))
+    const itemAxial = items.map((item) => {
+      if (flatBottomPasses.has(item.operationId)) return 0
+      const operation = operations.get(item.operationId)
+      return Math.max(0, operation?.stockToLeaveAxial ?? 0) + expectedScallopHeight(operation, item)
+    })
+    for (let cell = 0; cell < count; cell += 1) {
+      const item = lastItem[cell]
+      if (item < 0) continue
+      allowances.radial[cell] = itemRadial[item]
+      allowances.axial[cell] = itemAxial[item]
+    }
+
+    spreadAllowancesToUncutCells(grid, allowances, lastItem, itemRadial, itemAxial, tolerance.lateral, items.map((item) => Math.max(0, item.toolRadius)))
+
+    const routeToolRadius = items.reduce((radius, item) => {
+      const kind = operations.get(item.operationId)?.kind
+      return kind === 'edge_route_inside' || kind === 'edge_route_outside' ? Math.max(radius, item.toolRadius) : radius
+    }, 0)
+    const tabCeilings = tabIntendedCeilings(grid, view.localProject.tabs ?? [], routeToolRadius)
+    const classification = useTiled
+      ? await classifyModelDeviationTiled(grid, target, allowances, tolerance, tabCeilings ?? undefined, resolvedTiledOptions)
+      : classifyModelDeviation(grid, target, allowances, tolerance, tabCeilings ?? undefined)
+    const swept = cellsSweptByCutter(grid, localItems)
+    const scrapCells = releaseScrap(grid, target, classification, lastItem, swept, tolerance.vertical)
+    // A region joins its neighbours of the same kind within its operation's tool
+    // radius: what one pass could have left is one finding.
+    const toolRadiusByOperation = new Map<string, number>()
+    for (const item of localItems) {
+      toolRadiusByOperation.set(item.operationId, Math.max(toolRadiusByOperation.get(item.operationId) ?? 0, item.toolRadius))
+    }
+    const groupReachFn = (operationId: string | null) => (
+      operationId === null ? 0 : toolRadiusByOperation.get(operationId) ?? 0
+    )
+    const regions = useTiled
+      ? await modelDeviationRegionsTiled(grid, target, classification, lastItem, operationIds, groupReachFn, resolvedTiledOptions)
+      : modelDeviationRegions(grid, target, classification, lastItem, operationIds, groupReachFn)
+    const summary: ModelDeviationSummary = { gougeCells: 0, intendedLeftoverCells: 0, unintendedLeftoverCells: 0, scrapCells }
+    for (const code of classification.cellClasses) {
+      if (code === MODEL_DEVIATION_GOUGE) summary.gougeCells += 1
+      else if (code === MODEL_DEVIATION_INTENDED_LEFTOVER) summary.intendedLeftoverCells += 1
+      else if (code === MODEL_DEVIATION_UNINTENDED_LEFTOVER) summary.unintendedLeftoverCells += 1
+    }
+
+    return {
+      status: 'verified',
+      warnings,
+      grid,
+      target,
+      cellClasses: classification.cellClasses,
+      deviation: classification.deviation,
+      cellOperation: lastItem,
+      operationIds,
+      allowances,
+      tolerance,
+      regions,
+      summary,
+    }
   }
 
-  spreadAllowancesToUncutCells(grid, allowances, lastItem, itemRadial, itemAxial, tolerance.lateral, items.map((item) => Math.max(0, item.toolRadius)))
-
-  const routeToolRadius = items.reduce((radius, item) => {
-    const kind = operations.get(item.operationId)?.kind
-    return kind === 'edge_route_inside' || kind === 'edge_route_outside' ? Math.max(radius, item.toolRadius) : radius
-  }, 0)
-  const tabCeilings = tabIntendedCeilings(grid, view.localProject.tabs ?? [], routeToolRadius)
-  const classification = useTiled
-    ? await classifyModelDeviationTiled(grid, target, allowances, tolerance, tabCeilings ?? undefined, tiledOptions)
-    : classifyModelDeviation(grid, target, allowances, tolerance, tabCeilings ?? undefined)
-  const swept = cellsSweptByCutter(grid, localItems)
-  const scrapCells = releaseScrap(grid, target, classification, lastItem, swept, tolerance.vertical)
-  // A region joins its neighbours of the same kind within its operation's tool
-  // radius: what one pass could have left is one finding.
-  const toolRadiusByOperation = new Map<string, number>()
-  for (const item of localItems) {
-    toolRadiusByOperation.set(item.operationId, Math.max(toolRadiusByOperation.get(item.operationId) ?? 0, item.toolRadius))
-  }
-  const groupReachFn = (operationId: string | null) => (
-    operationId === null ? 0 : toolRadiusByOperation.get(operationId) ?? 0
-  )
-  const regions = useTiled
-    ? await modelDeviationRegionsTiled(grid, target, classification, lastItem, operationIds, groupReachFn, tiledOptions)
-    : modelDeviationRegions(grid, target, classification, lastItem, operationIds, groupReachFn)
-  const summary: ModelDeviationSummary = { gougeCells: 0, intendedLeftoverCells: 0, unintendedLeftoverCells: 0, scrapCells }
-  for (const code of classification.cellClasses) {
-    if (code === MODEL_DEVIATION_GOUGE) summary.gougeCells += 1
-    else if (code === MODEL_DEVIATION_INTENDED_LEFTOVER) summary.intendedLeftoverCells += 1
-    else if (code === MODEL_DEVIATION_UNINTENDED_LEFTOVER) summary.unintendedLeftoverCells += 1
-  }
-
-  return {
-    status: 'verified',
-    warnings,
-    grid,
-    target,
-    cellClasses: classification.cellClasses,
-    deviation: classification.deviation,
-    cellOperation: lastItem,
-    operationIds,
-    allowances,
-    tolerance,
-    regions,
-    summary,
-  }
+  return useTiled
+    ? await withScopedLanTiledOptions(grid.rows, tiledOptions, runStages)
+    : await runStages(tiledOptions)
 }
