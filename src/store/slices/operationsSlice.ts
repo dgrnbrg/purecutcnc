@@ -16,7 +16,8 @@
 
 import { isToolCompatibleWithOperation, withCompatibleOperationTool } from '../../toolPolicy'
 import type { StateCreator } from 'zustand'
-import { flatBottomVCarveChain, isFlatBottomVCarveTarget, isRestSource, operationChain, operationChainPrefix } from '../../engine/operations/operationChains'
+import { flatBottomVCarveChain, isFlatBottomVCarveTarget, isRestSource, linkedSurfaceRestSettings, operationChain, operationChainPrefix } from '../../engine/operations/operationChains'
+export { linkedSurfaceRestSettings }
 import { selectToolForOperation, toolInUnits } from '../../engine/operations/toolSelection'
 import { materializeCamPlan } from '../helpers/camPlanApply'
 import { uniqueName } from '../../import'

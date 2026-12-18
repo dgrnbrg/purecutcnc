@@ -42,7 +42,8 @@ import {
   toPyramidCutterProfile,
 } from './surfacePyramid'
 import type { PyramidCutterProfile, PyramidHeightGrid, PyramidQueryStats } from './surfacePyramid'
-import type { NormalizedTool } from './types'
+import { applyToolpathToSurfaceStockMap, createSurfaceStockMap } from './surfaceStockMap'
+import type { NormalizedTool, ToolpathMove } from './types'
 
 function mulberry32(seed: number): () => number {
   let state = seed >>> 0
@@ -429,7 +430,37 @@ function buildReliefCliffGrid(width = 180, height = 180, cellSize = 0.08): Pyram
   assert.equal(flatSmooth.contactRow, 6)
   assert.equal(flatSmooth.contactCol, 7)
 
-  console.log('wired safeToolTipZAt (2000 tapered + all cutters, pad=0/cellSize) and smoothToolTipZAt: bit-exact parity')
+  // Verify surfaceStockMap 4x4 block-max pruning matches unpruned single-move sequential application bit-for-bit.
+  const sampleMoves: ToolpathMove[] = []
+  for (let i = 0; i < 60; i += 1) {
+    const x0 = 0.5 + rng() * 8.0
+    const y0 = 0.5 + rng() * 8.0
+    const z0 = 2.0 + rng() * 6.0
+    const x1 = 0.5 + rng() * 8.0
+    const y1 = 0.5 + rng() * 8.0
+    const z1 = i % 3 === 0 ? z0 : 2.0 + rng() * 6.0
+    sampleMoves.push({
+      kind: i % 5 === 0 ? 'plunge' : 'cut',
+      from: { x: x0, y: y0, z: z0 },
+      to: i % 5 === 0 ? { x: x0, y: y0, z: Math.min(z0, z1) } : { x: x1, y: y1, z: z1 },
+    })
+  }
+  for (const tool of [taperedTool, ballTool, flatTool, vBitTool]) {
+    const fastMap = createSurfaceStockMap({ width: 120, height: 120, minX: 0, minY: 0, cellSize: 0.08, initialStockZ: 10 })
+    const refMap = createSurfaceStockMap({ width: 120, height: 120, minX: 0, minY: 0, cellSize: 0.08, initialStockZ: 10 })
+    applyToolpathToSurfaceStockMap(fastMap, tool, sampleMoves, 0)
+    for (const m of sampleMoves) {
+      // Single-move batches bypass the multi-move pyramid build and run the exact reference loop.
+      applyToolpathToSurfaceStockMap(refMap, tool, [m], 0)
+    }
+    for (let i = 0; i < fastMap.stockZ.length; i += 1) {
+      assert.ok(
+        Object.is(fastMap.stockZ[i], refMap.stockZ[i]),
+        `surfaceStockMap bit-exact parity failed for ${tool.type} at cell ${i}: ${fastMap.stockZ[i]} !== ${refMap.stockZ[i]}`,
+      )
+    }
+  }
+  console.log('wired safeToolTipZAt (2000 tapered + all cutters, pad=0/cellSize), smoothToolTipZAt, and surfaceStockMap: bit-exact parity')
 }
 
 // ── 4. Opt-in CPU ratio gate (`PURECUT_PERF=1`) ────────────────────────────
