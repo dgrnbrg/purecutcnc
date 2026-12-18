@@ -1240,7 +1240,7 @@ function cutMove(x0: number, y0: number, z0: number, x1: number, y1: number, z1:
     assert.ok((m.feedScale ?? 1) < 1.0, `slotted terrace cut must still drop feed, got ${m.feedScale}`)
   }
 
-  // Deep unroughed plug far exceeding terrace allowance (apEffective > 3.683) MUST still drop feed
+  // Deep unroughed plug far exceeding terrace allowance (apLocal = 12.0 > 3.683) MUST still drop feed
   const deepPlugOnSlopeRes = applyFinishSurfaceChipLoadFeed({
     moves,
     operation: baseOp,
@@ -1255,6 +1255,89 @@ function cutMove(x0: number, y0: number, z0: number, x1: number, y1: number, z1:
   })
   for (const m of deepPlugOnSlopeRes.moves) {
     assert.ok((m.feedScale ?? 1) < 1.0, `deep plug above terrace envelope must drop feed, got ${m.feedScale}`)
+  }
+
+  // Gate 2 Challenger: 1/16" TBN with apLocal = 4.5 mm (> 3.683 mm leave + stepdown) must throttle (< 1.0), never boost
+  const tbnModeratePlugRes = applyFinishSurfaceChipLoadFeed({
+    moves,
+    operation: baseOp,
+    tool: tapered,
+    units: 'mm',
+    machine,
+    precedingStockToLeaveAxial: 0.508,
+    precedingRoughStepdown: 3.175,
+    nominalStepover: nominalSpacing,
+    sampleApLocal: () => 4.5,
+    sampleCosTheta: () => Math.SQRT1_2,
+  })
+  for (const m of tbnModeratePlugRes.moves) {
+    assert.ok((m.feedScale ?? 1) < 1.0, `TBN apLocal=4.5 (>3.683) must throttle < 1.0, got ${m.feedScale}`)
+  }
+
+  // Gate 2 Challenger: r = 3.175 mm ball, leave = 0.5, stepdown = 2.0, cosTheta = 0.707, apLocal = 3.0 mm
+  // at ae = 0.3 mm, 0.8 mm, 1.5 mm -> feedScale < 1.0 (never boosted!), while open-slope terrace (apLocal = 2.0 <= 2.5) boosts
+  const ballQuarter = makeBallTool(6.35, 2)
+  const ballBaseOp = makeFinishOp({
+    finishFeedMode: 'chip_load',
+    targetChipLoad: 1200 / (2 * 18000),
+    rpm: 18000,
+    chipLoadAllowBoost: true,
+  })
+  for (const ae of [0.3, 0.8, 1.5]) {
+    const ballPlugRes = applyFinishSurfaceChipLoadFeed({
+      moves,
+      operation: ballBaseOp,
+      tool: ballQuarter,
+      units: 'mm',
+      machine,
+      precedingStockToLeaveAxial: 0.5,
+      precedingRoughStepdown: 2.0,
+      nominalStepover: ae,
+      sampleApLocal: () => 3.0,
+      sampleCosTheta: () => 0.707,
+    })
+    for (const m of ballPlugRes.moves) {
+      assert.ok(
+        (m.feedScale ?? 1) < 1.0,
+        `r=3.175 ball apLocal=3.0 at ae=${ae} (>2.5 allowance) must throttle < 1.0, got ${m.feedScale}`,
+      )
+    }
+  }
+  const ballJustOverAllowanceRes = applyFinishSurfaceChipLoadFeed({
+    moves,
+    operation: ballBaseOp,
+    tool: ballQuarter,
+    units: 'mm',
+    machine,
+    precedingStockToLeaveAxial: 0.5,
+    precedingRoughStepdown: 2.0,
+    nominalStepover: 0.3,
+    sampleApLocal: () => 2.52,
+    sampleCosTheta: () => 0.707,
+  })
+  for (const m of ballJustOverAllowanceRes.moves) {
+    assert.ok(
+      (m.feedScale ?? 1) <= 1.0,
+      `r=3.175 ball apLocal=2.52 (>2.5 allowance) must suppress boost <= 1.0, got ${m.feedScale}`,
+    )
+  }
+  const ballOpenTerraceRes = applyFinishSurfaceChipLoadFeed({
+    moves,
+    operation: ballBaseOp,
+    tool: ballQuarter,
+    units: 'mm',
+    machine,
+    precedingStockToLeaveAxial: 0.5,
+    precedingRoughStepdown: 2.0,
+    nominalStepover: 0.3,
+    sampleApLocal: () => 2.0,
+    sampleCosTheta: () => 0.707,
+  })
+  for (const m of ballOpenTerraceRes.moves) {
+    assert.ok(
+      (m.feedScale ?? 1) > 1.0,
+      `r=3.175 ball open-slope terrace apLocal=2.0 (<=2.5) at ae=0.3 must boost > 1.0, got ${m.feedScale}`,
+    )
   }
 
   // Flat cut (cosTheta = 1.0 >= 0.996) with unroughed excess MUST still drop feed

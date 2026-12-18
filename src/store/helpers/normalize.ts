@@ -277,9 +277,19 @@ export function normalizeOperation(rawOperation: Operation, project: Project, in
     && (operation.finishFeedMode as string | undefined) === 'engagement'
   const fallbackTarget = fallbackOperationTarget(project, operation.kind)
   const defaults = defaultOperationForTarget(project, operation.kind, 'rough', fallbackTarget, index)
+  const compatibleOperation = withCompatibleOperationTool(project, operation)
+  const legacyEngagementTool = legacyEngagementFinishFeedMode && operation.targetChipLoad === undefined
+    ? project.tools.find((candidate) => candidate.id === compatibleOperation.toolRef)
+    : undefined
+  const seededLegacyTargetChipLoad = legacyEngagementTool
+    && Number.isFinite(legacyEngagementTool.flutes) && legacyEngagementTool.flutes > 0
+    && Number.isFinite(operation.rpm) && operation.rpm > 0
+    && Number.isFinite(operation.feed) && operation.feed > 0
+    ? operation.feed / (legacyEngagementTool.flutes * operation.rpm)
+    : undefined
   const normalized = {
     ...defaults,
-    ...withCompatibleOperationTool(project, operation),
+    ...compatibleOperation,
     ...(operation.kind === 'plasma_profile' ? {
       plasmaSide: operation.plasmaSide ?? 'auto' as const,
       plasmaReverseDirection: operation.plasmaReverseDirection ?? false,
@@ -345,8 +355,11 @@ export function normalizeOperation(rawOperation: Operation, project: Project, in
           : undefined)
       : undefined,
     targetChipLoad: operation.kind === 'finish_surface'
-      && typeof operation.targetChipLoad === 'number'
-      ? operation.targetChipLoad
+      ? (typeof operation.targetChipLoad === 'number'
+        ? operation.targetChipLoad
+        : operation.targetChipLoad === undefined
+          ? seededLegacyTargetChipLoad
+          : undefined)
       : undefined,
     chipLoadAllowBoost: operation.kind === 'finish_surface'
       ? (legacyEngagementFinishFeedMode

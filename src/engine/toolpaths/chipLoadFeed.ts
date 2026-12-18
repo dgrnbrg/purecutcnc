@@ -509,18 +509,24 @@ export function applyFinishSurfaceChipLoadFeed(
 
     let apEffective = apLocal
     let apAllowance = apNominal
+    let exceededAllowance = apLocal > apAllowance * (1 + OVERLOAD_AP_NOISE_RATIO)
     if (precedingRoughStepdown > 0 && cosTheta < TERRACE_SLOPE_COS_THRESHOLD) {
       const safeAe = Number.isFinite(ae) && ae > 0 ? ae : 0
-      const radialFrac = Math.min(1, safeAe / (2 * rEffChip))
-      apEffective = apLocal * Math.sqrt(radialFrac / 0.5)
       apAllowance = safeAe >= rEffChip ? apNominal : apNominal + precedingRoughStepdown
+      if (apLocal <= apAllowance) {
+        const radialFrac = Math.min(1, safeAe / (2 * rEffChip))
+        apEffective = apLocal * Math.sqrt(radialFrac / 0.5)
+        exceededAllowance = apEffective > apAllowance * (1 + OVERLOAD_AP_NOISE_RATIO)
+      } else {
+        exceededAllowance = true
+      }
     }
 
     let rawContinuousScale: number
     if (apEffective > apAllowance * (1 + OVERLOAD_AP_NOISE_RATIO)) {
       // Overload guard suppresses boost and drops immediately onto lower rung.
       rawContinuousScale = axialOverloadScale(apEffective, apAllowance, slotScale)
-    } else if (effectiveBoostEnabled) {
+    } else if (effectiveBoostEnabled && !exceededAllowance) {
       rawContinuousScale = radialChipThinningFactor(ae, rEffChip, true)
     } else {
       rawContinuousScale = 1.0
