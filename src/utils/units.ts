@@ -349,6 +349,7 @@ function convertTool(tool: Tool, from: Units, to: Units): Tool {
     defaultPlungeFeed: convertLength(tool.defaultPlungeFeed, from, to),
     defaultStepdown: convertLength(tool.defaultStepdown, from, to),
     maxCutDepth: convertLength(tool.maxCutDepth, from, to),
+    ...(tool.defaultChipLoad === undefined ? {} : { defaultChipLoad: convertLength(tool.defaultChipLoad, from, to) }),
     ...(tool.presets ? { presets: tool.presets.map((preset) => convertToolPresetUnits(preset, from, to)) } : {}),
     ...(tool.type === 'plasma' ? {
       pierceHeight: convertLength(tool.pierceHeight ?? 0, from, to),
@@ -395,6 +396,8 @@ function convertOperation(operation: Operation, from: Units, to: Units): Operati
     finishScallopHeight: operation.finishScallopHeight === undefined
       ? undefined
       : convertLength(operation.finishScallopHeight, from, to),
+    ...(operation.targetChipLoad === undefined ? {} : { targetChipLoad: convertLength(operation.targetChipLoad, from, to) }),
+    ...(operation.chipLoadMaxFeed === undefined ? {} : { chipLoadMaxFeed: convertLength(operation.chipLoadMaxFeed, from, to) }),
     waterlineMicroStepover: operation.waterlineMicroStepover === undefined
       ? undefined
       : convertLength(operation.waterlineMicroStepover, from, to),

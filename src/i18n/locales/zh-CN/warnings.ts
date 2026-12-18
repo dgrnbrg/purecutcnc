@@ -243,6 +243,8 @@ export const warningsZhCN: Record<keyof typeof warningsEn, string> = {
   'warnings.finishBitFitUnreachedConcaveDetail': '有 {areaMm2} mm² 的窄小凹陷细节无法被当前刀尖半径触及（需要刀尖半径 ≤ {recommendedMaxTipRadius} {units}）。请使用“+ 添加清根”并选用更小刀具。',
   'warnings.finishBitFitDeadTipRubbing': '有 {deadTipPercent}% 的切削距离在近零切削速度的刀尖处摩擦（< 12°）。建议先用平底刀浅铣、增大倾斜角或改用更大的球头铣刀。',
   'warnings.finishBitFitUndersizedPrimaryBall': '超过 85% 的曲面平缓宽阔，单独使用 {tipDiameter} {units} 精修刀效率较低。建议先用更大的主球头铣刀，再配合“+ 添加清根”清角。',
+  'warnings.finishChipLoadInvalid': '启用切屑负荷进给自适应时，目标每齿进给量、刀具刃数和主轴转速都必须为正数。未生成刀路。',
+  'warnings.chipLoadBoostNeedsMaxFeed': '已启用切屑变薄提速，但未在机床设置中配置最大切削进给或工序最大进给上限；切削进给已限制在基准进给的 100%。',
   'warnings.pocketNoFloorRegion': '深度带 {topZ} -> {bottomZ} 没有可加工的平行底面区域',
   'warnings.pocketNoFloorSegments': '深度带 {topZ} -> {bottomZ} 没有可加工的平行底面段',
   'warnings.pocketWallCornerCleanupFallback': '无法安全清理圆滑的型腔壁转角；该环保留了原有的尖角壁路径',

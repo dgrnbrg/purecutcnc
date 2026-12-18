@@ -239,6 +239,8 @@ export const warningsFr: Record<keyof typeof warningsEn, string> = {
   'warnings.finishBitFitUnreachedConcaveDetail': '{areaMm2} mm² de détails concaves serrés sont plus fins que ce rayon de pointe (rayon requis ≤ {recommendedMaxTipRadius} {units}). Utilisez + Ajouter reprise avec une fraise plus fine.',
   'warnings.finishBitFitDeadTipRubbing': '{deadTipPercent}% de la coupe frotte sur la pointe à vitesse quasi nulle (< 12°). Envisagez une passe plate, une inclinaison plus forte ou une fraise boule plus grande.',
   'warnings.finishBitFitUndersizedPrimaryBall': 'Plus de 85 % de cette surface est large et douce pour une fraise de détail isolée de {tipDiameter} {units}. Utilisez une fraise boule principale plus grande avec + Ajouter reprise.',
+  'warnings.finishChipLoadInvalid': 'La charge de copeau cible, le nombre de dents et la vitesse de broche doivent être des nombres positifs pour l’adaptation d’avance par charge de copeau. Aucun parcours généré.',
+  'warnings.chipLoadBoostNeedsMaxFeed': 'L’augmentation d’avance pour copeau mince est activée, mais aucune avance de coupe max. machine ni limite d’opération n’est définie ; l’avance de coupe a été plafonnée à 100 % de l’avance de base.',
   'warnings.pocketNoFloorRegion': 'Aucune région de fond parallèle usinable pour la bande {topZ} -> {bottomZ}',
   'warnings.pocketNoFloorSegments': 'Aucun segment de fond parallèle usinable pour la bande {topZ} -> {bottomZ}',
   'warnings.pocketWallCornerCleanupFallback': 'Un angle arrondi de paroi de poche n’a pas pu être nettoyé en toute sécurité ; la trajectoire de paroi vive a été conservée pour cet anneau',

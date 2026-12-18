@@ -60,6 +60,7 @@ import {
 } from '../../engine/aroundFrame'
 import { projectsEqual } from '../../store/helpers/normalize'
 import { operationTurnSurfaceRadius } from '../../store/helpers/turnedSheet'
+import { getActiveMachineDefinition } from '../../engine/gcode/definitions'
 
 /**
  * Everything a generated result depends on, captured from the snapshot it was
@@ -207,6 +208,10 @@ export function operationComputationEquals(a: Operation, b: Operation): boolean 
     && a.finishSlopeMax === b.finishSlopeMax
     && a.finishScallopHeight === b.finishScallopHeight
     && (a.finishParallelAdaptiveStyle ?? 'local_infill') === (b.finishParallelAdaptiveStyle ?? 'local_infill')
+    && (a.finishFeedMode ?? 'fixed') === (b.finishFeedMode ?? 'fixed')
+    && a.targetChipLoad === b.targetChipLoad
+    && (a.chipLoadAllowBoost ?? true) === (b.chipLoadAllowBoost ?? true)
+    && a.chipLoadMaxFeed === b.chipLoadMaxFeed
     && a.waterlineAdaptiveRefinement === b.waterlineAdaptiveRefinement
     && a.waterlineMicroStepover === b.waterlineMicroStepover
     && a.waterlineRefinementThreshold === b.waterlineRefinementThreshold
@@ -237,6 +242,13 @@ const NO_SURFACE_PRECEDING_OPS: readonly Operation[] = []
 function surfacePrecedingOpInputs(project: Project, operation: Operation): readonly Operation[] {
   if (operation.kind !== 'finish_surface') return NO_SURFACE_PRECEDING_OPS
   return precedingSurfaceStockOperations(project, operation)
+}
+
+function finishChipLoadMachineMaxFeed(project: Project, operation: Operation): number | undefined {
+  if (operation.kind !== 'finish_surface' || operation.finishFeedMode !== 'chip_load') {
+    return undefined
+  }
+  return getActiveMachineDefinition(project)?.feedSpeed.maxFeedRate
 }
 
 function sameSurfacePrecedingOps(before: readonly Operation[], after: readonly Operation[]): boolean {
@@ -461,6 +473,17 @@ export function cacheInputsValid(
   if (
     operation.kind === 'finish_surface'
     && !sameSurfacePrecedingOps(inputs.surfacePrecedingOps, surfacePrecedingOpInputs(project, operation))
+  ) {
+    return false
+  }
+
+  // finish_surface in chip_load mode clamps boosted feeds strictly against
+  // the active machine's Max Cutting Feed, so a machine change or edit to
+  // maxFeedRate must invalidate that finish_surface entry (S7 §2).
+  if (
+    operation.kind === 'finish_surface'
+    && operation.finishFeedMode === 'chip_load'
+    && finishChipLoadMachineMaxFeed(inputs.project, inputs.operation) !== finishChipLoadMachineMaxFeed(project, operation)
   ) {
     return false
   }

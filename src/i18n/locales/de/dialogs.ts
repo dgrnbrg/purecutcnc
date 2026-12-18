@@ -408,6 +408,11 @@ export const dialogsDe: Record<keyof typeof dialogsEn, string> = {
   'dialogs.machineEditor.rotaryBorrowedMmOnly': 'Ein geliehener Motor liest den Winkel als Länge, daher werden Rundachsen-Programme nur in mm exportiert.',
   'dialogs.machineEditor.rotaryZeroA': 'Null-A-Zeile (optional)',
   'dialogs.machineEditor.rotaryZeroAHint': 'Wird vor jeder Drehoperation ausgeführt; leer lassen, um anzuhalten und A von Hand zu nullen.',
+  'dialogs.machineEditor.maxFeedRate': 'Max. Schnittvorschub',
+  'dialogs.machineEditor.maxFeedRateUnitMm': 'mm/min',
+  'dialogs.machineEditor.maxFeedRateUnitInch': 'in/min',
+  'dialogs.machineEditor.maxFeedRatePlaceholder': 'Kein Limit',
+  'dialogs.machineEditor.maxFeedRateHint': 'Optionale Obergrenze für Schnittvorschübe (der Eintauchvorschub bleibt unverändert).',
 
   // ── Machine template diagnostics (#1119) ──
   'dialogs.machineDiagnostics.line': 'Zeile {line}',

@@ -1106,6 +1106,204 @@ export class EngagementFeedQuantizer {
   }
 }
 
+/**
+ * Maximum radial chip-thinning boost multiplier supported by the discrete
+ * 3D feed rung ladder (`Contract 01 §4`, S7).
+ */
+export const MAX_FEED_BOOST_SCALE = 2.5
+
+/**
+ * Discrete boosted rungs above 1.0 up to `MAX_FEED_BOOST_SCALE` (`2.5×`).
+ * Chosen on exact binary-fraction steps so arc-fitting runs (`sameRun` in
+ * `src/engine/gcode/arcFitting.ts`) share identical `feedScale` values across
+ * smooth contours without floating-point drift.
+ */
+const BOOST_RUNG_SCALES = [1, 1.125, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5] as const
+
+/**
+ * Build a strictly descending discrete feed-scale rung ladder spanning
+ * `[minScale, maxScale]` with `#591` non-uniform resolution below `1.0` and
+ * boosted rungs up to `2.5×` (`MAX_FEED_BOOST_SCALE`) above `1.0`.
+ *
+ * When `maxScale === 1`, the returned ladder equals `engagementFeedRungs(minScale)`.
+ */
+export function discreteFeedRungs(options: {
+  readonly minScale?: number
+  readonly maxScale?: number
+} = {}): readonly number[] {
+  const minScale = Math.min(1, Math.max(0, Number.isFinite(options.minScale) ? (options.minScale as number) : 0.25))
+  const maxScale = Math.min(
+    MAX_FEED_BOOST_SCALE,
+    Math.max(0, Number.isFinite(options.maxScale) ? (options.maxScale as number) : 1),
+  )
+  const effectiveMin = Math.min(minScale, maxScale)
+
+  const rungs: number[] = []
+  const pushUnique = (value: number): void => {
+    if (rungs.length === 0 || Math.abs(rungs[rungs.length - 1] - value) > 1e-9) {
+      rungs.push(value)
+    }
+  }
+
+  if (maxScale > 1 + 1e-9) {
+    pushUnique(maxScale)
+    for (let i = BOOST_RUNG_SCALES.length - 1; i >= 1; i -= 1) {
+      const rung = BOOST_RUNG_SCALES[i]
+      if (rung < maxScale - 1e-9) {
+        pushUnique(rung)
+      }
+    }
+  }
+
+  const downRungs = engagementFeedRungs(effectiveMin)
+  for (const rung of downRungs) {
+    if (rung <= maxScale + 1e-9) {
+      if (rungs.length === 0 && maxScale < rung - 1e-9) {
+        pushUnique(maxScale)
+      }
+      pushUnique(rung)
+    }
+  }
+
+  if (rungs.length === 0) {
+    rungs.push(maxScale)
+  } else if (rungs[0] > maxScale + 1e-9) {
+    rungs[0] = maxScale
+  }
+  return rungs
+}
+
+/**
+ * Quantize a continuous feed scale conservatively (rounding DOWN) onto a
+ * strictly descending rung ladder. Non-finite inputs never boost (`<= 1.0`).
+ */
+export function quantizeFeedScaleToRung(continuousScale: number, rungs: readonly number[]): number {
+  if (rungs.length === 0) return 1
+  if (!Number.isFinite(continuousScale)) {
+    return Math.min(1, rungs[0])
+  }
+  for (let i = 0; i < rungs.length; i += 1) {
+    if (rungs[i] <= continuousScale + 1e-12) {
+      return rungs[i]
+    }
+  }
+  return rungs[rungs.length - 1]
+}
+
+export interface DiscreteFeedRungQuantizerOptions {
+  /** Minimum downward rung scale (e.g. `slotScale` in `[0, 1]`). */
+  readonly minScale: number
+  /** Maximum allowed rung scale (e.g. `min(2.5, effectiveMaxFeed / baseFeed)`). */
+  readonly maxScale: number
+  /**
+   * Minimum continuous travel distance qualifying for an upward rung switch
+   * (for 3D surface finishing, `>= 3 * cellSize`) before stepping up.
+   */
+  readonly upwardHoldDistance: number
+  /** Hysteresis fraction of the target rung's upper gap required before stepping up (default `0.25`). */
+  readonly hysteresis?: number
+}
+
+/**
+ * Reusable `#498`/`#591` discrete rung quantizer supporting both downward overload
+ * protection and upward chip-thinning boost up to `2.5×`:
+ * - **Immediate drops**: any decrease onto a lower rung commits immediately
+ *   on entry (e.g. heavy roughing or rest plugs).
+ * - **Hysteresis on rises**: stepping up requires both a hysteresis margin into
+ *   the higher rung and `upwardHoldDistance` (`>= 3 * cellSize`) of continuous
+ *   qualifying travel, preventing chatter and preserving `arcFitting` G2/G3 arcs.
+ */
+export class DiscreteFeedRungQuantizer {
+  readonly rungs: readonly number[]
+  private readonly minScale: number
+  private readonly maxScale: number
+  private readonly upwardHoldDistance: number
+  private readonly hysteresisFraction: number
+  private currentScale: number | null = null
+  private upwardCandidateDistance = 0
+
+  constructor(options: DiscreteFeedRungQuantizerOptions) {
+    this.maxScale = Math.min(
+      MAX_FEED_BOOST_SCALE,
+      Math.max(0, Number.isFinite(options.maxScale) ? options.maxScale : 1),
+    )
+    const requestedMin = Math.min(1, Math.max(0, Number.isFinite(options.minScale) ? options.minScale : 0.25))
+    this.minScale = Math.min(requestedMin, this.maxScale)
+    this.upwardHoldDistance = Math.max(0, Number.isFinite(options.upwardHoldDistance) ? options.upwardHoldDistance : 0)
+    this.hysteresisFraction = Math.min(
+      0.5,
+      Math.max(0, Number.isFinite(options.hysteresis) ? (options.hysteresis as number) : DEFAULT_HYSTERESIS_FRACTION),
+    )
+    this.rungs = discreteFeedRungs({ minScale: this.minScale, maxScale: this.maxScale })
+  }
+
+  /** Reset quantizer state at a rapid/plunge discontinuity between cutting spans. */
+  reset(): void {
+    this.currentScale = null
+    this.upwardCandidateDistance = 0
+  }
+
+  /** Current active rung scale, or `null` before the first sample. */
+  current(): number | null {
+    return this.currentScale
+  }
+
+  /** Advance one move of `distance` at raw `continuousScale` and return the quantized rung scale. */
+  step(continuousScale: number, distance: number): number {
+    const safeDistance = Number.isFinite(distance) && distance > 0 ? distance : 0
+    const clampedContinuous = Number.isFinite(continuousScale)
+      ? Math.min(this.maxScale, Math.max(this.minScale, continuousScale))
+      : Math.min(1, this.maxScale)
+    const rawRung = quantizeFeedScaleToRung(clampedContinuous, this.rungs)
+
+    if (this.currentScale === null) {
+      this.currentScale = rawRung
+      this.upwardCandidateDistance = 0
+      return this.currentScale
+    }
+
+    if (rawRung < this.currentScale - 1e-12) {
+      // Immediate drop on heavier load / roughing plug entry.
+      this.currentScale = rawRung
+      this.upwardCandidateDistance = 0
+      return this.currentScale
+    }
+
+    if (rawRung <= this.currentScale + 1e-12) {
+      this.upwardCandidateDistance = 0
+      return this.currentScale
+    }
+
+    // Upward transition candidate: find the highest rung strictly above currentScale
+    // whose hysteresis margin is cleared by clampedContinuous.
+    let targetRung: number | null = null
+    for (let i = 0; i < this.rungs.length; i += 1) {
+      const candidate = this.rungs[i]
+      if (candidate <= this.currentScale + 1e-12) break
+      const gapAbove = i === 0 ? 0 : this.rungs[i - 1] - candidate
+      const margin = i === 0 ? 0 : Math.min(gapAbove / 2, this.hysteresisFraction * gapAbove)
+      if (clampedContinuous + 1e-12 >= candidate + margin) {
+        targetRung = candidate
+        break
+      }
+    }
+
+    if (targetRung === null) {
+      this.upwardCandidateDistance = 0
+      return this.currentScale
+    }
+
+    if (this.upwardCandidateDistance >= this.upwardHoldDistance - 1e-9) {
+      this.currentScale = targetRung
+      this.upwardCandidateDistance = 0
+      return this.currentScale
+    }
+
+    this.upwardCandidateDistance += safeDistance
+    return this.currentScale
+  }
+}
+
 /** Per-operation engagement measurement, distance-weighted (issue #498 telemetry). */
 export interface EngagementTelemetry {
   /** Highest engagement observed, radians. */

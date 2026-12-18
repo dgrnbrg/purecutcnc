@@ -59,9 +59,12 @@ import { optimizeLinearMoves } from './linearMoveOptimization'
 import { generateDrillingToolpath } from './drilling'
 import { edgeRouteTargetWalls, generateEdgeRouteToolpath } from './edge'
 import { generateFinishSurfaceCleanupToolpath } from './finishSurfaceCleanup'
-import { generateFinishSurfaceToolpath, resolveFinishSurfaceCurvatureGrid } from './finishSurface'
+import { generateFinishSurfaceToolpath, resolveFinishSurfaceCurvatureGrid, type FinishSurfaceOptions } from './finishSurface'
 import { refreshBallContactTelemetry } from './ballContactAnalyzer'
 import { buildSurfaceCurvatureField, type SurfaceCurvatureField } from './surfaceCurvatureField'
+import type { MachineDefinition } from '../gcode/types'
+import { findOperationTool } from '../../toolPolicy'
+import { precedingSurfaceStockOperations, type SurfaceStockSourcePass } from './surfaceStockMap'
 import {
   probeSurfaceWebGL2Capabilities,
   runCurvatureShaderTiled,
@@ -69,7 +72,7 @@ import {
 } from './surfaceCurvatureShader'
 import { generateFollowLineToolpath } from './carving'
 import { generatePocketToolpath } from './pocket'
-import { cutterProfileToolError } from './geometry'
+import { cutterProfileToolError, normalizeToolForProject } from './geometry'
 import { generateRoughSurfaceToolpath } from './roughSurface'
 import { generateSurfaceCleanToolpath } from './surface'
 import { generateVCarveMedialToolpath } from './vcarveMedial'
@@ -116,6 +119,11 @@ export interface ComputeOperationOptions {
    * 100% deterministic and byte-identical.
    */
   precomputedCurvature?: SurfaceCurvatureField
+  /**
+   * Optional explicit machine definition for `finish_surface` `'chip_load'`
+   * max-feed clamping. Defaults to `getActiveMachineDefinition(project)`.
+   */
+  machine?: MachineDefinition | null
 }
 
 export interface SurfaceCurvatureComputeInfo {
@@ -586,13 +594,51 @@ function computeTopDownToolpath(
   } else if (operation.kind === 'rough_surface') {
     result = applyClampWarnings(project, optimizeAndCapture(applyTabWarnings(project, operation, generateRoughSurfaceToolpath(project, operation))), operation)
   } else if (operation.kind === 'finish_surface') {
+    const finishOptions: {
+      precomputedCurvature?: SurfaceCurvatureField
+      machine?: MachineDefinition | null
+      priorPasses?: readonly SurfaceStockSourcePass[]
+      precedingStockToLeaveAxial?: number
+    } = {}
+    if (options.precomputedCurvature !== undefined) {
+      finishOptions.precomputedCurvature = options.precomputedCurvature
+    }
+    if (options.machine !== undefined) {
+      finishOptions.machine = options.machine
+    }
+    if (!restDomain?.surfaceRest && operation.finishFeedMode === 'chip_load') {
+      const precedingOps = precedingSurfaceStockOperations(project, operation)
+      if (precedingOps.length > 0) {
+        const priorPasses: SurfaceStockSourcePass[] = []
+        let precedingStockToLeaveAxial: number | undefined
+        for (const precedingOp of precedingOps) {
+          if (precedingOp.stockToLeaveAxial > 0) {
+            precedingStockToLeaveAxial = precedingOp.stockToLeaveAxial
+          }
+          const precedingToolRecord = findOperationTool(project, precedingOp)
+          if (!precedingToolRecord) continue
+          const precedingTool = normalizeToolForProject(precedingToolRecord, project)
+          const precedingEnvelope = computeTopDownToolpath(project, precedingOp, {})
+          if (precedingEnvelope && precedingEnvelope.result.moves.length > 0) {
+            priorPasses.push({ tool: precedingTool, moves: precedingEnvelope.result.moves })
+          }
+        }
+        finishOptions.priorPasses = priorPasses
+        if (precedingStockToLeaveAxial !== undefined) {
+          finishOptions.precedingStockToLeaveAxial = precedingStockToLeaveAxial
+        }
+      }
+    }
+    const hasFinishOptions =
+      finishOptions.precomputedCurvature !== undefined
+      || finishOptions.machine !== undefined
+      || finishOptions.priorPasses !== undefined
+      || finishOptions.precedingStockToLeaveAxial !== undefined
     const generated = generateFinishSurfaceToolpath(
       project,
       operation,
       restDomain?.surfaceRest,
-      options.precomputedCurvature !== undefined
-        ? { precomputedCurvature: options.precomputedCurvature }
-        : undefined,
+      hasFinishOptions ? (finishOptions as FinishSurfaceOptions) : undefined,
     )
     const warned = applyTabWarnings(project, operation, generated)
     result = applyClampWarnings(project, optimizeAndCapture(applyTabsToEdgeRoute(project, operation, warned)), operation)

@@ -59,6 +59,7 @@ import { projectToolNumber } from '../../toolNumbers'
 import { setupForOperation, setupFace, setupFrameForOperation } from '../setupOrientation'
 import { setupGenerationBlock, squareRotaryWorkAdmitted, squareSheetWorkAdmitted } from '../setupTargets'
 import { computeOperationToolpath } from '../toolpaths/generateOperation'
+import { resolveOperationCutFeed } from '../toolpaths/chipLoadFeed'
 import { squareRotaryCutterRefusal } from '../squareRotarySafety'
 import type { EmittedSquareCutter } from '../squareRotarySafety'
 import { manualIndexingApplies } from '../../store/helpers/projectType'
@@ -273,7 +274,7 @@ export function planProgramSequence(
     return {
       toolNumber: projectToolNumber(project.tools, tool.id),
       rpm,
-      cutFeed: operation.feed || tool.defaultFeed,
+      cutFeed: resolveOperationCutFeed(operation, tool),
       plungeFeed: operation.plungeFeed || tool.defaultPlungeFeed,
       changeTool,
       spindleRunningAtToolChange,

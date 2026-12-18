@@ -505,7 +505,13 @@ export const THEME_PALETTES: Record<ResolvedTheme, ThemePalette> = {
  * all.
  */
 export function pocketSlotFeedPercent(operation: Operation | null | undefined): number | null {
-  if (!operation || (operation.kind !== 'pocket' && operation.kind !== 'surface_clean')) return null
+  if (!operation) return null
+  if (operation.kind === 'finish_surface') {
+    return operation.finishFeedMode === 'chip_load'
+      ? 25
+      : null
+  }
+  if (operation.kind !== 'pocket' && operation.kind !== 'surface_clean') return null
   const percent = operation.pocketSlotFeedPercent
   if (percent === undefined || !(percent > 0) || percent >= 100) return null
   return percent

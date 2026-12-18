@@ -15,6 +15,7 @@
  */
 
 import { z } from 'zod'
+import { convertLength } from '../../utils/units'
 import type { ToolpathWarning } from '../toolpaths/warningCodes'
 import type { Project, Operation, Stock } from '../../types/project'
 import { isBarStock } from '../../types/barStock'
@@ -323,6 +324,8 @@ const MachineDefinitionBaseSchema = z.object({
     spindleOff: z.string(),
     inlineWithMotion: z.boolean(),
     modalFeedSpeed: z.boolean(),
+    /** Optional maximum cutting feed rate, stored in canonical mm/min. */
+    maxFeedRate: z.number().finite().positive().optional(),
   }),
   toolChange: z.object({
     commands: z.array(z.string()),
@@ -437,6 +440,35 @@ export function resolveMachineKind(definition: Pick<MachineDefinition, 'machineK
 /** The dialect a definition exports; a definition without the field is G-code. */
 export function resolveOutputDialect(definition: Pick<MachineDefinition, 'outputDialect'>): OutputDialect {
   return definition.outputDialect ?? 'gcode'
+}
+
+/**
+ * The machine's configured maximum cutting feed rate converted to `units` per
+ * minute (`mm/min` or `in/min`), or `undefined` when unconfigured.
+ */
+export function machineMaxFeedInUnits(
+  definition: Pick<MachineDefinition, 'feedSpeed'>,
+  units: 'mm' | 'inch',
+): number | undefined {
+  const maxFeedMm = definition.feedSpeed.maxFeedRate
+  if (maxFeedMm === undefined || !Number.isFinite(maxFeedMm) || maxFeedMm <= 0) {
+    return undefined
+  }
+  return convertLength(maxFeedMm, 'mm', units)
+}
+
+/**
+ * Clamp a cutting feed rate (in `units` per minute) to the machine's
+ * configured `maxFeedRate`. Callers must only invoke this for cutting moves,
+ * leaving plunge feeds invariant.
+ */
+export function clampCuttingFeed(
+  feed: number,
+  definition: Pick<MachineDefinition, 'feedSpeed'>,
+  units: 'mm' | 'inch',
+): number {
+  const limit = machineMaxFeedInUnits(definition, units)
+  return limit !== undefined && feed > limit ? limit : feed
 }
 
 /**

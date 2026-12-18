@@ -256,6 +256,7 @@ export const OPERATION_FIELD_IDS = [
   'plungeFeed',
   'slotFeed',
   'engagementMode',
+  'finishFeedControls',
   'rpm',
   // Strategy.
   'pattern',
@@ -411,6 +412,7 @@ export const OPERATION_FIELDS: readonly OperationFieldSpec[] = [
   { id: 'plungeFeed', group: 'feeds', paramRef: 'plungeFeed', appliesTo: always },
   { id: 'slotFeed', group: 'feeds', paramRef: 'slotFeed', appliesTo: (operation) => feedReductionApplies(operation, 'slotFeed') },
   { id: 'engagementMode', group: 'feeds', paramRef: 'engagementMode', appliesTo: (operation) => feedReductionApplies(operation, 'engagementMode') },
+  { id: 'finishFeedControls', group: 'feeds', appliesTo: (operation) => operation.kind === 'finish_surface' },
   { id: 'rpm', group: 'feeds', paramRef: 'rpm', appliesTo: always },
   // ── Strategy — how the cutter covers the material.
   {

@@ -437,6 +437,14 @@ export function ToolLibraryDialog({
                           {entry.type !== 'plasma' && entry.maxCutDepth > 0
                             ? ` · ${camT('cam.tools.maxCutDepthPrefix')} ${formatLength(entry.maxCutDepth, entry.units)} ${toolUnitsLabel(entry.units)}`
                             : ''}
+                          {entry.type !== 'plasma' && entry.defaultChipLoad !== undefined
+                            ? ` · ${camT('cam.tools.chipLoadBadge', {
+                                value: formatLength(entry.defaultChipLoad, entry.units, {
+                                  maximumFractionDigits: entry.units === 'inch' ? 5 : 4,
+                                }),
+                                units: toolUnitsLabel(entry.units),
+                              })}`
+                            : ''}
                           {' · '}
                           {entry.type === 'plasma' ? camT('cam.tool.cutFeed') + ' ' + formatLength(entry.defaultFeed, entry.units)
                             : camTPlural(entry.flutes, 'cam.tools.fluteCount.one', 'cam.tools.fluteCount.other')}

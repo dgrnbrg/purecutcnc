@@ -2566,6 +2566,11 @@
     grid-template-columns: 1fr;
   }
 
+  .dialog--machine-editor .machine-editor-input {
+    min-height: 44px;
+    min-width: 44px;
+  }
+
   .machine-editor-var {
     font-size: 14px;
   }

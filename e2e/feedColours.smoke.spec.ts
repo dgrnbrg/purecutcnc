@@ -27,6 +27,7 @@
  * to the rungs the engine actually emits for that setting.
  */
 
+import { readFileSync } from 'node:fs'
 import type { Locator, Page } from '@playwright/test'
 import { test, expect } from './fixtures'
 import { seedProject } from './helpers'
@@ -462,5 +463,137 @@ test.describe('Feed-coloured toolpath smoke', () => {
     await expect(feedToggle).toHaveAttribute('aria-pressed', 'false')
     await expect(panel.locator('.viewport-toolpath-vis__legend')).toHaveCount(0)
     await expect(view3d.locator('.viewport-toolpath-vis__legend')).toHaveCount(0)
+  })
+})
+
+function buildSurfaceFinishFeedProjectJson(mode: 'fixed' | 'chip_load'): string {
+  const project = JSON.parse(
+    readFileSync(new URL('../src/engine/test-fixtures/3d-imported-block-test3.camj', import.meta.url), 'utf8'),
+  ) as {
+    meta: Record<string, unknown>
+    origin: Record<string, unknown>
+    tools: Array<Record<string, unknown>>
+    operations: Array<Record<string, unknown>>
+  }
+  const grbl = JSON.parse(
+    readFileSync(new URL('../src/engine/gcode/definitions/grbl.json', import.meta.url), 'utf8'),
+  ) as { id: string; feedSpeed: Record<string, unknown> }
+  const grblWithLimit = {
+    ...grbl,
+    feedSpeed: { ...grbl.feedSpeed, maxFeedRate: 3810 },
+  }
+  project.meta.machineDefinitions = [grblWithLimit]
+  project.meta.selectedMachineId = grblWithLimit.id
+  project.origin.visible = false
+
+  const roughTool = {
+    ...project.tools[0],
+    id: 'tool-rough-big',
+    name: '1/2" Rough Flat',
+    type: 'flat_endmill',
+    diameter: 0.5,
+  }
+  const finishBallTool = {
+    ...project.tools[0],
+    id: 'tool-finish-ball',
+    name: '1/8" Finish Ball',
+    type: 'ball_endmill',
+    diameter: 0.125,
+    flutes: 2,
+    defaultChipLoad: 0.0025,
+  }
+  project.tools = [roughTool, finishBallTool]
+
+  const roughOp = {
+    ...project.operations[0],
+    name: 'Surface Rough',
+    toolRef: roughTool.id,
+    showToolpath: false,
+    stepdown: 0.2,
+    stepover: 0.4,
+    stockToLeaveRadial: 0.04,
+    stockToLeaveAxial: 0.04,
+  }
+  const finishOp = {
+    ...project.operations[1],
+    name: 'Surface Finish Feed',
+    toolRef: finishBallTool.id,
+    pocketPattern: 'parallel',
+    stepdown: 0.05,
+    stepover: 0.16,
+    feed: 90,
+    plungeFeed: 20,
+    rpm: 18000,
+    finishFeedMode: mode,
+    ...(mode === 'chip_load'
+      ? { targetChipLoad: 90 / (2 * 18000), chipLoadAllowBoost: true }
+      : {}),
+  }
+  project.operations = [roughOp, finishOp]
+  return JSON.stringify(project)
+}
+
+test.describe('3D finish engagement / chip-load feed colours smoke', () => {
+  test('chip_load 3D finish defaults feed colours on, paints ramp in 2D, and exposes 3D Chip load inspection pill', async ({ app, ui }) => {
+    await seedProject(app.page, buildSurfaceFinishFeedProjectJson('chip_load'))
+
+    const panel = ui.toolpathVis.sketchPanel(app.page)
+    await expect(panel).toBeVisible({ timeout: 60_000 })
+
+    const feedToggle = ui.toolpathVis.sketchItems(app.page).filter({ hasText: 'Feed colours' })
+    await expect(feedToggle).toHaveCount(1)
+
+    await ui.operations.rowByName(app.page, 'Surface Finish Feed').click()
+    await expect(feedToggle).toHaveAttribute('aria-pressed', 'true', { timeout: 30_000 })
+
+    const legendSteps = panel.locator('.viewport-toolpath-vis__legend-step')
+    await expect(legendSteps.first()).toBeVisible({ timeout: 15_000 })
+    expect(await legendSteps.count()).toBeGreaterThanOrEqual(2)
+
+    await feedToggle.click()
+    await expect(feedToggle).toHaveAttribute('aria-pressed', 'false')
+    const offGroups = await sampleCanvas(app.page, ui.canvas.sketch(app.page))
+
+    await feedToggle.click()
+    await expect(feedToggle).toHaveAttribute('aria-pressed', 'true')
+    const sketchCanvas = ui.canvas.sketch(app.page)
+    await expect.poll(async () => {
+      const onGroups = await dominantPixelGroups(sketchCanvas)
+      return onGroups.filter((key) => !offGroups.has(key)).length
+    }, { timeout: 10_000 }).toBeGreaterThanOrEqual(2)
+
+    await ui.viewMenu.tab3d(app.page).click()
+    const hud = ui.viewport3d.inspectionHud(app.page)
+    await expect(hud).toBeVisible({ timeout: 20_000 })
+    const chipLoadPill = ui.viewport3d.inspectionPill(app.page, 'Chip load')
+    await expect(chipLoadPill).toBeVisible()
+    await chipLoadPill.click()
+    await expect(chipLoadPill).toHaveAttribute('aria-checked', 'true')
+    await expect(hud).toHaveAttribute('data-inspection-mode', 'chip_load')
+  })
+
+  test('fixed 3D finish keeps feed colours off and hides 3D Chip load inspection pill', async ({ app, ui }) => {
+    await seedProject(app.page, buildSurfaceFinishFeedProjectJson('fixed'))
+
+    const panel = ui.toolpathVis.sketchPanel(app.page)
+    await expect(panel).toBeVisible({ timeout: 60_000 })
+
+    const feedToggle = ui.toolpathVis.sketchItems(app.page).filter({ hasText: 'Feed colours' })
+    await expect(feedToggle).toHaveCount(1)
+
+    await ui.operations.rowByName(app.page, 'Surface Finish Feed').click()
+    await expect(feedToggle).toHaveAttribute('aria-pressed', 'false')
+    await expect(panel.locator('.viewport-toolpath-vis__legend')).toHaveCount(0)
+
+    const offGroups = await sampleCanvas(app.page, ui.canvas.sketch(app.page))
+    await feedToggle.click()
+    await expect(feedToggle).toHaveAttribute('aria-pressed', 'true')
+    const onGroups = await sampleCanvas(app.page, ui.canvas.sketch(app.page))
+    expect([...onGroups].sort()).toEqual([...offGroups].sort())
+
+    await ui.viewMenu.tab3d(app.page).click()
+    const hud = ui.viewport3d.inspectionHud(app.page)
+    await expect(hud).toBeVisible({ timeout: 20_000 })
+    await expect(ui.viewport3d.inspectionPill(app.page, 'Chip load')).toHaveCount(0)
   })
 })

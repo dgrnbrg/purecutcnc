@@ -30,6 +30,7 @@ import { useMachineLibrary } from '../../machine/useMachineLibrary'
 import { useProjectStore } from '../../store/projectStore'
 import { platform } from '../../platform'
 import { MachineDefinitionEditorDialog } from './MachineDefinitionEditorDialog'
+import { formatMaxFeedRate } from './machineDefinitionForm'
 import { MachineDiagnosticList } from './MachineDiagnosticList'
 import { Icon } from '../Icon'
 import { machineLibraryNotices } from './machineLibraryNotices'
@@ -410,6 +411,15 @@ export function MachineDefinitionManagerDialog({
                   <dd>{td(resolveMachineKind(previewDef) === 'plasma' ? 'dialogs.machineEditor.kindPlasma' : 'dialogs.machineEditor.kindRouter')}</dd>
                   <dt>{td('dialogs.machineManager.fileExtension')}</dt>
                   <dd>.{previewDef.fileExtension}</dd>
+                  {previewDef.feedSpeed.maxFeedRate !== undefined ? (
+                    <>
+                      <dt>{td('dialogs.machineEditor.maxFeedRate')}</dt>
+                      <dd data-testid="machine-manager-max-feed">
+                        {formatMaxFeedRate(previewDef.feedSpeed.maxFeedRate, project.meta.units)}{' '}
+                        {td(project.meta.units === 'inch' ? 'dialogs.machineEditor.maxFeedRateUnitInch' : 'dialogs.machineEditor.maxFeedRateUnitMm')}
+                      </dd>
+                    </>
+                  ) : null}
                   {previewDef.rotary ? (
                     <>
                       <dt>{td('dialogs.machineEditor.rotary')}</dt>
@@ -536,6 +546,7 @@ export function MachineDefinitionManagerDialog({
       {editing ? (
         <MachineDefinitionEditorDialog
           definition={editing.definition}
+          units={project.meta.units}
           onSave={handleEditorSave}
           onClose={() => setEditing(null)}
         />

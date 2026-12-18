@@ -161,6 +161,7 @@ export interface NormalizedTool {
   defaultStepdown: number
   defaultStepover: number
   maxCutDepth: number
+  defaultChipLoad?: number
 }
 
 export interface ResolvedFeatureZSpan {

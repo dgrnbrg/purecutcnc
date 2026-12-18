@@ -26,6 +26,7 @@ import { convertLength, formatLength } from '../../utils/units'
 import type { Units } from '../../utils/units'
 import type { NormalizedTool, ToolpathResult } from '../toolpaths/types'
 import { effectiveFeed } from '../toolpaths/feed'
+import { resolveOperationCutFeed } from '../toolpaths/chipLoadFeed'
 import { countersinkTipDepth } from '../toolpaths/drilling'
 import { takesPocketPattern, usesTangentLinks } from '../toolpaths/pocketPatterns'
 import { clearingControlApplies } from '../toolpaths/clearingControls'
@@ -286,7 +287,7 @@ function feedControlledTimeSeconds(
       case 'lead_in':
       case 'lead_out': {
         feedDistance += distance
-        const cutFeed = operation.feed || toolDefaults.defaultFeed
+        const cutFeed = resolveOperationCutFeed(operation, tool)
         const feed = effectiveFeed(move.kind, move.feedScale, cutFeed, 0)
         if (feed > 0) {
           seconds += (distance / feed) * 60

@@ -231,6 +231,9 @@ export function normalizeToolForProject(tool: Tool, project: Project): Normalize
     maxCutDepth: cuttingLength !== undefined
       ? Math.min(normalizedTool.maxCutDepth > 0 ? normalizedTool.maxCutDepth : Infinity, cuttingLength)
       : milling ? normalizedTool.maxCutDepth : 0,
+    ...(milling && normalizedTool.defaultChipLoad !== undefined && normalizedTool.defaultChipLoad > 0
+      ? { defaultChipLoad: normalizedTool.defaultChipLoad }
+      : {}),
   }
 }
 

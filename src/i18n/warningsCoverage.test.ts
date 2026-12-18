@@ -95,6 +95,8 @@ const ALL_CODES = [
   'finishBitFitUnreachedConcaveDetail',
   'finishBitFitDeadTipRubbing',
   'finishBitFitUndersizedPrimaryBall',
+  'finishChipLoadInvalid',
+  'chipLoadBoostNeedsMaxFeed',
   'waterlineRefinementCoarsened', 'waterlineRefinementTruncated',
   'surfaceHeightMapReduced', 'surfaceSilhouetteDegenerate', 'constantScallopResolutionTooCoarse', 'constantScallopEmpty',
   'cleanupStockToLeaveOffsets', 'cleanupNoContours',

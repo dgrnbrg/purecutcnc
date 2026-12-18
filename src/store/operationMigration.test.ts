@@ -35,6 +35,8 @@ import {
   type Tool,
 } from '../types/project'
 import { decodeProjectFormat, normalizeProject, type ProjectFormatInput } from './helpers/projectFormat'
+import { resolveOperationCutFeed } from '../engine/toolpaths/chipLoadFeed'
+import { computeOperationToolpath } from '../engine/toolpaths/generateOperation'
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`Assertion failed: ${message}`)
@@ -489,6 +491,181 @@ test('format 3.7 preserves explicit conventional cutDirection on parallel finish
   assert(op !== undefined, 'expected finish op')
   assert(op.cutDirection === 'conventional', `3.7 parallel must keep explicit conventional, got ${op.cutDirection}`)
   assert(decoded.project.version === SURFACE_DIRECTION_PROJECT_VERSION, `expected ${SURFACE_DIRECTION_PROJECT_VERSION}, got ${decoded.project.version}`)
+})
+
+test('legacy finishFeedMode engagement normalizes to chip_load with chipLoadAllowBoost false', () => {
+  const legacyOp = {
+    finishFeedMode: 'engagement',
+    finishParallelUphillSplit: true,
+    targetChipLoad: 0.04,
+  } as unknown as Partial<Operation>
+  const normalized = normalizeProject(finishSurfaceFile('3.7', legacyOp))
+  const normOp = normalized.operations.find((entry) => entry.id === 'finish-op')
+  assert(normOp !== undefined, 'expected normalized finish op')
+  assert(normOp.finishFeedMode === 'chip_load', `expected chip_load, got ${normOp.finishFeedMode}`)
+  assert(normOp.chipLoadAllowBoost === false, `expected chipLoadAllowBoost false, got ${normOp.chipLoadAllowBoost}`)
+  assert(normOp.targetChipLoad === 0.04, `expected targetChipLoad 0.04, got ${normOp.targetChipLoad}`)
+  assert(
+    !('finishParallelUphillSplit' in normOp),
+    'normalizeProject must strip removed finishParallelUphillSplit field',
+  )
+
+  const decoded = decodeProjectFormat(finishSurfaceFile('3.7', {
+    finishFeedMode: 'engagement',
+    chipLoadAllowBoost: true,
+    finishParallelUphillSplit: true,
+  } as unknown as Partial<Operation>))
+  const decOp = decoded.project.operations.find((entry) => entry.id === 'finish-op')
+  assert(decOp !== undefined, 'expected decoded finish op')
+  assert(decOp.finishFeedMode === 'chip_load', `expected chip_load on decode, got ${decOp.finishFeedMode}`)
+  assert(decOp.chipLoadAllowBoost === false, `legacy engagement must force chipLoadAllowBoost false, got ${decOp.chipLoadAllowBoost}`)
+  assert(
+    !('finishParallelUphillSplit' in decOp),
+    'decodeProjectFormat must strip removed finishParallelUphillSplit field',
+  )
+})
+
+test('finishFeedMode chip_load preserves chipLoadAllowBoost setting', () => {
+  const decoded = decodeProjectFormat(finishSurfaceFile('3.7', {
+    finishFeedMode: 'chip_load',
+    chipLoadAllowBoost: true,
+    targetChipLoad: 0.05,
+  }))
+  const op = decoded.project.operations.find((entry) => entry.id === 'finish-op')
+  assert(op !== undefined, 'expected finish op')
+  assert(op.finishFeedMode === 'chip_load', `expected chip_load, got ${op.finishFeedMode}`)
+  assert(op.chipLoadAllowBoost === true, `expected chipLoadAllowBoost true preserved, got ${op.chipLoadAllowBoost}`)
+})
+
+function buildFlatSlopeStlDataUrl(size = 16, step = 2): string {
+  const cols = size / step + 1
+  const rows = size / step + 1
+  const lines = ['solid migration_test']
+  const zAt = (x: number) => 8 + 0.1 * x
+  const emitTri = (ax: number, ay: number, bx: number, by: number, cx: number, cy: number) => {
+    lines.push('  facet normal 0 0 0', '    outer loop')
+    lines.push(`      vertex ${ax} ${ay} ${zAt(ax)}`)
+    lines.push(`      vertex ${bx} ${by} ${zAt(bx)}`)
+    lines.push(`      vertex ${cx} ${cy} ${zAt(cx)}`)
+    lines.push('    endloop', '  endfacet')
+  }
+  for (let iy = 0; iy < rows - 1; iy += 1) {
+    for (let ix = 0; ix < cols - 1; ix += 1) {
+      const x0 = ix * step
+      const y0 = iy * step
+      const x1 = x0 + step
+      const y1 = y0 + step
+      emitTri(x0, y0, x1, y0, x1, y1)
+      emitTri(x0, y0, x1, y1, x0, y1)
+    }
+  }
+  lines.push('endsolid migration_test')
+  return `data:model/stl;base64,${Buffer.from(lines.join('\n'), 'utf8').toString('base64')}`
+}
+
+test('legacy engagement finish_surface on custom tool without defaultChipLoad seeds targetChipLoad and generates moves', () => {
+  const customTool: Tool = {
+    ...defaultTool('mm', 1),
+    id: 't-custom-ball',
+    name: 'Custom Ball',
+    type: 'ball_endmill',
+    diameter: 6,
+    flutes: 2,
+    defaultFeed: 1200,
+    defaultRpm: 15000,
+    maxCutDepth: 20,
+  }
+  assert(customTool.defaultChipLoad === undefined, 'custom tool fixture must not carry defaultChipLoad')
+
+  const modelFeature: SketchFeature = {
+    id: 'model-1',
+    name: 'Relief',
+    kind: 'stl',
+    folderId: null,
+    operation: 'model',
+    z_top: 10,
+    z_bottom: 0,
+    visible: true,
+    locked: false,
+    stl: {
+      format: 'stl',
+      fileData: buildFlatSlopeStlDataUrl(16, 2),
+      scale: 1,
+      axisSwap: 'none',
+      silhouettePaths: [[
+        { x: 0, y: 0 },
+        { x: 16, y: 0 },
+        { x: 16, y: 16 },
+        { x: 0, y: 16 },
+      ]],
+    },
+    sketch: {
+      profile: rectProfile(0, 0, 16, 16),
+      origin: { x: 0, y: 0 },
+      orientationAngle: 0,
+      dimensions: [],
+      constraints: [],
+    },
+  }
+
+  const seedProject = legacyProjectWithRecursiveOp()
+  seedProject.tools = [customTool]
+  seedProject.features = [modelFeature]
+  seedProject.stock = { ...seedProject.stock, profile: rectProfile(0, 0, 16, 16), thickness: 12 }
+  seedProject.operations = [{
+    ...recursiveOperation(),
+    id: 'legacy-eng-finish',
+    kind: 'finish_surface',
+    pass: 'finish',
+    target: { source: 'features', featureIds: ['model-1'] },
+    toolRef: customTool.id,
+    pocketPattern: 'parallel',
+    stepdown: 0.5,
+    stepover: 0.3,
+    feed: 1200,
+    plungeFeed: 300,
+    rpm: 15000,
+  }]
+
+  const base = normalizeProject(seedProject)
+  const stored = base.operations[0]
+  assert(stored !== undefined, 'expected base finish op')
+  const legacyOp = {
+    ...stored,
+    finishFeedMode: 'engagement',
+  } as unknown as Operation
+  delete (legacyOp as Partial<Operation>).targetChipLoad
+
+  const decoded = decodeProjectFormat({
+    ...base,
+    version: '3.7',
+    operations: [legacyOp],
+  })
+  const migrated = decoded.project.operations.find((entry) => entry.id === 'legacy-eng-finish')
+  assert(migrated !== undefined, 'expected migrated finish op')
+  assert(migrated.finishFeedMode === 'chip_load', `expected chip_load, got ${migrated.finishFeedMode}`)
+  assert(migrated.chipLoadAllowBoost === false, `expected chipLoadAllowBoost false, got ${migrated.chipLoadAllowBoost}`)
+  const expectedChipLoad = 1200 / (2 * 15000)
+  assert(
+    migrated.targetChipLoad !== undefined && Math.abs(migrated.targetChipLoad - expectedChipLoad) < 1e-12,
+    `expected seeded targetChipLoad ${expectedChipLoad}, got ${migrated.targetChipLoad}`,
+  )
+  assert(
+    Math.abs(resolveOperationCutFeed(migrated, customTool) - 1200) < 1e-9,
+    `expected preserved operation feed 1200, got ${resolveOperationCutFeed(migrated, customTool)}`,
+  )
+
+  const env = computeOperationToolpath(decoded.project, migrated)
+  assert(env !== null, 'expected non-null toolpath envelope')
+  assert(env.result.moves.length > 0, 'expected non-empty finish_surface moves after legacy engagement migration')
+  assert(
+    !env.result.warnings.some((w) => w.code === 'finishChipLoadInvalid'),
+    'legacy engagement migration must not emit finishChipLoadInvalid',
+  )
+  assert(
+    env.result.moves.every((m) => (m.feedScale ?? 1) <= 1.0 + 1e-9),
+    'legacy engagement migration must never boost feedScale above 1.0',
+  )
 })
 
 console.log(`\noperationMigration.test.ts: ${passed} passed, ${failed} failed`)

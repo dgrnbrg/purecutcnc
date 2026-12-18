@@ -39,7 +39,8 @@ export interface ToolpathVisibility {
  *  renderers and by the toggle's per-selection default, so the two views
  *  cannot disagree about when feed colours are on. */
 export function toolpathHasEngagementTelemetry(toolpath: ToolpathResult): boolean {
-  return 'engagementTelemetry' in toolpath && toolpath.engagementTelemetry !== undefined
+  return ('engagementTelemetry' in toolpath && toolpath.engagementTelemetry !== undefined)
+    || ('ballContactTelemetry' in toolpath && toolpath.ballContactTelemetry?.moveChipLoadRatio !== undefined)
 }
 
 export const DEFAULT_TOOLPATH_VISIBILITY: ToolpathVisibility = {

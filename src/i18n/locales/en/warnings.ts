@@ -259,6 +259,8 @@ export const warningsEn = {
   'warnings.finishBitFitUnreachedConcaveDetail': '{areaMm2} mm² of tight concave detail is sharper than this tip radius (needs tip radius ≤ {recommendedMaxTipRadius} {units}). Add a rest pass with a smaller bit.',
   'warnings.finishBitFitDeadTipRubbing': '{deadTipPercent}% of the cut rubs on the near-zero-speed tip (< 12°). Consider a flat shallow pass, steeper angle, or a larger ball bit.',
   'warnings.finishBitFitUndersizedPrimaryBall': 'Over 85% of this surface is broad and gentle for an unchained {tipDiameter} {units} detail bit. Use a larger primary ball bit with a rest pass for faster cutting.',
+  'warnings.finishChipLoadInvalid': 'Target chip load, tool flutes, and RPM must all be positive numbers for chip-load feed adaptation. No toolpath generated.',
+  'warnings.chipLoadBoostNeedsMaxFeed': 'Chip-load feed boost is enabled, but no machine setup max cutting feed or operation max feed override is configured; cutting feed was capped at 100% of base feed.',
   // pocket floors
   'warnings.pocketNoFloorRegion': 'No machinable parallel floor region for band {topZ} -> {bottomZ}',
   'warnings.pocketNoFloorSegments': 'No machinable parallel floor segments for band {topZ} -> {bottomZ}',

@@ -151,13 +151,23 @@ export function normalizeTool(tool: Tool, units: Project['meta']['units'], index
   }
   const invalidPreset = invalidToolPresetField(tool.presets, tool.type)
   if (invalidPreset) throw new Error(`Invalid tool preset field ${invalidPreset} on tool "${tool.name || tool.id}".`)
-  if (tool.type === 'plasma') return normalizePlasmaTool({ ...tool, units: tool.units ?? units })
+  if (tool.type === 'plasma') {
+    const { defaultChipLoad: _ignoredChipLoad, ...plasmaTool } = tool
+    return normalizePlasmaTool({ ...plasmaTool, units: tool.units ?? units })
+  }
   const defaults = defaultTool(units, index + 1)
-  return {
+  const normalized: Tool = {
     ...defaults,
     ...tool,
     vBitAngle: (tool.type ?? defaults.type) === 'v_bit' ? (tool.vBitAngle ?? 60) : null,
   }
+  if (normalized.defaultChipLoad !== undefined
+    && !(typeof normalized.defaultChipLoad === 'number'
+      && Number.isFinite(normalized.defaultChipLoad)
+      && normalized.defaultChipLoad > 0)) {
+    delete normalized.defaultChipLoad
+  }
+  return normalized
 }
 
 export function dedupeProjectIds(project: Project): Project {
@@ -263,11 +273,23 @@ export function normalizeOperation(rawOperation: Operation, project: Project, in
   const operation: Operation = (cleanRawOperation.kind as string) === 'v_carve_recursive'
     ? { ...cleanRawOperation, kind: 'v_carve_medial' }
     : cleanRawOperation
+  const legacyEngagementFinishFeedMode = operation.kind === 'finish_surface'
+    && (operation.finishFeedMode as string | undefined) === 'engagement'
   const fallbackTarget = fallbackOperationTarget(project, operation.kind)
   const defaults = defaultOperationForTarget(project, operation.kind, 'rough', fallbackTarget, index)
+  const compatibleOperation = withCompatibleOperationTool(project, operation)
+  const legacyEngagementTool = legacyEngagementFinishFeedMode && operation.targetChipLoad === undefined
+    ? project.tools.find((candidate) => candidate.id === compatibleOperation.toolRef)
+    : undefined
+  const seededLegacyTargetChipLoad = legacyEngagementTool
+    && Number.isFinite(legacyEngagementTool.flutes) && legacyEngagementTool.flutes > 0
+    && Number.isFinite(operation.rpm) && operation.rpm > 0
+    && Number.isFinite(operation.feed) && operation.feed > 0
+    ? operation.feed / (legacyEngagementTool.flutes * operation.rpm)
+    : undefined
   const normalized = {
     ...defaults,
-    ...withCompatibleOperationTool(project, operation),
+    ...compatibleOperation,
     ...(operation.kind === 'plasma_profile' ? {
       plasmaSide: operation.plasmaSide ?? 'auto' as const,
       plasmaReverseDirection: operation.plasmaReverseDirection ?? false,
@@ -324,6 +346,31 @@ export function normalizeOperation(rawOperation: Operation, project: Project, in
       && (operation.finishParallelAdaptiveStyle === 'local_infill'
         || operation.finishParallelAdaptiveStyle === 'variable_pitch')
       ? operation.finishParallelAdaptiveStyle
+      : undefined,
+    finishFeedMode: operation.kind === 'finish_surface'
+      ? (legacyEngagementFinishFeedMode || operation.finishFeedMode === 'chip_load'
+        ? ('chip_load' as const)
+        : operation.finishFeedMode === 'fixed'
+          ? ('fixed' as const)
+          : undefined)
+      : undefined,
+    targetChipLoad: operation.kind === 'finish_surface'
+      ? (typeof operation.targetChipLoad === 'number'
+        ? operation.targetChipLoad
+        : operation.targetChipLoad === undefined
+          ? seededLegacyTargetChipLoad
+          : undefined)
+      : undefined,
+    chipLoadAllowBoost: operation.kind === 'finish_surface'
+      ? (legacyEngagementFinishFeedMode
+        ? false
+        : typeof operation.chipLoadAllowBoost === 'boolean'
+          ? operation.chipLoadAllowBoost
+          : undefined)
+      : undefined,
+    chipLoadMaxFeed: operation.kind === 'finish_surface'
+      && typeof operation.chipLoadMaxFeed === 'number'
+      ? operation.chipLoadMaxFeed
       : undefined,
   }
 
