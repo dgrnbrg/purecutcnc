@@ -15,6 +15,7 @@
  */
 
 import type { BowlTrayGeometry } from '../../bowlTrayGeometry'
+import type { TaperedBallProfile } from '../../taperedBallGeometry'
 import type { ToolType } from '../../types/project'
 import type { AroundFrame } from '../aroundFrame'
 import type { ToolpathWarning } from '../toolpaths/warningCodes'
@@ -160,5 +161,6 @@ export interface SimulationReplayItem {
   toolRadius: number
   vBitAngle: number | null
   bowlTray?: BowlTrayGeometry
+  taperedBall?: TaperedBallProfile
   toolpath: import('../toolpaths/types').ToolpathResult
 }
