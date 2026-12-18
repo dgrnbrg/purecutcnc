@@ -255,6 +255,11 @@ export const cam = {
   operationGroup: (page: Page, title: string) =>
     page.locator('.cam-operation-properties .disclosure-section__header')
       .filter({ has: page.getByText(title, { exact: true }) }),
+
+  ballWearSection: (page: Page) => page.locator('.cam-operation-properties .ball-wear-card'),
+  ballWearHeader: (page: Page) => page.locator('.cam-operation-properties .ball-wear-card .disclosure-section__header'),
+  ballWearAdvisories: (page: Page) => page.locator('.cam-operation-properties .ball-wear-card__advisory'),
+  ballWearBinRows: (page: Page) => page.locator('.cam-operation-properties .ball-wear-card__bin-row'),
 }
 
 // ── Feature tree ────────────────────────────────────────────────────
@@ -734,6 +739,11 @@ export const viewport3d = {
   canvas: (page: Page) => page.locator('#workspace-panel-preview3d canvas'),
 
   overlay: (page: Page) => page.locator('#workspace-panel-preview3d .viewport-3d'),
+
+  inspectionHud: (page: Page) => page.locator('#workspace-panel-preview3d .toolpath-inspection-hud'),
+  inspectionPill: (page: Page, label: string) =>
+    viewport3d.inspectionHud(page).getByRole('radio', { name: label, exact: true }),
+  inspectionLegend: (page: Page) => viewport3d.inspectionHud(page).locator('.toolpath-inspection-hud__legend'),
 }
 
 // ── Overlap feature picker ─────────────────────────────────────────

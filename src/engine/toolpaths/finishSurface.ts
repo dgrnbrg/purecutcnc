@@ -25,6 +25,7 @@ import ClipperLib from 'clipper-lib'
 import { findOperationTool } from '../../toolPolicy'
 import { effectiveToolTipRadius } from '../../taperedBallGeometry'
 import { isBarStock } from '../../types/barStock'
+import { convertToolUnits } from '../../utils/units'
 import { buildSurfaceSlopeDomain, intersectSurfaceSlopeDomain, surfaceSlopeRange } from './finishSurfaceSlope'
 import { polygonProfile, type Operation, type Point, type Project, type SketchFeature } from '../../types/project'
 import type { ToolpathWarning } from './warningCodes'
@@ -66,7 +67,19 @@ import {
   hasConfiguredFinishScallopHeight,
 } from './scallopHeight'
 import { appendAll } from './appendAll'
-import { buildSurfaceInProcessStockMap, type SurfaceStockSourcePass } from './surfaceStockMap'
+import {
+  analyzeBallContact,
+  ballContactAdvisoriesToWarnings,
+  isBallContactSupportedTool,
+  type BallContactSurfaceMeshInput,
+  type BallContactTelemetry,
+} from './ballContactAnalyzer'
+import {
+  buildSurfaceInProcessStockMap,
+  precedingSurfaceStockOperations,
+  type SurfaceInProcessStockMap,
+  type SurfaceStockSourcePass,
+} from './surfaceStockMap'
 import { planSurfaceRest3d } from './surfaceRest3d'
 import {
   computeConvexRefineEpsilon,
@@ -548,6 +561,7 @@ export function generateFinishSurfaceToolpath(
   let restDomainPaths: ClipperPath[] | null = null
   let generatedRestRegions: PocketToolpathResult['generatedRestRegions']
   let restHeightMap: HeightMap | undefined
+  let restStockMap: SurfaceInProcessStockMap | undefined
   let restMinCutZWithRetained: ((point: Point) => number) | undefined
   let restExactSupport: ReturnType<typeof buildExactCutterSupport> = null
   let restAxialLeave = axialLeave
@@ -626,6 +640,7 @@ export function generateFinishSurfaceToolpath(
     })
     const support = buildExactCutterSupport(surface.mesh, heightMap, tool)
     restHeightMap = heightMap
+    restStockMap = stockMap
     const hmWidth = heightMap.width
     const hmHeight = heightMap.height
     const hmOriginX = heightMap.originX
@@ -914,6 +929,42 @@ export function generateFinishSurfaceToolpath(
     combinedStepLevels.add(z)
   }
 
+  let ballContactTelemetry: BallContactTelemetry | undefined
+  if (isBallContactSupportedTool(tool) && finalMoves.length > 0) {
+    const stockTopZ = !isBarStock(project.stock) && project.stock.thickness > 0
+      ? project.stock.thickness
+      : modelTopZ
+    const contactCuttingLength = tool.cuttingLength
+      ?? (toolRecord.cuttingLength !== undefined && toolRecord.cuttingLength > 0
+        ? convertToolUnits(toolRecord, project.meta.units).cuttingLength
+        : undefined)
+    const contactTool = contactCuttingLength !== undefined && tool.cuttingLength === undefined
+      ? { ...tool, cuttingLength: contactCuttingLength }
+      : tool
+    ballContactTelemetry = analyzeBallContact({
+      moves: finalMoves,
+      tool: contactTool,
+      heightMap: restHeightMap,
+      surfaceMesh: surface.mesh as BallContactSurfaceMeshInput,
+      units: project.meta.units,
+      modelTopZ,
+      effectiveBottom,
+      stockTopZ,
+      priorStockMap: restStockMap?.stockZ,
+      isRestOperation: Boolean(surfaceRest),
+      hasPrecedingRough: precedingSurfaceStockOperations(project, operation).length > 0,
+      shankClearanceHit: warnings.some((w) => w.code === 'taperedBallShankClearance'),
+    })
+    appendAll(
+      warnings,
+      ballContactAdvisoriesToWarnings(
+        ballContactTelemetry,
+        project.meta.units,
+        effectiveToolTipRadius(tool),
+      ),
+    )
+  }
+
   return {
     operationId: operation.id,
     moves: finalMoves,
@@ -921,5 +972,6 @@ export function generateFinishSurfaceToolpath(
     bounds,
     stepLevels: [...combinedStepLevels].sort((a, b) => b - a),
     ...(generatedRestRegions !== undefined ? { generatedRestRegions } : {}),
+    ...(ballContactTelemetry !== undefined ? { ballContactTelemetry } : {}),
   }
 }

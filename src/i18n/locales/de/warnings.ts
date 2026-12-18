@@ -252,6 +252,11 @@ export const warningsDe: Record<keyof typeof warningsEn, string> = {
   'warnings.surfaceSilhouetteDegenerate': 'Modellsilhouette ist entartet – keine Oberflächenschlicht-Abdeckung erzeugt',
   'warnings.cleanupStockToLeaveOffsets': '3D-Oberflächen-Nacharbeit verwendet Aufmaß-Werte; von null verschiedene radiale oder axiale Aufmaße versetzen die Nacharbeit von der endgültigen Oberfläche',
   'warnings.cleanupNoContours': 'Keine Nacharbeitskonturen für diese 3D-Oberflächenoperation verfügbar',
+  'warnings.finishBitFitExceedsCuttingLength': 'Die Relieftiefe überschreitet die Schneidenlänge dieses Fräsers um {excessMm} mm; der Schaft kann an tiefen Wänden reiben oder anheben. Einen Fräser mit längerer Schneide verwenden oder die Tiefe begrenzen.',
+  'warnings.finishBitFitDeepUnroughedPlug': 'Dieser unverknüpfte Schlichtgang taucht tiefer als das 3-Fache des Spitzenradius in ungeschrupptes Material ein (um {excessMm} mm). Vorher schruppen, um Überlast zu vermeiden.',
+  'warnings.finishBitFitUnreachedConcaveDetail': '{areaMm2} mm² feiner konkaver Details sind enger als dieser Spitzenradius (benötigt Spitzenradius ≤ {recommendedMaxTipRadius} {units}). Mit + Restbearbeitung hinzufügen und einem kleineren Fräser nacharbeiten.',
+  'warnings.finishBitFitDeadTipRubbing': '{deadTipPercent}% des Schnitts reiben auf der nahezu stillstehenden Spitze (< 12°). Flachen Schlichtgang, steileren Winkel oder größeren Kugelfräser erwägen.',
+  'warnings.finishBitFitUndersizedPrimaryBall': 'Über 85 % dieser Fläche sind für einen unverknüpften {tipDiameter}-{units}-Detailfräser weit und flach. Einen größeren Haupt-Kugelfräser mit Restbearbeitung verwenden.',
   // pocket floors
   'warnings.pocketNoFloorRegion': 'Kein bearbeitbarer paralleler Bodenbereich für Band {topZ} -> {bottomZ}',
   'warnings.pocketNoFloorSegments': 'Keine bearbeitbaren parallelen Bodensegmente für Band {topZ} -> {bottomZ}',

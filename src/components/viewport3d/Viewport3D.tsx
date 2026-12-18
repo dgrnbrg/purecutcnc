@@ -35,6 +35,7 @@ import { getStockBounds, rectProfile } from '../../types/project'
 import { getFeaturesWorldBounds } from '../canvas/scenePrimitives'
 import { getFeatureGeometryProfiles } from '../../text'
 import {
+  DEFAULT_TOOLPATH_LINE_SEGMENTS_PER_CHUNK,
   buildToolpathLinePositionChunks,
   buildToolpathOverlayLayers,
   displayToolpathLayerBuckets,
@@ -47,6 +48,14 @@ import {
   type ToolpathLayerZFilter,
   type ToolpathOverlayLayerKey,
 } from './toolpathOverlay'
+import {
+  applyToolpathInspectionMode,
+  availableToolpathOverlayModes,
+  resolveToolpathOverlayMode,
+  type ToolpathOverlayColorMode,
+  type ToolpathOverlaySegmentMeta,
+} from './toolpathOverlayColors'
+import { ToolpathInspectionHud } from './ToolpathInspectionHud'
 import { useTheme } from '../../theme/themeContext'
 import { feedColourStep, pocketSlotFeedPercent, threeFeedColour, type ThreeThemePalette } from '../../theme/palette'
 import { ARROW_KINDS, buildArrowBatch, type ArrowPlacement } from './arrowBatch'
@@ -404,6 +413,26 @@ function buildToolpathOverlay(
   // The caller already bucketed the generated moves, filtered each layer by
   // the generated level and mapped the survivors to stock space (issue #395
   // review), so the lines are built from exactly those moves.
+  const moveIndexByMove = toolpath.ballContactTelemetry
+    ? (() => {
+        const map = new Map<ToolpathMove, number>()
+        for (let i = 0; i < toolpath.moves.length; i += 1) {
+          map.set(toolpath.moves[i], i)
+        }
+        return map
+      })()
+    : null
+  const sourceByDisplayMove =
+    moveIndexByMove && display.sources
+      ? (() => {
+          const map = new Map<ToolpathMove, ToolpathMove>()
+          for (let i = 0; i < display.moves.length; i += 1) {
+            map.set(display.moves[i], display.sources[i])
+          }
+          return map
+        })()
+      : null
+
   const objects: THREE.Object3D[] = []
   const stats: ToolpathOverlayStats = { segments: 0, minZ: null, maxZ: null }
   for (const layer of layers) {
@@ -434,11 +463,30 @@ function buildToolpathOverlay(
         depthTest: false,
       })
 
+      let chunkStart = 0
       for (const chunk of buildToolpathLinePositionChunks(layerMoves)) {
         stats.segments += chunk.segmentCount
         const geometry = new LineSegmentsGeometry()
         geometry.setPositions(chunk.positions)
-        objects.push(new LineSegments2(geometry, material))
+        const line = new LineSegments2(geometry, material)
+        if (moveIndexByMove) {
+          const moveIndices = new Uint32Array(chunk.segmentCount)
+          for (let i = 0; i < chunk.segmentCount; i += 1) {
+            const drawnMove = layerMoves[chunkStart + i]
+            const generatedMove = sourceByDisplayMove ? (sourceByDisplayMove.get(drawnMove) ?? drawnMove) : drawnMove
+            moveIndices[i] = moveIndexByMove.get(generatedMove) ?? 0xffffffff
+          }
+          const meta: ToolpathOverlaySegmentMeta = {
+            operationId: toolpath.operationId,
+            layerKey: layer.key,
+            baseColor: color,
+            segmentCount: chunk.segmentCount,
+            moveIndices,
+          }
+          line.userData.toolpathOverlayMeta = meta
+        }
+        chunkStart += DEFAULT_TOOLPATH_LINE_SEGMENTS_PER_CHUNK
+        objects.push(line)
       }
     }
 
@@ -532,6 +580,10 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
   // (issue #395 review): a spec can then assert the wrap is really drawn
   // rather than regenerating the path beside it.
   const [toolpathStats, setToolpathStats] = useState<ToolpathOverlayStats>({ segments: 0, minZ: null, maxZ: null })
+  const [inspectionMode, setInspectionMode] = useState<ToolpathOverlayColorMode>('default')
+  const availableInspectionModes = availableToolpathOverlayModes(toolpaths)
+  const resolvedInspectionMode = resolveToolpathOverlayMode(inspectionMode, availableInspectionModes)
+  const inspectionModeRef = useRef(resolvedInspectionMode)
   // The model mesh's own triangle count, published for the Around 3D smoke
   // (issue #395): `null` when the scene built no model at all.
   const [modelTriangles, setModelTriangles] = useState<number | null>(null)
@@ -577,7 +629,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     projectRef.current = project
     zoomWindowActiveRef.current = zoomWindowActive
     zoomWindowBoxRef.current = zoomWindowBox
-  }, [threePalette, zoomWindowActive, zoomWindowBox, project])
+    inspectionModeRef.current = resolvedInspectionMode
+  }, [threePalette, zoomWindowActive, zoomWindowBox, project, resolvedInspectionMode])
 
   // Reset the zoom-window box during render when the tool deactivates (React-
   // recommended adjust-state-during-render; the ref mirror above nulls
@@ -1128,6 +1181,10 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       scene.add(object)
     }
     toolpathObjectsRef.current = nextObjects
+    if (inspectionModeRef.current !== 'default') {
+      const toolpathsById = new Map(toolpaths.map((toolpath) => [toolpath.operationId, toolpath]))
+      applyToolpathInspectionMode(nextObjects, toolpathsById, inspectionModeRef.current, threePaletteRef.current)
+    }
     reportSceneBounds(controlsRef.current, scene)
 
     return () => {
@@ -1138,6 +1195,12 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
   // a face switch changes it without changing toolpaths (issue #947).
   // eslint-disable-next-line react-hooks/exhaustive-deps -- see above
   }, [clearToolpathObjects, selectedOperationId, toolpaths, toolpathVisibility, toolpathLevel, mutedKey])
+
+  useEffect(() => {
+    if (toolpathObjectsRef.current.length === 0) return
+    const toolpathsById = new Map(toolpaths.map((toolpath) => [toolpath.operationId, toolpath]))
+    applyToolpathInspectionMode(toolpathObjectsRef.current, toolpathsById, resolvedInspectionMode, threePalette)
+  }, [resolvedInspectionMode, threePalette, toolpaths])
 
   useEffect(() => {
     const scene = sceneRef.current
@@ -1274,6 +1337,13 @@ useImperativeHandle(ref, () => ({
         >
           {zoomBoxStyle && <div className="viewport-zoom-select-box" style={zoomBoxStyle} />}
         </div>
+      )}
+      {toolpaths.length > 0 && (
+        <ToolpathInspectionHud
+          availableModes={availableInspectionModes}
+          activeMode={resolvedInspectionMode}
+          onChangeMode={setInspectionMode}
+        />
       )}
       {toolpaths.length > 0 && (
         <ToolpathVisibilityPanel

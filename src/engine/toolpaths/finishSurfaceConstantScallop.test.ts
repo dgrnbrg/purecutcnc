@@ -64,6 +64,7 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { BIT_FIT_WARNING_CODES } from './ballContactAnalyzer'
 import { generateFinishSurfaceToolpath } from './finishSurface'
 import { computeOperationToolpath } from './generateOperation'
 import { buildLinkCheck } from './finishSurfaceConstantScallop'
@@ -263,7 +264,8 @@ test('flat, domed and mixed-slope surfaces all generate, and repeat exactly', ()
     const { project, operation } = fixture(surface as (x: number, y: number) => number)
     const first = generate(project, operation)
     assert(cutMoves(first.moves).length > 100, `${label} produced no meaningful cutting motion`)
-    assert.deepEqual(first.warnings, [], `${label} warned unexpectedly`)
+    const bitFitCodes = new Set<string>(BIT_FIT_WARNING_CODES)
+    assert.deepEqual(first.warnings.filter((w) => !bitFitCodes.has(w.code)), [], `${label} warned unexpectedly`)
     const second = generate(project, operation)
     assert.deepEqual(second.moves, first.moves, `${label} is not deterministic`)
   }

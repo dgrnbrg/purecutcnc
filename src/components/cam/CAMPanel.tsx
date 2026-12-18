@@ -18,10 +18,10 @@ import { bowlTrayGeometry, bowlTraySection } from '../../bowlTrayGeometry'
 import { pointRoundoverSection } from '../../pointRoundoverGeometry'
 import { invalidToolCutterProfileField } from '../../taperedBallGeometry'
 import { TaperedBallFields } from './TaperedBallFields'
-import './CAMPanel.css'
 import { toolDefaultStepover } from '../../toolPresets'
 import { operationChain } from '../../engine/operations/operationChains'
 import { GeneratedRestRegions } from './GeneratedRestRegions'
+import { BallWearProfileCard } from './BallWearProfileCard'
 import { verticalOvercutFieldNotice } from './verticalOvercutNotice'
 import { isRotaryOperationKind } from '../../types/project'
 import { usePlasmaStartPointPick } from './plasmaStartPointPick'
@@ -2173,6 +2173,7 @@ export function CAMPanel({
           {(operation.chainLink || flatBottomSettings) && generatedRestRegions ? (
             <GeneratedRestRegions key={operation.id} regions={generatedRestRegions} units={project.meta.units} />
           ) : null}
+          <BallWearProfileCard operation={operation} units={project.meta.units} requestToolpath={requestToolpath} documentKey={documentKey} isGenerating={generatingOperationIds?.has(operation.id) ?? false} generationPaused={generationPaused} />
           {OPERATION_FIELD_GROUPS.map((group) => {
             const fields = operationFieldsForGroup(group.id, operation, selectedOperationTool)
               .filter((field) => !(operation.chainLink || flatBottomPass)

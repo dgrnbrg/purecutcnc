@@ -482,6 +482,58 @@ test.describe('CAM operation browser smoke', () => {
     expect(after.map((operation) => operation.id)).toEqual([before[0].id, before[2].id])
   })
 
+  test('3D finish_surface + Add rest pass links child and shows GeneratedRestRegions', async ({ app, ui }) => {
+    const fixture = JSON.parse(
+      readFileSync(new URL('../src/engine/test-fixtures/3d-imported-block-test3.camj', import.meta.url), 'utf8'),
+    ) as {
+      tools: Array<Record<string, unknown>>
+      operations: Array<Record<string, unknown>>
+    }
+    const finishOp = fixture.operations.find((op) => op.kind === 'finish_surface')!
+    finishOp.name = '3D Root Finish'
+    finishOp.pocketPattern = 'parallel'
+    finishOp.stepover = 0.25
+    fixture.operations = [finishOp]
+    const rootTool = {
+      ...fixture.tools[0],
+      id: 'ball-quarter-rest',
+      name: '1/4" Ball Root',
+      type: 'ball_endmill',
+      diameter: 0.25,
+      defaultStepover: 0.25,
+    }
+    const detailTool = {
+      ...rootTool,
+      id: 'ball-sixteenth-rest',
+      name: '1/16" Ball Detail',
+      diameter: 0.0625,
+    }
+    finishOp.toolRef = rootTool.id
+    fixture.tools = [rootTool, detailTool]
+    await seedProject(app.page, JSON.stringify(fixture))
+
+    await ui.operations.rowByName(app.page, '3D Root Finish').click()
+    await app.page.getByRole('button', { name: 'Add rest pass', exact: true }).click()
+    await expect(ui.operations.rows(app.page)).toHaveCount(2)
+
+    await ui.cam.operationField(app.page, 'Tool').locator('.ui-select__trigger').click()
+    await app.page.getByRole('option', { name: /1\/16" Ball Detail/ }).click()
+
+    const generated = app.page.getByRole('button', { name: 'Generated Regions', exact: true })
+    await expect(generated).toBeVisible({ timeout: 30_000 })
+    if ((await generated.getAttribute('aria-expanded')) === 'false') {
+      await generated.click()
+    }
+    const folder = app.page.locator('.properties-group > .disclosure-section').filter({ has: generated })
+    await expect(folder.locator('svg path')).toBeVisible({ timeout: 20_000 })
+
+    const savedOps = (await getProject(app.page)).operations as Project['operations']
+    expect(savedOps).toHaveLength(2)
+    expect(savedOps[1].kind).toBe('finish_surface')
+    expect(savedOps[1].chainLink?.role).toBe('rest')
+    expect(savedOps[1].chainLink?.rootId).toBe(savedOps[0].id)
+  })
+
   test('Flat-bottom V-carve follows the modeled floor and keeps the V-bit finish after Rest', async ({ app, ui }) => {
     await seedCamQuickOperationProjectWithSmallCarveTarget(app.page)
     const fixture = await getProject(app.page)

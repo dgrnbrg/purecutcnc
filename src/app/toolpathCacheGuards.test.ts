@@ -439,9 +439,66 @@ function testFixtureCacheGcodeIdentity() {
   console.log(`G-code byte-identity through the cache path: PASSED (${swept} fixture operations)`)
 }
 
+function testUnchainedFinishSurfacePrecedingRoughInvalidation() {
+  console.log('Testing unchained finish_surface cache invalidation on preceding rough_surface changes...')
+  const fixture = loadSweepFixture('issue-401-cone-finish.camj')
+  const finishOp = fixture.operations.find((op) => op.kind === 'finish_surface' && !op.chainLink)
+  assert(finishOp !== undefined, 'issue-401-cone-finish.camj must have an unchained finish_surface operation')
+  const finishIdx = fixture.operations.findIndex((op) => op.id === finishOp.id)
+
+  const baseProject: Project = {
+    ...fixture,
+    operations: [finishOp],
+  }
+  const baseResult = generateFinishSurfaceToolpath(baseProject, finishOp)
+  const baseEntry = buildToolpathCacheEntry(baseProject, finishOp, baseResult)
+
+  const roughOp: Operation = {
+    ...finishOp,
+    id: 'op-preceding-rough-guard',
+    name: 'Preceding Rough',
+    kind: 'rough_surface',
+    pass: 'rough',
+    enabled: true,
+    pocketPattern: 'offset',
+  }
+
+  // Adding an enabled preceding rough_surface in the same setup must invalidate unchained finish_surface
+  const withRoughProject: Project = {
+    ...baseProject,
+    operations: [roughOp, finishOp],
+  }
+  assert(!isCacheHit(baseEntry, finishOp, withRoughProject),
+    'adding a preceding enabled rough_surface must invalidate unchained finish_surface cache')
+
+  // Caching with the preceding rough, then toggling enabled=false or removing it must invalidate
+  const withRoughResult = generateFinishSurfaceToolpath(withRoughProject, finishOp)
+  const withRoughEntry = buildToolpathCacheEntry(withRoughProject, finishOp, withRoughResult)
+
+  const withRoughDisabled: Project = {
+    ...withRoughProject,
+    operations: [{ ...roughOp, enabled: false }, finishOp],
+  }
+  assert(!isCacheHit(withRoughEntry, finishOp, withRoughDisabled),
+    'disabling a preceding rough_surface must invalidate unchained finish_surface cache')
+  assert(!isCacheHit(withRoughEntry, finishOp, baseProject),
+    'removing a preceding rough_surface must invalidate unchained finish_surface cache')
+
+  // Toggling display-only showToolpath on the preceding rough must stay a cache hit
+  const withRoughDisplayOnly: Project = {
+    ...withRoughProject,
+    operations: [{ ...roughOp, showToolpath: !roughOp.showToolpath }, finishOp],
+  }
+  assert(isCacheHit(withRoughEntry, finishOp, withRoughDisplayOnly),
+    'toggling display-only showToolpath on preceding rough_surface must remain a cache hit')
+  void finishIdx
+  console.log('Unchained finish_surface preceding rough invalidation: PASSED')
+}
+
 try {
   testFieldClassificationGuards()
   testFixtureCacheGcodeIdentity()
+  testUnchainedFinishSurfacePrecedingRoughInvalidation()
   console.log('\nAll toolpathCacheGuards tests PASSED.')
 } catch (e) {
   console.error(e)

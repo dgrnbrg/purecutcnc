@@ -1,0 +1,142 @@
+/**
+ * Copyright 2026 Franja (Frank) Povazanj
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+.ball-wear-card__content {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ball-wear-card__advisories {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ball-wear-card__advisory {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface-subtle);
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--text);
+}
+
+.ball-wear-card__advisory--warning {
+  border-color: color-mix(in srgb, var(--warning-text) 55%, var(--line));
+  color: var(--warning-text);
+}
+
+.ball-wear-card__advisory--info {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  color: var(--text);
+}
+
+.ball-wear-card__summary {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.ball-wear-card__stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface-subtle);
+}
+
+.ball-wear-card__stat-label {
+  font-size: 10px;
+  color: var(--text-dim);
+}
+
+.ball-wear-card__stat-value {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.ball-wear-card__stat-value--warn {
+  color: var(--warning-text);
+}
+
+.ball-wear-card__bins {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ball-wear-card__section-label {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-dim);
+}
+
+.ball-wear-card__bin-row {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) 34px;
+  align-items: center;
+  gap: 6px;
+  font-size: 10px;
+}
+
+.ball-wear-card__bin-angle {
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.ball-wear-card__bin-track {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--surface-inset);
+  overflow: hidden;
+}
+
+.ball-wear-card__bin-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+.ball-wear-card__bin-fill--tip {
+  background: var(--warning-text);
+}
+
+.ball-wear-card__bin-pct {
+  text-align: right;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.ball-wear-card__breakdown {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+@media (pointer: coarse) {
+  .ball-wear-card .disclosure-section__header,
+  .ball-wear-card button {
+    min-height: var(--touch-target, 44px);
+    min-width: var(--touch-target, 44px);
+  }
+}
