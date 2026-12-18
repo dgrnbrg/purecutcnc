@@ -1050,6 +1050,13 @@ export function generateFinishSurfaceToolpath(
         retainedCheck,
         restDomainPaths,
         options?.precomputedCurvature,
+        surfaceRest && !isWaterline && !isConstantScallop && restHeightMap
+          ? computeConvexRefineEpsilon(
+              restHeightMap.cellSize,
+              resolveEffectiveMaxStepdown(operation, tool),
+              project.meta.units,
+            )
+          : undefined,
       )
 
   const exactRestMinZAt = (x: number, y: number, currentZ: number): number => {
@@ -1064,7 +1071,7 @@ export function generateFinishSurfaceToolpath(
   if (peelMoves.length > 0) {
     appendAll(finalMoves, peelMoves)
   }
-  const strategyMoves = surfaceRest && !isWaterline && restExactSupport && restHeightMap && restMinCutZWithRetained
+  const strategyMoves = surfaceRest && isConstantScallop && restExactSupport && restHeightMap && restMinCutZWithRetained
     ? refineConvexToolpathMoves(
         strategyResult.moves,
         (x, y, atLeast) => {

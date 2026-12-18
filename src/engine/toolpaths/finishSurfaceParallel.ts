@@ -1653,6 +1653,222 @@ function intersectSpanWithIntervals(
   return out
 }
 
+const CONVEX_REFINE_INNER_TS = [0.25, 0.5, 0.75] as const
+const MAX_CONVEX_REFINE_DEPTH = 8
+
+type ExactCutterSupportWithBatch = ExactCutterSupport & {
+  tipZBatch?(xs: ArrayLike<number>, ys: ArrayLike<number>, atLeasts: ArrayLike<number>): { tipZs: Float64Array }
+}
+
+let convexSurvivingSegs = new Int32Array(0)
+let convexXs = new Float64Array(0)
+let convexYs = new Float64Array(0)
+let convexChordZs = new Float64Array(0)
+let convexAtLeasts = new Float64Array(0)
+let convexTipZFallback = new Float64Array(0)
+let convexFlagged = new Uint8Array(0)
+let convexFlaggedMidZs = new Float64Array(0)
+
+function ensureConvexRefineScratch(cap: number): void {
+  if (convexSurvivingSegs.length < cap) {
+    const nextCap = Math.max(cap, convexSurvivingSegs.length > 0 ? convexSurvivingSegs.length * 2 : 64)
+    convexSurvivingSegs = new Int32Array(nextCap)
+    convexXs = new Float64Array(nextCap)
+    convexYs = new Float64Array(nextCap)
+    convexChordZs = new Float64Array(nextCap)
+    convexAtLeasts = new Float64Array(nextCap)
+    convexTipZFallback = new Float64Array(nextCap)
+    convexFlagged = new Uint8Array(nextCap)
+    convexFlaggedMidZs = new Float64Array(nextCap)
+  }
+}
+
+function refineRestConvexClampedPoints(
+  points: ToolpathPoint[],
+  support: ExactCutterSupport | null,
+  axialLeave: number,
+  minCutZAtPoint: (point: Point) => number,
+  convexRefineEpsilon: number | undefined,
+  checkExtraFloor: boolean,
+): ToolpathPoint[] {
+  if (convexRefineEpsilon === undefined || !(convexRefineEpsilon > 0) || support === null || points.length < 2) {
+    return points
+  }
+  const segCount = points.length - 1
+  ensureConvexRefineScratch(segCount)
+
+  let survivingCount = 0
+  for (let i = 0; i < segCount; i += 1) {
+    const a = points[i]
+    const b = points[i + 1]
+    const dx = b.x - a.x
+    const dy = b.y - a.y
+    const dxy = Math.hypot(dx, dy)
+    if (dxy <= 1e-6) continue
+    if (
+      support.canExceedOnSegment
+      && !support.canExceedOnSegment(
+        a.x,
+        a.y,
+        b.x,
+        b.y,
+        Math.min(a.z, b.z) - axialLeave + convexRefineEpsilon,
+      )
+    ) {
+      continue
+    }
+    const chordZ = 0.5 * (a.z + b.z)
+    convexSurvivingSegs[survivingCount] = i
+    convexXs[survivingCount] = a.x + 0.5 * dx
+    convexYs[survivingCount] = a.y + 0.5 * dy
+    convexChordZs[survivingCount] = chordZ
+    convexAtLeasts[survivingCount] = chordZ - axialLeave
+    survivingCount += 1
+  }
+  if (survivingCount === 0) return points
+
+  const batchSupport = support as ExactCutterSupportWithBatch
+  let tipZs: Float64Array
+  if (batchSupport.tipZBatch) {
+    tipZs = batchSupport.tipZBatch(
+      convexXs.subarray(0, survivingCount),
+      convexYs.subarray(0, survivingCount),
+      convexAtLeasts.subarray(0, survivingCount),
+    ).tipZs
+  } else {
+    tipZs = convexTipZFallback
+    for (let j = 0; j < survivingCount; j += 1) {
+      tipZs[j] = support.tipZAt(convexXs[j], convexYs[j], convexAtLeasts[j])
+    }
+  }
+
+  let hasFlagged = false
+  for (let si = 0; si < survivingCount; si += 1) {
+    const segIdx = convexSurvivingSegs[si]
+    const surfaceZ = tipZs[si]
+    const chordZ = convexChordZs[si]
+    const finiteSurface = Number.isFinite(surfaceZ)
+    let midTargetZ = finiteSurface ? surfaceZ + axialLeave : Number.NEGATIVE_INFINITY
+    if (checkExtraFloor) {
+      const floorZ = minCutZAtPoint({ x: convexXs[si], y: convexYs[si] })
+      if (floorZ > midTargetZ) midTargetZ = floorZ
+    }
+    if (midTargetZ > chordZ + convexRefineEpsilon) {
+      if (!hasFlagged) {
+        convexFlagged.fill(0, 0, segCount)
+        hasFlagged = true
+      }
+      convexFlagged[segIdx] = 2
+      convexFlaggedMidZs[segIdx] = midTargetZ
+      continue
+    }
+    const a = points[segIdx]
+    const b = points[segIdx + 1]
+    const dxy = Math.hypot(b.x - a.x, b.y - a.y)
+    if (
+      dxy > 1e-9
+      && Math.abs(b.z - a.z) > 2 * dxy
+      && finiteSurface
+      && Math.abs(surfaceZ + axialLeave - chordZ) > convexRefineEpsilon
+    ) {
+      if (!hasFlagged) {
+        convexFlagged.fill(0, 0, segCount)
+        hasFlagged = true
+      }
+      convexFlagged[segIdx] = 1
+    }
+  }
+  if (!hasFlagged) return points
+
+  const targetZAt = (x: number, y: number, atLeast: number): number => {
+    const s = support.tipZAt(x, y, atLeast - axialLeave)
+    let minZ = Number.isFinite(s) ? s + axialLeave : Number.NEGATIVE_INFINITY
+    if (checkExtraFloor) {
+      const floorZ = minCutZAtPoint({ x, y })
+      if (floorZ > minZ) minZ = floorZ
+    }
+    return minZ > atLeast ? minZ : atLeast
+  }
+
+  const out: ToolpathPoint[] = [points[0]]
+  const refineSpan = (a: ToolpathPoint, b: ToolpathPoint, depth: number): void => {
+    const dx = b.x - a.x
+    const dy = b.y - a.y
+    const dxy = Math.hypot(dx, dy)
+    if (dxy > 1e-6) {
+      let bestViolation = Number.NEGATIVE_INFINITY
+      let bestT = 0.5
+      let bestSurfaceZ = a.z
+      let maxAbsDeviation = 0
+      const dzSpan = b.z - a.z
+      for (let k = 0; k < CONVEX_REFINE_INNER_TS.length; k += 1) {
+        const t = CONVEX_REFINE_INNER_TS[k]
+        const px = a.x + dx * t
+        const py = a.y + dy * t
+        const chordZ = a.z + dzSpan * t
+        const surfaceZ = targetZAt(px, py, chordZ)
+        if (!Number.isFinite(surfaceZ)) continue
+        const violation = surfaceZ - chordZ
+        if (violation > bestViolation) {
+          bestViolation = violation
+          bestT = t
+          bestSurfaceZ = surfaceZ
+        }
+        const absDev = Math.abs(surfaceZ - chordZ)
+        if (absDev > maxAbsDeviation) {
+          maxAbsDeviation = absDev
+        }
+      }
+      const isSteepCliff = dxy > 1e-9 && Math.abs(dzSpan) > 2 * dxy
+      if (bestViolation > convexRefineEpsilon || (isSteepCliff && maxAbsDeviation > convexRefineEpsilon)) {
+        if (depth < MAX_CONVEX_REFINE_DEPTH) {
+          const splitT = bestViolation > convexRefineEpsilon ? bestT : 0.5
+          const splitPx = a.x + dx * splitT
+          const splitPy = a.y + dy * splitT
+          const splitChordZ = a.z + dzSpan * splitT
+          const splitZ = bestViolation > convexRefineEpsilon
+            ? bestSurfaceZ
+            : targetZAt(splitPx, splitPy, splitChordZ)
+          if (Number.isFinite(splitZ)) {
+            const mid: ToolpathPoint = { x: splitPx, y: splitPy, z: splitZ }
+            refineSpan(a, mid, depth + 1)
+            refineSpan(mid, b, depth + 1)
+            return
+          }
+        }
+        const safeHighZ = Math.max(a.z, b.z, bestViolation > 0 ? bestSurfaceZ : Number.NEGATIVE_INFINITY)
+        if (a.z < safeHighZ - convexRefineEpsilon) {
+          out.push({ x: a.x, y: a.y, z: safeHighZ })
+        }
+        if (b.z < safeHighZ - convexRefineEpsilon) {
+          out.push({ x: b.x, y: b.y, z: safeHighZ })
+        }
+      }
+    }
+    out.push(b)
+  }
+
+  for (let i = 0; i < segCount; i += 1) {
+    const flag = convexFlagged[i]
+    if (flag === 2) {
+      const a = points[i]
+      const b = points[i + 1]
+      const mid: ToolpathPoint = {
+        x: 0.5 * (a.x + b.x),
+        y: 0.5 * (a.y + b.y),
+        z: convexFlaggedMidZs[i],
+      }
+      refineSpan(a, mid, 1)
+      refineSpan(mid, b, 1)
+    } else if (flag === 1) {
+      refineSpan(points[i], points[i + 1], 0)
+    } else {
+      out.push(points[i + 1])
+    }
+  }
+  return out
+}
+
 export function generateFinishSurfaceParallel(
   project: Project,
   operation: Operation,
@@ -1667,6 +1883,7 @@ export function generateFinishSurfaceParallel(
   retainedCheck: RetainedMaterialCheck | null = null,
   restDomainPaths: ClipperPath[] | null = null,
   precomputedCurvature?: SurfaceCurvatureField,
+  convexRefineEpsilon?: number,
 ): FinishSurfaceParallelResult {
   const stepoverRatio = operation.stepover ?? 0.5
   const tipRadius = effectiveToolTipRadius(tool)
@@ -1865,12 +2082,19 @@ export function generateFinishSurfaceParallel(
         shankClearanceHit = true
       })
       for (const machinable of splitSegmentAtUnmachinableSurface(floorSegment, hasMachinableSurface)) {
-        const clampedPoints = refineSurfacePathAtCliffs(
-          clampSurfaceSegmentToMinZ(machinable, minCutZAtPoint),
-          scanPointZ,
-          heightMapCellSize,
-          false,
-          parallelCliffOracle,
+        const clampedPoints = refineRestConvexClampedPoints(
+          refineSurfacePathAtCliffs(
+            clampSurfaceSegmentToMinZ(machinable, minCutZAtPoint),
+            scanPointZ,
+            heightMapCellSize,
+            false,
+            parallelCliffOracle,
+          ),
+          support,
+          axialLeave,
+          minCutZAtPoint,
+          convexRefineEpsilon,
+          hasVisibleTabs || hasMultipleSubtractSteps,
         )
         const runs = retainedCheck === null
           ? [clampedPoints]
@@ -2268,12 +2492,19 @@ export function generateFinishSurfaceParallel(
           })
 
           for (const machinable of splitSegmentAtUnmachinableSurface(segment, hasMachinableSurface)) {
-            const clampedPoints = refineSurfacePathAtCliffs(
-              clampSurfaceSegmentToMinZ(machinable, minCutZAtPoint),
-              scanPointZ,
-              heightMapCellSize,
-              false,
-              parallelCliffOracle,
+            const clampedPoints = refineRestConvexClampedPoints(
+              refineSurfacePathAtCliffs(
+                clampSurfaceSegmentToMinZ(machinable, minCutZAtPoint),
+                scanPointZ,
+                heightMapCellSize,
+                false,
+                parallelCliffOracle,
+              ),
+              support,
+              axialLeave,
+              minCutZAtPoint,
+              convexRefineEpsilon,
+              hasVisibleTabs || hasMultipleSubtractSteps,
             )
             const runs = retainedCheck === null
               ? [clampedPoints]
@@ -2347,12 +2578,19 @@ export function generateFinishSurfaceParallel(
               shankClearanceHit = true
             })
             for (const machinable of splitSegmentAtUnmachinableSurface(floorSegment, hasMachinableSurface)) {
-              const clampedPoints = refineSurfacePathAtCliffs(
-                clampSurfaceSegmentToMinZ(machinable, minCutZAtPoint),
-                scanPointZ,
-                heightMapCellSize,
-                false,
-                parallelCliffOracle,
+              const clampedPoints = refineRestConvexClampedPoints(
+                refineSurfacePathAtCliffs(
+                  clampSurfaceSegmentToMinZ(machinable, minCutZAtPoint),
+                  scanPointZ,
+                  heightMapCellSize,
+                  false,
+                  parallelCliffOracle,
+                ),
+                support,
+                axialLeave,
+                minCutZAtPoint,
+                convexRefineEpsilon,
+                hasVisibleTabs || hasMultipleSubtractSteps,
               )
               const runs = retainedCheck === null
                 ? [clampedPoints]
@@ -2559,12 +2797,19 @@ export function generateFinishSurfaceParallel(
         // A scanline can now leave the surface part-way along it (issue #711),
         // so what used to be one emission is a run per machinable stretch.
         for (const machinable of splitSegmentAtUnmachinableSurface(segment, hasMachinableSurface)) {
-          const clampedPoints = refineSurfacePathAtCliffs(
-            clampSurfaceSegmentToMinZ(machinable, minCutZAtPoint),
-            scanPointZ,
-            heightMapCellSize,
-            false,
-            parallelCliffOracle,
+          const clampedPoints = refineRestConvexClampedPoints(
+            refineSurfacePathAtCliffs(
+              clampSurfaceSegmentToMinZ(machinable, minCutZAtPoint),
+              scanPointZ,
+              heightMapCellSize,
+              false,
+              parallelCliffOracle,
+            ),
+            support,
+            axialLeave,
+            minCutZAtPoint,
+            convexRefineEpsilon,
+            hasVisibleTabs || hasMultipleSubtractSteps,
           )
           // The mesh height map knows nothing of retained 2.5D material, so a
           // scanline runs straight over a plate or into a pocket wall; break it
