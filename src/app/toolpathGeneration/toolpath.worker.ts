@@ -65,6 +65,8 @@ import type { RotaryAnglePool, RotaryAnglePoolStats } from '../../engine/toolpat
 import { isRotaryOperationKind } from '../../types/project'
 import type { Operation } from '../../types/project'
 import { packResult, transferablesOf } from './moveTransport'
+import { createNestedWorkerTransport } from './nestedWorkerTransport'
+import type { NestedWorkerTransport } from './nestedWorkerTransport'
 import { createRotaryAnglePortTransport } from './rotaryAnglePortTransport'
 import type { RotaryAnglePortTransport } from './rotaryAnglePortTransport'
 import type { Project } from '../../types/project'
@@ -132,6 +134,27 @@ interface GenerationResources {
 }
 
 let current: GenerationResources | null = null
+let nestedTransport: NestedWorkerTransport | null = null
+
+function resolveParallelism(explicit: number | undefined): number | undefined {
+  if (explicit !== undefined) return explicit
+  if (typeof navigator !== 'undefined' && typeof navigator.hardwareConcurrency === 'number') {
+    return navigator.hardwareConcurrency
+  }
+  return undefined
+}
+
+function ensureNestedTransport(availableParallelism: number | undefined): NestedWorkerTransport {
+  const parallelism = resolveParallelism(availableParallelism)
+  if (nestedTransport === null) {
+    nestedTransport = createNestedWorkerTransport({
+      ...(parallelism !== undefined ? { availableParallelism: parallelism } : {}),
+    })
+  } else {
+    nestedTransport.setAvailableParallelism(parallelism)
+  }
+  return nestedTransport
+}
 
 /** Take ownership away from whoever holds it, so a stale cleanup cannot. */
 function takeCurrent(): GenerationResources | null {
@@ -184,6 +207,7 @@ function handleLoadSnapshot(message: MainToWorker & { kind: 'loadSnapshot' }): v
   // data describes the previous project and must not be sampled again.
   generation += 1
   void releaseResources(takeCurrent())
+  nestedTransport?.evictContext()
   // Model assets decode into a module-level cache in this realm. The main
   // thread's `clearProjectMemoryCaches()` cannot see it — different realm — so
   // replacing a snapshot has to clear it here or a document's meshes accumulate
@@ -352,6 +376,7 @@ async function handleGenerate(identity: RequestIdentity, availableParallelism: n
       validatedFlatBottomClearance: installed.validatedFlatBottomClearance,
     })
   } catch (error: unknown) {
+    if (seq !== generation) return
     fail(identity, {
       category: 'computation',
       message: error instanceof Error ? error.message : String(error),
@@ -359,6 +384,8 @@ async function handleGenerate(identity: RequestIdentity, availableParallelism: n
     })
     return
   }
+
+  if (seq !== generation) return
 
   if (!envelope) {
     fail(identity, { category: 'computation', message: 'no generator for operation kind', detail: operation.kind })
@@ -385,6 +412,13 @@ self.onmessage = (event: MessageEvent<unknown>): void => {
   }
   if (message.kind === 'rotaryWorkerFailed') {
     current?.transport.fail(message.slot, message.message)
+    return
+  }
+  if ((message as { kind?: unknown }).kind === 'probeNestedWorker') {
+    const transport = ensureNestedTransport(undefined)
+    void transport.probe().then((result) => {
+      self.postMessage({ kind: 'nestedWorkerProbe', ...result })
+    })
   }
 }
 

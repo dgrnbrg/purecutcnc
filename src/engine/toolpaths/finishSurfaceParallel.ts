@@ -15,6 +15,7 @@
  */
 
 import { getProfileBounds, type Operation, type Point, type Project, type SketchFeature } from '../../types/project'
+import { isSharedMemoryAvailable } from '../computePool/sharedMemory'
 import type { ToolpathWarning } from './warningCodes'
 import type { ClipperPath, NormalizedTool, ToolpathMove, ToolpathPoint } from './types'
 import { DEFAULT_CLIPPER_SCALE, flattenProfile, normalizeWinding, toClipperPath } from './geometry'
@@ -725,17 +726,28 @@ export function buildHeightMap(
 ): HeightMap {
   const width = Math.max(1, Math.ceil((bbox.maxX - bbox.minX) / cellSize))
   const height = Math.max(1, Math.ceil((bbox.maxY - bbox.minY) / cellSize))
-  const data = new Float32Array(width * height)
+  const cellCount = width * height
+  const useShared = isSharedMemoryAvailable()
+  const data = useShared
+    ? new Float32Array(new SharedArrayBuffer(cellCount * Float32Array.BYTES_PER_ELEMENT))
+    : new Float32Array(cellCount)
   data.fill(-Infinity)
   let cellRise = 0
   // #1095 slice D: one byte per cell recording whether the height came from the
   // model, from a retained wall, or both. Only allocated when the caller names
   // the wall triangles, so every existing caller pays nothing.
   const wallStart = options?.wallTriangleStart
-  const wallCoverage = wallStart !== undefined ? new Uint8Array(width * height) : undefined
+  const wallCoverage = wallStart !== undefined
+    ? (useShared ? new Uint8Array(new SharedArrayBuffer(cellCount)) : new Uint8Array(cellCount))
+    : undefined
   // The model-only height for the cells a wall also covers. `-Infinity` is the
   // no-model value; a wall-only cell starts there and stays there.
-  const modelOnly = wallStart !== undefined ? new Float32Array(width * height).fill(-Infinity) : undefined
+  const modelOnly = wallStart !== undefined
+    ? (useShared
+        ? new Float32Array(new SharedArrayBuffer(cellCount * Float32Array.BYTES_PER_ELEMENT))
+        : new Float32Array(cellCount)
+      ).fill(-Infinity)
+    : undefined
 
   const minRow = Math.max(0, options?.window?.minRow ?? 0)
   const maxRow = Math.min(height - 1, options?.window?.maxRow ?? height - 1)

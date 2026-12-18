@@ -1,0 +1,394 @@
+/**
+ * Copyright 2026 Franja (Frank) Povazanj
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Transport-agnostic wire protocol, kernel contract, and memory/transfer
+ * helpers for PureCutCNC's multi-worker `ComputePool` (Seam 1).
+ *
+ * Zero DOM, zero WebWorker, and zero Node globals: the same contract drives
+ * nested browser module workers (`computeSub.worker.ts`), Node `worker_threads`
+ * (`nodeTransport.ts`), and future LAN/SAB transports.
+ */
+
+import {
+  clonePayloadTypedArrays,
+  collectPayloadTransferables,
+  isSharedBuffer,
+  measurePayloadBytes,
+} from './sharedMemory'
+
+export const COMPUTE_POOL_PROTOCOL_VERSION = 1
+export const MAX_COMPUTE_POOL_WORKERS = 8
+export const COMPUTE_POOL_BUDGET_BYTES = 512 * 1024 * 1024
+export const COMPUTE_LEASE_TIMEOUT_MS = 4_000
+export const COMPUTE_LEASE_PING_INTERVAL_MS = 1_500
+
+export type ComputeErrorPhase = 'setup' | 'compute'
+
+export interface ComputeJob<TJob> {
+  readonly jobIndex: number
+  readonly payload: TJob
+}
+
+export interface ComputeJobResult<TResult> {
+  readonly jobIndex: number
+  readonly payload: TResult
+}
+
+export interface ComputeKernelInstance<TJob, TResult> {
+  run(jobs: readonly ComputeJob<TJob>[]): readonly ComputeJobResult<TResult>[]
+  dispose?(): void
+}
+
+interface ComputeKernelWorkStealing {
+  readonly enabled: boolean
+  readonly chunkSize?: number
+}
+
+/**
+ * Canonical compute kernel contract (Seam 1).
+ *
+ * A kernel installs a read-only `TSetup` context once per epoch and evaluates
+ * independent indexed `TJob` payloads deterministically without shared mutable
+ * state across workers.
+ */
+export interface ComputeKernel<TSetup, TJob, TResult> {
+  readonly kernelId: string
+  /** Opt-in work-stealing metadata; undefined/false => static 1/W partitioning (zero W*J clone). */
+  readonly workStealing?: ComputeKernelWorkStealing
+  /** Share setup typed arrays via SharedArrayBuffer when available. */
+  readonly shareSetupViaSab?: boolean
+  /** Cache full-buffer immutable shared arrays across repeated installs. */
+  readonly immutableSharedSetupCache?: boolean
+  /** Property keys whose typed arrays are mutated and must not be cached as immutable. */
+  readonly mutableSetupBufferKeys?: readonly string[]
+  create(setup: TSetup): ComputeKernelInstance<TJob, TResult>
+  estimateSetupBytes?(setup: TSetup): number
+  estimatePerWorkerBytes?(setup: TSetup): number
+  resultTransfer?(results: readonly ComputeJobResult<TResult>[]): ArrayBuffer[]
+  readonly validateResult?: (result: ComputeJobResult<TResult>, job: ComputeJob<TJob>, setup?: TSetup) => boolean
+}
+
+export type ComputeWorkerRequest<TSetup = unknown, TJob = unknown> =
+  | {
+      readonly kind: 'install'
+      readonly kernelId: string
+      readonly protocolVersion: number
+      readonly epoch: number
+      readonly setup: TSetup
+      readonly parentLockName?: string
+    }
+  | {
+      readonly kind: 'batch'
+      readonly epoch: number
+      readonly batchId: number
+      readonly jobs: readonly ComputeJob<TJob>[]
+      readonly workQueue?: {
+        readonly buffer: ArrayBufferLike
+        readonly totalJobs: number
+        readonly chunkSize?: number
+      }
+    }
+  | {
+      readonly kind: 'releaseContext'
+      readonly epoch: number
+    }
+  | {
+      readonly kind: 'ping'
+      readonly epoch: number
+    }
+  | {
+      readonly kind: 'dispose'
+    }
+
+export type ComputeWorkerReply<TResult = unknown> =
+  | {
+      readonly kind: 'ready'
+      readonly protocolVersion: number
+    }
+  | {
+      readonly kind: 'installed'
+      readonly protocolVersion: number
+      readonly epoch?: number
+    }
+  | {
+      readonly kind: 'result'
+      readonly epoch: number
+      readonly batchId: number
+      readonly results: readonly ComputeJobResult<TResult>[]
+    }
+  | {
+      readonly kind: 'error'
+      readonly epoch: number
+      readonly batchId: number
+      readonly phase: ComputeErrorPhase
+      readonly message: string
+    }
+  | {
+      readonly kind: 'evicted'
+      readonly epoch: number
+    }
+
+export interface ComputeWorkerPort<TSetup = unknown, TJob = unknown, TResult = unknown> {
+  post(message: ComputeWorkerRequest<TSetup, TJob>, transfer: readonly ArrayBuffer[]): void
+  onReply(handler: (reply: ComputeWorkerReply<TResult>) => void): void
+  onFailure(handler: (error: Error) => void): void
+  terminate(): void | Promise<void>
+}
+
+export interface ComputeWorkerSource<TSetup = unknown, TJob = unknown, TResult = unknown> {
+  readonly availableParallelism?: number
+  readonly supportsSharedMemory?: boolean
+  create(index: number): ComputeWorkerPort<TSetup, TJob, TResult>
+}
+
+export interface ComputePoolOptions {
+  readonly maxWorkers?: number
+  readonly maxBufferBytes?: number
+}
+
+export interface ComputePoolStats {
+  readonly mode: 'serial' | 'parallel'
+  readonly workers: number
+  readonly fallback: 'none' | 'startup'
+  readonly setupBytes: number
+  readonly sharedSetupBytes: number
+  readonly inflightBytes: number
+  readonly batches: number
+  readonly rejectedReplies: number
+  readonly installs: number
+}
+
+export interface ComputePoolWorkerPlan {
+  readonly workers: number
+  readonly availableParallelism: number | null
+  readonly perWorkerBytes: number
+  readonly sharedSetupBytes: number
+  readonly inflightBytes: number
+  readonly budgetWorkers: number
+  readonly reason:
+    | 'parallel'
+    | 'serial-unknown-concurrency'
+    | 'serial-one-job'
+    | 'serial-cores'
+    | 'serial-budget'
+}
+
+const COMPUTE_SETUP_FAILURE_PREFIX = 'compute pool: setup failure:'
+
+export function computeSetupFailure(error: unknown): Error {
+  return new Error(`${COMPUTE_SETUP_FAILURE_PREFIX} ${error instanceof Error ? error.message : String(error)}`)
+}
+
+export function isComputeSetupFailure(error: unknown): boolean {
+  return error instanceof Error && error.message.startsWith(COMPUTE_SETUP_FAILURE_PREFIX)
+}
+
+export function asComputeSetupFailure(error: unknown): Error {
+  return isComputeSetupFailure(error) ? error as Error : computeSetupFailure(error)
+}
+
+const KERNEL_REGISTRY_SYMBOL = Symbol.for('purecut.computePool.kernelRegistry')
+
+function getKernelRegistry(): Map<string, ComputeKernel<unknown, unknown, unknown>> {
+  const host = globalThis as Record<symbol, Map<string, ComputeKernel<unknown, unknown, unknown>> | undefined>
+  let registry = host[KERNEL_REGISTRY_SYMBOL]
+  if (registry === undefined) {
+    registry = new Map<string, ComputeKernel<unknown, unknown, unknown>>()
+    host[KERNEL_REGISTRY_SYMBOL] = registry
+  }
+  return registry
+}
+
+export function registerComputeKernel<TSetup, TJob, TResult>(
+  kernel: ComputeKernel<TSetup, TJob, TResult>,
+): void {
+  getKernelRegistry().set(kernel.kernelId, kernel as ComputeKernel<unknown, unknown, unknown>)
+}
+
+export function getRegisteredComputeKernel(
+  kernelId: string,
+): ComputeKernel<unknown, unknown, unknown> | undefined {
+  return getKernelRegistry().get(kernelId)
+}
+
+export function listRegisteredComputeKernels(): readonly string[] {
+  return [...getKernelRegistry().keys()]
+}
+
+export interface PortDeliveryChannel<TResult> {
+  deliverReply(reply: ComputeWorkerReply<TResult>): void
+  deliverFailure(error: Error): void
+  onReply(handler: (reply: ComputeWorkerReply<TResult>) => void): void
+  onFailure(handler: (error: Error) => void): void
+}
+
+/**
+ * Buffers early worker replies and transport failures until handlers attach,
+ * draining queued items in FIFO order on registration.
+ */
+export function createPortDeliveryChannel<TResult>(): PortDeliveryChannel<TResult> {
+  let replyHandler: ((reply: ComputeWorkerReply<TResult>) => void) | null = null
+  let failureHandler: ((error: Error) => void) | null = null
+  const bufferedReplies: ComputeWorkerReply<TResult>[] = []
+  let bufferedFailure: Error | null = null
+  return {
+    deliverReply(reply) {
+      if (replyHandler !== null) replyHandler(reply)
+      else bufferedReplies.push(reply)
+    },
+    deliverFailure(error) {
+      if (failureHandler !== null) failureHandler(error)
+      else bufferedFailure = error
+    },
+    onReply(handler) {
+      replyHandler = handler
+      while (bufferedReplies.length > 0) handler(bufferedReplies.shift()!)
+    },
+    onFailure(handler) {
+      failureHandler = handler
+      if (bufferedFailure !== null) {
+        const error = bufferedFailure
+        bufferedFailure = null
+        handler(error)
+      }
+    },
+  }
+}
+
+interface SetupByteBreakdown {
+  readonly totalBytes: number
+  readonly sharedBytes: number
+  readonly privateBytes: number
+}
+
+/**
+ * Measure total, shared, and private typed-array / buffer bytes reachable
+ * from `setup`. Shared buffers are counted once for their backing length.
+ */
+export function estimateSetupByteBreakdown(setup: unknown): SetupByteBreakdown {
+  const { sharedBytes, privateBytes } = measurePayloadBytes(setup)
+  return {
+    totalBytes: sharedBytes + privateBytes,
+    sharedBytes,
+    privateBytes,
+  }
+}
+
+/**
+ * Measure total unique typed-array / ArrayBuffer bytes reachable from `setup`.
+ */
+export function estimateSetupBytes(setup: unknown): number {
+  return estimateSetupByteBreakdown(setup).totalBytes
+}
+
+/**
+ * Deep-clone all `ArrayBuffer` and typed-array buffers inside `setup` so
+ * transferring one worker's setup never detaches the caller's buffers or
+ * sibling workers' copies.
+ */
+export function copyComputeSetup<TSetup>(setup: TSetup): TSetup {
+  return clonePayloadTypedArrays(setup)
+}
+
+/**
+ * Collect every full-buffer `ArrayBuffer` transferable from an arbitrary payload.
+ */
+export function collectTransferables(value: unknown): ArrayBuffer[] {
+  return collectPayloadTransferables(value)
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object'
+}
+
+export function isComputeWorkerRequest(value: unknown): value is ComputeWorkerRequest {
+  if (!isRecord(value) || typeof value.kind !== 'string') return false
+  switch (value.kind) {
+    case 'install':
+      return typeof value.kernelId === 'string'
+        && value.kernelId.length > 0
+        && typeof value.protocolVersion === 'number'
+        && Number.isInteger(value.protocolVersion)
+        && typeof value.epoch === 'number'
+        && Number.isInteger(value.epoch)
+        && 'setup' in value
+        && (value.parentLockName === undefined || typeof value.parentLockName === 'string')
+    case 'batch':
+      return typeof value.epoch === 'number'
+        && Number.isInteger(value.epoch)
+        && typeof value.batchId === 'number'
+        && Number.isInteger(value.batchId)
+        && Array.isArray(value.jobs)
+        && value.jobs.every((job: unknown) => isRecord(job)
+          && typeof job.jobIndex === 'number'
+          && Number.isInteger(job.jobIndex)
+          && job.jobIndex >= 0
+          && 'payload' in job)
+        && (value.workQueue === undefined
+          || (isRecord(value.workQueue)
+            && typeof value.workQueue.totalJobs === 'number'
+            && Number.isInteger(value.workQueue.totalJobs)
+            && value.workQueue.totalJobs >= 0
+            && isSharedBuffer(value.workQueue.buffer)
+            && (value.workQueue.chunkSize === undefined
+              || (typeof value.workQueue.chunkSize === 'number'
+                && Number.isInteger(value.workQueue.chunkSize)
+                && value.workQueue.chunkSize >= 1))))
+    case 'releaseContext':
+      return typeof value.epoch === 'number' && Number.isInteger(value.epoch)
+    case 'ping':
+      return typeof value.epoch === 'number'
+        && Number.isInteger(value.epoch)
+    case 'dispose':
+      return true
+    default:
+      return false
+  }
+}
+
+export function isComputeWorkerReply(value: unknown): value is ComputeWorkerReply {
+  if (!isRecord(value) || typeof value.kind !== 'string') return false
+  switch (value.kind) {
+    case 'ready':
+      return typeof value.protocolVersion === 'number' && Number.isInteger(value.protocolVersion)
+    case 'installed':
+      return typeof value.protocolVersion === 'number'
+        && Number.isInteger(value.protocolVersion)
+        && (value.epoch === undefined || (typeof value.epoch === 'number' && Number.isInteger(value.epoch)))
+    case 'result':
+      return typeof value.epoch === 'number'
+        && Number.isInteger(value.epoch)
+        && typeof value.batchId === 'number'
+        && Number.isInteger(value.batchId)
+        && Array.isArray(value.results)
+        && value.results.every((result: unknown) => isRecord(result)
+          && typeof result.jobIndex === 'number'
+          && Number.isInteger(result.jobIndex)
+          && 'payload' in result)
+    case 'error':
+      return typeof value.epoch === 'number'
+        && Number.isInteger(value.epoch)
+        && typeof value.batchId === 'number'
+        && Number.isInteger(value.batchId)
+        && (value.phase === 'setup' || value.phase === 'compute')
+        && typeof value.message === 'string'
+    case 'evicted':
+      return typeof value.epoch === 'number' && Number.isInteger(value.epoch)
+    default:
+      return false
+  }
+}

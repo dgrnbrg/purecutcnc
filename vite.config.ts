@@ -16,9 +16,18 @@
 
 import { existsSync, realpathSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
+import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import { defineConfig, searchForWorkspaceRoot } from 'vite'
 import react from '@vitejs/plugin-react'
+
+const isAiStudio = Boolean(process.env.APPLET_ID)
+const crossOriginIsolationHeaders = isAiStudio
+  ? undefined
+  : {
+      'Cross-Origin-Opener-Policy': 'same-origin',
+      'Cross-Origin-Embedder-Policy': 'credentialless',
+    }
 
 const configDir = dirname(fileURLToPath(import.meta.url))
 const candidateSharedRoots = [
@@ -96,6 +105,7 @@ export default defineConfig(({ command, mode }) => ({
   server: {
     port: 1420,
     strictPort: true,
+    ...(crossOriginIsolationHeaders ? { headers: crossOriginIsolationHeaders } : {}),
     fs: {
       allow: [
         searchForWorkspaceRoot(configDir),
@@ -105,5 +115,8 @@ export default defineConfig(({ command, mode }) => ({
         ...(realManifoldRoot ? [realManifoldRoot] : []),
       ],
     },
+  },
+  preview: {
+    ...(crossOriginIsolationHeaders ? { headers: crossOriginIsolationHeaders } : {}),
   },
 }))

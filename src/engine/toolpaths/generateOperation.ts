@@ -143,7 +143,7 @@ export interface ComputeOperationAsyncOptions extends ComputeOperationOptions {
   surfaceShaderOptions?: CurvatureShaderRunOptions
   /**
    * Set `false` to bypass Tier 1 `OffscreenCanvas` WebGL2 probing and evaluate
-   * CPU fallback directly.
+   * CPU directly.
    */
   surfaceUseWebGL2?: boolean
   /** Optional diagnostic callback reporting which curvature tier executed. */
@@ -475,7 +475,7 @@ async function precomputeFinishSurfaceCurvatureAsync(
     }
   }
 
-  // Tier 3: Synchronous CPU fallback (`buildSurfaceCurvatureField`).
+  // Synchronous CPU fallback (`buildSurfaceCurvatureField`).
   const field = buildSurfaceCurvatureField(grid, effectiveTipRadius)
   options.onSurfaceCurvatureComputed?.({
     backend: 'cpu-fallback',
@@ -490,7 +490,7 @@ async function precomputeFinishSurfaceCurvatureAsync(
  *
  * Rotary kinds dispatch angle sampling through `options.rotaryRunBatch`.
  * `finish_surface` operations pre-compute their `SurfaceCurvatureField` via
- * Tier 1 (`OffscreenCanvas` WebGL2) -> Tier 3 (`buildSurfaceCurvatureField`)
+ * Tier 1 (`OffscreenCanvas` WebGL2) -> CPU fallback (`buildSurfaceCurvatureField`)
  * and pass it to the pure synchronous core. Every other kind stays on the
  * synchronous path untouched.
  */

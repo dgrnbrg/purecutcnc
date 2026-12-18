@@ -32,7 +32,11 @@ export function installAnalytics(): void {
   const script = document.createElement('script')
   script.id = GOATCOUNTER_SCRIPT_ID
   script.async = true
+  script.crossOrigin = 'anonymous'
   script.src = GOATCOUNTER_SRC
   script.dataset.goatcounter = GOATCOUNTER_ENDPOINT
+  script.onerror = () => {
+    // Analytics is optional; ignore COEP/network load errors without emitting unhandled rejections.
+  }
   document.head.append(script)
 }
