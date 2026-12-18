@@ -46,8 +46,21 @@ import {
   safeToolTipZAtWithPyramid,
   toPyramidCutterProfile,
 } from './surfacePyramid'
+import {
+  getCachedHeightMapPyramid,
+  queryPyramidSmoothContact,
+  queryPyramidToolTipZ,
+  segmentClearsPyramid,
+  type HeightMapPyramid,
+} from './heightMapPyramid'
 import { buildExactCutterSupport, type ExactCutterSupport } from './exactCutterSupport'
 import { buildLiftedLink, liftedLinkMoves } from './liftedLink'
+import {
+  buildWorkerGeometryCacheKey,
+  exactMeshBufferFingerprint,
+  getCachedArtifact,
+  getOrBuildCachedArtifact,
+} from './workerGeometryCache'
 import { effectiveToolTipRadius } from '../../taperedBallGeometry'
 import { convertLength } from '../../utils/units'
 import {
@@ -980,6 +993,55 @@ export function buildHeightMap(
   }
 }
 
+const IDENTITY_HEIGHTMAP_MATRIX = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 } as const
+
+class CachedHeightMapView extends Map<string, HeightMap> {
+  private readonly workerKeys = new Map<string, string>()
+
+  registerWorkerKey(localKey: string, workerKey: string): void {
+    this.workerKeys.set(localKey, workerKey)
+  }
+
+  override get size(): number {
+    let count = 0
+    for (const workerKey of this.workerKeys.values()) {
+      if (getCachedArtifact<HeightMap>(workerKey) !== undefined) count += 1
+    }
+    return count
+  }
+
+  override has(key: string): boolean {
+    return this.get(key) !== undefined
+  }
+
+  override get(key: string): HeightMap | undefined {
+    const workerKey = this.workerKeys.get(key)
+    if (workerKey !== undefined) {
+      const cached = getCachedArtifact<HeightMap>(workerKey)
+      if (cached !== undefined) return cached
+    }
+    return super.get(key)
+  }
+
+  override *values(): MapIterator<HeightMap> {
+    for (const workerKey of this.workerKeys.values()) {
+      const cached = getCachedArtifact<HeightMap>(workerKey)
+      if (cached !== undefined) yield cached
+    }
+  }
+
+  override *entries(): MapIterator<[string, HeightMap]> {
+    for (const [localKey, workerKey] of this.workerKeys.entries()) {
+      const cached = getCachedArtifact<HeightMap>(workerKey)
+      if (cached !== undefined) yield [localKey, cached]
+    }
+  }
+
+  override [Symbol.iterator](): MapIterator<[string, HeightMap]> {
+    return this.entries()
+  }
+}
+
 function heightMapCacheKey(
   bbox: { minX: number; maxX: number; minY: number; maxY: number },
   cellSize: number,
@@ -993,6 +1055,15 @@ function heightMapCacheKey(
   ].map((value) => value.toFixed(6)).join('|')
 }
 
+function estimateHeightMapBytes(heightMap: HeightMap): number {
+  return (
+    64
+    + heightMap.data.byteLength
+    + (heightMap.wallCoverage?.byteLength ?? 0)
+    + (heightMap.modelOnly?.byteLength ?? 0)
+  )
+}
+
 export function getCachedHeightMap(
   host: FinishSurfaceParallelCacheHost,
   positions: Float32Array,
@@ -1000,15 +1071,40 @@ export function getCachedHeightMap(
   bbox: { minX: number; maxX: number; minY: number; maxY: number },
   cellSize: number,
 ): HeightMap {
-  const key = heightMapCacheKey(bbox, cellSize)
-  const cached = host.finishHeightMapCache?.get(key)
-  if (cached) return cached
-
-  const heightMap = buildHeightMap(positions, index, bbox, cellSize)
-  if (!host.finishHeightMapCache) {
-    host.finishHeightMapCache = new Map()
+  const localKey = heightMapCacheKey(bbox, cellSize)
+  const existingMap = host.finishHeightMapCache
+  if (existingMap && !(existingMap instanceof CachedHeightMapView)) {
+    const legacyCached = existingMap.get(localKey)
+    if (legacyCached) return legacyCached
   }
-  host.finishHeightMapCache.set(key, heightMap)
+
+  const meshHash = exactMeshBufferFingerprint(positions, index)
+  const workerKey = buildWorkerGeometryCacheKey({
+    kind: 'heightMap',
+    definitionId: 'mesh-heightmap',
+    meshHash,
+    transform: IDENTITY_HEIGHTMAP_MATRIX,
+    zTop: 0,
+    zBottom: 0,
+    query: { cellSize, bbox },
+  })
+  const heightMap = getOrBuildCachedArtifact(
+    workerKey,
+    () => buildHeightMap(positions, index, bbox, cellSize),
+    { estimateBytes: estimateHeightMapBytes },
+  )
+
+  if (!Object.isFrozen(host)) {
+    if (!host.finishHeightMapCache) {
+      const view = new CachedHeightMapView()
+      view.registerWorkerKey(localKey, workerKey)
+      host.finishHeightMapCache = view
+    } else if (host.finishHeightMapCache instanceof CachedHeightMapView) {
+      host.finishHeightMapCache.registerWorkerKey(localKey, workerKey)
+    } else {
+      host.finishHeightMapCache.set(localKey, heightMap)
+    }
+  }
   return heightMap
 }
 
@@ -1034,8 +1130,22 @@ export function safeToolTipZAt(
 ): number {
   const pad = cellPad > 0 ? cellPad : 0
   const profile = toPyramidCutterProfile(tool)
+  const outerRadius = cutterOuterRadius(profile)
+  const neighborCells = Math.ceil((outerRadius + pad) / heightMap.cellSize)
+  if (neighborCells >= 8) {
+    return queryPyramidToolTipZ(
+      x,
+      y,
+      heightMap,
+      getCachedHeightMapPyramid(heightMap),
+      profile,
+      pad,
+      undefined,
+      shankTracker,
+    )
+  }
   const pyramid = getCachedHeightBlockPyramid(heightMap)
-  const chords = getCachedCircularRowChords(cutterOuterRadius(profile) + pad, heightMap.cellSize)
+  const chords = getCachedCircularRowChords(outerRadius + pad, heightMap.cellSize)
   return safeToolTipZAtWithPyramid(x, y, heightMap, pyramid, profile, pad, chords, undefined, shankTracker)
 }
 
@@ -1075,7 +1185,14 @@ export function buildStraightSurfaceLinkCheck(
   options: StraightSurfaceLinkCheckOptions,
 ): (from: ToolpathPoint, to: ToolpathPoint) => boolean {
   const { heightMap, tool, axialLeave, linkInside, retainedCheck, support, minCutZAtPoint } = options
-  const spacing = heightMap.cellSize / 2
+  const cellSize = heightMap.cellSize
+  const spacing = cellSize / 2
+  const outerRadius = tool.type === 'tapered_ball_endmill' && tool.taperedBall
+    ? tool.taperedBall.outerRadius
+    : tool.radius
+  const neighborCells = cellSize > 0 ? Math.ceil(outerRadius / cellSize) : 0
+  const minLinkLength = 4 * cellSize
+  let pyramid: HeightMapPyramid | null = null
   return (from: ToolpathPoint, to: ToolpathPoint): boolean => {
     if (!linkInside(from, to)) return false
     // Exact: a link that dips half a height-map cell into a pocket wall or a
@@ -1086,6 +1203,12 @@ export function buildStraightSurfaceLinkCheck(
     const dz = to.z - from.z
     const length = Math.hypot(dx, dy)
     if (length === 0) return true
+    if (length >= minLinkLength && neighborCells >= 12) {
+      if (pyramid === null) pyramid = getCachedHeightMapPyramid(heightMap)
+      if (segmentClearsPyramid(from, to, heightMap, pyramid, tool, axialLeave, support, minCutZAtPoint)) {
+        return true
+      }
+    }
     const steps = Math.max(2, Math.ceil(length / spacing))
     for (let i = 1; i < steps; i += 1) {
       const t = i / steps
@@ -1184,14 +1307,30 @@ export function smoothToolTipZAt(
   const checkShank = profile.kind === 'tapered_ball' && profile.fluteTopRadius < profile.shankRadius - 1e-12
   const fluteTopSq = profile.kind === 'tapered_ball' ? profile.fluteTopRadius * profile.fluteTopRadius : 0
 
-  const pyramid = getCachedHeightBlockPyramid(heightMap)
+  const reach = Math.ceil(outerRadius / cellSize)
   const {
     direct,
     contactCol,
     contactRow,
     bestFluteDirect,
     bestShankDirect,
-  } = queryBlockPyramidSmoothContact(x, y, heightMap, pyramid, profile, shankTracker)
+  } = reach >= 8
+    ? queryPyramidSmoothContact(
+      x,
+      y,
+      heightMap,
+      getCachedHeightMapPyramid(heightMap),
+      profile,
+      shankTracker,
+    )
+    : queryBlockPyramidSmoothContact(
+      x,
+      y,
+      heightMap,
+      getCachedHeightBlockPyramid(heightMap),
+      profile,
+      shankTracker,
+    )
   if (!Number.isFinite(direct)) return direct
 
   const ceiling = direct + maxRaise
@@ -1243,6 +1382,29 @@ export function smoothToolTipZAt(
   return best > ceiling ? ceiling : best
 }
 
+let gougeBatchCap = 0
+let gougeBatchXs = new Float64Array(0)
+let gougeBatchYs = new Float64Array(0)
+let gougeBatchMappeds = new Float64Array(0)
+let gougeBatchShankHits = new Uint8Array(0)
+
+function ensureGougeBatchScratch(count: number): void {
+  if (count <= gougeBatchCap) return
+  const nextCap = Math.max(count, gougeBatchCap * 2, 256)
+  gougeBatchCap = nextCap
+  gougeBatchXs = new Float64Array(nextCap)
+  gougeBatchYs = new Float64Array(nextCap)
+  gougeBatchMappeds = new Float64Array(nextCap)
+  gougeBatchShankHits = new Uint8Array(nextCap)
+}
+
+type SupportWithOptionalBatch = ExactCutterSupport & {
+  tipZBatch?: (
+    xs: ArrayLike<number>,
+    ys: ArrayLike<number>,
+    atLeasts: ArrayLike<number>,
+  ) => { readonly tipZs: Float64Array; readonly shankHits: Uint8Array }
+}
 /**
  * Raise each scan point to the kinematic cutter-location surface, plus the
  * operation's axial stock to leave.
@@ -1273,8 +1435,42 @@ function applyGougeProtection(
   //   - Flat endmill:          sp.z >= cellZ                       (cylinder clearance)
   //   - V-bit (cone θ):        sp.z >= cellZ - d / tan(θ/2)
   //   - Other:                 fall back to flat (conservative — never gouges)
+  const n = scanPoints.length
   const shankTracker = onShankClearance && tool.taperedBall ? { hit: false } : undefined
-  for (let pi = 0; pi < scanPoints.length; pi++) {
+  const batchSupport = support as SupportWithOptionalBatch | null
+  if (batchSupport !== null && typeof batchSupport.tipZBatch === 'function' && n >= 8) {
+    ensureGougeBatchScratch(n)
+    const xs = gougeBatchXs
+    const ys = gougeBatchYs
+    const mappeds = gougeBatchMappeds
+    const shankTrackerHits = gougeBatchShankHits
+    for (let pi = 0; pi < n; pi += 1) {
+      const sp = scanPoints[pi]
+      if (shankTracker) shankTracker.hit = false
+      const mapped = smoothToolTipZAt(sp.x, sp.y, heightMap, tool, shankTracker)
+      xs[pi] = sp.x
+      ys[pi] = sp.y
+      mappeds[pi] = mapped
+      if (shankTracker) shankTrackerHits[pi] = shankTracker.hit ? 1 : 0
+    }
+    const batchRes = batchSupport.tipZBatch(xs.subarray(0, n), ys.subarray(0, n), mappeds.subarray(0, n))
+    for (let pi = 0; pi < n; pi += 1) {
+      const sp = scanPoints[pi]
+      const mapped = mappeds[pi]
+      const constrained = batchRes.tipZs[pi]
+      const safeZ = constrained > sp.z ? constrained : sp.z
+      if (
+        onShankClearance
+        && (batchRes.shankHits[pi] !== 0 || (shankTracker !== undefined && shankTrackerHits[pi] !== 0 && constrained === mapped))
+      ) {
+        onShankClearance()
+      }
+      sp.z = safeZ + axialLeave
+    }
+    return
+  }
+
+  for (let pi = 0; pi < n; pi++) {
     const sp = scanPoints[pi]
     if (shankTracker) shankTracker.hit = false
     const mapped = smoothToolTipZAt(sp.x, sp.y, heightMap, tool, shankTracker)
@@ -1962,7 +2158,7 @@ export function generateFinishSurfaceParallel(
     ? (2 * sFlat <= sMax ? Math.max(effectiveSMin, 2 * sFlat) : Math.max(effectiveSMin, Math.min(sMax, sFlat)))
     : Math.max(effectiveSMin, Math.min(sMax, sFlat))
   const slopeDomain = buildSurfaceSlopeDomain(operation, heightMap,
-    (x, y) => safeToolTipZAt(x, y, heightMap, tool), warnings)
+    (x, y) => safeToolTipZAt(x, y, heightMap, tool), warnings, tool)
   if (slopeDomain !== null && slopeDomain.length === 0) return { moves: [], stepLevels: new Set() }
   let linkInSlopeDomain: ((from: Point, to: Point) => boolean) | null = null
   let linkInPlannedDomain: ((from: Point, to: Point) => boolean) | null = null

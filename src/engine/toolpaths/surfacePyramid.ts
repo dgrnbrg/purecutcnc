@@ -33,6 +33,8 @@ export interface BlockSummaryPyramid {
   readonly rows: number
   readonly minZ: Float32Array
   readonly maxZ: Float32Array
+  readonly minFiniteZ: number
+  readonly maxFiniteZ: number
 }
 
 export interface PyramidHeightGrid {
@@ -110,7 +112,6 @@ export function toPyramidCutterProfile(tool: NormalizedTool): PyramidCutterProfi
   toolProfileCache.set(tool, profile)
   return profile
 }
-
 /**
  * Build a C1-continuous tapered-ball cutter profile for pyramid tip queries.
  * Angles are measured as side taper half-angle from vertical (degrees).
@@ -226,6 +227,8 @@ export function buildHeightBlockPyramid(
       rows: 0,
       minZ: new Float32Array(0),
       maxZ: new Float32Array(0),
+      minFiniteZ: Number.POSITIVE_INFINITY,
+      maxFiniteZ: Number.NEGATIVE_INFINITY,
     }
   }
   const cols = (width + 3) >> 2
@@ -233,6 +236,8 @@ export function buildHeightBlockPyramid(
   const len = cols * rows
   const minZ = new Float32Array(len)
   const maxZ = new Float32Array(len)
+  let minFiniteZ = Number.POSITIVE_INFINITY
+  let maxFiniteZ = Number.NEGATIVE_INFINITY
 
   for (let br = 0; br < rows; br += 1) {
     const r0 = br << 2
@@ -281,10 +286,12 @@ export function buildHeightBlockPyramid(
       }
       minZ[bRowOff + bc] = bMin
       maxZ[bRowOff + bc] = bMax
+      if (bMin < minFiniteZ) minFiniteZ = bMin
+      if (bMax > maxFiniteZ) maxFiniteZ = bMax
     }
   }
 
-  return { blockSize: 4, cols, rows, minZ, maxZ }
+  return { blockSize: 4, cols, rows, minZ, maxZ, minFiniteZ, maxFiniteZ }
 }
 
 export function cutterOuterRadius(cutter: PyramidCutterProfile): number {
@@ -640,8 +647,8 @@ export function safeToolTipZAtWithPyramid(
 
 /**
  * Contact-cell variant of {@link safeToolTipZAtWithPyramid} for smooth tool-tip
- * queries, preserving row-major `(contactRow, contactCol)` tie-breaking and
- * exact `0-ULP` FP evaluation order.
+ * queries (`reach < 8`), preserving row-major `(contactRow, contactCol)`
+ * tie-breaking and exact `0-ULP` FP evaluation order.
  */
 export function queryBlockPyramidSmoothContact(
   x: number,

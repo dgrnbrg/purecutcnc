@@ -47,6 +47,7 @@ import {
   type FinishSurfaceParallelCacheHost,
   type HeightMap,
 } from './finishSurfaceParallel'
+import { buildCutterLocationGrid as buildPyramidCutterLocationGrid } from './heightMapPyramid'
 import { retractToSafe, transitionToCutEntry } from './pocket'
 import { finishScallopSpacing, hasConfiguredFinishScallopHeight } from './scallopHeight'
 import { effectiveToolTipRadius } from '../../taperedBallGeometry'
@@ -114,26 +115,12 @@ function buildCutterLocationGrid(
   axialLeave: number,
 ): ConstantScallopGrid | null {
   const cellCount = heightMap.width * heightMap.height
-  const valid = new Uint8Array(cellCount)
-  for (let row = 0; row < heightMap.height; row += 1) markDomainRow(valid, heightMap, row, domain)
-  const cutterLocationZ = new Float64Array(cellCount)
-  cutterLocationZ.fill(NaN)
-  let validCells = 0
-  for (let row = 0; row < heightMap.height; row += 1) {
-    for (let col = 0; col < heightMap.width; col += 1) {
-      const at = row * heightMap.width + col
-      if (valid[at] === 0) continue
-      const x = heightMap.originX + (col + 0.5) * heightMap.cellSize
-      const y = heightMap.originY + (row + 0.5) * heightMap.cellSize
-      const z = safeToolTipZAt(x, y, heightMap, tool)
-      if (!Number.isFinite(z)) {
-        valid[at] = 0
-        continue
-      }
-      cutterLocationZ[at] = z + axialLeave
-      validCells += 1
-    }
-  }
+  const mask = new Uint8Array(cellCount)
+  for (let row = 0; row < heightMap.height; row += 1) markDomainRow(mask, heightMap, row, domain)
+  const { cutterLocationZ, valid, validCells } = buildPyramidCutterLocationGrid(heightMap, tool, {
+    validMask: mask,
+    axialLeave,
+  })
   if (validCells === 0) return null
   return {
     width: heightMap.width,
@@ -715,6 +702,7 @@ function resolveDomain(
     heightMap,
     (x, y) => safeToolTipZAt(x, y, heightMap, tool),
     warnings,
+    tool,
   )
   if (slope !== null) domain = intersectSurfaceSlopeDomain(domain, slope)
   // Name the clamps that actually ate into this operation, the same way the 2D
@@ -803,7 +791,7 @@ export function generateFinishSurfaceConstantScallop(
         const offsetScale = kappa < 0 ? Math.max(0.25, 1 + tipRadius * kappa) : 1
         localSpacing[i] = Math.min(sMax, Math.max(sMin, sSurface * offsetScale))
       }
-      field = buildGeodesicDistanceField(grid, { localSpacing, queueMode: 'dial' })
+      field = buildGeodesicDistanceField(grid, { localSpacing })
       contourSpacing = 1
     } else {
       field = buildGeodesicDistanceField(grid)

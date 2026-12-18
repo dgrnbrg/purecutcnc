@@ -18,9 +18,10 @@ import ClipperLib from 'clipper-lib'
 import type { Operation, Point, Project } from '../../types/project'
 import { findOperationTool } from '../../toolPolicy'
 import { bowlTrayReach } from '../../bowlTrayGeometry'
-import { effectiveToolTipRadius } from '../../taperedBallGeometry'
+import { effectiveToolTipRadius, taperedBallReach } from '../../taperedBallGeometry'
 import { cutterSurfaceZ } from '../simulation/tools'
 import { isRestSource, linkedRestSettings } from '../operations/operationChains'
+import { appendAll } from './appendAll'
 import type { SurfaceRestInput } from './finishSurface'
 import { DEFAULT_CLIPPER_SCALE, fromClipperPath, normalizeToolForProject, toClipperPath } from './geometry'
 import type { ClosedGuideFragment } from './guideFragments'
@@ -51,21 +52,124 @@ function offset(paths: ClipperPath[], radius: number, end: number): ClipperPath[
   return result
 }
 
-function profileRadius(tool: NormalizedTool, tipZ: number, z: number): number {
+export function profileRadius(tool: NormalizedTool, tipZ: number, z: number): number {
   if (tipZ > z + GRID / 10) return 0
-  if (tool.bowlTray) return bowlTrayReach(tool.bowlTray, z - tipZ)
-  const heightAt = (r: number) => cutterSurfaceZ(tool.type, tool.radius, tipZ, r, tool.vBitAngle)
-  const outer = heightAt(tool.radius)
+  const dz = Math.max(0, z - tipZ)
+  if (tool.bowlTray) return bowlTrayReach(tool.bowlTray, dz)
+  if (tool.taperedBall) {
+    return dz >= tool.taperedBall.cuttingLength - GRID / 10
+      ? tool.taperedBall.outerRadius
+      : taperedBallReach(tool.taperedBall, dz)
+  }
+  const r = tool.radius
+  if (tool.type === 'flat_endmill' || tool.type === 'drill') {
+    return r
+  }
+  if (tool.type === 'ball_endmill') {
+    return dz >= r ? r : Math.sqrt(Math.max(0, 2 * r * dz - dz * dz))
+  }
+  if (tool.type === 'v_bit') {
+    const includedAngle = Math.max(1, Math.min(179, tool.vBitAngle ?? 60))
+    const slope = Math.tan((includedAngle * Math.PI) / 360)
+    return slope <= 1e-9 ? r : Math.min(r, dz * slope)
+  }
+  const heightAt = (radius: number) =>
+    cutterSurfaceZ(tool.type, r, tipZ, radius, tool.vBitAngle, tool.taperedBall ?? undefined)
+  const outer = heightAt(r)
   if (outer === null) return 0
-  if (outer <= z + GRID / 10) return tool.radius
+  if (outer <= z + GRID / 10) return r
   let lower = 0
-  let upper = tool.radius
+  let upper = r
   while (upper - lower > GRID) {
-    const r = (upper + lower) / 2
-    if ((heightAt(r) ?? Infinity) <= z) lower = r
-    else upper = r
+    const mid = (upper + lower) / 2
+    if ((heightAt(mid) ?? Infinity) <= z) lower = mid
+    else upper = mid
   }
   return lower
+}
+
+/** Dual-32-bit FNV-1a hash folded into an exact 53-bit safe integer key. */
+export function hashClipperPath(path: ClipperPath): number {
+  let h1 = 0x811c9dc5 | 0
+  let h2 = 0x811c9dc5 | 0
+  const len = path.length
+  h1 = Math.imul(h1 ^ len, 0x01000193)
+  h2 = Math.imul(h2 ^ Math.imul(len, 0x9e3779b1 | 0), 0x01000193)
+  for (let i = 0; i < len; i += 1) {
+    const pt = path[i]
+    const x = pt.X | 0
+    const y = pt.Y | 0
+    h1 = Math.imul(h1 ^ x, 0x01000193)
+    h1 = Math.imul(h1 ^ y, 0x01000193)
+    h2 = Math.imul(h2 ^ (x + (0x9e3779b9 | 0)), 0x01000193)
+    h2 = Math.imul(h2 ^ (y + (0x85ebca6b | 0)), 0x01000193)
+  }
+  return ((h1 & ((1 << 21) - 1)) * 4294967296) + (h2 >>> 0)
+}
+
+function clipperPathsEqual(a: ClipperPath, b: ClipperPath): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i].X !== b[i].X || a[i].Y !== b[i].Y) return false
+  }
+  return true
+}
+
+/** Deduplicate XY Clipper paths using a 53-bit integer hash + exact coordinate equality. */
+export function dedupeSweepPaths(
+  paths: readonly ClipperPath[],
+  hashFn: (path: ClipperPath) => number = hashClipperPath,
+): ClipperPath[] {
+  const buckets = new Map<number, ClipperPath[]>()
+  const unique: ClipperPath[] = []
+  for (let i = 0; i < paths.length; i += 1) {
+    const path = paths[i]
+    const hash = hashFn(path)
+    let bucket = buckets.get(hash)
+    if (!bucket) {
+      bucket = [path]
+      buckets.set(hash, bucket)
+      unique.push(path)
+      continue
+    }
+    let duplicate = false
+    for (let j = 0; j < bucket.length; j += 1) {
+      if (clipperPathsEqual(bucket[j], path)) {
+        duplicate = true
+        break
+      }
+    }
+    if (!duplicate) {
+      bucket.push(path)
+      unique.push(path)
+    }
+  }
+  return unique
+}
+
+/** Balanced binary-tree Clipper union keeping curve-chord evidence intact. */
+export function treeUnionClipperPaths(groups: readonly (readonly ClipperPath[])[]): ClipperPath[] {
+  let layer: ClipperPath[][] = []
+  for (let i = 0; i < groups.length; i += 1) {
+    if (groups[i].length > 0) layer.push([...groups[i]])
+  }
+  if (layer.length === 0) return []
+  if (layer.length === 1) return unionClipperPaths(layer[0])
+  while (layer.length > 1) {
+    const next: ClipperPath[][] = []
+    for (let i = 0; i < layer.length; i += 2) {
+      if (i + 1 < layer.length) {
+        const merged: ClipperPath[] = []
+        appendAll(merged, layer[i])
+        appendAll(merged, layer[i + 1])
+        next.push(unionClipperPaths(merged))
+      } else {
+        next.push(layer[i])
+      }
+    }
+    layer = next
+  }
+  return layer[0]
 }
 
 /** Sweep a conservative cutter cross section over the part of a cut that reaches z. */
@@ -103,14 +207,14 @@ function sweptMovesAtDepth(moves: readonly ToolpathMove[], tool: NormalizedTool,
       active = { radius, points }
     }
   }
-  const swept: ClipperPath[] = []
+  const sweptGroups: ClipperPath[][] = []
   for (const [radius, paths] of pathsByRadius) {
     // Identical XY contours often repeat at every stepdown. Offset their
     // common sweep once, even when many levels reach this depth slice.
-    const unique = new Map(paths.map((path) => [path.map(({ X, Y }) => X + ',' + Y).join(';'), path]))
-    for (const path of offset([...unique.values()], radius, ClipperLib.EndType.etOpenRound)) swept.push(path)
+    const group = offset(dedupeSweepPaths(paths), radius, ClipperLib.EndType.etOpenRound)
+    if (group.length > 0) sweptGroups.push(group)
   }
-  return unionClipperPaths(swept)
+  return treeUnionClipperPaths(sweptGroups)
 }
 
 function coverageFor(result: ToolpathResult, tool: NormalizedTool): CutCoverage {
@@ -142,7 +246,7 @@ function remainingAreas(
   const remaining = (z: number, eligible: ClipperPath[]): ClipperPath[] => {
     let covered = coveredByLevel.get(z)
     if (!covered) {
-      const union = unionClipperPaths(previous.flatMap((pass) => pass.atDepth(z)))
+      const union = treeUnionClipperPaths(previous.map((pass) => pass.atDepth(z)))
       // Suppress integer-grid and tessellation crumbs. The overlap below
       // still brings the cutter into the previous pass at a real handoff.
       covered = offset(union, SWEEP_TOLERANCE, ClipperLib.EndType.etClosedPolygon)

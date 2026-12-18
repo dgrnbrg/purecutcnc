@@ -19,10 +19,11 @@ import type { Operation, Point } from '../../types/project'
 import { addOpenSubject, openPathsFromPolyTree } from '../clipperOpenPaths'
 import { indexClipperPath, indexedEdgeBoundsOverlap, pointInIndexedPath, type IndexedClipperPath } from './clipperPathIndex'
 import type { HeightMap } from './finishSurfaceParallel'
+import { buildCutterLocationGrid } from './heightMapPyramid'
 import { DEFAULT_CLIPPER_SCALE } from './geometry'
 import { pointInClipperPaths, unionClipperPaths } from './modelProtection'
 import { resolveRegionDomainCentre } from './regionDomain'
-import type { ClipperPath } from './types'
+import type { ClipperPath, NormalizedTool } from './types'
 import type { ToolpathWarning } from './warningCodes'
 
 export interface SurfaceSlopeRange { min: number; max: number }
@@ -52,6 +53,7 @@ export function buildSurfaceSlopeDomain(
   heightMap: HeightMap,
   toolTipZAt: (x: number, y: number) => number,
   warnings: ToolpathWarning[],
+  tool?: NormalizedTool,
 ): ClipperPath[] | null {
   const range = surfaceSlopeRange(operation)
   if (range === null) return null
@@ -60,12 +62,17 @@ export function buildSurfaceSlopeDomain(
     return []
   }
   const { width, height, cellSize, originX, originY } = heightMap
-  const cl = new Float64Array(width * height).fill(NaN)
-  for (let row = 0; row < height; row += 1) {
-    for (let col = 0; col < width; col += 1) {
-      const at = row * width + col
-      if (Number.isFinite(heightMap.data[at])) {
-        cl[at] = toolTipZAt(originX + (col + 0.5) * cellSize, originY + (row + 0.5) * cellSize)
+  let cl: Float64Array
+  if (tool !== undefined) {
+    cl = buildCutterLocationGrid(heightMap, tool, { onlyFiniteDataCells: true }).cutterLocationZ
+  } else {
+    cl = new Float64Array(width * height).fill(NaN)
+    for (let row = 0; row < height; row += 1) {
+      for (let col = 0; col < width; col += 1) {
+        const at = row * width + col
+        if (Number.isFinite(heightMap.data[at])) {
+          cl[at] = toolTipZAt(originX + (col + 0.5) * cellSize, originY + (row + 0.5) * cellSize)
+        }
       }
     }
   }

@@ -32,7 +32,7 @@ import { createServer } from 'node:http'
 import { readFileSync, readdirSync, existsSync } from 'node:fs'
 import { extname, join, normalize } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { chromium } from '@playwright/test'
+import { chromium, type Page } from '@playwright/test'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const DIST = join(ROOT, 'dist')
@@ -49,6 +49,8 @@ const BASE_PATH = '/deep/nested/app'
  * that nothing *else* fails to load.
  */
 const EXPECTED_ABSENT = ['version.json']
+/** External optional analytics script (`src/utils/analytics.ts`); may be blocked in offline/sandboxed runs. */
+const OPTIONAL_EXTERNAL_URLS = new Set(['https://gc.zgo.at/count.js'])
 
 const TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -74,6 +76,45 @@ function check(name: string, condition: boolean, detail: string): void {
   console.log(`   ✗ ${name}: ${detail}`)
 }
 
+async function probeWasmAsset(
+  page: Page,
+  label: string,
+  wasmFile: string,
+  requiredExports: readonly string[],
+): Promise<void> {
+  const probe = await page.evaluate(
+    async ({ fileName, exportNames }: { fileName: string; exportNames: readonly string[] }) => {
+      const url = new URL(`./assets/${fileName}`, location.href)
+      const response = await fetch(url)
+      const contentType = response.headers.get('content-type') ?? ''
+      const bytes = new Uint8Array(await response.arrayBuffer())
+      const valid = WebAssembly.validate(bytes)
+      let instantiated = false
+      if (valid) {
+        const compiled = await WebAssembly.instantiate(bytes, {})
+        instantiated = exportNames.every((name) => typeof compiled.instance.exports[name] === 'function')
+      }
+      return {
+        status: response.status,
+        contentType,
+        byteLength: bytes.byteLength,
+        valid,
+        instantiated,
+      }
+    },
+    { fileName: wasmFile, exportNames: requiredExports },
+  )
+
+  check(
+    `${label} loads under nested path with 200 application/wasm (${probe.byteLength} bytes)`,
+    probe.status === 200
+      && probe.contentType.includes('application/wasm')
+      && probe.valid
+      && probe.instantiated,
+    JSON.stringify(probe),
+  )
+}
+
 async function main(): Promise<void> {
   console.log('\nProduction worker startup')
 
@@ -95,7 +136,17 @@ async function main(): Promise<void> {
     angleChunks.length === 1,
     `expected 1, found ${angleChunks.length}`,
   )
-  if (workerChunks.length !== 1 || angleChunks.length !== 1) {
+  const meshSimdChunks = assets.filter((name) => /^mesh_kernel_simd128-.*\.wasm$/.test(name))
+  check(
+    `the build emits exactly one mesh_kernel_simd128 WASM chunk (${meshSimdChunks.join(', ') || 'none'})`,
+    meshSimdChunks.length === 1,
+    `expected 1, found ${meshSimdChunks.length}`,
+  )
+  if (
+    workerChunks.length !== 1
+    || angleChunks.length !== 1
+    || meshSimdChunks.length !== 1
+  ) {
     console.log(`\n${passed} passed, ${failed} failed`)
     process.exit(1)
   }
@@ -127,7 +178,9 @@ async function main(): Promise<void> {
     const consoleErrors: string[] = []
     const failedRequests: string[] = []
     const workerUrls: string[] = []
-    const expected = (url: string): boolean => EXPECTED_ABSENT.some((name) => url.endsWith(name))
+    const expected = (url: string): boolean => (
+      EXPECTED_ABSENT.some((name) => url.endsWith(name)) || OPTIONAL_EXTERNAL_URLS.has(url)
+    )
     page.on('console', (message) => {
       if (message.type() !== 'error') return
       // A resource-load failure names the file in `location`, not in the
@@ -255,6 +308,19 @@ async function main(): Promise<void> {
       `the production angle worker chunk starts and answers on its coordinator port (${angleHandshake.detail})`,
       angleHandshake.ok,
       angleHandshake.detail,
+    )
+
+    await probeWasmAsset(
+      page,
+      'mesh_kernel_simd128.wasm',
+      meshSimdChunks[0],
+      ['wasm_slice_mesh_batch', 'wasm_support_query_batch'],
+    )
+
+    check(
+      'no nested worker request failed or returned 4xx/5xx under the nested path',
+      failedRequests.length === 0 && consoleErrors.length === 0,
+      [...failedRequests, ...consoleErrors].join(' | '),
     )
   } finally {
     await browser.close()

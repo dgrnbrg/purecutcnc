@@ -33,6 +33,215 @@ import type { SimulationReplayItem } from '../simulation/types'
 import { cpuRatio, runPerfGate } from '../../test/cpuRatio'
 import { mixedSlopeHeight, slopeTestMesh, surfaceTestProject } from '../../test/surfaceSlopeFixtures'
 import type { ToolpathMove } from './types'
+import type { ConstantDistanceField } from './constantScallopField'
+
+const ORACLE_NEIGHBOR_DX = new Int8Array([-1, 1, 0, 0, -1, 1, -1, 1, -2, -2, 2, 2, -1, 1, -1, 1])
+const ORACLE_NEIGHBOR_DY = new Int8Array([0, 0, -1, 1, -1, -1, 1, 1, -1, 1, -1, 1, -2, -2, 2, 2])
+const ORACLE_NEIGHBOR_XY_MULT = new Float64Array(
+  Array.from({ length: 16 }, (_, k) => Math.hypot(ORACLE_NEIGHBOR_DX[k], ORACLE_NEIGHBOR_DY[k])),
+)
+
+class ReferenceDistanceHeap {
+  private readonly distance: Float64Array
+  private readonly nodes: Int32Array
+  private readonly positions: Int32Array
+  private size = 0
+
+  constructor(distance: Float64Array) {
+    this.distance = distance
+    this.nodes = new Int32Array(distance.length)
+    this.positions = new Int32Array(distance.length)
+    this.positions.fill(-1)
+  }
+
+  get empty(): boolean {
+    return this.size === 0
+  }
+
+  addOrDecrease(node: number): void {
+    const existing = this.positions[node]
+    if (existing >= 0) {
+      this.siftUp(existing)
+      return
+    }
+    const at = this.size
+    this.size += 1
+    this.nodes[at] = node
+    this.positions[node] = at
+    this.siftUp(at)
+  }
+
+  pop(): number {
+    const root = this.nodes[0]
+    this.size -= 1
+    this.positions[root] = -1
+    if (this.size > 0) {
+      const replacement = this.nodes[this.size]
+      this.nodes[0] = replacement
+      this.positions[replacement] = 0
+      this.siftDown(0)
+    }
+    return root
+  }
+
+  private before(left: number, right: number): boolean {
+    const leftDistance = this.distance[left]
+    const rightDistance = this.distance[right]
+    return leftDistance < rightDistance || (leftDistance === rightDistance && left < right)
+  }
+
+  private swap(left: number, right: number): void {
+    const leftNode = this.nodes[left]
+    const rightNode = this.nodes[right]
+    this.nodes[left] = rightNode
+    this.nodes[right] = leftNode
+    this.positions[leftNode] = right
+    this.positions[rightNode] = left
+  }
+
+  private siftUp(start: number): void {
+    let at = start
+    while (at > 0) {
+      const parent = (at - 1) >> 1
+      if (!this.before(this.nodes[at], this.nodes[parent])) break
+      this.swap(at, parent)
+      at = parent
+    }
+  }
+
+  private siftDown(start: number): void {
+    let at = start
+    while (true) {
+      const left = at * 2 + 1
+      if (left >= this.size) return
+      const right = left + 1
+      const best = right < this.size && this.before(this.nodes[right], this.nodes[left]) ? right : left
+      if (!this.before(this.nodes[best], this.nodes[at])) return
+      this.swap(at, best)
+      at = best
+    }
+  }
+}
+
+function isOracleBoundaryCell(grid: ConstantScallopGrid, col: number, row: number): boolean {
+  const { width, height, valid } = grid
+  if (col === 0 || col + 1 === width || row === 0 || row + 1 === height) return true
+  const center = row * width + col
+  return valid[center - 1] === 0
+    || valid[center + 1] === 0
+    || valid[center - width] === 0
+    || valid[center + width] === 0
+    || valid[center - width - 1] === 0
+    || valid[center - width + 1] === 0
+    || valid[center + width - 1] === 0
+    || valid[center + width + 1] === 0
+}
+
+/**
+ * Exact binary-heap Dijkstra reference oracle mirroring `relaxFromFast`
+ * (`xySqTable` + `Math.sqrt` + flat `NEIGHBOR_DX`/`NEIGHBOR_DY`) so
+ * `cpuRatio` isolates `DialRadixQueue` vs binary heap cleanly.
+ */
+function referenceBinaryHeapGeodesicDistanceField(
+  grid: ConstantScallopGrid,
+  options?: {
+    localSpacing?: Float32Array | Float64Array
+    stats?: { pops: number }
+  },
+): ConstantDistanceField | null {
+  const cellCount = grid.width * grid.height
+  if (grid.valid.length !== cellCount || grid.cutterLocationZ.length !== cellCount) return null
+  const localSpacing = options?.localSpacing
+  if (localSpacing && localSpacing.length !== cellCount) return null
+  const distance = new Float64Array(cellCount)
+  distance.fill(Infinity)
+  const queue = new ReferenceDistanceHeap(distance)
+  let seeds = 0
+  for (let row = 0; row < grid.height; row += 1) {
+    for (let col = 0; col < grid.width; col += 1) {
+      const at = row * grid.width + col
+      if (grid.valid[at] === 0 || !isOracleBoundaryCell(grid, col, row)) continue
+      distance[at] = 0
+      queue.addOrDecrease(at)
+      seeds += 1
+    }
+  }
+  if (seeds === 0) return null
+  const xySqTable = new Float64Array(16)
+  for (let k = 0; k < 16; k += 1) {
+    const xy = grid.cellSize * ORACLE_NEIGHBOR_XY_MULT[k]
+    xySqTable[k] = xy * xy
+  }
+  const { width, height, cutterLocationZ, valid } = grid
+  const stats = options?.stats
+  const popOrder = localSpacing ? new Int32Array(cellCount) : null
+  let popCount = 0
+  while (!queue.empty) {
+    const nextNode = queue.pop()
+    if (nextNode < 0) break
+    if (stats) stats.pops += 1
+    if (popOrder) {
+      popOrder[popCount] = nextNode
+      popCount += 1
+    }
+    const fromRow = (nextNode / width) | 0
+    const fromCol = nextNode - fromRow * width
+    const fromZ = cutterLocationZ[nextNode]
+    const fromDist = distance[nextNode]
+    const fromSpacing = localSpacing ? localSpacing[nextNode] : 0
+    for (let k = 0; k < 16; k += 1) {
+      const col = fromCol + ORACLE_NEIGHBOR_DX[k]
+      if (col < 0 || col >= width) continue
+      const row = fromRow + ORACLE_NEIGHBOR_DY[k]
+      if (row < 0 || row >= height) continue
+      const to = row * width + col
+      if (valid[to] === 0) continue
+      const dz = cutterLocationZ[to] - fromZ
+      const length3d = Math.sqrt(xySqTable[k] + dz * dz)
+      const stepCost = localSpacing
+        ? length3d / Math.max(1e-12, 0.5 * (fromSpacing + localSpacing[to]))
+        : length3d
+      const candidate = fromDist + stepCost
+      if (candidate + 1e-12 >= distance[to]) continue
+      distance[to] = candidate
+      queue.addOrDecrease(to)
+    }
+  }
+  if (!popOrder) {
+    return { ...grid, distance }
+  }
+  const peakAhead = new Float64Array(cellCount)
+  for (let p = popCount - 1; p >= 0; p -= 1) {
+    const u = popOrder[p]
+    const dU = distance[u]
+    let best = dU
+    const uRow = (u / width) | 0
+    const uCol = u - uRow * width
+    const uZ = cutterLocationZ[u]
+    const uSpacing = localSpacing ? localSpacing[u] : 1
+    for (let k = 0; k < 16; k += 1) {
+      const col = uCol + ORACLE_NEIGHBOR_DX[k]
+      if (col < 0 || col >= width) continue
+      const row = uRow + ORACLE_NEIGHBOR_DY[k]
+      if (row < 0 || row >= height) continue
+      const v = row * width + col
+      if (valid[v] === 0) continue
+      const dv = distance[v]
+      if (dv <= dU) continue
+      const dz = cutterLocationZ[v] - uZ
+      const len3d = Math.sqrt(xySqTable[k] + dz * dz)
+      const stepCost = localSpacing
+        ? len3d / Math.max(1e-12, 0.5 * (uSpacing + localSpacing[v]))
+        : len3d
+      if ((dv - dU) < 0.5 * stepCost) continue
+      if (peakAhead[v] > best) {
+        best = peakAhead[v]
+      }
+    }
+    peakAhead[u] = best
+  }
+  return { ...grid, distance, peakAhead }
+}
 
 function buildCurvedScallopGrid(size: number, cellSize: number): {
   grid: ConstantScallopGrid
@@ -106,8 +315,8 @@ function assertDialMatchesHeap(
 ): ReturnType<typeof buildGeodesicDistanceField> {
   const dialStats = { pops: 0 }
   const heapStats = { pops: 0 }
-  const dialField = buildGeodesicDistanceField(grid, { localSpacing, queueMode: 'dial', stats: dialStats })
-  const heapField = buildGeodesicDistanceField(grid, { localSpacing, queueMode: 'heap', stats: heapStats })
+  const dialField = buildGeodesicDistanceField(grid, { localSpacing, stats: dialStats })
+  const heapField = referenceBinaryHeapGeodesicDistanceField(grid, { localSpacing, stats: heapStats })
   assert.ok(dialField && heapField)
   assert.equal(dialStats.pops, heapStats.pops)
   assert.equal(dialStats.pops, validCount)
@@ -118,17 +327,20 @@ function assertDialMatchesHeap(
     const diff = Math.abs(dialField.distance[i] - heapField.distance[i])
     if (diff > maxDiff) maxDiff = diff
   }
-  assert.ok(maxDiff < 1e-9, `expected ${label} Dial vs Heap distance diff < 1e-9, got ${maxDiff}`)
+  assert.ok(maxDiff < 1e-9, `expected ${label} Dial vs binary-heap oracle distance diff < 1e-9, got ${maxDiff}`)
   return dialField
 }
 
-test('2-level Dial Radix Queue matches binary DistanceHeap within 1e-9 with deterministic pops', () => {
+test('2-level Dial Radix Queue matches binary heap reference oracle within 1e-9 with deterministic pops', () => {
   const { grid, localSpacing, validCount } = buildCurvedScallopGrid(110, 0.25)
-  assertDialMatchesHeap(grid, validCount, localSpacing, 'weighted')
+  const dialAdaptive = assertDialMatchesHeap(grid, validCount, localSpacing, 'weighted')
+  const dialAdaptiveRepeat = buildGeodesicDistanceField(grid, { localSpacing })
+  assert.ok(dialAdaptive && dialAdaptiveRepeat)
+  assert.deepStrictEqual(dialAdaptive.distance, dialAdaptiveRepeat.distance)
 
   // Uniform (physical-length) mode parity & determinism check.
   const dialUniform = assertDialMatchesHeap(grid, validCount, undefined, 'uniform')
-  const dialUniformRepeat = buildGeodesicDistanceField(grid, { queueMode: 'dial' })
+  const dialUniformRepeat = buildGeodesicDistanceField(grid)
   assert.ok(dialUniform && dialUniformRepeat)
   assert.deepStrictEqual(dialUniform.distance, dialUniformRepeat.distance)
 })
@@ -138,20 +350,20 @@ test('Dial Radix Queue cpuRatio speedup and unconditional pop-count check', () =
 
   const dialStats = { pops: 0 }
   const heapStats = { pops: 0 }
-  const dialField = buildGeodesicDistanceField(grid, { localSpacing, queueMode: 'dial', stats: dialStats })
-  const heapField = buildGeodesicDistanceField(grid, { localSpacing, queueMode: 'heap', stats: heapStats })
+  const dialField = buildGeodesicDistanceField(grid, { localSpacing, stats: dialStats })
+  const heapField = referenceBinaryHeapGeodesicDistanceField(grid, { localSpacing, stats: heapStats })
   assert.ok(dialField && heapField)
   assert.equal(dialStats.pops, validCount)
   assert.equal(heapStats.pops, validCount)
 
-  runPerfGate('constantScallop Dial Radix Queue vs DistanceHeap', () => {
+  runPerfGate('constantScallop Dial Radix Queue vs binary-heap oracle', () => {
     const measurement = cpuRatio(
-      { run: () => { buildGeodesicDistanceField(grid, { localSpacing, queueMode: 'dial' }) } },
-      { run: () => { buildGeodesicDistanceField(grid, { localSpacing, queueMode: 'heap' }) } },
+      { run: () => { buildGeodesicDistanceField(grid, { localSpacing }) } },
+      { run: () => { referenceBinaryHeapGeodesicDistanceField(grid, { localSpacing }) } },
     )
     assert.ok(
       measurement.ratio < 0.85,
-      `expected Dial Radix Queue to beat DistanceHeap (ratio=${measurement.ratio.toFixed(3)}, dial=${measurement.subjectMs.toFixed(2)}ms, heap=${measurement.referenceMs.toFixed(2)}ms)`,
+      `expected Dial Radix Queue to beat binary-heap oracle (ratio=${measurement.ratio.toFixed(3)}, dial=${measurement.subjectMs.toFixed(2)}ms, heap=${measurement.referenceMs.toFixed(2)}ms)`,
     )
   })
 })
@@ -277,7 +489,7 @@ test('legacy byte-identity when finishScallopHeight is undefined', () => {
   assert.deepStrictEqual(r1.result.bounds, r2.result.bounds)
   assert.deepStrictEqual(r1.result.warnings, r2.result.warnings)
 
-  // Also ensure extractConstantDistanceContours with legacy heap path produces finite valid contours
+  // Also ensure extractConstantDistanceContours with default Dial path produces finite valid contours
   const { grid } = buildCurvedScallopGrid(40, 0.5)
   const field = buildGeodesicDistanceField(grid)
   assert.ok(field)
