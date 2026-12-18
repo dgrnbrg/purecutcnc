@@ -174,17 +174,21 @@ export function peelLayerTargetZ(
 }
 
 /**
- * Air-skipping predicate: skip points where `z_peel,k >= referenceStockZ - 1e-4`.
+ * Air-skipping predicate: skip points where `z_peel,k >= referenceStockZ - airSkipEpsilon`.
  */
-export function isPeelAirPoint(peelZ: number, referenceStockZ: number): boolean {
+export function isPeelAirPoint(
+  peelZ: number,
+  referenceStockZ: number,
+  airSkipEpsilon = PEEL_AIR_SKIP_EPSILON,
+): boolean {
   if (!Number.isFinite(peelZ) || !Number.isFinite(referenceStockZ)) return true
-  return peelZ >= referenceStockZ - PEEL_AIR_SKIP_EPSILON
+  return peelZ >= referenceStockZ - airSkipEpsilon
 }
 
 /**
  * Per-layer active predicate for progressive 3D rest peel layer `k` (`1 <= k < K`):
  * only cut where the raw layer slice `stockZ - k * stepdown` remains strictly above
- * `finalZ + PEEL_AIR_SKIP_EPSILON` (so shallow areas with `stockZ - finalZ <= stepdown`
+ * `finalZ + skipEps` (so shallow areas with `stockZ - finalZ <= stepdown`
  * receive 0 peel passes and are cut once by the final pass) and below `stockZ`.
  */
 export function isPeelLayerSampleActive(
@@ -196,10 +200,11 @@ export function isPeelLayerSampleActive(
   if (!Number.isFinite(stockZ) || !Number.isFinite(finalZ) || !(effectiveMaxStepdown > 0)) {
     return false
   }
+  const skipEps = Math.min(PEEL_AIR_SKIP_EPSILON, effectiveMaxStepdown * 1e-3)
   const rawPeelZ = stockZ - layerIndex * effectiveMaxStepdown
   if (!Number.isFinite(rawPeelZ)) return false
-  if (rawPeelZ <= finalZ + PEEL_AIR_SKIP_EPSILON) return false
-  return !isPeelAirPoint(rawPeelZ, stockZ)
+  if (rawPeelZ <= finalZ + skipEps) return false
+  return !isPeelAirPoint(rawPeelZ, stockZ, skipEps)
 }
 
 /**
@@ -345,11 +350,15 @@ export function planSurfaceRest3dPeel(options: {
           options.minCutZAtPoint,
         )
 
+  const skipEps = Number.isFinite(effectiveMaxStepdown) && effectiveMaxStepdown > 0
+    ? Math.min(PEEL_AIR_SKIP_EPSILON, effectiveMaxStepdown * 1e-3)
+    : PEEL_AIR_SKIP_EPSILON
+
   if (
     options.regions.length === 0
     || !(effectiveMaxStepdown > 1e-6)
     || !Number.isFinite(effectiveMaxStepdown)
-    || !(maxResidualDepth > effectiveMaxStepdown)
+    || !(maxResidualDepth > effectiveMaxStepdown + skipEps)
   ) {
     return {
       maxResidualDepth,
@@ -499,29 +508,43 @@ export function refineConvexToolpathMoves(
 ): ToolpathMove[] {
   if (moves.length === 0) return []
   const out: ToolpathMove[] = []
+  let liftedPrevToZ: number | null = null
 
   for (const move of moves) {
     if (move.kind === 'rapid') {
-      out.push(move)
+      if (liftedPrevToZ !== null && move.from.z !== liftedPrevToZ) {
+        out.push({
+          ...move,
+          from: { ...move.from, z: liftedPrevToZ },
+          ...(move.to.z < liftedPrevToZ ? { to: { ...move.to, z: liftedPrevToZ } } : {}),
+        })
+      } else {
+        out.push(move)
+      }
+      liftedPrevToZ = null
       continue
     }
     if (move.kind === 'plunge') {
       if (canExceedOnSegment && !canExceedOnSegment(move.from.x, move.from.y, move.to.x, move.to.y, move.to.z)) {
         out.push(move)
+        liftedPrevToZ = null
         continue
       }
       const floorTo = targetZAt(move.to.x, move.to.y, move.to.z)
       if (Number.isFinite(floorTo) && floorTo > move.to.z) {
         if (outStepLevels) outStepLevels.add(floorTo)
         out.push({ ...move, to: { ...move.to, z: floorTo } })
+        liftedPrevToZ = floorTo
       } else {
         out.push(move)
+        liftedPrevToZ = null
       }
       continue
     }
     const minEndpointZ = Math.min(move.from.z, move.to.z)
     if (canExceedOnSegment && !canExceedOnSegment(move.from.x, move.from.y, move.to.x, move.to.y, minEndpointZ)) {
       out.push(move)
+      liftedPrevToZ = null
       continue
     }
     const floorFrom = targetZAt(move.from.x, move.from.y, move.from.z)
@@ -536,12 +559,14 @@ export function refineConvexToolpathMoves(
     if (move.kind !== 'cut') {
       if (zFrom === move.from.z && zTo === move.to.z) {
         out.push(move)
+        liftedPrevToZ = null
       } else {
         out.push({
           ...move,
           from: { ...move.from, z: zFrom },
           to: { ...move.to, z: zTo },
         })
+        liftedPrevToZ = zTo > move.to.z ? zTo : null
       }
       continue
     }
@@ -557,12 +582,14 @@ export function refineConvexToolpathMoves(
     if (refined.length <= 2) {
       if (zFrom === move.from.z && zTo === move.to.z) {
         out.push(move)
+        liftedPrevToZ = null
       } else {
         out.push({
           ...move,
           from: { ...move.from, z: zFrom },
           to: { ...move.to, z: zTo },
         })
+        liftedPrevToZ = zTo > move.to.z ? zTo : null
       }
       continue
     }
@@ -576,6 +603,8 @@ export function refineConvexToolpathMoves(
         to: { ...move.to, x: b.x, y: b.y, z: b.z },
       })
     }
+    const tailZ = refined[refined.length - 1].z
+    liftedPrevToZ = tailZ > move.to.z ? tailZ : null
   }
   return out
 }
@@ -786,6 +815,7 @@ function generateSinglePassMoves(options: {
 
   const moves: ToolpathMove[] = []
   let pos: ToolpathPoint | null = null
+  const skipEps = Math.min(PEEL_AIR_SKIP_EPSILON, effectiveMaxStepdown * 1e-3)
 
   const isPointPossiblyActive = (x: number, y: number): boolean => {
     if (!residualGrid || !activeWindow) return true
@@ -916,7 +946,7 @@ function generateSinglePassMoves(options: {
         const refStock = layerIndex <= 1
           ? stock
           : peelLayerTargetZ(stock, targetFinal, layerIndex - 1, effectiveMaxStepdown)
-        if (isPeelAirPoint(zPeel, refStock)) {
+        if (isPeelAirPoint(zPeel, refStock, skipEps)) {
           if (currentRun.length >= 2) collectedRuns.push(currentRun)
           currentRun = []
           continue
@@ -1167,11 +1197,12 @@ export function generateSurfaceRest3dPeelMoves(
   const layerResults: SurfaceRest3dPeelLayerMoves[] = []
   const allMoves: ToolpathMove[] = []
 
+  const skipEps = Math.min(PEEL_AIR_SKIP_EPSILON, plan.effectiveMaxStepdown * 1e-3)
   for (const layer of plan.layers) {
     const sourceTag = options.operation?.debugToolpath
       ? `rest3dPeel:layer_${layer.layerIndex}`
       : undefined
-    const minResidualForLayer = layer.layerIndex * plan.effectiveMaxStepdown + PEEL_AIR_SKIP_EPSILON
+    const minResidualForLayer = layer.layerIndex * plan.effectiveMaxStepdown + skipEps
     const activeWindow = residualGrid
       ? computeLayerActiveWindow(residualGrid, options.stockMap, minResidualForLayer, cosNeg, sinNeg)
       : null

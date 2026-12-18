@@ -39,6 +39,7 @@ import {
   computePeelStaggerOffset,
   generateSurfaceRest3dPeelMoves,
   isPeelAirPoint,
+  isPeelLayerSampleActive,
   PEEL_AIR_SKIP_EPSILON,
   peelLayerTargetZ,
   planSurfaceRest3dPeel,
@@ -1253,6 +1254,75 @@ function testRefineConvexToolpathMovesSplitsRidgeDip(): void {
   const refinedPlunge = refined[refined.length - 1]
   assert(refinedPlunge.kind === 'plunge' && Math.abs(refinedPlunge.to.z - 10.0) <= 1e-6, 'plunge endpoint should lift to ridge floor')
   assert(stepLevels.has(10.0), 'stepLevels should record lifted ridge Z')
+
+  // Immediately following rapid after a lifted cut or plunge must keep from.z === prev.to.z
+  const rapidSyncInput: ToolpathMove[] = [
+    { kind: 'cut', from: { x: 3.5, y: 5, z: 8.0 }, to: { x: 5, y: 5, z: 8.0 } },
+    { kind: 'rapid', from: { x: 5, y: 5, z: 8.0 }, to: { x: 5, y: 5, z: 15.0 } },
+    { kind: 'plunge', from: { x: 5, y: 5, z: 15.0 }, to: { x: 5, y: 5, z: 8.0 } },
+    { kind: 'rapid', from: { x: 5, y: 5, z: 8.0 }, to: { x: 5, y: 5, z: 15.0 } },
+  ]
+  const rapidSynced = refineConvexToolpathMoves(rapidSyncInput, ridgeZAt, eps)
+  assert(rapidSynced.length === 4, `expected 4 moves after rapid sync, got ${rapidSynced.length}`)
+  assertClose(rapidSynced[0].to.z, 10.0, 1e-9, 'lifted cut to.z')
+  assert(rapidSynced[1].kind === 'rapid', 'expected rapid after cut')
+  assertClose(rapidSynced[1].from.z, rapidSynced[0].to.z, 1e-9, 'rapid after lifted cut must sync from.z to prev.to.z')
+  assertClose(rapidSynced[2].to.z, 10.0, 1e-9, 'lifted plunge to.z')
+  assert(rapidSynced[3].kind === 'rapid', 'expected rapid after plunge')
+  assertClose(rapidSynced[3].from.z, rapidSynced[2].to.z, 1e-9, 'rapid after lifted plunge must sync from.z to prev.to.z')
+}
+
+function testSmallInchStepdownPeelEmitsMoves(): void {
+  const inchTool = makeTaperedBallTool({
+    diameter: 0.25,
+    tipRadius: 0.03125,
+    taperAngle: 5,
+    cuttingLength: 1.0,
+  })
+  const stepdown = 0.005
+  const residual = 1.01 * stepdown // 0.00505"
+  const stockZ = 0.5
+  const finalZ = stockZ - residual
+  const stockMap = buildGridStockMap(0, 0, 40, 40, 0.01, () => stockZ)
+  const regions = [rectLoop(0.05, 0.05, 0.35, 0.35)]
+
+  assert(
+    isPeelLayerSampleActive(stockZ, finalZ, 1, stepdown),
+    'small inch stepdown (0.005") with residual 0.00505" must mark layer 1 active',
+  )
+
+  const plan = planSurfaceRest3dPeel({
+    stockMap,
+    finalCutZ: () => finalZ,
+    tool: inchTool,
+    operation: { stepdown },
+    spacing: 0.01,
+    regions,
+  })
+  assert(plan.peelPassCount === 2, `expected peelPassCount=2 for 0.00505"/0.005", got ${plan.peelPassCount}`)
+  assert(plan.layers.length === 1, `expected 1 peel layer, got ${plan.layers.length}`)
+
+  const res = generateSurfaceRest3dPeelMoves({
+    stockMap,
+    finalCutZ: () => finalZ,
+    tool: inchTool,
+    operation: { stepdown },
+    units: 'inch',
+    spacing: 0.01,
+    regions,
+    safeZ: 0.75,
+    includeFinalPass: false,
+  })
+  assert(res.layers.length === 1, `expected 1 emitted layer, got ${res.layers.length}`)
+  const cutMoves = res.moves.filter((m) => m.kind === 'cut')
+  assert(cutMoves.length > 0, 'small inch stepdown peel must emit cut moves instead of 0 moves')
+  assertEveryMoveRespectsStepdownAndNoGouge({
+    layers: res.layers,
+    stockMap,
+    finalCutZ: () => finalZ,
+    effectiveMaxStepdown: stepdown,
+    label: 'inch 0.005 stepdown peel',
+  })
 }
 
 async function testFinishSurfaceRestClearsOffMeshWallFoot(): Promise<void> {
@@ -1402,6 +1472,7 @@ async function runAllTests(): Promise<void> {
   testUnitAwareConvexRefineAndLocalizedPeel()
   testFinishSurfaceRestPreservesHoles()
   testRefineConvexToolpathMovesSplitsRidgeDip()
+  testSmallInchStepdownPeelEmitsMoves()
   await testFinishSurfaceRestClearsOffMeshWallFoot()
   await testEndToEndFinishSurfaceRestDeepPocketPeeling()
   console.log('surfaceRest3d peel tests passed')

@@ -21,7 +21,9 @@ import {
   getCachedHeightBlockPyramid,
   latticeDipBoundForProfile,
   safeToolTipZAtWithPyramid,
+  taperedBallMinOffset,
   toPyramidCutterProfile,
+  type PyramidCutterProfile,
 } from './surfacePyramid'
 import type { NormalizedTool, ToolpathPoint } from './types'
 
@@ -456,6 +458,7 @@ interface OracleCtx {
   R: number
   radiusSq: number
   isBall: boolean
+  taperedProfile: Extract<PyramidCutterProfile, { kind: 'tapered_ball' }> | null
   cotHalf: number
   invCotHalf: number
   invCotHalfSq: number
@@ -981,6 +984,7 @@ function gatherForRootChordTop(
   const R = ctx.R
   const radiusSq = ctx.radiusSq
   const isBall = ctx.isBall
+  const taperedProfile = ctx.taperedProfile
   const cotHalf = ctx.cotHalf
   const invCotHalfSq = ctx.invCotHalfSq
   const includeRawTopZ = ctx.includeRawTopZ
@@ -996,7 +1000,7 @@ function gatherForRootChordTop(
     ? 63.999999 * tolMinusSlack * tolMinusSlack
     : 0
   const canSkipByEndpoints = tol64Sq > 0 && (
-    (!isBall && cotHalf === 0)
+    (!isBall && taperedProfile === null && cotHalf === 0)
     || (isBall && (lenSq * radiusSq) * (lenSq * radiusSq) <= tol64Sq * maxRemPossible * maxRemPossible * maxRemPossible)
   )
 
@@ -1149,6 +1153,9 @@ function gatherForRootChordTop(
         } else if (invCotHalfSq > 0) {
           const diff = sm - sLimit
           if (sDSqMin >= diff * diff * invCotHalfSq) continue
+        } else if (taperedProfile !== null) {
+          const minOffset = taperedBallMinOffset(Math.sqrt(sDSqMin), taperedProfile)
+          if (sm - minOffset <= sLimit) continue
         }
       }
 
@@ -1265,6 +1272,9 @@ function gatherForRootChordTop(
             } else if (invCotHalfSq > 0) {
               const diff = bm - bLimit
               if (bDSqMin >= diff * diff * invCotHalfSq) continue
+            } else if (taperedProfile !== null) {
+              const minOffset = taperedBallMinOffset(Math.sqrt(bDSqMin), taperedProfile)
+              if (bm - minOffset <= bLimit) continue
             }
           } else if (isBall) {
             if (!planeArraysReady) {
@@ -1379,6 +1389,13 @@ function gatherForRootChordTop(
                       const diff = cz - (azRaw + slope * sEnd + tolMinusSlack)
                       if (diff > 0 && dSqMin < diff * diff * invCotHalfSq) canTip = true
                     }
+                  } else if (taperedProfile !== null) {
+                    const minOffset = taperedBallMinOffset(Math.sqrt(dSqMin), taperedProfile)
+                    const halfSpan = Math.sqrt(hSq)
+                    const sEnd = slope >= 0
+                      ? alpha - halfSpan > 0 ? (alpha - halfSpan < length ? alpha - halfSpan : length) : 0
+                      : alpha + halfSpan < length ? (alpha + halfSpan > 0 ? alpha + halfSpan : 0) : length
+                    if (cz - minOffset > azRaw + slope * sEnd + tolMinusSlack) canTip = true
                   } else {
                     const halfSpan = Math.sqrt(hSq)
                     const sEnd = slope >= 0
@@ -1467,6 +1484,7 @@ function activeWorstTop(
   const R = ctx.R
   const radiusSq = ctx.radiusSq
   const isBall = ctx.isBall
+  const taperedProfile = ctx.taperedProfile
   const cotHalf = ctx.cotHalf
   const invCotHalf = ctx.invCotHalf
   const maxRaise = ctx.maxRaise
@@ -1527,9 +1545,11 @@ function activeWorstTop(
       if (dSq <= radiusSq) {
         const z = isBall
           ? cz - R + Math.sqrt(radiusSq - dSq)
-          : cotHalf > 0
-            ? cz - Math.sqrt(dSq) * cotHalf
-            : cz
+          : taperedProfile !== null
+            ? cz - taperedBallMinOffset(Math.sqrt(dSq), taperedProfile)
+            : cotHalf > 0
+              ? cz - Math.sqrt(dSq) * cotHalf
+              : cz
         if (z > sampleMaxZ[i]) sampleMaxZ[i] = z
       }
       if (zd && dSq <= rawTopReachSq) {
@@ -1562,7 +1582,7 @@ function activeWorstTop(
   }
 
   if (!touchedAny) return null
-  const directTipIsExact = !ctx.smooth && !ctx.includeRawTopZ && support === null
+  const directTipIsExact = !ctx.smooth && !ctx.includeRawTopZ && support === null && taperedProfile === null
   if (directTipIsExact) {
     let bestI = -1
     let bestUnder = tolerance
@@ -1869,15 +1889,15 @@ export function buildHeightMapCliffOracle(options: HeightMapCliffOracleOptions):
 
   const pyr = getHeightMapPyramid(hm)
   const { cellSize } = hm
-  const R = tool.radius
+  const profile = toPyramidCutterProfile(tool)
+  const R = cutterOuterRadius(profile)
   const radiusSq = R * R
-  const isBall = tool.type === 'ball_endmill'
-  const cotHalf = tool.type === 'v_bit' && tool.vBitAngle && tool.vBitAngle > 0
-    ? 1 / Math.tan(((tool.vBitAngle / 2) * Math.PI) / 180)
-    : 0
+  const isBall = profile.kind === 'ball'
+  const taperedProfile = profile.kind === 'tapered_ball' ? profile : null
+  const cotHalf = profile.kind === 'v_bit' ? profile.cotHalfAngle : 0
   const invCotHalf = cotHalf > 0 ? 1 / cotHalf : 0
   const invCotHalfSq = invCotHalf * invCotHalf
-  const maxRaise = smooth ? latticeDipBoundForProfile(cellSize, toPyramidCutterProfile(tool)) : 0
+  const maxRaise = smooth ? latticeDipBoundForProfile(cellSize, profile) : 0
   const rawTopReach = 2.5 * cellSize
   const rawTopReachSq = rawTopReach * rawTopReach
   const expandBox = Math.max(R, smooth || includeRawTopZ ? rawTopReach : 0)
@@ -1897,6 +1917,7 @@ export function buildHeightMapCliffOracle(options: HeightMapCliffOracleOptions):
     R,
     radiusSq,
     isBall,
+    taperedProfile,
     cotHalf,
     invCotHalf,
     invCotHalfSq,

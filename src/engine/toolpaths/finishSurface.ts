@@ -953,13 +953,26 @@ export function generateFinishSurfaceToolpath(
           }
           return Math.max(currentZ, lastMinZ)
         }
+        let liftedPrevToZ: number | null = null
         for (const m of peelMoves) {
-          if (m.kind === 'rapid') continue
+          if (m.kind === 'rapid') {
+            if (liftedPrevToZ !== null && m.from.z !== liftedPrevToZ) {
+              m.from.z = liftedPrevToZ
+              if (m.to.z < liftedPrevToZ) {
+                m.to.z = liftedPrevToZ
+              }
+            }
+            liftedPrevToZ = null
+            continue
+          }
           if (m.kind === 'plunge') {
             const z1 = exactLiftedZ(m.to, m.to.z)
             if (z1 > m.to.z) {
               m.to.z = z1
               peelStepLevels.add(z1)
+              liftedPrevToZ = z1
+            } else {
+              liftedPrevToZ = null
             }
             continue
           }
@@ -972,6 +985,9 @@ export function generateFinishSurfaceToolpath(
           if (z1 > m.to.z) {
             m.to.z = z1
             peelStepLevels.add(z1)
+            liftedPrevToZ = z1
+          } else {
+            liftedPrevToZ = null
           }
         }
       }
