@@ -12,6 +12,13 @@
  */
 
 import ClipperLib from 'clipper-lib'
+import {
+  executeClipperBooleanPolyTreeWasm,
+  executeClipperBooleanWasm,
+  executeClipperOffsetWasm,
+  isClipper2WasmReady,
+  type ClipperPolyTreeNode,
+} from '../clipper2Wasm'
 import type { Point } from '../../types/project'
 import type { ClipperPath, ToolpathMove } from './types'
 
@@ -35,9 +42,53 @@ export function markCurveChord(from: object, to: object, center: Point): void {
   }
 }
 
+export type SerializedCurveChord = readonly [
+  contourIndex: number,
+  edgeIndex: number,
+  centerX: number,
+  centerY: number,
+]
+
 function chordCenter(from: object, to: object): Point | undefined {
   return outgoing.get(from)?.find(chord => chord.to === to)?.center
     ?? outgoing.get(to)?.find(chord => chord.to === from)?.center
+}
+
+/**
+ * Snapshot curve-chord proof attached to `contours` into structured-cloneable
+ * `[contourIndex, edgeIndex, centerX, centerY]` tuples for worker boundaries.
+ */
+export function serializeCurveChords(
+  contours: readonly (readonly object[])[],
+): SerializedCurveChord[] {
+  const result: SerializedCurveChord[] = []
+  for (let contourIndex = 0; contourIndex < contours.length; contourIndex += 1) {
+    const contour = contours[contourIndex]
+    const len = contour.length
+    if (len < 2) continue
+    for (let edgeIndex = 0; edgeIndex < len; edgeIndex += 1) {
+      const center = chordCenter(contour[edgeIndex], contour[(edgeIndex + 1) % len])
+      if (center !== undefined) {
+        result.push([contourIndex, edgeIndex, center.x, center.y])
+      }
+    }
+  }
+  return result
+}
+
+/** Reattach serialized curve-chord proof onto contours after `postMessage`. */
+export function restoreCurveChords(
+  contours: readonly (readonly object[])[],
+  chords: readonly SerializedCurveChord[] | undefined,
+): void {
+  if (!chords || chords.length === 0) return
+  for (let i = 0; i < chords.length; i += 1) {
+    const [contourIndex, edgeIndex, centerX, centerY] = chords[i]
+    const contour = contours[contourIndex]
+    if (!contour || contour.length < 2) continue
+    if (edgeIndex < 0 || edgeIndex >= contour.length) continue
+    markCurveChord(contour[edgeIndex], contour[(edgeIndex + 1) % contour.length], { x: centerX, y: centerY })
+  }
 }
 
 export function splitCurveChord(from: Point, to: Point, split: Point): void {
@@ -144,6 +195,10 @@ function clipperChords(paths: readonly ClipperPath[]): IntChord[] {
   return chords
 }
 
+function gridCellKey(cx: number, cy: number): number {
+  return Math.imul(cx, 73856093) ^ Math.imul(cy, 19349663)
+}
+
 // Clipper creates new point objects. Reattach only an observed source chord
 // (in either direction), never extrapolate across two sampled chords.
 function matchClipperChords(paths: ClipperPath[], chords: IntChord[], gridTolerance = 0): void {
@@ -151,10 +206,9 @@ function matchClipperChords(paths: ClipperPath[], chords: IntChord[], gridTolera
   const width = Math.max(gridTolerance, 1)
   // A colliding cell only adds candidates, which the endpoint check rejects.
   const buckets = new Map<number, IntChord[]>()
-  const key = (x: number, y: number): number => Math.imul(x, 73856093) ^ Math.imul(y, 19349663)
   for (const chord of chords) {
     for (const directed of [chord, { ...chord, from: chord.to, to: chord.from }]) {
-      const cell = key(Math.floor(directed.from.X / width), Math.floor(directed.from.Y / width))
+      const cell = gridCellKey(Math.floor(directed.from.X / width), Math.floor(directed.from.Y / width))
       const bucket = buckets.get(cell)
       if (bucket) bucket.push(directed)
       else buckets.set(cell, [directed])
@@ -170,7 +224,7 @@ function matchClipperChords(paths: ClipperPath[], chords: IntChord[], gridTolera
       let bestError = Infinity
       for (let x = ix - range; x <= ix + range; x++) {
         for (let y = iy - range; y <= iy + range; y++) {
-          const bucket = buckets.get(key(x, y))
+          const bucket = buckets.get(gridCellKey(x, y))
           if (!bucket) continue
           for (const candidate of bucket) {
             const error = Math.max(
@@ -213,32 +267,114 @@ function treePaths(node: ClosedNode, paths: ClipperPath[]): void {
   for (const child of node.Childs?.() ?? node.m_Childs ?? []) treePaths(child, paths)
 }
 
+function copyWasmTreeIntoPolyTree(
+  src: ClipperPolyTreeNode,
+  dst: ClosedNode & {
+    Clear?: () => void
+    AddChild?: (child: unknown) => void
+    m_AllPolys?: unknown[]
+  },
+  collectedPaths: ClipperPath[],
+): void {
+  dst.Clear?.()
+  const visit = (
+    srcNode: ClipperPolyTreeNode,
+    dstParent: { AddChild?: (child: unknown) => void },
+  ): void => {
+    const children = srcNode.Childs()
+    for (let i = 0; i < children.length; i += 1) {
+      const child = children[i]
+      const polyNode = new (ClipperLib as unknown as {
+        PolyNode: new () => { m_polygon: ClipperPath; AddChild: (c: unknown) => void }
+      }).PolyNode()
+      const contour = child.Contour()
+      polyNode.m_polygon = contour
+      collectedPaths.push(contour)
+      dstParent.AddChild?.(polyNode)
+      dst.m_AllPolys?.push(polyNode)
+      visit(child, polyNode)
+    }
+  }
+  visit(src, dst)
+}
+
+export interface CurveClipperOptions {
+  readonly useClipper2Wasm?: boolean
+}
+
 /** The shared closed-path Clipper adapter keeps evidence through boolean folds. */
-export function createCurveClipper(): InstanceType<typeof ClipperLib.Clipper> {
-  const clipper = new ClipperLib.Clipper()
+export function createCurveClipper(options?: CurveClipperOptions): InstanceType<typeof ClipperLib.Clipper> {
+  const useWasm = options?.useClipper2Wasm === true
   const chords: IntChord[] = []
-  const add = clipper.AddPaths.bind(clipper)
-  const execute = clipper.Execute.bind(clipper)
-  clipper.AddPaths = (paths, type, closed) => {
-    if (closed) {
-      for (const chord of clipperChords(paths)) chords.push(chord)
-    }
-    add(paths, type, closed)
-  }
-  clipper.Execute = (operation, solution, subjectFill, clipFill) => {
-    const result = execute(operation, solution, subjectFill, clipFill)
-    if (result && chords.length > 0) {
-      if (Array.isArray(solution)) {
-        matchClipperChords(solution as ClipperPath[], chords)
+  const bufferedCalls: Array<{ paths: ClipperPath[]; type: number; closed: boolean }> = []
+  const subjPaths: ClipperPath[] = []
+  const clipPaths: ClipperPath[] = []
+  let hasOpen = false
+  let strictlySimple = false
+
+  const adapter = {
+    get StrictlySimple(): boolean {
+      return strictlySimple
+    },
+    set StrictlySimple(value: boolean) {
+      strictlySimple = value
+    },
+    AddPaths(paths: ClipperPath[], type: number, closed: boolean): void {
+      bufferedCalls.push({ paths, type, closed })
+      if (closed) {
+        for (const chord of clipperChords(paths)) chords.push(chord)
+        if (type === ClipperLib.PolyType.ptSubject) {
+          for (let i = 0; i < paths.length; i += 1) subjPaths.push(paths[i])
+        } else {
+          for (let i = 0; i < paths.length; i += 1) clipPaths.push(paths[i])
+        }
       } else {
-        const paths: ClipperPath[] = []
-        treePaths(solution as ClosedNode, paths)
-        matchClipperChords(paths, chords)
+        hasOpen = true
       }
-    }
-    return result
+    },
+    Execute(operation: number, solution: unknown, subjectFill?: number, clipFill?: number): boolean {
+      const subFill = subjectFill ?? ClipperLib.PolyFillType.pftNonZero
+      const clpFill = clipFill ?? subFill
+      if (useWasm && isClipper2WasmReady() && !hasOpen && !strictlySimple) {
+        if (Array.isArray(solution)) {
+          const res = executeClipperBooleanWasm(subjPaths, clipPaths, operation, subFill, clpFill)
+          const solPaths = solution as ClipperPath[]
+          solPaths.length = 0
+          for (let i = 0; i < res.length; i += 1) solPaths.push(res[i])
+          if (chords.length > 0) {
+            matchClipperChords(solPaths, chords)
+          }
+          return true
+        }
+        const tree = executeClipperBooleanPolyTreeWasm(subjPaths, clipPaths, operation, subFill, clpFill)
+        const paths: ClipperPath[] = []
+        copyWasmTreeIntoPolyTree(tree, solution as ClosedNode, paths)
+        if (chords.length > 0) {
+          matchClipperChords(paths, chords)
+        }
+        return true
+      }
+
+      const clipper = new ClipperLib.Clipper()
+      clipper.StrictlySimple = strictlySimple
+      for (let i = 0; i < bufferedCalls.length; i += 1) {
+        const call = bufferedCalls[i]
+        clipper.AddPaths(call.paths, call.type, call.closed)
+      }
+      const result = clipper.Execute(operation, solution, subFill, clpFill)
+      if (result && chords.length > 0) {
+        if (Array.isArray(solution)) {
+          matchClipperChords(solution as ClipperPath[], chords)
+        } else {
+          const paths: ClipperPath[] = []
+          treePaths(solution as ClosedNode, paths)
+          matchClipperChords(paths, chords)
+        }
+      }
+      return result
+    },
   }
-  return clipper
+  return adapter as unknown as InstanceType<typeof ClipperLib.Clipper>
 }
 
 // The bundled ClipperOffset emits raw offset points before a boolean cleanup.
@@ -285,13 +421,316 @@ function offsetCurveChords(source: ClipperPath, normals: IntPoint[], delta: numb
   }
 }
 
+interface CleanedOffsetSource {
+  rawPath: ClipperPath
+  points: ClipperPath
+  normals: IntPoint[]
+  lowestY: number
+  lowestX: number
+  signedArea: number
+}
+
+function stripDuplicateOffsetVertices(path: ClipperPath): ClipperPath {
+  if (path.length === 0) return []
+  const cleaned: ClipperPath = [path[0]]
+  for (let i = 1; i < path.length; i += 1) {
+    const prev = cleaned[cleaned.length - 1]
+    const cur = path[i]
+    if (cur.X !== prev.X || cur.Y !== prev.Y) {
+      cleaned.push(cur)
+    }
+  }
+  while (cleaned.length > 1) {
+    const first = cleaned[0]
+    const last = cleaned[cleaned.length - 1]
+    if (last.X === first.X && last.Y === first.Y) {
+      cleaned.pop()
+    } else {
+      break
+    }
+  }
+  return cleaned
+}
+
+function buildOffsetNormals(cleaned: ClipperPath): IntPoint[] {
+  const len = cleaned.length
+  const normals: IntPoint[] = new Array(len)
+  for (let i = 0; i < len; i += 1) {
+    const p1 = cleaned[i]
+    const p2 = cleaned[(i + 1) % len]
+    if (p1.X === p2.X && p1.Y === p2.Y) {
+      normals[i] = { X: 0, Y: 0 }
+    } else {
+      const dx = p2.X - p1.X
+      const dy = p2.Y - p1.Y
+      const inv = 1 / Math.hypot(dx, dy)
+      normals[i] = { X: dy * inv, Y: -dx * inv }
+    }
+  }
+  return normals
+}
+
+function signedPolygonArea(path: ClipperPath): number {
+  const n = path.length
+  if (n < 3) return 0
+  let sum = 0
+  for (let i = 0, j = n - 1; i < n; j = i, i += 1) {
+    sum += (path[j].Y + path[i].Y) * (path[j].X - path[i].X)
+  }
+  return sum * 0.5
+}
+
+function analyzeOffsetSources(paths: readonly ClipperPath[]): {
+  sources: CleanedOffsetSource[]
+  isReversed: boolean
+} {
+  const sources: CleanedOffsetSource[] = []
+  let bestY = -Infinity
+  let bestX = Infinity
+  let lowestNegArea = false
+
+  for (let p = 0; p < paths.length; p += 1) {
+    const cleaned = stripDuplicateOffsetVertices(paths[p])
+    if (cleaned.length < 3) continue
+    const normals = buildOffsetNormals(cleaned)
+    let lowestY = -Infinity
+    let lowestX = Infinity
+    for (let i = 0; i < cleaned.length; i += 1) {
+      const pt = cleaned[i]
+      if (pt.Y > lowestY || (pt.Y === lowestY && pt.X < lowestX)) {
+        lowestY = pt.Y
+        lowestX = pt.X
+      }
+    }
+    const area = signedPolygonArea(cleaned)
+    if (area !== 0 && (lowestY > bestY || (lowestY === bestY && lowestX < bestX))) {
+      bestY = lowestY
+      bestX = lowestX
+      lowestNegArea = area < 0
+    }
+    sources.push({ rawPath: paths[p], points: cleaned, normals, lowestY, lowestX, signedArea: area })
+  }
+
+  return { sources, isReversed: lowestNegArea }
+}
+
+function collectCleanedOffsetChords(
+  rawPath: ClipperPath,
+  cleaned: ClipperPath,
+  normals: IntPoint[],
+  effectiveDelta: number,
+  shiftedChords: IntChord[],
+): void {
+  // Re-establish chords across the stripped closing seam (toClipperPath attaches
+  // the last chord onto (path[n-2], path[n-1]) where path[n-1] duplicates path[0]).
+  if (rawPath.length === cleaned.length + 1) {
+    const seamCenter = chordCenter(rawPath[rawPath.length - 2], rawPath[rawPath.length - 1])
+    if (seamCenter) {
+      markCurveChord(cleaned[cleaned.length - 1], cleaned[0], seamCenter)
+    }
+  }
+  offsetCurveChords(cleaned, normals, effectiveDelta, shiftedChords)
+}
+
+interface CornerArcCandidate {
+  vertex: IntPoint
+  startVecX: number
+  startVecY: number
+  endVecX: number
+  endVecY: number
+  turnSign: number
+  semicircle: boolean
+}
+
+function attachGeometricRoundJoinChords(
+  solution: ClipperPath[],
+  sources: readonly CleanedOffsetSource[],
+  effectiveDelta: number,
+  arcTolerance: number,
+): void {
+  const absDelta = Math.abs(effectiveDelta)
+  if (!(absDelta > 0) || sources.length === 0 || solution.length === 0) return
+
+  const roundTol = Math.max(2, Math.ceil(arcTolerance) + 2)
+  const minR = Math.max(0, absDelta - roundTol)
+  const maxR = absDelta + roundTol
+  const cellSize = Math.max(Math.ceil(maxR), 1)
+  const buckets = new Map<number, CornerArcCandidate[]>()
+  let candidateCount = 0
+
+  for (let s = 0; s < sources.length; s += 1) {
+    const { points, normals } = sources[s]
+    const n = points.length
+    for (let j = 0, k = n - 1; j < n; k = j, j += 1) {
+      const v = points[j]
+      const nPrev = normals[k]
+      const nCurr = normals[j]
+      // Matches Clipper2 ClipperOffset::OffsetPoint sin_a / cos_a convention
+      const sinA = nCurr.Y * nPrev.X - nPrev.Y * nCurr.X
+      const cosA = nCurr.X * nPrev.X + nCurr.Y * nPrev.Y
+      if (cosA > 0.999) continue
+      if (cosA > -0.999 && sinA * effectiveDelta < 0) continue
+
+      const startVecX = nPrev.X * effectiveDelta
+      const startVecY = nPrev.Y * effectiveDelta
+      const endVecX = nCurr.X * effectiveDelta
+      const endVecY = nCurr.Y * effectiveDelta
+      const crossSE = startVecX * endVecY - startVecY * endVecX
+      const turnSign = crossSE >= 0 ? 1 : -1
+      const semicircle = cosA <= -0.999
+      const candidate: CornerArcCandidate = {
+        vertex: v,
+        startVecX,
+        startVecY,
+        endVecX,
+        endVecY,
+        turnSign,
+        semicircle,
+      }
+      const key = gridCellKey(Math.floor(v.X / cellSize), Math.floor(v.Y / cellSize))
+      const bucket = buckets.get(key)
+      if (bucket) bucket.push(candidate)
+      else buckets.set(key, [candidate])
+      candidateCount += 1
+    }
+  }
+
+  if (candidateCount === 0) return
+
+  const sectorSlack = absDelta * roundTol
+
+  for (let p = 0; p < solution.length; p += 1) {
+    const path = solution[p]
+    const len = path.length
+    if (len < 3) continue
+    for (let i = 0; i < len; i += 1) {
+      const from = path[i]
+      const to = path[(i + 1) % len]
+      // Exclude edges already proven as shifted input curve chords (or duplicate edges).
+      if (chordCenter(from, to) !== undefined) continue
+
+      const midX = (from.X + to.X) * 0.5
+      const midY = (from.Y + to.Y) * 0.5
+      const cx = Math.floor(from.X / cellSize)
+      const cy = Math.floor(from.Y / cellSize)
+
+      let best: CornerArcCandidate | undefined
+      let bestErr = Infinity
+      let ambiguous = false
+
+      for (let gx = cx - 1; gx <= cx + 1; gx += 1) {
+        for (let gy = cy - 1; gy <= cy + 1; gy += 1) {
+          const bucket = buckets.get(gridCellKey(gx, gy))
+          if (!bucket) continue
+          for (let b = 0; b < bucket.length; b += 1) {
+            const c = bucket[b]
+            const vx = c.vertex.X
+            const vy = c.vertex.Y
+
+            const ax = from.X - vx
+            const ay = from.Y - vy
+            const distA = Math.hypot(ax, ay)
+            if (distA < minR || distA > maxR) continue
+
+            const bx = to.X - vx
+            const by = to.Y - vy
+            const distB = Math.hypot(bx, by)
+            if (distB < minR || distB > maxR) continue
+
+            const mx = midX - vx
+            const my = midY - vy
+            const distM = Math.hypot(mx, my)
+            if (distM < minR || distM > maxR) continue
+
+            if (!c.semicircle) {
+              const crossSA = c.startVecX * ay - c.startVecY * ax
+              const crossAE = ax * c.endVecY - ay * c.endVecX
+              if (c.turnSign * crossSA < -sectorSlack || c.turnSign * crossAE < -sectorSlack) continue
+
+              const crossSB = c.startVecX * by - c.startVecY * bx
+              const crossBE = bx * c.endVecY - by * c.endVecX
+              if (c.turnSign * crossSB < -sectorSlack || c.turnSign * crossBE < -sectorSlack) continue
+            }
+
+            const err = Math.max(
+              Math.abs(distA - absDelta),
+              Math.abs(distB - absDelta),
+              Math.abs(distM - absDelta),
+            )
+            if (err < bestErr - 1e-9) {
+              best = c
+              bestErr = err
+              ambiguous = false
+            } else if (
+              Math.abs(err - bestErr) <= 1e-9
+              && best
+              && (best.vertex.X !== vx || best.vertex.Y !== vy)
+            ) {
+              ambiguous = true
+            }
+          }
+        }
+      }
+
+      if (best && !ambiguous) {
+        markCurveChord(from, to, { x: best.vertex.X, y: best.vertex.Y })
+      }
+    }
+  }
+}
+
+function hasAnyCurveChords(paths: readonly ClipperPath[]): boolean {
+  for (let p = 0; p < paths.length; p += 1) {
+    const path = paths[p]
+    for (let i = 0; i < path.length; i += 1) {
+      if (outgoing.has(path[i])) return true
+    }
+  }
+  return false
+}
+
 export function offsetPathsWithCurves(
   paths: ClipperPath[],
   delta: number,
   joinType: number,
   arcTolerance?: number,
+  options?: CurveClipperOptions,
 ): ClipperPath[] {
   if (paths.length === 0) return []
+  if (options?.useClipper2Wasm === true && isClipper2WasmReady()) {
+    const effectiveArcTol = arcTolerance !== undefined ? arcTolerance : 0.25
+    const solution = executeClipperOffsetWasm(
+      paths,
+      delta,
+      joinType,
+      ClipperLib.EndType.etClosedPolygon,
+      2.0,
+      effectiveArcTol,
+    )
+    if (solution.length === 0) return solution
+    const anySourceChords = hasAnyCurveChords(paths)
+    if (delta === 0) {
+      if (anySourceChords) matchClipperChords(solution, clipperChords(paths))
+      return solution
+    }
+    if (!anySourceChords && joinType !== ClipperLib.JoinType.jtRound) {
+      return solution
+    }
+    const { sources, isReversed } = analyzeOffsetSources(paths)
+    const effectiveDelta = isReversed ? -delta : delta
+    if (anySourceChords) {
+      const shiftedChords: IntChord[] = []
+      for (let i = 0; i < sources.length; i += 1) {
+        collectCleanedOffsetChords(sources[i].rawPath, sources[i].points, sources[i].normals, effectiveDelta, shiftedChords)
+      }
+      matchClipperChords(solution, shiftedChords, 32)
+    }
+    if (joinType === ClipperLib.JoinType.jtRound) {
+      attachGeometricRoundJoinChords(solution, sources, effectiveDelta, effectiveArcTol)
+    }
+    return solution
+  }
+
   const offset = new ClipperLib.ClipperOffset()
   if (arcTolerance !== undefined) offset.ArcTolerance = arcTolerance
   const roundChords: IntChord[] = []

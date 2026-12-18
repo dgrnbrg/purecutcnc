@@ -200,6 +200,11 @@ function freezeCachedArtifact<T>(value: T, visited = new WeakSet<object>()): Rea
   return Object.freeze(value)
 }
 
+/** Return `true` when `key` is resident in the cache without mutating stats or LRU order. */
+export function hasCachedArtifact(key: string): boolean {
+  return entries.has(key)
+}
+
 /** Look up an already-cached artifact without building on miss. */
 export function getCachedArtifact<T>(key: string): Readonly<T> | undefined {
   const entry = entries.get(key)
@@ -294,6 +299,34 @@ export function getOrBuildCachedArtifact<T>(
 
   misses += 1
   return insertCachedArtifact(key, build(), options)
+}
+
+/**
+ * Async variant of {@link getOrBuildCachedArtifact}: checks the cache first,
+ * awaits `build()` on miss, and inserts the result under the 128 MiB LRU budget.
+ */
+export async function getOrBuildCachedArtifactAsync<T>(
+  key: string,
+  build: () => Promise<T>,
+  options?: GetOrBuildCachedArtifactOptions<T>,
+): Promise<Readonly<T>> {
+  const existing = entries.get(key)
+  if (existing) {
+    entries.delete(key)
+    entries.set(key, existing)
+    hits += 1
+    return existing.value as Readonly<T>
+  }
+
+  misses += 1
+  const built = await build()
+  const existingAfterAwait = entries.get(key)
+  if (existingAfterAwait) {
+    entries.delete(key)
+    entries.set(key, existingAfterAwait)
+    return existingAfterAwait.value as Readonly<T>
+  }
+  return insertCachedArtifact(key, built, options)
 }
 
 /** Clear all cached worker geometry artifacts and reset `residentBytes` to 0. */

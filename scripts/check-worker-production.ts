@@ -226,11 +226,18 @@ async function main(): Promise<void> {
     meshSimdChunks.length === 1,
     `expected 1, found ${meshSimdChunks.length}`,
   )
+  const clipper2Chunks = assets.filter((name) => /^clipper2_simd128-.*\.wasm$/.test(name))
+  check(
+    `the build emits exactly one clipper2_simd128 WASM chunk (${clipper2Chunks.join(', ') || 'none'})`,
+    clipper2Chunks.length === 1,
+    `expected 1, found ${clipper2Chunks.length}`,
+  )
   if (
     workerChunks.length !== 1
     || angleChunks.length !== 1
     || subChunks.length !== 1
     || meshSimdChunks.length !== 1
+    || clipper2Chunks.length !== 1
   ) {
     console.log(`\n${passed} passed, ${failed} failed`)
     process.exit(1)
@@ -452,6 +459,13 @@ async function main(): Promise<void> {
       `toolpath.worker spawns nested computeSub.worker under nested path (${nestedProbe.detail})`,
       nestedProbe.ok,
       nestedProbe.detail,
+    )
+
+    await probeWasmAsset(
+      page,
+      'clipper2_simd128.wasm',
+      clipper2Chunks[0],
+      ['wasm_clipper_boolean', 'wasm_clipper_offset'],
     )
 
     check(

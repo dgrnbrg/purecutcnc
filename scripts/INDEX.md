@@ -27,6 +27,7 @@ available; do not treat one-off diagnostics as normal quality gates.
 - [`edit-lines.ts`](edit-lines.ts) — deterministic line-range file editor for agents (`show`/`replace`/`insert-after`/`delete`, `--expect` stale-line guard, prints a diff of exactly what changed, atomic writes, `--self-test`). The sanctioned fallback when an exact-match edit fails; replaces `sed -i` surgery.
 - [`build-icon-sprite.ts`](build-icon-sprite.ts) — generate `public/icons.svg` from editable SVG sources.
 - [`build-mesh-simd-wasm.sh`](build-mesh-simd-wasm.sh) and [`wasm-build-common.sh`](wasm-build-common.sh) — reproducible Clang `wasm32` (`-O3 -msimd128`) build, shared toolchain/SHA-256 verification helpers, and `< 150 KB` / `WebAssembly.validate()` gate for `src/engine/meshSimdWasm/mesh_kernel_simd128.wasm` via `wasm-ld` (`wasi-sdk-35.0` or LLVM `lld`).
+- [`build-clipper2-wasm.sh`](build-clipper2-wasm.sh) — reproducible `wasi-sdk-35.0` (`wasi-libc` + `noeh` `libc++` + `wasm-ld`) build & SHA-256 verification script for zero-import standalone `src/engine/clipper2Wasm/clipper2_simd128.wasm`.
 - [`backlog-hygiene.ts`](backlog-hygiene.ts) — enforce the Backlog Contract (`AGENTS.md`): label unprioritized issues, decay quiet ones (`stale` → close after a grace period), and rewrite the pinned digest. Reads GitHub's native issue-level Priority field. Run weekly by [`backlog-hygiene.yml`](../.github/workflows/backlog-hygiene.yml); **defaults to a dry run**, pass `--apply` to mutate.
 
 ### Test shard weights

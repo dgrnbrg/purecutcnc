@@ -65,7 +65,7 @@ export interface CliffRefineOracle {
   ): ToolpathPoint[]
 }
 
-interface HeightMapPyramid {
+interface OracleHeightMapPyramid {
   bCols: number
   bRows: number
   blockMax: Float32Array | Float64Array
@@ -95,9 +95,9 @@ interface HeightMapPyramid {
   sGy: Float32Array | null
 }
 
-const pyramidCache = new WeakMap<object, HeightMapPyramid>()
+const pyramidCache = new WeakMap<object, OracleHeightMapPyramid>()
 let lastPyrHm: CliffOracleHeightMap | null = null
-let lastPyrVal: HeightMapPyramid | null = null
+let lastPyrVal: OracleHeightMapPyramid | null = null
 
 function padFloat32MaxToFloat64(src: Float32Array): Float64Array {
   const out = new Float64Array(src.length)
@@ -108,7 +108,7 @@ function padFloat32MaxToFloat64(src: Float32Array): Float64Array {
   return out
 }
 
-function getHeightMapPyramid(hm: CliffOracleHeightMap): HeightMapPyramid {
+function getHeightMapPyramid(hm: CliffOracleHeightMap): OracleHeightMapPyramid {
   if (hm === lastPyrHm && lastPyrVal !== null) return lastPyrVal
   let pyr = pyramidCache.get(hm)
   if (pyr) {
@@ -180,7 +180,7 @@ function getHeightMapPyramid(hm: CliffOracleHeightMap): HeightMapPyramid {
   return pyr
 }
 
-function ensureBlockAllFinite(hm: CliffOracleHeightMap, pyr: HeightMapPyramid): Uint8Array {
+function ensureBlockAllFinite(hm: CliffOracleHeightMap, pyr: OracleHeightMapPyramid): Uint8Array {
   if (pyr.blockAllFinite !== null) return pyr.blockAllFinite
   const { width, height, data } = hm
   const { bCols, bRows } = pyr
@@ -213,7 +213,7 @@ function ensureBlockAllFinite(hm: CliffOracleHeightMap, pyr: HeightMapPyramid): 
   return blockAllFinite
 }
 
-function ensurePyramidCenters(hm: CliffOracleHeightMap, pyr: HeightMapPyramid): void {
+function ensurePyramidCenters(hm: CliffOracleHeightMap, pyr: OracleHeightMapPyramid): void {
   if (pyr.centersBuilt) return
   const { width, height, originX, originY, cellSize } = hm
   const { bCols, bRows, sCols, sRows } = pyr
@@ -268,7 +268,7 @@ function ensurePyramidCenters(hm: CliffOracleHeightMap, pyr: HeightMapPyramid): 
   pyr.centersBuilt = true
 }
 
-function ensurePlaneArrays(pyr: HeightMapPyramid): void {
+function ensurePlaneArrays(pyr: OracleHeightMapPyramid): void {
   if (pyr.planeArraysAllocated) return
   const bLen = pyr.bCols * pyr.bRows
   pyr.bPlaneBuilt = new Uint8Array(bLen)
@@ -283,7 +283,7 @@ function ensurePlaneArrays(pyr: HeightMapPyramid): void {
   pyr.planeArraysAllocated = true
 }
 
-function buildSingleBlockPlane(hm: CliffOracleHeightMap, pyr: HeightMapPyramid, br: number, bc: number, bIdx: number): void {
+function buildSingleBlockPlane(hm: CliffOracleHeightMap, pyr: OracleHeightMapPyramid, br: number, bc: number, bIdx: number): void {
   const bPlaneBuilt = pyr.bPlaneBuilt!
   bPlaneBuilt[bIdx] = 1
   const m = pyr.blockMax[bIdx]
@@ -384,7 +384,7 @@ function buildSingleBlockPlane(hm: CliffOracleHeightMap, pyr: HeightMapPyramid, 
   bP0[bIdx] = localP0 - gxr * (originX + (c0 + 0.5) * cellSize) - gyr * (originY + (r0 + 0.5) * cellSize) + 1e-9
 }
 
-function buildSingleSuperPlane(hm: CliffOracleHeightMap, pyr: HeightMapPyramid, sr: number, sc: number, sIdx: number): void {
+function buildSingleSuperPlane(hm: CliffOracleHeightMap, pyr: OracleHeightMapPyramid, sr: number, sc: number, sIdx: number): void {
   pyr.sPlaneBuilt![sIdx] = 1
   if (!(pyr.superMax[sIdx] > Number.NEGATIVE_INFINITY)) {
     pyr.sP0![sIdx] = Number.NEGATIVE_INFINITY
@@ -446,7 +446,7 @@ function buildSingleSuperPlane(hm: CliffOracleHeightMap, pyr: HeightMapPyramid, 
 
 interface OracleCtx {
   hm: CliffOracleHeightMap
-  pyr: HeightMapPyramid
+  pyr: OracleHeightMapPyramid
   axialLeave: number
   smooth: boolean
   includeRawTopZ: boolean
@@ -1294,7 +1294,7 @@ function gatherForRootChordTop(
               bIdx, R, radiusSq, ax, ay, azRaw, ux, uy, length, slope, absSlope, sigmaSq,
               bAlpha0, bAlpha1, bBeta0, bBeta1, bDAlpha, tolMinusSlack, bP0!, bGx!, bGy!,
             )
-            if (tipOk && blockAllFinite[bIdx] === 1) {
+            if (tipOk && blockAllFinite![bIdx] === 1) {
               const bgx = bGx![bIdx]
               const bgy = bGy![bIdx]
               if (bgx !== 0 || bgy !== 0) {
@@ -1329,7 +1329,7 @@ function gatherForRootChordTop(
 
               let canRawTop = false
               if (includeRawTopZ && dSqMin <= rawTopReachSq) {
-                const rawR = blockAllFinite[bIdx] === 1 ? 1.5 * cellSize : rawTopReach
+                const rawR = blockAllFinite![bIdx] === 1 ? 1.5 * cellSize : rawTopReach
                 if (beta <= rawR && dSqMin <= rawR * rawR) {
                   const hRaw = Math.sqrt(rawR * rawR - betaSq)
                   const sRaw = slope >= 0

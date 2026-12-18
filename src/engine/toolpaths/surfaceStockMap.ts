@@ -23,6 +23,14 @@ import type { Operation, Project } from '../../types/project'
 import { operationChainPrefix } from '../operations/operationChains'
 import { setupForOperation } from '../setupOrientation'
 import type { HeightMap } from './finishSurfaceParallel'
+import type { ComputeJob, ComputeKernelInstance } from '../computePool/protocol'
+import { packToolpathCoords6 } from './packedMoveBuffers'
+import {
+  SURFACE_KERNEL_IDS,
+  formatSurfaceToolSignature,
+  runSurfaceKernelBatch,
+  type SurfaceComputePoolProvider,
+} from './surfaceParallelKernels'
 import { splitFeatureTargets } from './regions'
 import { buildHeightBlockPyramid, getCachedCircularRowChords } from './surfacePyramid'
 import type { NormalizedTool, ToolpathMove } from './types'
@@ -128,10 +136,74 @@ export function applyToolpathToSurfaceStockMap(
   moves: readonly ToolpathMove[],
   stockFloorZ = Number.NEGATIVE_INFINITY,
 ): void {
-  const toolRadius = tool.radius
-  if (!(toolRadius > 0) || !Number.isFinite(toolRadius) || moves.length === 0) return
+  applyToolpathToSurfaceStockBand(
+    map.width,
+    map.height,
+    map.height,
+    0,
+    map.minX,
+    map.minY,
+    map.cellSize,
+    map.stockZ,
+    tool,
+    moves,
+    null,
+    stockFloorZ,
+  )
+}
 
-  const { width, height, minX: originX, minY: originY, cellSize, stockZ } = map
+export interface BuildSurfaceStockMapAsyncOptions extends BuildSurfaceStockMapOptions {
+  readonly surfaceBatchPool?: SurfaceComputePoolProvider
+  readonly contextKey?: string
+  readonly signal?: AbortSignal
+}
+
+export interface StockMapBandSetup {
+  readonly width: number
+  readonly fullHeight: number
+  readonly originX: number
+  readonly originY: number
+  readonly cellSize: number
+  readonly initialStockZ: number
+  readonly stockFloorZ: number
+  readonly tools: readonly NormalizedTool[]
+}
+
+export interface StockMapBandPassCoords {
+  readonly passIndex: number
+  readonly coords: Float64Array
+}
+
+export interface StockMapBandJob {
+  readonly rowStart: number
+  readonly rowEnd: number
+  readonly passCoords: readonly StockMapBandPassCoords[]
+}
+
+export interface StockMapBandResult {
+  readonly rowStart: number
+  readonly stockZ: Float32Array
+}
+
+function applyToolpathToSurfaceStockBand(
+  width: number,
+  bandHeight: number,
+  fullHeight: number,
+  rowOffset: number,
+  originX: number,
+  originY: number,
+  cellSize: number,
+  stockZ: Float32Array,
+  tool: NormalizedTool,
+  moves: readonly ToolpathMove[] | null,
+  coords: Float64Array | null,
+  stockFloorZ: number,
+): void {
+  const toolRadius = tool.radius
+  const moveCount = moves !== null ? moves.length : Math.floor((coords?.length ?? 0) / 6)
+  if (!(toolRadius > 0) || !Number.isFinite(toolRadius) || moveCount === 0 || bandHeight <= 0) return
+  if (moves === null && coords === null) return
+
   const radiusWithTolerance = toolRadius + 1e-9
   const radiusSqWithTolerance = radiusWithTolerance * radiusWithTolerance
   const toolRadiusSq = toolRadius * toolRadius
@@ -153,7 +225,7 @@ export function applyToolpathToSurfaceStockMap(
 
   // Build 4x4 block-max pyramid when scanning multi-move passes with footprints
   // wide enough to benefit from block pruning (>= 5 cells radius) over finite stockZ.
-  let usePyramid = moves.length >= 4 && width * height >= 64 && toolRadius >= cellSize * 5
+  let usePyramid = moveCount >= 4 && width * bandHeight >= 64 && toolRadius >= cellSize * 5
   if (usePyramid) {
     for (let i = 0; i < stockZ.length; i += 1) {
       if (!Number.isFinite(stockZ[i])) {
@@ -162,7 +234,7 @@ export function applyToolpathToSurfaceStockMap(
       }
     }
   }
-  const pyramid = usePyramid ? buildHeightBlockPyramid(stockZ, width, height) : null
+  const pyramid = usePyramid ? buildHeightBlockPyramid(stockZ, width, bandHeight) : null
   const bCols = pyramid?.cols ?? 0
   const blockMax = pyramid?.maxZ ?? null
   const stationaryChords = pyramid !== null ? getCachedCircularRowChords(radiusWithTolerance, cellSize) : null
@@ -170,7 +242,7 @@ export function applyToolpathToSurfaceStockMap(
   const recomputeBlockMax = (br: number, bc: number): void => {
     if (blockMax === null) return
     const r0 = br << 2
-    const r1 = r0 + 4 < height ? r0 + 4 : height
+    const r1 = r0 + 4 < bandHeight ? r0 + 4 : bandHeight
     const c0 = bc << 2
     const c1 = c0 + 4 < width ? c0 + 4 : width
     let maxVal = Number.NEGATIVE_INFINITY
@@ -209,33 +281,56 @@ export function applyToolpathToSurfaceStockMap(
     return taperedBall ? taperedBallSurfaceOffset(taperedBall, Math.min(toolRadius, dMin)) : 0
   }
 
-  for (let moveIndex = 0; moveIndex < moves.length; moveIndex += 1) {
-    const move = moves[moveIndex]
-    if (!isMaterialRemovingMove(move)) continue
+  for (let moveIndex = 0; moveIndex < moveCount; moveIndex += 1) {
+    let x0: number
+    let y0: number
+    let z0: number
+    let x1: number
+    let y1: number
+    let z1: number
+    if (moves !== null) {
+      const move = moves[moveIndex]
+      if (!isMaterialRemovingMove(move)) continue
+      x0 = move.from.x
+      y0 = move.from.y
+      z0 = move.from.z
+      x1 = move.to.x
+      y1 = move.to.y
+      z1 = move.to.z
+    } else if (coords !== null) {
+      const off = moveIndex * 6
+      x0 = coords[off]
+      y0 = coords[off + 1]
+      z0 = coords[off + 2]
+      x1 = coords[off + 3]
+      y1 = coords[off + 4]
+      z1 = coords[off + 5]
+    } else {
+      break
+    }
 
-    const minX = Math.min(move.from.x, move.to.x) - toolRadius
-    const maxX = Math.max(move.from.x, move.to.x) + toolRadius
-    const minY = Math.min(move.from.y, move.to.y) - toolRadius
-    const maxY = Math.max(move.from.y, move.to.y) + toolRadius
-    if (maxX < originX || minX > originX + width * cellSize || maxY < originY || minY > originY + height * cellSize) {
+    const minX = (x0 < x1 ? x0 : x1) - toolRadius
+    const maxX = (x0 > x1 ? x0 : x1) + toolRadius
+    const minY = (y0 < y1 ? y0 : y1) - toolRadius
+    const maxY = (y0 > y1 ? y0 : y1) + toolRadius
+    if (maxX < originX || minX > originX + width * cellSize || maxY < originY || minY > originY + fullHeight * cellSize) {
       continue
     }
 
     const [colStart, colEnd] = cellRange(minX, maxX, originX, cellSize, width)
-    const [rowStart, rowEnd] = cellRange(minY, maxY, originY, cellSize, height)
+    const [globalRowStart, globalRowEnd] = cellRange(minY, maxY, originY, cellSize, fullHeight)
+    const rowStart = Math.max(0, globalRowStart - rowOffset)
+    const rowEnd = Math.min(bandHeight - 1, globalRowEnd - rowOffset)
+    if (rowStart > rowEnd) continue
 
-    const x0 = move.from.x
-    const y0 = move.from.y
-    const z0 = move.from.z
-    const segDx = move.to.x - x0
-    const segDy = move.to.y - y0
-    const segDz = move.to.z - z0
+    const segDx = x1 - x0
+    const segDy = y1 - y0
+    const segDz = z1 - z0
     const segLengthSq = segDx * segDx + segDy * segDy
     const xyStationary = segLengthSq <= 1e-12
     const invSegLengthSq = xyStationary ? 0 : 1 / segLengthSq
-    const stationaryZ = Math.min(move.from.z, move.to.z)
+    const stationaryZ = z0 < z1 ? z0 : z1
     const minMoveZRounded = Math.fround(Math.max(stockFloorZ, stationaryZ))
-
     const isSloped = !xyStationary && !isPointRoundover && bowlTray === undefined && Math.abs(segDz) > 1e-12
 
     if (isSloped) {
@@ -270,7 +365,7 @@ export function applyToolpathToSurfaceStockMap(
         const firstRelX = originX + (cStart + 0.5) * cellSize - x0
         let touchedMax = false
         for (let row = rStart; row <= rEnd; row += 1) {
-          const y = originY + (row + 0.5) * cellSize
+          const y = originY + (rowOffset + row + 0.5) * cellSize
           const relY = y - y0
           const uRow0 = (firstRelX * segDx + relY * segDy) * invSegLength
           const cRow0 = (firstRelX * segDy - relY * segDx) * invSegLength
@@ -391,8 +486,8 @@ export function applyToolpathToSurfaceStockMap(
         for (let br = br0; br <= br1; br += 1) {
           const rStart = (br << 2) > rowStart ? (br << 2) : rowStart
           const rEnd = (br << 2) + 3 < rowEnd ? (br << 2) + 3 : rowEnd
-          const yLo = originY + (rStart + 0.5) * cellSize
-          const yHi = originY + (rEnd + 0.5) * cellSize
+          const yLo = originY + (rowOffset + rStart + 0.5) * cellSize
+          const yHi = originY + (rowOffset + rEnd + 0.5) * cellSize
           const byC = 0.5 * (yLo + yHi)
           const hy = 0.5 * (yHi - yLo)
           const bOff = br * bCols
@@ -454,7 +549,7 @@ export function applyToolpathToSurfaceStockMap(
     ): boolean => {
       let touchedMax = false
       for (let row = rStart; row <= rEnd; row += 1) {
-        const y = originY + (row + 0.5) * cellSize
+        const y = originY + (rowOffset + row + 0.5) * cellSize
         const relY = y - y0
         const relYSegDy = relY * segDy
         const rowBase = row * width
@@ -492,7 +587,7 @@ export function applyToolpathToSurfaceStockMap(
 
       if (xyStationary && stationaryChords !== null) {
         const qCol = Math.floor((x0 - originX) / cellSize)
-        const qRow = Math.floor((y0 - originY) / cellSize)
+        const qRow = Math.floor((y0 - originY) / cellSize) - rowOffset
         for (let br = br0; br <= br1; br += 1) {
           const rStart = (br << 2) > rowStart ? (br << 2) : rowStart
           const rEnd = (br << 2) + 3 < rowEnd ? (br << 2) + 3 : rowEnd
@@ -503,8 +598,8 @@ export function applyToolpathToSurfaceStockMap(
           const bcEnd = (qCol + maxDc) >> 2 < bc1 ? (qCol + maxDc) >> 2 : bc1
           if (bcStart > bcEnd) continue
 
-          const yLo = originY + (rStart + 0.5) * cellSize
-          const yHi = originY + (rEnd + 0.5) * cellSize
+          const yLo = originY + (rowOffset + rStart + 0.5) * cellSize
+          const yHi = originY + (rowOffset + rEnd + 0.5) * cellSize
           const dyMin = y0 < yLo ? yLo - y0 : y0 > yHi ? y0 - yHi : 0
           const dyMinSq = dyMin * dyMin
           const bOff = br * bCols
@@ -535,7 +630,7 @@ export function applyToolpathToSurfaceStockMap(
               const ncHi = qCol + dcMax < cEnd ? qCol + dcMax : cEnd
               if (ncLo > ncHi) continue
 
-              const relY = originY + (row + 0.5) * cellSize - y0
+              const relY = originY + (rowOffset + row + 0.5) * cellSize - y0
               const relYSq = relY * relY
               const rowBase = row * width
 
@@ -575,8 +670,8 @@ export function applyToolpathToSurfaceStockMap(
       for (let br = br0; br <= br1; br += 1) {
         const rStart = (br << 2) > rowStart ? (br << 2) : rowStart
         const rEnd = (br << 2) + 3 < rowEnd ? (br << 2) + 3 : rowEnd
-        const yLo = originY + (rStart + 0.5) * cellSize
-        const yHi = originY + (rEnd + 0.5) * cellSize
+        const yLo = originY + (rowOffset + rStart + 0.5) * cellSize
+        const yHi = originY + (rowOffset + rEnd + 0.5) * cellSize
         const byC = 0.5 * (yLo + yHi)
         const hy = 0.5 * (yHi - yLo)
         const bOff = br * bCols
@@ -626,6 +721,45 @@ export function applyToolpathToSurfaceStockMap(
   }
 }
 
+export function createStockMapBandKernelInstance(
+  setup: StockMapBandSetup,
+): ComputeKernelInstance<StockMapBandJob, StockMapBandResult> {
+  const { width, fullHeight, originX, originY, cellSize, initialStockZ, stockFloorZ, tools } = setup
+  return {
+    run(jobs: readonly ComputeJob<StockMapBandJob>[]) {
+      return jobs.map((job) => {
+        const { rowStart, rowEnd, passCoords } = job.payload
+        const bandHeight = Math.max(0, rowEnd - rowStart + 1)
+        const bandStockZ = new Float32Array(width * bandHeight)
+        bandStockZ.fill(initialStockZ)
+        for (let i = 0; i < passCoords.length; i += 1) {
+          const entry = passCoords[i]
+          const tool = tools[entry.passIndex]
+          if (!tool) continue
+          applyToolpathToSurfaceStockBand(
+            width,
+            bandHeight,
+            fullHeight,
+            rowStart,
+            originX,
+            originY,
+            cellSize,
+            bandStockZ,
+            tool,
+            null,
+            entry.coords,
+            stockFloorZ,
+          )
+        }
+        return {
+          jobIndex: job.jobIndex,
+          payload: { rowStart, stockZ: bandStockZ },
+        }
+      })
+    },
+  }
+}
+
 export function buildSurfaceInProcessStockMap(options: BuildSurfaceStockMapOptions): SurfaceInProcessStockMap {
   const { heightMap, initialStockZ, passes, stockFloorZ = Number.NEGATIVE_INFINITY } = options
   const map = createSurfaceStockMap({
@@ -638,6 +772,148 @@ export function buildSurfaceInProcessStockMap(options: BuildSurfaceStockMapOptio
   })
   for (const pass of passes) {
     applyToolpathToSurfaceStockMap(map, pass.tool, pass.moves, stockFloorZ)
+  }
+  return map
+}
+
+export async function buildSurfaceInProcessStockMapAsync(
+  options: BuildSurfaceStockMapAsyncOptions,
+): Promise<SurfaceInProcessStockMap> {
+  if (options.signal?.aborted) {
+    const abortError = new Error('surface stock map build aborted')
+    abortError.name = 'AbortError'
+    throw abortError
+  }
+  const {
+    heightMap,
+    initialStockZ,
+    passes,
+    stockFloorZ = Number.NEGATIVE_INFINITY,
+    surfaceBatchPool,
+    contextKey,
+    signal,
+  } = options
+
+  const width = Math.max(1, Math.floor(heightMap.width))
+  const height = Math.max(1, Math.floor(heightMap.height))
+  let totalMaterialMoves = 0
+  for (const pass of passes) {
+    if (!(pass.tool.radius > 0) || !Number.isFinite(pass.tool.radius)) continue
+    for (let i = 0; i < pass.moves.length; i += 1) {
+      if (isMaterialRemovingMove(pass.moves[i])) totalMaterialMoves += 1
+    }
+  }
+
+  if (!surfaceBatchPool || totalMaterialMoves < 64 || width * height < 4096 || height < 16) {
+    return buildSurfaceInProcessStockMap(options)
+  }
+
+  const targetBands = Math.min(24, Math.max(2, Math.floor(height / 16)))
+  const rawRowsPerBand = Math.max(4, Math.ceil(height / targetBands))
+  const rowsPerBand = ((rawRowsPerBand + 3) >> 2) << 2
+  const bandBounds: Array<{ rowStart: number; rowEnd: number }> = []
+  for (let rowStart = 0; rowStart < height; rowStart += rowsPerBand) {
+    bandBounds.push({ rowStart, rowEnd: Math.min(height - 1, rowStart + rowsPerBand - 1) })
+  }
+  if (bandBounds.length < 2) {
+    return buildSurfaceInProcessStockMap(options)
+  }
+
+  const originX = heightMap.originX
+  const originY = heightMap.originY
+  const cellSize = heightMap.cellSize
+  const bandBuckets: number[][][] = bandBounds.map(() => passes.map(() => []))
+
+  for (let passIndex = 0; passIndex < passes.length; passIndex += 1) {
+    const pass = passes[passIndex]
+    const toolRadius = pass.tool.radius
+    if (!(toolRadius > 0) || !Number.isFinite(toolRadius) || pass.moves.length === 0) continue
+    for (let moveIndex = 0; moveIndex < pass.moves.length; moveIndex += 1) {
+      const move = pass.moves[moveIndex]
+      if (!isMaterialRemovingMove(move)) continue
+      const minX = Math.min(move.from.x, move.to.x) - toolRadius
+      const maxX = Math.max(move.from.x, move.to.x) + toolRadius
+      const minY = Math.min(move.from.y, move.to.y) - toolRadius
+      const maxY = Math.max(move.from.y, move.to.y) + toolRadius
+      if (maxX < originX || minX > originX + width * cellSize || maxY < originY || minY > originY + height * cellSize) {
+        continue
+      }
+      const [gRowStart, gRowEnd] = cellRange(minY, maxY, originY, cellSize, height)
+      const firstBand = Math.floor(gRowStart / rowsPerBand)
+      const lastBand = Math.min(bandBounds.length - 1, Math.floor(gRowEnd / rowsPerBand))
+      for (let b = firstBand; b <= lastBand; b += 1) {
+        bandBuckets[b][passIndex].push(moveIndex)
+      }
+    }
+  }
+
+  const jobs: ComputeJob<StockMapBandJob>[] = []
+  for (let b = 0; b < bandBounds.length; b += 1) {
+    const passCoords: StockMapBandPassCoords[] = []
+    for (let passIndex = 0; passIndex < passes.length; passIndex += 1) {
+      const indices = bandBuckets[b][passIndex]
+      if (indices.length === 0) continue
+      const moves = passes[passIndex].moves
+      passCoords.push({ passIndex, coords: packToolpathCoords6(moves, indices) })
+    }
+    if (passCoords.length === 0) continue
+    jobs.push({
+      jobIndex: jobs.length,
+      payload: {
+        rowStart: bandBounds[b].rowStart,
+        rowEnd: bandBounds[b].rowEnd,
+        passCoords,
+      },
+    })
+  }
+
+  if (jobs.length < 2) {
+    return buildSurfaceInProcessStockMap(options)
+  }
+
+  const setup: StockMapBandSetup = {
+    width,
+    fullHeight: height,
+    originX,
+    originY,
+    cellSize,
+    initialStockZ,
+    stockFloorZ,
+    tools: passes.map((p) => p.tool),
+  }
+
+  const toolsSig = setup.tools
+    .map((t) => {
+      const bt = t.bowlTray
+      const btSig = bt ? `${bt.radius},${bt.cornerRadius},${bt.flatRadius},${bt.cuttingLength}` : 'none'
+      return `${formatSurfaceToolSignature(t)}:${t.cuttingLength ?? 'none'}:${btSig}`
+    })
+    .join(';')
+  const setupSig = `${setup.width}x${setup.fullHeight}:${setup.originX}:${setup.originY}:${setup.cellSize}:${setup.initialStockZ}:${setup.stockFloorZ}:${toolsSig}`
+  const resolvedContextKey = contextKey
+    ? `${contextKey}|sm:${setupSig}`
+    : `stock-map:${setupSig}`
+
+  const results = await runSurfaceKernelBatch(
+    surfaceBatchPool,
+    SURFACE_KERNEL_IDS.stockMapBands,
+    setup,
+    jobs,
+    createStockMapBandKernelInstance,
+    { contextKey: resolvedContextKey, signal },
+  )
+
+  const map = createSurfaceStockMap({
+    width,
+    height,
+    minX: originX,
+    minY: originY,
+    cellSize,
+    initialStockZ,
+  })
+  for (let i = 0; i < results.length; i += 1) {
+    const res = results[i].payload
+    map.stockZ.set(res.stockZ, res.rowStart * width)
   }
   return map
 }
