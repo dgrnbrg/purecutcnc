@@ -1371,6 +1371,32 @@ export function queryHeightMapTopZ(heightMap: HeightMap, x: number, y: number): 
   return totalWeight > 1e-12 ? weightedZ / totalWeight : null
 }
 
+function hasFiniteHeightMapCellWithin(
+  heightMap: HeightMap,
+  x: number,
+  y: number,
+  maxDist: number,
+): boolean {
+  const { width, height, originX, originY, cellSize, data } = heightMap
+  const rSq = maxDist * maxDist
+  const cMin = Math.max(0, Math.floor((x - maxDist - originX) / cellSize))
+  const cMax = Math.min(width - 1, Math.floor((x + maxDist - originX) / cellSize))
+  const rMin = Math.max(0, Math.floor((y - maxDist - originY) / cellSize))
+  const rMax = Math.min(height - 1, Math.floor((y + maxDist - originY) / cellSize))
+  for (let r = rMin; r <= rMax; r += 1) {
+    const dy = originY + (r + 0.5) * cellSize - y
+    const dySq = dy * dy
+    if (dySq > rSq) continue
+    const rowBase = r * width
+    for (let c = cMin; c <= cMax; c += 1) {
+      if (!Number.isFinite(data[rowBase + c])) continue
+      const dx = originX + (c + 0.5) * cellSize - x
+      if (dx * dx + dySq <= rSq) return true
+    }
+  }
+  return false
+}
+
 function buildTopSurfaceSegment(
   x1: number,
   x2: number,
@@ -1379,6 +1405,7 @@ function buildTopSurfaceSegment(
   sinPos: number,
   heightMap: HeightMap,
   sampleDistance: number,
+  restTipReach?: number,
 ): Array<{ x: number; y: number; z: number; rotX: number }> {
   const length = Math.abs(x2 - x1)
   const sampleCount = Math.max(1, Math.ceil(length / sampleDistance))
@@ -1389,7 +1416,15 @@ function buildTopSurfaceSegment(
     const rotX = x1 + (x2 - x1) * t
     const point = rotatePoint({ x: rotX, y: rotY }, cosPos, sinPos)
     const topZ = queryHeightMapTopZ(heightMap, point.x, point.y)
-    if (topZ === null) continue
+    if (topZ === null) {
+      // For 3D rest passes, allow the spherical tip to roll down outer relief
+      // wall feet just past the height-map edge without letting a wide tapered
+      // shank over-reach into surrounding roughing stock.
+      if (restTipReach !== undefined && hasFiniteHeightMapCellWithin(heightMap, point.x, point.y, restTipReach)) {
+        points.push({ x: point.x, y: point.y, z: Number.NEGATIVE_INFINITY, rotX })
+      }
+      continue
+    }
 
     points.push({
       x: point.x,
@@ -1717,6 +1752,9 @@ export function generateFinishSurfaceParallel(
   const topSurfaceSampleDistance = adaptiveActive
     ? Math.max(heightMapCellSize, Math.min(effectiveSMin, tipRadius * 0.12))
     : Math.max(heightMapCellSize, Math.min(stepoverDistance, tipRadius * 0.5))
+  const restTipReach = restDomainPaths
+    ? Math.min(tipRadius, Math.max(0.5 * tipRadius, 3.5 * heightMapCellSize))
+    : undefined
   // Where the map has a cliff in reach, the cutter dropped exactly on the mesh
   // (issue #1301): a wall edge between cell centres is placed up to a cell off.
   const support = buildExactCutterSupport(surface.mesh, heightMap, tool)
@@ -1820,7 +1858,7 @@ export function generateFinishSurfaceParallel(
     outStepLevels: Set<number>,
     outRuns: ToolpathPoint[][],
   ): void => {
-    const segment = buildTopSurfaceSegment(x1, x2, rotY, cosPos, sinPos, heightMap, topSurfaceSampleDistance)
+    const segment = buildTopSurfaceSegment(x1, x2, rotY, cosPos, sinPos, heightMap, topSurfaceSampleDistance, restTipReach)
     if (segment.length < 2) return
     for (const floorSegment of splitSurfaceSegmentOnFloorChange(segment, minCutZAtPoint)) {
       applyGougeProtection(floorSegment, heightMap, tool, axialLeave, support, () => {
@@ -2196,7 +2234,7 @@ export function generateFinishSurfaceParallel(
         const scanSegments: Array<Array<{ x: number; y: number; z: number; rotX: number }>> = []
         const intervals = scanlineIntervalsForContours(rotatedContours, rotY)
         for (const [x1, x2] of intervals) {
-          const segment = buildTopSurfaceSegment(x1, x2, rotY, cosPos, sinPos, heightMap, topSurfaceSampleDistance)
+          const segment = buildTopSurfaceSegment(x1, x2, rotY, cosPos, sinPos, heightMap, topSurfaceSampleDistance, restTipReach)
           if (segment.length >= 2) {
             appendAll(scanSegments, splitSurfaceSegmentOnFloorChange(segment, minCutZAtPoint))
           }
@@ -2302,7 +2340,7 @@ export function generateFinishSurfaceParallel(
       ) {
         const intervals = scanlineIntervalsForContours(rotatedContours, rotY)
         for (const [x1, x2] of intervals) {
-          const segment = buildTopSurfaceSegment(x1, x2, rotY, cosPos, sinPos, heightMap, topSurfaceSampleDistance)
+          const segment = buildTopSurfaceSegment(x1, x2, rotY, cosPos, sinPos, heightMap, topSurfaceSampleDistance, restTipReach)
           if (segment.length < 2) continue
           for (const floorSegment of splitSurfaceSegmentOnFloorChange(segment, minCutZAtPoint)) {
             applyGougeProtection(floorSegment, heightMap, tool, axialLeave, support, () => {
@@ -2476,7 +2514,7 @@ export function generateFinishSurfaceParallel(
 
       const intervals = scanlineIntervalsForContours(rotatedContours, rotY)
       for (const [x1, x2] of intervals) {
-        const segment = buildTopSurfaceSegment(x1, x2, rotY, cosPos, sinPos, heightMap, topSurfaceSampleDistance)
+        const segment = buildTopSurfaceSegment(x1, x2, rotY, cosPos, sinPos, heightMap, topSurfaceSampleDistance, restTipReach)
         if (segment.length >= 2) {
           appendAll(scanSegments, splitSurfaceSegmentOnFloorChange(segment, minCutZAtPoint))
         }

@@ -1255,6 +1255,142 @@ function testRefineConvexToolpathMovesSplitsRidgeDip(): void {
   assert(stepLevels.has(10.0), 'stepLevels should record lifted ridge Z')
 }
 
+async function testFinishSurfaceRestClearsOffMeshWallFoot(): Promise<void> {
+  const base = newProject('RestWallFootTest', 'mm')
+  const ballQuarter: Tool = {
+    ...defaultTool('mm', 1),
+    id: 'ball-q-wf',
+    name: '1/4 Ball',
+    type: 'ball_endmill',
+    diameter: 6.35,
+    maxCutDepth: 20,
+    defaultStepdown: 1.5,
+    defaultStepover: 0.25,
+  }
+  const taperedSixteenth: Tool = {
+    ...defaultTool('mm', 2),
+    id: 'tap-16-wf',
+    name: '1/16 Tapered',
+    type: 'tapered_ball_endmill',
+    diameter: 6.35,
+    tipRadius: 0.79375,
+    taperAngle: 5,
+    cuttingLength: 15,
+    maxCutDepth: 20,
+    defaultStepdown: 12,
+    defaultStepover: 0.12,
+  }
+
+  // Two stepped relief islands [2..8]x[4..16] and [11..17]x[4..16] (inner tall walls Z=10,
+  // 1mm outer shelves [7..8] and [11..12] at Z=6, bottom Z=0) separated by a 3mm off-mesh
+  // channel [8..11] where topZ === null. The 1/4" ball bridges across the shelves and channel,
+  // leaving uncut stock; the 1/16" rest pass must clear past x=8 and x=11 into the channel.
+  const lines: string[] = []
+  for (const [x0, x1, z] of [
+    [2, 7, 10],
+    [7, 8, 6],
+    [11, 12, 6],
+    [12, 17, 10],
+  ] as const) {
+    pushStlTri(lines, [x0, 4, z], [x1, 4, z], [x1, 16, z])
+    pushStlTri(lines, [x0, 4, z], [x1, 16, z], [x0, 16, z])
+    pushStlTri(lines, [x0, 4, 0], [x1, 16, 0], [x1, 4, 0])
+    pushStlTri(lines, [x0, 4, 0], [x0, 16, 0], [x1, 16, 0])
+  }
+  const stl = `data:model/stl;base64,${Buffer.from(['solid relief_patch', ...lines, 'endsolid relief_patch'].join('\n'), 'utf8').toString('base64')}`
+  const modelFeature: SketchFeature = {
+    id: 'wf-model',
+    name: 'Relief Patch',
+    kind: 'stl',
+    folderId: null,
+    operation: 'model',
+    z_top: 10,
+    z_bottom: 0,
+    visible: true,
+    locked: false,
+    sketch: {
+      profile: rectProfile(0, 0, 20, 20),
+      origin: { x: 0, y: 0 },
+      orientationAngle: 0,
+      dimensions: [],
+      constraints: [],
+    },
+    stl: {
+      format: 'stl',
+      fileData: stl,
+      scale: 1,
+      axisSwap: 'none',
+      silhouettePaths: [[{ x: 0, y: 0 }, { x: 20, y: 0 }, { x: 20, y: 20 }, { x: 0, y: 20 }]],
+    },
+  }
+  const project = projectWithFeatures({
+    ...base,
+    stock: { ...base.stock, shape: 'block', profile: rectProfile(0, 0, 20, 20), thickness: 10 },
+    tools: [ballQuarter, taperedSixteenth],
+  }, [modelFeature])
+  const target = { source: 'features' as const, featureIds: ['wf-model'] }
+  const rootFinish: Operation = {
+    ...defaultOperationForTarget(project, 'finish_surface', 'finish', target, 0),
+    id: 'op-root-wf',
+    toolRef: ballQuarter.id,
+    pocketPattern: 'parallel',
+    stepover: 0.25,
+    stockToLeaveAxial: 0,
+    stockToLeaveRadial: 0,
+  }
+  const restFinish: Operation = {
+    ...defaultOperationForTarget(project, 'finish_surface', 'finish', target, 1),
+    id: 'op-rest-wf',
+    toolRef: taperedSixteenth.id,
+    pocketPattern: 'parallel',
+    finishScallopHeight: undefined,
+    stepdown: 12,
+    stepover: 0.12,
+    stockToLeaveAxial: 0,
+    stockToLeaveRadial: 0,
+    chainLink: { rootId: rootFinish.id, role: 'rest' },
+  }
+  const fullProj: Project = { ...project, operations: [rootFinish, restFinish] }
+  const rootRes = computeOperationToolpath(fullProj, rootFinish)?.result as PocketToolpathResult | undefined
+  const restRes = computeOperationToolpath(fullProj, restFinish)?.result as PocketToolpathResult | undefined
+  assert(rootRes !== undefined && rootRes.moves.length > 0, 'expected root finish moves')
+  assert(restRes !== undefined && restRes.moves.length > 0, 'expected rest finish moves')
+
+  // Rest finishing cuts must extend into the off-mesh channel [8..11] past the queryHeightMapTopZ edge
+  // Rest finishing cuts must extend into the off-mesh channel [8..11] past the queryHeightMapTopZ edge
+  let minChannelWallFootZ = Infinity
+  for (const m of restRes.moves) {
+    if (m.kind !== 'cut') continue
+    if ((m.from.x > 8.2 && m.from.x < 10.8) || (m.to.x > 8.2 && m.to.x < 10.8)) {
+      minChannelWallFootZ = Math.min(minChannelWallFootZ, m.from.z, m.to.z)
+    }
+  }
+  assert(
+    minChannelWallFootZ < 5.98,
+    `expected rest finish to roll down off-mesh channel wall foot inside (8.2..10.8), got minZ=${minChannelWallFootZ.toFixed(3)}`,
+  )
+
+  const normRest = normalizeToolForProject(taperedSixteenth, fullProj)
+  const restReplay: SimulationReplayItem = {
+    operationId: restFinish.id,
+    operationName: restFinish.name,
+    toolRef: restFinish.toolRef,
+    toolType: normRest.type,
+    toolRadius: normRest.radius,
+    vBitAngle: normRest.vBitAngle,
+    ...(normRest.taperedBall !== undefined ? { taperedBall: normRest.taperedBall ?? undefined } : {}),
+    toolpath: restRes,
+  }
+  const verified = await verifyAgainstModel({
+    project: fullProj,
+    setup: fullProj.setups[0],
+    items: [restReplay],
+    detailCells: 120,
+  })
+  assert(verified.status === 'verified', 'expected verified result')
+  assert(verified.summary.gougeCells === 0, `expected 0 gouge cells on wall-foot rest, got ${verified.summary.gougeCells}`)
+}
+
 async function runAllTests(): Promise<void> {
   testZeroKnobEffectiveMaxStepdown()
   testDeepUnroughedPlugsOnlayScales()
@@ -1266,6 +1402,7 @@ async function runAllTests(): Promise<void> {
   testUnitAwareConvexRefineAndLocalizedPeel()
   testFinishSurfaceRestPreservesHoles()
   testRefineConvexToolpathMovesSplitsRidgeDip()
+  await testFinishSurfaceRestClearsOffMeshWallFoot()
   await testEndToEndFinishSurfaceRestDeepPocketPeeling()
   console.log('surfaceRest3d peel tests passed')
 }
