@@ -146,6 +146,7 @@ const OPERATION_FIELDS: Record<keyof Required<Operation>, FieldProbe> = {
   finishSlopeMin: { role: 'computation', change: { finishSlopeMin: 10 } },
   finishSlopeMax: { role: 'computation', change: { finishSlopeMax: 30 } },
   finishScallopHeight: { role: 'computation', change: { finishScallopHeight: 0.02 } },
+  finishParallelAdaptiveStyle: { role: 'computation', change: { finishParallelAdaptiveStyle: 'variable_pitch' } },
   waterlineAdaptiveRefinement: { role: 'computation', change: { waterlineAdaptiveRefinement: false } },
   waterlineMicroStepover: { role: 'computation', change: { waterlineMicroStepover: 0.1 } },
   waterlineRefinementThreshold: { role: 'computation', change: { waterlineRefinementThreshold: 1 } },

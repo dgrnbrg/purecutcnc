@@ -25,7 +25,7 @@ import {
   defaultTopSetup,
   getStockBounds,
   IDENTITY_MATRIX,
-  BASE_PROJECT_VERSION, BOWL_TRAY_PROJECT_VERSION, POINT_ROUNDOVER_PROJECT_VERSION, TAPERED_BALL_PROJECT_VERSION, TOOL_TYPES, cloneTextLayout,
+  BASE_PROJECT_VERSION, BOWL_TRAY_PROJECT_VERSION, POINT_ROUNDOVER_PROJECT_VERSION, SURFACE_DIRECTION_PROJECT_VERSION, TAPERED_BALL_PROJECT_VERSION, TOOL_TYPES, cloneTextLayout,
   normalizeRoundStock,
 } from '../../types/project'
 import type {
@@ -568,6 +568,39 @@ function migrateDormantEdgeEntryStrategy(
   return rewritten > 0 ? { project: { ...project, operations }, rewritten } : { project, rewritten: 0 }
 }
 
+function usesExplicitParallelFinishDirection(operation: Operation): boolean {
+  return operation.kind === 'finish_surface'
+    && (!operation.pocketPattern || operation.pocketPattern === 'parallel')
+    && (operation.cutDirection === 'conventional'
+      || operation.cutDirection === 'climb')
+}
+
+/**
+ * Format 3.7 made `cutDirection` live on Parallel `finish_surface` (`'either'`
+ * continuous bidirectional default; `'climb'` / `'conventional'` unidirectional).
+ * Pre-3.7 builds seeded `cutDirection: 'conventional'` while Parallel ignored
+ * it, so pre-3.7 Parallel ops with `'conventional'` load as `'either'` to
+ * preserve pre-S6 toolpaths without unidirectional drag-back penalties.
+ */
+function migratePreS6ParallelFinishDirection(
+  project: Project,
+  sourceVersion: string | null,
+): Project {
+  if (sourceVersion !== null) {
+    const [major, minor] = parseProjectVersion(sourceVersion)
+    if (major > 3 || (major === 3 && minor >= 7)) return project
+  }
+  let rewritten = 0
+  const operations = project.operations.map((operation) => {
+    if (operation.kind !== 'finish_surface') return operation
+    if (operation.pocketPattern && operation.pocketPattern !== 'parallel') return operation
+    if (operation.cutDirection !== 'conventional') return operation
+    rewritten += 1
+    return { ...operation, cutDirection: 'either' as const }
+  })
+  return rewritten > 0 ? { ...project, operations } : project
+}
+
 /**
  * Decode 1.0/2.0/2.1 baked rows or validate a lightweight 3.x project.
  *
@@ -609,13 +642,14 @@ export function decodeProjectFormat(
   const savedOperations = input.operations
   const owners = new Map(savedOperations.map((operation) => [operation.id, operation]))
   const operations = savedOperations.map((operation) => {
-    const { linkedPassToolRef, bowlTrayToolState, pointRoundoverToolState, taperedBallToolState, numberedToolState, flatBottomVCarveEnabled, flatBottomVCarve, ...rest } = operation as typeof operation & {
+    const { linkedPassToolRef, bowlTrayToolState, pointRoundoverToolState, taperedBallToolState, numberedToolState, flatBottomVCarveEnabled, flatBottomVCarve, finishParallelUphillSplit, ...rest } = operation as typeof operation & {
       linkedPassToolRef?: unknown
       bowlTrayToolState?: unknown
       pointRoundoverToolState?: unknown
       taperedBallToolState?: unknown
       flatBottomVCarveEnabled?: unknown
       numberedToolState?: unknown
+      finishParallelUphillSplit?: unknown
     }
     if ('chainLink' in operation && (!isRecord(operation.chainLink)
       || typeof operation.chainLink.rootId !== 'string'
@@ -947,11 +981,15 @@ export function normalizeProject(input: ProjectFormatInput, migrationInfo?: Proj
     migrationInfo.retractHeightsReexpressed = migrated.rewritten
     migrationInfo.edgeEntryStrategiesReset = edgeEntry.rewritten
   }
-  syncIdCounter(edgeEntry.project)
+  const parallelMigrated = migratePreS6ParallelFinishDirection(edgeEntry.project, sourceVersion)
+  const stampedProject: Project = parallelMigrated.operations.some(usesExplicitParallelFinishDirection)
+    ? { ...parallelMigrated, version: SURFACE_DIRECTION_PROJECT_VERSION }
+    : parallelMigrated
+  syncIdCounter(stampedProject)
   // A round bar's chuck and tailstock are centred and their height derived
   // (#392 slice C). The stock and clamps are canonical by now. Canned models
   // regenerate their mesh from the saved parameters here, so a file opened in
   // another build cannot disagree with itself about the geometry (#1112 A2).
-  const rebuiltCannedModels = rebuildCannedShapeModels(edgeEntry.project)
+  const rebuiltCannedModels = rebuildCannedShapeModels(stampedProject)
   return syncRoundWorkholding(pruneUnusedModelAssets(rebuiltCannedModels))
 }

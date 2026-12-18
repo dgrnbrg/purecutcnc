@@ -4,6 +4,8 @@ Pure-logic CAM core. No React, no DOM. Everything here is testable in isolation.
 
 ## Top-level files
 - operations/operationChains.ts — linked CAM pass membership (2.5D pocket/edge and 3D `finish_surface`), order validation, `linkedSurfaceRestSettings`, and selected-run prerequisites.
+- `operations/toolChangeGrouping.ts` — DAG-safe Kahn priority-queue topological sort over operation dependencies that minimizes tool changes (active toolRef first, coarse-to-fine diameter second, input order tie-break) while keeping `#1316` `operationChain` blocks atomic.
+- `operations/toolChangeGrouping.test.ts` — unit tests for `groupByToolChange` and `groupCamPlanOperationsByTool` (setup dependencies, atomic chain blocks, exit-tool continuation, disabled chain members, mixed units, cycles, deterministic 400-node scale).
 - `clipperOpenPaths.ts` — typed seam for clipper-lib's open-path API (`addOpenSubject`, `openPathsFromPolyTree`); confines the casts the local clipper-lib typings force
 - `clipperOpenPaths.test.ts` — tests for the above
 - `clipperScale.ts` — the one Clipper integer scale (10,000 counts per unit). Lives outside `toolpaths/geometry.ts` so a Clipper-only analysis can use the internal scale without dragging `utils/units` → `cannedShapes` → Three.js into its worker; geometry re-exports it, so existing imports are unchanged

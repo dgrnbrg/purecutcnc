@@ -268,6 +268,7 @@ export const OPERATION_FIELD_IDS = [
   'trochoidalAdvance',
   'trochoidalCarveChannel',
   'scallopHeight',
+  'finishParallelAdaptiveStyle',
   'stepover',
   'slopeFilter',
   'adaptiveRefinement',
@@ -474,6 +475,14 @@ export const OPERATION_FIELDS: readonly OperationFieldSpec[] = [
     paramRef: 'scallopHeight',
     appliesTo: (operation, tool) => operation.kind === 'finish_surface'
       && (tool?.type === 'ball_endmill' || tool?.type === 'tapered_ball_endmill'),
+  },
+  {
+    id: 'finishParallelAdaptiveStyle',
+    group: 'strategy',
+    appliesTo: (operation, tool) => operation.kind === 'finish_surface'
+      && operation.pocketPattern === 'parallel'
+      && (tool?.type === 'ball_endmill' || tool?.type === 'tapered_ball_endmill')
+      && hasConfiguredFinishScallopHeight(operation),
   },
   {
     id: 'stepover',

@@ -34,6 +34,8 @@ import { SetupPropertiesDialog } from './SetupPropertiesDialog'
 import { SetupOperationControls } from './SetupOperationControls'
 import { OperationCuts } from './OperationCuts'
 import { SurfaceSlopeFields } from './SurfaceSlopeFields'
+import { FinishAdaptiveStyleField } from './FinishAdaptiveStyleField'
+import { FinishCutDirectionField } from './FinishDirectionFields'
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { DragEvent, ReactNode } from 'react'
 import { useI18n } from '../../i18n/i18nContext'
@@ -1528,6 +1530,12 @@ export function CAMPanel({
           ) : null}
         </>
       ),
+      finishParallelAdaptiveStyle: () => (
+        <FinishAdaptiveStyleField
+          operation={operation}
+          onPatch={(patch) => updateOperation(operation.id, patch)}
+        />
+      ),
       stepover: () => (
         <>
           <label
@@ -1673,18 +1681,10 @@ export function CAMPanel({
         </label>
       ),
       cutDirection: () => (
-        <label className="properties-field">
-          <span>{camT('cam.operation.cutDirection')}</span>
-          <Select
-            value={operation.cutDirection ?? 'conventional'}
-            options={[
-              { value: 'conventional', label: camT('cam.operation.conventional') },
-              { value: 'climb', label: camT('cam.operation.climb') },
-            ]}
-            onChange={(value) => updateOperation(operation.id, { cutDirection: value })}
-          />
-          <OperationParameterReference kind="cutDirection" variant={operation.cutDirection ?? 'conventional'} />
-        </label>
+        <FinishCutDirectionField
+          operation={operation}
+          onPatch={(patch) => updateOperation(operation.id, patch)}
+        />
       ),
       machiningOrder: () => (
         <label className="properties-field">

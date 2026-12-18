@@ -118,20 +118,23 @@ function everyOperationShape(): Operation[] {
             for (const edgeStrategy of ['contour', 'trochoidal'] as const) {
               for (const carveStrategy of ['direct', 'trochoidal'] as const) {
                 for (const flags of [false, true]) {
-                  shapes.push(makeOperation({
-                    kind,
-                    pass,
-                    pocketPattern,
-                    drillType,
-                    entryStrategy,
-                    edgeStrategy,
-                    carveStrategy,
-                    finishFloor: flags,
-                    roundOutsideCorners: flags,
-                    waterlineAdaptiveRefinement: flags,
-                    // #1237: the helix row is an around-pass setting.
-                    ...(flags ? { rotaryPassDirection: 'around' as const } : {}),
-                  }))
+                  for (const finishScallopHeight of [undefined, 0.05]) {
+                    shapes.push(makeOperation({
+                      kind,
+                      pass,
+                      pocketPattern,
+                      drillType,
+                      entryStrategy,
+                      edgeStrategy,
+                      carveStrategy,
+                      finishFloor: flags,
+                      roundOutsideCorners: flags,
+                      waterlineAdaptiveRefinement: flags,
+                      finishScallopHeight,
+                      // #1237: the helix row is an around-pass setting.
+                      ...(flags ? { rotaryPassDirection: 'around' as const } : {}),
+                    }))
+                  }
                 }
               }
             }
@@ -604,11 +607,69 @@ function testEmptyNoteStartsAsALink() {
   assert(!operationNoteShowsTextarea(false, '   '), 'a whitespace-only note is still empty')
 }
 
+function testFinishParallelAdaptiveStyleVisibility() {
+  const flatTool = defaultTool('mm', 1)
+  const ballTool = { ...flatTool, type: 'ball_endmill' as const }
+  const taperedBallTool = {
+    ...flatTool,
+    type: 'tapered_ball_endmill' as const,
+    tipRadius: 0.5,
+    taperAngle: 5,
+    cuttingLength: 10,
+  }
+  const strategyIds = (operation: Operation, tool: typeof flatTool | null) =>
+    operationFieldsForGroup('strategy', operation, tool).map((field) => field.id)
+
+  const parallelWithScallop = makeOperation({
+    kind: 'finish_surface',
+    pass: 'finish',
+    pocketPattern: 'parallel',
+    finishScallopHeight: 0.05,
+  })
+  assert(
+    strategyIds(parallelWithScallop, ballTool).includes('finishParallelAdaptiveStyle'),
+    'parallel finish_surface with configured scallopHeight must offer finishParallelAdaptiveStyle for ball endmill',
+  )
+  assert(
+    strategyIds(parallelWithScallop, taperedBallTool).includes('finishParallelAdaptiveStyle'),
+    'parallel finish_surface with configured scallopHeight must offer finishParallelAdaptiveStyle for tapered ball endmill',
+  )
+  assert(
+    !strategyIds({ ...parallelWithScallop, finishScallopHeight: undefined }, ballTool).includes('finishParallelAdaptiveStyle'),
+    'parallel finish_surface without scallopHeight must hide finishParallelAdaptiveStyle',
+  )
+  assert(
+    !strategyIds({ ...parallelWithScallop, finishScallopHeight: 0 }, ballTool).includes('finishParallelAdaptiveStyle'),
+    'parallel finish_surface with zero scallopHeight must hide finishParallelAdaptiveStyle',
+  )
+  assert(
+    !strategyIds({ ...parallelWithScallop, pocketPattern: 'constant_scallop' }, ballTool).includes('finishParallelAdaptiveStyle'),
+    'constant_scallop must hide finishParallelAdaptiveStyle',
+  )
+  assert(
+    !strategyIds({ ...parallelWithScallop, pocketPattern: 'waterline' }, ballTool).includes('finishParallelAdaptiveStyle'),
+    'waterline must hide finishParallelAdaptiveStyle',
+  )
+  assert(
+    !strategyIds(parallelWithScallop, flatTool).includes('finishParallelAdaptiveStyle'),
+    'flat endmill must hide finishParallelAdaptiveStyle',
+  )
+  assert(
+    !strategyIds(parallelWithScallop, null).includes('finishParallelAdaptiveStyle'),
+    'missing tool must hide finishParallelAdaptiveStyle',
+  )
+  assert(
+    !strategyIds(makeOperation({ kind: 'pocket', pocketPattern: 'parallel', finishScallopHeight: 0.05 }), ballTool).includes('finishParallelAdaptiveStyle'),
+    'non-finish_surface operations must hide finishParallelAdaptiveStyle',
+  )
+}
+
 testEveryDeclaredIdHasExactlyOneRow()
 testEveryFieldNamesADeclaredGroup()
 testEveryFieldIsReachable()
 testEveryKindRendersAtLeastOneGroup()
 testScallopHeightIsOnlyOfferedForBallEndmillSurfaceFinishing()
+testFinishParallelAdaptiveStyleVisibility()
 testGoldenRenderOrder()
 testSpeedsAndFeedsSitAboveTheFold()
 testGroupsWithNothingToShowDoNotRender()

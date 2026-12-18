@@ -21,7 +21,7 @@ export { linkedSurfaceRestSettings }
 import { selectToolForOperation, toolInUnits } from '../../engine/operations/toolSelection'
 import { materializeCamPlan } from '../helpers/camPlanApply'
 import { uniqueName } from '../../import'
-import { defaultTool } from '../../types/project'
+import { defaultTool, parseProjectVersion, SURFACE_DIRECTION_PROJECT_VERSION } from '../../types/project'
 import type {
   Operation,
   OperationTarget,
@@ -309,8 +309,18 @@ export function createOperationsSlice(
         if (projectsEqual(nextProject, s.project)) {
           return {}
         }
+        const usesExplicitParallelDirection = nextProject.operations.some((operation) => (
+          operation.kind === 'finish_surface'
+          && (!operation.pocketPattern || operation.pocketPattern === 'parallel')
+          && (operation.cutDirection === 'conventional'
+            || operation.cutDirection === 'climb')
+        ))
+        const [curMaj, curMin] = parseProjectVersion(nextProject.version)
+        const bumpedProject: Project = usesExplicitParallelDirection && (curMaj < 3 || (curMaj === 3 && curMin < 7))
+          ? { ...nextProject, version: SURFACE_DIRECTION_PROJECT_VERSION }
+          : nextProject
         return {
-          project: nextProject,
+          project: bumpedProject,
           history: {
             past: [...s.history.past, cloneProject(s.project)].slice(-100),
             future: [],

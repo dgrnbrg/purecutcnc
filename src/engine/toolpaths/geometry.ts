@@ -21,6 +21,7 @@ import ClipperLib from 'clipper-lib'
 import { copyCurveChords, markCurveChord, offsetPathsWithCurves } from './curveChordEvidence'
 import type { ToolpathWarning } from './warningCodes'
 import type {
+  CutDirection,
   DimensionRef,
   Operation,
   Point,
@@ -295,12 +296,12 @@ export function normalizeWinding(points: Point[], wantClockwise: boolean): Point
   return reversed
 }
 
-export function applyContourDirection(contours: Point[][], direction: 'conventional' | 'climb' = 'conventional'): Point[][] {
+export function applyContourDirection(contours: Point[][], direction: CutDirection = 'conventional'): Point[][] {
   // Conventional = no-op: Clipper's natural output is CCW in machine Y-up (isClockwise=false),
   // which equals conventional direction for inside/pocket cuts.  For outside edge cuts the
   // caller must invert the direction before calling here (CCW = climb for outside cuts).
-  // Climb simply reverses each contour.
-  if (direction === 'conventional') {
+  // Climb simply reverses each contour; 'either' preserves contour orientation as-is.
+  if (direction === 'conventional' || direction === 'either') {
     return contours
   }
   return contours.map((c) => normalizeWinding(c, !isClockwise(c)))
@@ -331,12 +332,13 @@ export function applyContourDirection(contours: Point[][], direction: 'conventio
  */
 export function applyContourDirectionBySide(
   contours: Point[][],
-  direction: 'conventional' | 'climb' = 'conventional',
+  direction: CutDirection = 'conventional',
   outerRingRole: 'tool-inside' | 'tool-outside' = 'tool-inside',
   closed?: boolean[],
   naturalIsClockwise?: boolean[],
   toolInsidePerContour?: boolean[],
 ): Point[][] {
+  if (direction === 'either') return contours
   return contours.map((c, i) => {
     if (c.length < 2) return c
     const isClosed = closed ? closed[i] : c.length >= 3

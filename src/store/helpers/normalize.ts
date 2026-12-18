@@ -257,9 +257,12 @@ export function normalizeOperation(rawOperation: Operation, project: Project, in
   // Migrate the retired recursive skeleton op to the medial-axis op (issue
   // #279). Legacy parameters stay serialized for compatibility; the current
   // medial generator derives resolution from geometry and ignores `stepover`.
-  const operation: Operation = (rawOperation.kind as string) === 'v_carve_recursive'
-    ? { ...rawOperation, kind: 'v_carve_medial' }
-    : rawOperation
+  const { finishParallelUphillSplit: _ignoredUphillSplit, ...cleanRawOperation } = rawOperation as Operation & {
+    finishParallelUphillSplit?: unknown
+  }
+  const operation: Operation = (cleanRawOperation.kind as string) === 'v_carve_recursive'
+    ? { ...cleanRawOperation, kind: 'v_carve_medial' }
+    : cleanRawOperation
   const fallbackTarget = fallbackOperationTarget(project, operation.kind)
   const defaults = defaultOperationForTarget(project, operation.kind, 'rough', fallbackTarget, index)
   const normalized = {
@@ -309,6 +312,18 @@ export function normalizeOperation(rawOperation: Operation, project: Project, in
     // kinds that read it.
     verticalOvercut: operation.kind === 'edge_route_inside' || operation.kind === 'edge_route_outside'
       ? operation.verticalOvercut
+      : undefined,
+    cutDirection: operation.kind === 'finish_surface'
+      ? (operation.cutDirection === 'climb' || operation.cutDirection === 'conventional' || operation.cutDirection === 'either'
+        ? operation.cutDirection
+        : (operation.pocketPattern === 'parallel' || !operation.pocketPattern ? 'either' : 'conventional'))
+      : (operation.cutDirection === 'climb' || operation.cutDirection === 'conventional'
+        ? operation.cutDirection
+        : defaults.cutDirection),
+    finishParallelAdaptiveStyle: operation.kind === 'finish_surface'
+      && (operation.finishParallelAdaptiveStyle === 'local_infill'
+        || operation.finishParallelAdaptiveStyle === 'variable_pitch')
+      ? operation.finishParallelAdaptiveStyle
       : undefined,
   }
 

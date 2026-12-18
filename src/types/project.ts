@@ -795,7 +795,8 @@ export type CarveStrategy = 'direct' | 'trochoidal'
  * legacy output is untouched.
  */
 export type PocketPattern = 'offset' | 'parallel' | 'waterline' | 'constant_scallop' | 'seeded_offset' | 'trochoidal'
-export type CutDirection = 'conventional' | 'climb'
+export type FinishParallelAdaptiveStyle = 'local_infill' | 'variable_pitch'
+export type CutDirection = 'conventional' | 'climb' | 'either'
 /**
  * Drilling mode (issue #489 added `countersink`).
  *
@@ -999,6 +1000,8 @@ export interface Operation {
   finishSlopeMax?: number
   /** Desired cusp height for ball-endmill finish_surface passes, in project units. */
   finishScallopHeight?: number
+  /** Adaptive stepover style for Parallel finish_surface when finishScallopHeight is configured. */
+  finishParallelAdaptiveStyle?: FinishParallelAdaptiveStyle
   waterlineAdaptiveRefinement?: boolean
   waterlineMicroStepover?: number
   waterlineRefinementThreshold?: number
@@ -1370,8 +1373,9 @@ export interface Project {
  *  ignore the dialect and export G-code announces that the file is newer.
    *  3.4 marks projects containing a bowl/tray cutting profile (#1286).
    *  3.5 marks projects containing a point-cutting roundover profile (#1365).
-   *  3.6 marks projects containing a tapered ball endmill (#1395). */
-  version: '1.0' | '2.0' | '2.1' | '3.0' | '3.1' | '3.2' | '3.3' | '3.4' | '3.5' | '3.6'
+   *  3.6 marks projects containing a tapered ball endmill (#1395).
+   *  3.7 marks projects with explicit 3D parallel finish cut-direction or uphill settings (#1395). */
+  version: '1.0' | '2.0' | '2.1' | '3.0' | '3.1' | '3.2' | '3.3' | '3.4' | '3.5' | '3.6' | '3.7'
   meta: ProjectMeta
   grid: GridSettings
   stock: Stock
@@ -2188,7 +2192,8 @@ export function profileExceedsStock(profile: SketchProfile, stock: Stock): boole
 export const BOWL_TRAY_PROJECT_VERSION = '3.4'
 export const POINT_ROUNDOVER_PROJECT_VERSION = '3.5'
 export const TAPERED_BALL_PROJECT_VERSION = '3.6'
-export const LATEST_PROJECT_VERSION = TAPERED_BALL_PROJECT_VERSION
+export const SURFACE_DIRECTION_PROJECT_VERSION = '3.7'
+export const LATEST_PROJECT_VERSION = SURFACE_DIRECTION_PROJECT_VERSION
 export const BASE_PROJECT_VERSION = '3.3'
 
 /**

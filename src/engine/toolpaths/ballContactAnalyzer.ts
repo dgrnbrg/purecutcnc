@@ -93,6 +93,7 @@ export interface BallContactAnalysisInput {
   readonly shankClearanceHit?: boolean
   readonly precomputedCurvature?: { readonly kappa2: Float32Array }
   readonly moveStepoverRatio?: Uint8Array
+  readonly stepoverRatioAtMove?: (move: ToolpathMove) => number | undefined
   readonly moveChipLoadRatio?: Uint8Array
   readonly moveRemainingStockRatio?: Uint8Array
 }
@@ -566,6 +567,9 @@ export function analyzeBallContact(input: BallContactAnalysisInput): BallContact
   const computedRemainingStockRatio = !input.moveRemainingStockRatio && priorStockMap
     ? new Uint8Array(moves.length).fill(RAPID_CONTACT_SENTINEL)
     : null
+  const computedStepoverRatio = !input.moveStepoverRatio && input.stepoverRatioAtMove
+    ? new Uint8Array(moves.length).fill(RAPID_CONTACT_SENTINEL)
+    : null
 
   let taperFlankDistance = 0
   let totalCutDistance = 0
@@ -597,6 +601,13 @@ export function analyzeBallContact(input: BallContactAnalysisInput): BallContact
     }
 
     const xyLen = Math.hypot(dx, dy)
+    if (computedStepoverRatio && input.stepoverRatioAtMove) {
+      const rawStepoverRatio = input.stepoverRatioAtMove(move)
+      if (rawStepoverRatio !== undefined && Number.isFinite(rawStepoverRatio)) {
+        const clampedRatio = Math.min(1, Math.max(0, rawStepoverRatio))
+        computedStepoverRatio[i] = Math.min(254, Math.max(0, Math.round(clampedRatio * 254)))
+      }
+    }
     const vx = xyLen > 1e-9 ? dx / xyLen : 0
     const vy = xyLen > 1e-9 ? dy / xyLen : 0
     const isDownhill = xyLen > 1e-9 && dz < -DOWNHILL_SLOPE_EPS * segLen3D
@@ -818,6 +829,7 @@ export function analyzeBallContact(input: BallContactAnalysisInput): BallContact
     })
   }
 
+  const moveStepoverRatio = input.moveStepoverRatio ?? computedStepoverRatio ?? undefined
   const moveRemainingStockRatio = input.moveRemainingStockRatio ?? computedRemainingStockRatio ?? undefined
 
   const telemetry: BallContactTelemetry = {
@@ -831,7 +843,7 @@ export function analyzeBallContact(input: BallContactAnalysisInput): BallContact
     wearUniformityIndex,
     advisories,
     moveContactAngles,
-    ...(input.moveStepoverRatio ? { moveStepoverRatio: input.moveStepoverRatio } : {}),
+    ...(moveStepoverRatio ? { moveStepoverRatio } : {}),
     ...(input.moveChipLoadRatio ? { moveChipLoadRatio: input.moveChipLoadRatio } : {}),
     ...(moveRemainingStockRatio ? { moveRemainingStockRatio } : {}),
   }

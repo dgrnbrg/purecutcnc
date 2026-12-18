@@ -1044,8 +1044,10 @@ export function modelDeviationToleranceFloor(grid: Pick<SimulationGrid, 'cellSiz
 
 /**
  * The scallop a finish operation is expected to leave, added to its cells'
- * axial allowance (issue #1269): its configured `finishScallopHeight`, or for
- * a ball tool the cusp its stepover implies. 0 for any other operation or tool.
+ * axial allowance (issue #1269): its configured `finishScallopHeight` with a
+ * +10% mesh/discretization margin (accommodating curvature-widened concave
+ * `R_eff` passes and local infill tolerances), or for a ball tool the cusp its
+ * stepover implies. 0 for any other operation or tool.
  */
 export function expectedScallopHeight(
   operation: Pick<Operation, 'kind' | 'stepover' | 'finishScallopHeight'> | undefined,
@@ -1058,7 +1060,9 @@ export function expectedScallopHeight(
       ? item.toolRadius
       : 0
   if (!(tipRadius > 0)) return 0
-  if (operation.finishScallopHeight !== undefined && operation.finishScallopHeight > 0) return operation.finishScallopHeight
+  if (operation.finishScallopHeight !== undefined && operation.finishScallopHeight > 0) {
+    return operation.finishScallopHeight * 1.1
+  }
   return spacingToScallopHeight(tipRadius, Math.max(0, operation.stepover) * tipRadius * 2) ?? 0
 }
 

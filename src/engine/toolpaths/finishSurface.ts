@@ -53,6 +53,7 @@ import {
   queryHeightMapTopZ,
   safeToolTipZAt,
   type FinishSurfaceParallelCacheHost,
+  type FinishSurfaceParallelResult,
   type HeightMap,
 } from './finishSurfaceParallel'
 import { generateFinishSurfaceWaterline } from './finishSurfaceWaterline'
@@ -223,7 +224,12 @@ export function resolveFinishSurfaceCurvatureGrid(
     bbox = regionBounds
       ? clampExpandedBoundsToModelForCurvature(regionBounds, modelBbox, tool.radius)
       : modelBbox
-    requestedCellSize = Math.min(tipRadius / 3, spacing * 0.5)
+    const adaptiveSpacing = hasConfiguredFinishScallopHeight(operation)
+      ? finishScallopSpacing(operation, tool)
+      : null
+    requestedCellSize = adaptiveSpacing !== null
+      ? Math.min(tipRadius / 3, spacing * 0.5, Math.max(0.03 * tipRadius, spacing * 0.125))
+      : Math.min(tipRadius / 3, spacing * 0.5)
   }
 
   const cellSize = chooseHeightMapCellSize(bbox, requestedCellSize, [])
@@ -1012,6 +1018,7 @@ export function generateFinishSurfaceToolpath(
         warnings,
         retainedCheck,
         restDomainPaths,
+        options?.precomputedCurvature,
         surfaceRest && !isWaterline && !isConstantScallop && restHeightMap
           ? computeConvexRefineEpsilon(
               restHeightMap.cellSize,
@@ -1081,6 +1088,9 @@ export function generateFinishSurfaceToolpath(
     const contactTool = contactCuttingLength !== undefined && tool.cuttingLength === undefined
       ? { ...tool, cuttingLength: contactCuttingLength }
       : tool
+    const parallelStepoverRatioAtMove = !isWaterline && !isConstantScallop
+      ? (strategyResult as FinishSurfaceParallelResult).stepoverRatioAtMove
+      : undefined
     let matchingPrecomputedCurvature: SurfaceCurvatureField | undefined
     if (options?.precomputedCurvature !== undefined) {
       const pre = options.precomputedCurvature
@@ -1121,6 +1131,9 @@ export function generateFinishSurfaceToolpath(
       isRestOperation: Boolean(surfaceRest),
       hasPrecedingRough: precedingSurfaceStockOperations(project, operation).length > 0,
       shankClearanceHit: warnings.some((w) => w.code === 'taperedBallShankClearance'),
+      ...(parallelStepoverRatioAtMove !== undefined
+        ? { stepoverRatioAtMove: parallelStepoverRatioAtMove }
+        : {}),
       ...(matchingPrecomputedCurvature !== undefined
         ? { precomputedCurvature: matchingPrecomputedCurvature }
         : {}),

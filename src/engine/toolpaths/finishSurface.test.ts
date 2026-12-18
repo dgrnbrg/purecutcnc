@@ -55,6 +55,29 @@ function assert(condition: boolean, message: string): void {
   if (!condition) throw new Error(`Assertion failed: ${message}`)
 }
 
+function stlFromLines(name: string, lines: string[]): string {
+  return `data:model/stl;base64,${btoa(`solid ${name}\n${lines.join('\n')}\nendsolid ${name}\n`)}`
+}
+
+type Vec3 = readonly [number, number, number]
+
+function addHexahedronFaces(
+  lines: string[],
+  vertices: Record<'b0' | 'b1' | 'b2' | 'b3' | 't0' | 't1' | 't2' | 't3', Vec3>,
+): void {
+  const faces: Array<[keyof typeof vertices, keyof typeof vertices, keyof typeof vertices]> = [
+    ['b0', 'b2', 'b1'], ['b0', 'b3', 'b2'],
+    ['t0', 't1', 't2'], ['t0', 't2', 't3'],
+    ['b0', 'b1', 't1'], ['b0', 't1', 't0'],
+    ['b1', 'b2', 't2'], ['b1', 't2', 't1'],
+    ['b2', 'b3', 't3'], ['b2', 't3', 't2'],
+    ['b3', 'b0', 't0'], ['b3', 't0', 't3'],
+  ]
+  for (const [ka, kb, kc] of faces) {
+    addTriangle(lines, [...vertices[ka]], [...vertices[kb]], [...vertices[kc]])
+  }
+}
+
 function addBoxFaces(
   lines: string[],
   minX: number,
@@ -64,7 +87,7 @@ function addBoxFaces(
   maxY: number,
   maxZ: number,
 ): void {
-  const vertices = {
+  addHexahedronFaces(lines, {
     b0: [minX, minY, minZ],
     b1: [maxX, minY, minZ],
     b2: [maxX, maxY, minZ],
@@ -73,26 +96,7 @@ function addBoxFaces(
     t1: [maxX, minY, maxZ],
     t2: [maxX, maxY, maxZ],
     t3: [minX, maxY, maxZ],
-  } as const
-
-  const faces: Array<[keyof typeof vertices, keyof typeof vertices, keyof typeof vertices]> = [
-    ['b0', 'b2', 'b1'], ['b0', 'b3', 'b2'],
-    ['t0', 't1', 't2'], ['t0', 't2', 't3'],
-    ['b0', 'b1', 't1'], ['b0', 't1', 't0'],
-    ['b1', 'b2', 't2'], ['b1', 't2', 't1'],
-    ['b2', 'b3', 't3'], ['b2', 't3', 't2'],
-    ['b3', 'b0', 't0'], ['b3', 't0', 't3'],
-  ]
-
-  for (const face of faces) {
-    lines.push('  facet normal 0 0 0')
-    lines.push('    outer loop')
-    for (const key of face) {
-      lines.push(`      vertex ${vertices[key].join(' ')}`)
-    }
-    lines.push('    endloop')
-    lines.push('  endfacet')
-  }
+  })
 }
 
 function addQuad(
@@ -102,21 +106,8 @@ function addQuad(
   c: [number, number, number],
   d: [number, number, number],
 ): void {
-  lines.push('  facet normal 0 0 0')
-  lines.push('    outer loop')
-  lines.push(`      vertex ${a.join(' ')}`)
-  lines.push(`      vertex ${b.join(' ')}`)
-  lines.push(`      vertex ${c.join(' ')}`)
-  lines.push('    endloop')
-  lines.push('  endfacet')
-
-  lines.push('  facet normal 0 0 0')
-  lines.push('    outer loop')
-  lines.push(`      vertex ${a.join(' ')}`)
-  lines.push(`      vertex ${c.join(' ')}`)
-  lines.push(`      vertex ${d.join(' ')}`)
-  lines.push('    endloop')
-  lines.push('  endfacet')
+  addTriangle(lines, a, b, c)
+  addTriangle(lines, a, c, d)
 }
 
 function addTriangle(
@@ -125,181 +116,80 @@ function addTriangle(
   b: [number, number, number],
   c: [number, number, number],
 ): void {
-  lines.push('  facet normal 0 0 0')
-  lines.push('    outer loop')
-  for (const point of [a, b, c]) {
-    lines.push(`      vertex ${point.join(' ')}`)
-  }
-  lines.push('    endloop')
-  lines.push('  endfacet')
+  lines.push('  facet normal 0 0 0', '    outer loop')
+  for (const point of [a, b, c]) lines.push(`      vertex ${point.join(' ')}`)
+  lines.push('    endloop', '  endfacet')
 }
 
-function makeSteppedStlDataUrl(): string {
-  const lines = ['solid stepped']
-  addBoxFaces(lines, 0, 0, 0, 20, 10, 1)
-  addBoxFaces(lines, 8, 3, 1, 12, 7, 4)
-  lines.push('endsolid stepped')
-  return `data:model/stl;base64,${btoa(`${lines.join('\n')}\n`)}`
-}
-
-function makeTaperedStlDataUrl(): string {
-  const lines = ['solid tapered']
-  const vertices = {
-    b0: [0, 0, 0],
-    b1: [20, 0, 0],
-    b2: [20, 10, 0],
-    b3: [0, 10, 0],
-    t0: [8, 3, 4],
-    t1: [12, 3, 4],
-    t2: [12, 7, 4],
-    t3: [8, 7, 4],
-  } as const
-  const faces: Array<[keyof typeof vertices, keyof typeof vertices, keyof typeof vertices]> = [
-    ['b0', 'b2', 'b1'], ['b0', 'b3', 'b2'],
-    ['t0', 't1', 't2'], ['t0', 't2', 't3'],
-    ['b0', 'b1', 't1'], ['b0', 't1', 't0'],
-    ['b1', 'b2', 't2'], ['b1', 't2', 't1'],
-    ['b2', 'b3', 't3'], ['b2', 't3', 't2'],
-    ['b3', 'b0', 't0'], ['b3', 't0', 't3'],
-  ]
-
-  for (const face of faces) {
-    lines.push('  facet normal 0 0 0')
-    lines.push('    outer loop')
-    for (const key of face) {
-      lines.push(`      vertex ${vertices[key].join(' ')}`)
-    }
-    lines.push('    endloop')
-    lines.push('  endfacet')
-  }
-
-  lines.push('endsolid tapered')
-  return `data:model/stl;base64,${btoa(`${lines.join('\n')}\n`)}`
-}
-
-function makeConeStlDataUrl(): string {
-  const lines = ['solid cone']
-  const cx = 10
-  const cy = 5
-  const radius = 5
-  const baseZ = 0
-  const apexZ = 4
-  const segments = 64
+function addConeTriangles(lines: string[], cx: number, cy: number, radius: number, baseZ: number, apexZ: number, segments = 64): void {
   const apex: [number, number, number] = [cx, cy, apexZ]
   const center: [number, number, number] = [cx, cy, baseZ]
-
   for (let i = 0; i < segments; i += 1) {
     const a0 = (i / segments) * Math.PI * 2
     const a1 = ((i + 1) / segments) * Math.PI * 2
-    const p0: [number, number, number] = [
-      cx + Math.cos(a0) * radius,
-      cy + Math.sin(a0) * radius,
-      baseZ,
-    ]
-    const p1: [number, number, number] = [
-      cx + Math.cos(a1) * radius,
-      cy + Math.sin(a1) * radius,
-      baseZ,
-    ]
+    const p0: [number, number, number] = [cx + Math.cos(a0) * radius, cy + Math.sin(a0) * radius, baseZ]
+    const p1: [number, number, number] = [cx + Math.cos(a1) * radius, cy + Math.sin(a1) * radius, baseZ]
     addTriangle(lines, center, p1, p0)
     addTriangle(lines, p0, p1, apex)
   }
+}
 
-  lines.push('endsolid cone')
-  return `data:model/stl;base64,${btoa(`${lines.join('\n')}\n`)}`
+function makeSteppedStlDataUrl(): string {
+  const lines: string[] = []
+  addBoxFaces(lines, 0, 0, 0, 20, 10, 1)
+  addBoxFaces(lines, 8, 3, 1, 12, 7, 4)
+  return stlFromLines('stepped', lines)
+}
+
+function makeTaperedStlDataUrl(): string {
+  const lines: string[] = []
+  addHexahedronFaces(lines, {
+    b0: [0, 0, 0], b1: [20, 0, 0], b2: [20, 10, 0], b3: [0, 10, 0],
+    t0: [8, 3, 4], t1: [12, 3, 4], t2: [12, 7, 4], t3: [8, 7, 4],
+  })
+  return stlFromLines('tapered', lines)
+}
+
+function makeConeStlDataUrl(): string {
+  const lines: string[] = []
+  addConeTriangles(lines, 10, 5, 5, 0, 4)
+  return stlFromLines('cone', lines)
 }
 
 function makeUnevenTwinConeStlDataUrl(): string {
-  const lines = ['solid uneven_twin_cone']
-  const segments = 64
-  const addCone = (cx: number, cy: number, radius: number, baseZ: number, apexZ: number): void => {
-    const apex: [number, number, number] = [cx, cy, apexZ]
-    const center: [number, number, number] = [cx, cy, baseZ]
-    for (let i = 0; i < segments; i += 1) {
-      const a0 = (i / segments) * Math.PI * 2
-      const a1 = ((i + 1) / segments) * Math.PI * 2
-      const p0: [number, number, number] = [
-        cx + Math.cos(a0) * radius,
-        cy + Math.sin(a0) * radius,
-        baseZ,
-      ]
-      const p1: [number, number, number] = [
-        cx + Math.cos(a1) * radius,
-        cy + Math.sin(a1) * radius,
-        baseZ,
-      ]
-      addTriangle(lines, center, p1, p0)
-      addTriangle(lines, p0, p1, apex)
-    }
-  }
-
-  addCone(8.8, 5, 4, 0, 3)
-  addCone(11.2, 5, 4, 0, 4)
-  lines.push('endsolid uneven_twin_cone')
-  return `data:model/stl;base64,${btoa(`${lines.join('\n')}\n`)}`
+  const lines: string[] = []
+  addConeTriangles(lines, 8.8, 5, 4, 0, 3)
+  addConeTriangles(lines, 11.2, 5, 4, 0, 4)
+  return stlFromLines('uneven_twin_cone', lines)
 }
 
 function makePocketBlockStlDataUrl(): string {
-  const lines = ['solid pocket_block']
+  const lines: string[] = []
   const minX = 0, minY = 0, minZ = 0
   const maxX = 20, maxY = 10, maxZ = 4
   const pocketMinX = 6, pocketMinY = 3, pocketMaxX = 14, pocketMaxY = 7, pocketFloorZ = 2
 
-  // Bottom face
-  addQuad(lines,
-    [minX, minY, minZ], [maxX, minY, minZ], [maxX, maxY, minZ], [minX, maxY, minZ],
-  )
-
-  // Outer walls
-  addQuad(lines,
-    [minX, minY, minZ], [maxX, minY, minZ], [maxX, minY, maxZ], [minX, minY, maxZ],
-  )
-  addQuad(lines,
-    [maxX, minY, minZ], [maxX, maxY, minZ], [maxX, maxY, maxZ], [maxX, minY, maxZ],
-  )
-  addQuad(lines,
-    [maxX, maxY, minZ], [minX, maxY, minZ], [minX, maxY, maxZ], [maxX, maxY, maxZ],
-  )
-  addQuad(lines,
-    [minX, maxY, minZ], [minX, minY, minZ], [minX, minY, maxZ], [minX, maxY, maxZ],
-  )
+  // Bottom face & outer walls
+  addQuad(lines, [minX, minY, minZ], [maxX, minY, minZ], [maxX, maxY, minZ], [minX, maxY, minZ])
+  addQuad(lines, [minX, minY, minZ], [maxX, minY, minZ], [maxX, minY, maxZ], [minX, minY, maxZ])
+  addQuad(lines, [maxX, minY, minZ], [maxX, maxY, minZ], [maxX, maxY, maxZ], [maxX, minY, maxZ])
+  addQuad(lines, [maxX, maxY, minZ], [minX, maxY, minZ], [minX, maxY, maxZ], [maxX, maxY, maxZ])
+  addQuad(lines, [minX, maxY, minZ], [minX, minY, minZ], [minX, minY, maxZ], [minX, maxY, maxZ])
 
   // Top frame around pocket opening (no top over the pocket area)
-  addQuad(lines,
-    [minX, minY, maxZ], [maxX, minY, maxZ], [maxX, pocketMinY, maxZ], [minX, pocketMinY, maxZ],
-  )
-  addQuad(lines,
-    [minX, pocketMaxY, maxZ], [maxX, pocketMaxY, maxZ], [maxX, maxY, maxZ], [minX, maxY, maxZ],
-  )
-  addQuad(lines,
-    [minX, pocketMinY, maxZ], [pocketMinX, pocketMinY, maxZ], [pocketMinX, pocketMaxY, maxZ], [minX, pocketMaxY, maxZ],
-  )
-  addQuad(lines,
-    [pocketMaxX, pocketMinY, maxZ], [maxX, pocketMinY, maxZ], [maxX, pocketMaxY, maxZ], [pocketMaxX, pocketMaxY, maxZ],
-  )
+  addQuad(lines, [minX, minY, maxZ], [maxX, minY, maxZ], [maxX, pocketMinY, maxZ], [minX, pocketMinY, maxZ])
+  addQuad(lines, [minX, pocketMaxY, maxZ], [maxX, pocketMaxY, maxZ], [maxX, maxY, maxZ], [minX, maxY, maxZ])
+  addQuad(lines, [minX, pocketMinY, maxZ], [pocketMinX, pocketMinY, maxZ], [pocketMinX, pocketMaxY, maxZ], [minX, pocketMaxY, maxZ])
+  addQuad(lines, [pocketMaxX, pocketMinY, maxZ], [maxX, pocketMinY, maxZ], [maxX, pocketMaxY, maxZ], [pocketMaxX, pocketMaxY, maxZ])
 
-  // Pocket floor
-  addQuad(lines,
-    [pocketMinX, pocketMinY, pocketFloorZ], [pocketMaxX, pocketMinY, pocketFloorZ],
-    [pocketMaxX, pocketMaxY, pocketFloorZ], [pocketMinX, pocketMaxY, pocketFloorZ],
-  )
+  // Pocket floor & walls
+  addQuad(lines, [pocketMinX, pocketMinY, pocketFloorZ], [pocketMaxX, pocketMinY, pocketFloorZ], [pocketMaxX, pocketMaxY, pocketFloorZ], [pocketMinX, pocketMaxY, pocketFloorZ])
+  addQuad(lines, [pocketMinX, pocketMinY, maxZ], [pocketMaxX, pocketMinY, maxZ], [pocketMaxX, pocketMinY, pocketFloorZ], [pocketMinX, pocketMinY, pocketFloorZ])
+  addQuad(lines, [pocketMaxX, pocketMinY, maxZ], [pocketMaxX, pocketMaxY, maxZ], [pocketMaxX, pocketMaxY, pocketFloorZ], [pocketMaxX, pocketMinY, pocketFloorZ])
+  addQuad(lines, [pocketMaxX, pocketMaxY, maxZ], [pocketMinX, pocketMaxY, maxZ], [pocketMinX, pocketMaxY, pocketFloorZ], [pocketMaxX, pocketMaxY, pocketFloorZ])
+  addQuad(lines, [pocketMinX, pocketMaxY, maxZ], [pocketMinX, pocketMinY, maxZ], [pocketMinX, pocketMinY, pocketFloorZ], [pocketMinX, pocketMaxY, pocketFloorZ])
 
-  // Pocket walls
-  addQuad(lines,
-    [pocketMinX, pocketMinY, maxZ], [pocketMaxX, pocketMinY, maxZ], [pocketMaxX, pocketMinY, pocketFloorZ], [pocketMinX, pocketMinY, pocketFloorZ],
-  )
-  addQuad(lines,
-    [pocketMaxX, pocketMinY, maxZ], [pocketMaxX, pocketMaxY, maxZ], [pocketMaxX, pocketMaxY, pocketFloorZ], [pocketMaxX, pocketMinY, pocketFloorZ],
-  )
-  addQuad(lines,
-    [pocketMaxX, pocketMaxY, maxZ], [pocketMinX, pocketMaxY, maxZ], [pocketMinX, pocketMaxY, pocketFloorZ], [pocketMaxX, pocketMaxY, pocketFloorZ],
-  )
-  addQuad(lines,
-    [pocketMinX, pocketMaxY, maxZ], [pocketMinX, pocketMinY, maxZ], [pocketMinX, pocketMinY, pocketFloorZ], [pocketMinX, pocketMaxY, pocketFloorZ],
-  )
-
-  lines.push('endsolid pocket_block')
-  return `data:model/stl;base64,${btoa(`${lines.join('\n')}\n`)}`
+  return stlFromLines('pocket_block', lines)
 }
 
 function makeTool(): Tool {
@@ -315,128 +205,35 @@ function makeTool(): Tool {
   }
 }
 
-function makeModelFeature(): SketchFeature {
+function makeStlModelFeature(
+  name: string,
+  fileData: string,
+  rect: readonly [number, number, number, number] = [0, 0, 20, 10],
+  silhouette?: Point[],
+): SketchFeature {
+  const [x, y, w, h] = rect
+  const defaultSilhouette = [{ x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h }]
   return {
-    id: 'model1',
-    name: 'Stepped STL',
+    ...makeRectFeature('model1', name, 'model', x, y, w, h, 4, 0),
     kind: 'stl',
-    stl: {
-      format: 'stl',
-      fileData: makeSteppedStlDataUrl(),
-      scale: 1,
-      axisSwap: 'none',
-      silhouettePaths: [[
-        { x: 0, y: 0 },
-        { x: 20, y: 0 },
-        { x: 20, y: 10 },
-        { x: 0, y: 10 },
-      ]],
-    },
-    folderId: null,
-    sketch: {
-      profile: rectProfile(0, 0, 20, 10),
-      origin: { x: 0, y: 0 },
-      orientationAngle: 0,
-      dimensions: [],
-      constraints: [],
-    },
-    operation: 'model',
-    z_top: 4,
-    z_bottom: 0,
-    visible: true,
-    locked: false,
+    stl: { format: 'stl', fileData, scale: 1, axisSwap: 'none', silhouettePaths: [silhouette ?? defaultSilhouette] },
   }
 }
 
-function makeTaperedModelFeature(): SketchFeature {
-  return {
-    ...makeModelFeature(),
-    id: 'model1',
-    name: 'Tapered STL',
-    stl: {
-      format: 'stl',
-      fileData: makeTaperedStlDataUrl(),
-      scale: 1,
-      axisSwap: 'none',
-      silhouettePaths: [[
-        { x: 0, y: 0 },
-        { x: 20, y: 0 },
-        { x: 20, y: 10 },
-        { x: 0, y: 10 },
-      ]],
-    },
-  }
-}
-
-function makeConeModelFeature(): SketchFeature {
-  const silhouette = Array.from({ length: 64 }, (_, i) => {
+const makeModelFeature = (): SketchFeature => makeStlModelFeature('Stepped STL', makeSteppedStlDataUrl())
+const makeTaperedModelFeature = (): SketchFeature => makeStlModelFeature('Tapered STL', makeTaperedStlDataUrl())
+const makePocketBlockModelFeature = (): SketchFeature => makeStlModelFeature('Pocket Block STL', makePocketBlockStlDataUrl())
+const makeConeModelFeature = (): SketchFeature => makeStlModelFeature(
+  'Cone STL',
+  makeConeStlDataUrl(),
+  [5, 0, 10, 10],
+  Array.from({ length: 64 }, (_, i) => {
     const angle = (i / 64) * Math.PI * 2
-    return {
-      x: 10 + Math.cos(angle) * 5,
-      y: 5 + Math.sin(angle) * 5,
-    }
-  })
-  return {
-    ...makeModelFeature(),
-    id: 'model1',
-    name: 'Cone STL',
-    stl: {
-      format: 'stl',
-      fileData: makeConeStlDataUrl(),
-      scale: 1,
-      axisSwap: 'none',
-      silhouettePaths: [silhouette],
-    },
-    sketch: {
-      ...makeModelFeature().sketch,
-      profile: rectProfile(5, 0, 10, 10),
-    },
-  }
-}
-
-function makeUnevenTwinConeModelFeature(): SketchFeature {
-  return {
-    ...makeModelFeature(),
-    id: 'model1',
-    name: 'Uneven Twin Cone STL',
-    stl: {
-      format: 'stl',
-      fileData: makeUnevenTwinConeStlDataUrl(),
-      scale: 1,
-      axisSwap: 'none',
-      silhouettePaths: [[
-        { x: 4.8, y: 1 },
-        { x: 15.2, y: 1 },
-        { x: 15.2, y: 9 },
-        { x: 4.8, y: 9 },
-      ]],
-    },
-    sketch: {
-      ...makeModelFeature().sketch,
-      profile: rectProfile(4.8, 1, 10.4, 8),
-    },
-  }
-}
-
-function makePocketBlockModelFeature(): SketchFeature {
-  return {
-    ...makeModelFeature(),
-    id: 'model1',
-    name: 'Pocket Block STL',
-    stl: {
-      format: 'stl',
-      fileData: makePocketBlockStlDataUrl(),
-      scale: 1,
-      axisSwap: 'none',
-      silhouettePaths: [[
-        { x: 0, y: 0 },
-        { x: 20, y: 0 },
-        { x: 20, y: 10 },
-        { x: 0, y: 10 },
-      ]],
-    },
-  }
-}
+    return { x: 10 + Math.cos(angle) * 5, y: 5 + Math.sin(angle) * 5 }
+  }),
+)
+const makeUnevenTwinConeModelFeature = (): SketchFeature =>
+  makeStlModelFeature('Uneven Twin Cone STL', makeUnevenTwinConeStlDataUrl(), [4.8, 1, 10.4, 8])
 
 function makeOperation(): Operation {
   return {
@@ -462,7 +259,7 @@ function makeOperation(): Operation {
     finishFloor: true,
     carveDepth: 1,
     maxCarveDepth: 1,
-    cutDirection: 'conventional',
+    cutDirection: 'either',
     machiningOrder: 'feature_first',
   }
 }
@@ -718,38 +515,21 @@ function hasReducibleAdjacentCutPair(moves: ToolpathMove[]): boolean {
   return false
 }
 
-function makeProtectedAddFeature(): SketchFeature {
-  return {
-    id: 'boss1',
-    name: 'Protected boss',
-    kind: 'rect',
-    folderId: null,
-    sketch: {
-      profile: rectProfile(2, 2, 4, 6),
-      origin: { x: 0, y: 0 },
-      orientationAngle: 0,
-      dimensions: [],
-      constraints: [],
-    },
-    operation: 'add',
-    z_top: 4,
-    z_bottom: 0,
-    visible: true,
-    locked: false,
-  }
-}
-
-function makeRegionFeatureRect(
+function makeRectFeature(
   id: string,
+  name: string,
+  operation: SketchFeature['operation'],
   x: number,
   y: number,
   w: number,
   h: number,
-  regionMaskMode: RegionMaskMode = 'include',
+  zTop: number,
+  zBottom: number,
+  regionMaskMode?: RegionMaskMode,
 ): SketchFeature {
   return {
     id,
-    name: `Region ${id}`,
+    name,
     kind: 'rect',
     folderId: null,
     sketch: {
@@ -759,149 +539,26 @@ function makeRegionFeatureRect(
       dimensions: [],
       constraints: [],
     },
-    operation: 'region',
-    regionMaskMode,
-    z_top: 0,
-    z_bottom: 0,
+    operation,
+    ...(regionMaskMode ? { regionMaskMode } : {}),
+    z_top: zTop,
+    z_bottom: zBottom,
     visible: true,
     locked: false,
   }
 }
 
-function makeContainingSubtractFeature(): SketchFeature {
-  return {
-    id: 'pocket1',
-    name: 'Containing pocket',
-    kind: 'rect',
-    folderId: null,
-    sketch: {
-      profile: rectProfile(-1, -1, 22, 12),
-      origin: { x: 0, y: 0 },
-      orientationAngle: 0,
-      dimensions: [],
-      constraints: [],
-    },
-    operation: 'subtract',
-    z_top: 4,
-    z_bottom: 2,
-    visible: true,
-    locked: false,
-  }
-}
-
-function makeContainingAddFeature(): SketchFeature {
-  return {
-    id: 'baseAdd1',
-    name: 'Containing base add',
-    kind: 'rect',
-    folderId: null,
-    sketch: {
-      profile: rectProfile(0, 0, 20, 10),
-      origin: { x: 0, y: 0 },
-      orientationAngle: 0,
-      dimensions: [],
-      constraints: [],
-    },
-    operation: 'add',
-    z_top: 5,
-    z_bottom: 0,
-    visible: true,
-    locked: false,
-  }
-}
-
-function makeIntersectingAddFeature(): SketchFeature {
-  // Straddles the model's right edge (model is x=0..20). The portion x=18..20
-  // overlaps the model footprint; x=20..25 is outside. Waterline must cut the
-  // intersecting wall at x=18 but NOT trace the outer perimeter at x=25.
-  return {
-    id: 'intersectAdd1',
-    name: 'Intersecting add straddling model right edge',
-    kind: 'rect',
-    folderId: null,
-    sketch: {
-      profile: rectProfile(18, 1, 7, 8),
-      origin: { x: 0, y: 0 },
-      orientationAngle: 0,
-      dimensions: [],
-      constraints: [],
-    },
-    operation: 'add',
-    z_top: 5,
-    z_bottom: 0,
-    visible: true,
-    locked: false,
-  }
-}
-
-function makeAddOwnedPocketFeature(): SketchFeature {
-  // Subtract pocket fully inside an intersecting add feature (see
-  // makeAddWithOwnedPocketParent). Its footprint overlaps the model
-  // silhouette, but it is the add's own pocket and must not pull the model
-  // operation's bottom Z deeper.
-  return {
-    id: 'ownedPocket',
-    name: 'Add-owned pocket',
-    kind: 'rect',
-    folderId: null,
-    sketch: {
-      profile: rectProfile(18, 2, 5, 6),
-      origin: { x: 0, y: 0 },
-      orientationAngle: 0,
-      dimensions: [],
-      constraints: [],
-    },
-    operation: 'subtract',
-    z_top: 5,
-    z_bottom: -2,
-    visible: true,
-    locked: false,
-  }
-}
-
-function makeAddOwnedPocketParent(): SketchFeature {
-  // Wide add feature that fully contains makeAddOwnedPocketFeature and
-  // partially overlaps the model footprint (x=15..25; model is x=0..20).
-  return {
-    id: 'addParent',
-    name: 'Wide intersecting add (parent of owned pocket)',
-    kind: 'rect',
-    folderId: null,
-    sketch: {
-      profile: rectProfile(15, 0, 10, 10),
-      origin: { x: 0, y: 0 },
-      orientationAngle: 0,
-      dimensions: [],
-      constraints: [],
-    },
-    operation: 'add',
-    z_top: 5,
-    z_bottom: 0,
-    visible: true,
-    locked: false,
-  }
-}
-
-function makeRightHalfSubtractFeature(): SketchFeature {
-  return {
-    id: 'pocket2',
-    name: 'Deeper right pocket',
-    kind: 'rect',
-    folderId: null,
-    sketch: {
-      profile: rectProfile(10, -1, 11, 12),
-      origin: { x: 0, y: 0 },
-      orientationAngle: 0,
-      dimensions: [],
-      constraints: [],
-    },
-    operation: 'subtract',
-    z_top: 4,
-    z_bottom: 1,
-    visible: true,
-    locked: false,
-  }
-}
+const makeProtectedAddFeature = (): SketchFeature => makeRectFeature('boss1', 'Protected boss', 'add', 2, 2, 4, 6, 4, 0)
+const makeRegionFeatureRect = (id: string, x: number, y: number, w: number, h: number, regionMaskMode: RegionMaskMode = 'include'): SketchFeature =>
+  makeRectFeature(id, `Region ${id}`, 'region', x, y, w, h, 0, 0, regionMaskMode)
+const makeContainingSubtractFeature = (): SketchFeature => makeRectFeature('pocket1', 'Containing pocket', 'subtract', -1, -1, 22, 12, 4, 2)
+const makeContainingAddFeature = (): SketchFeature => makeRectFeature('baseAdd1', 'Containing base add', 'add', 0, 0, 20, 10, 5, 0)
+// Straddles the model's right edge (model is x=0..20): x=18..20 overlaps footprint; x=20..25 is outside.
+const makeIntersectingAddFeature = (): SketchFeature => makeRectFeature('intersectAdd1', 'Intersecting add straddling model right edge', 'add', 18, 1, 7, 8, 5, 0)
+// Subtract pocket inside an intersecting add feature (must not pull the model op's bottom Z deeper).
+const makeAddOwnedPocketFeature = (): SketchFeature => makeRectFeature('ownedPocket', 'Add-owned pocket', 'subtract', 18, 2, 5, 6, 5, -2)
+const makeAddOwnedPocketParent = (): SketchFeature => makeRectFeature('addParent', 'Wide intersecting add (parent of owned pocket)', 'add', 15, 0, 10, 10, 5, 0)
+const makeRightHalfSubtractFeature = (): SketchFeature => makeRectFeature('pocket2', 'Deeper right pocket', 'subtract', 10, -1, 11, 12, 4, 1)
 
 function pointInsideProtectedBoss(point: { x: number; y: number }): boolean {
   return point.x > 1.55 && point.x < 6.45 && point.y > 1.55 && point.y < 8.45
@@ -1100,41 +757,25 @@ function makeWaterlineOperation(): Operation {
   return {
     ...makeOperation(),
     pocketPattern: 'waterline',
+    cutDirection: 'conventional',
     stepover: 0.5,
   }
 }
 
-function testWaterlineGeneratesContourMoves(): void {
-  console.log('Testing waterline generates contour cut moves...')
-  const { project } = makeProject()
-  const operation = makeWaterlineOperation()
-  project.operations = [operation]
-  const result = generateFinishSurfaceToolpath(project, operation)
-  const cuts = cutMoves(result.moves)
-  assert(nonBitFitWarnings(result.warnings).length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
-  assert(cuts.length > 0, 'expected waterline contour cut moves')
-}
-
-function testWaterlineStepLevelsDescend(): void {
-  console.log('Testing waterline step levels are descending...')
-  const { project } = makeProject()
-  const operation = makeWaterlineOperation()
-  project.operations = [operation]
-  const result = generateFinishSurfaceToolpath(project, operation)
-  assert(result.stepLevels.length > 0, 'expected step levels')
-  for (let i = 1; i < result.stepLevels.length; i += 1) {
-    assert(result.stepLevels[i] <= result.stepLevels[i - 1],
-      `expected descending step levels, got ${result.stepLevels[i - 1]} -> ${result.stepLevels[i]}`)
-  }
-}
-
-function testWaterlineRepeatIsStable(): void {
-  console.log('Testing waterline repeat generation is stable...')
+function testWaterlineStepLevelsDescendAndRepeatIsStable(): void {
+  console.log('Testing waterline contour generation, descending step levels, and repeat stability...')
   const { project } = makeProject()
   const operation = makeWaterlineOperation()
   project.operations = [operation]
   const first = generateFinishSurfaceToolpath(project, operation)
   const second = generateFinishSurfaceToolpath(project, operation)
+  assert(nonBitFitWarnings(first.warnings).length === 0, `unexpected warnings: ${first.warnings.join(', ')}`)
+  assert(cutMoves(first.moves).length > 0, 'expected waterline contour cut moves')
+  assert(first.stepLevels.length > 0, 'expected step levels')
+  for (let i = 1; i < first.stepLevels.length; i += 1) {
+    assert(first.stepLevels[i] <= first.stepLevels[i - 1],
+      `expected descending step levels, got ${first.stepLevels[i - 1]} -> ${first.stepLevels[i]}`)
+  }
   assert(first.moves.length === second.moves.length,
     `expected stable move count, first=${first.moves.length}, second=${second.moves.length}`)
 }
@@ -1462,24 +1103,7 @@ function testWaterlineTipCapFillsCollapsedBranch(): void {
 function testWaterlineTipCapBridgesPeakWithIntersectingAdd(): void {
   console.log('Testing waterline projected cap bridges a peak with an intersecting add...')
   const { project } = makeProject()
-  const intersectingAdd: SketchFeature = {
-    id: 'cone-edge-add',
-    name: 'Cone edge add',
-    kind: 'rect',
-    folderId: null,
-    sketch: {
-      profile: rectProfile(14, 4, 3, 2),
-      origin: { x: 0, y: 0 },
-      orientationAngle: 0,
-      dimensions: [],
-      constraints: [],
-    },
-    operation: 'add',
-    z_top: 5,
-    z_bottom: 0,
-    visible: true,
-    locked: false,
-  }
+  const intersectingAdd = makeRectFeature('cone-edge-add', 'Cone edge add', 'add', 14, 4, 3, 2, 5, 0)
   replaceProjectFeatures(project, [makeConeModelFeature(), intersectingAdd])
   const operation: Operation = {
     ...makeWaterlineOperation(),
@@ -2229,74 +1853,44 @@ function loopBounds(loop: Point[]): { minX: number; maxX: number; minY: number; 
   return { minX, maxX, minY, maxY }
 }
 
-function testWaterlineClimbWindsCorrectlyOnBothSides(): void {
-  console.log('Testing waterline climb winds CCW around model and CW inside pocket ...')
-  const { project } = makeProject()
-  replaceProjectFeatures(project, [makePocketBlockModelFeature()])
-  const op: Operation = {
-    ...makeWaterlineOperation(),
-    target: { source: 'features', featureIds: ['model1'] },
-    cutDirection: 'climb',
-    stepdown: 0.5,
-    stepover: 0.5,
-  }
-  project.operations = [op]
-  const result = generateFinishSurfaceToolpath(project, op)
-  assert(nonBitFitWarnings(result.warnings).length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
-  const cutsAtZ = result.stepLevels.find((z) => z > 2.5 && z < 3.5) ?? null
-  assert(cutsAtZ !== null, 'expected at least one waterline Z between pocket floor (2) and top (4)')
-
-  const loops = extractClosedLoopsAtZ(result.moves, cutsAtZ as number)
-  assert(loops.length >= 2,
-    `expected outer-wall loop and pocket-wall loop at Z=${cutsAtZ}, got ${loops.length} loops`)
-
-  let sawOuter = false
-  let sawPocket = false
-  for (const loop of loops) {
-    const b = loopBounds(loop)
-    const isOuter = b.minX < 0 && b.maxX > 20
-    const isPocket = b.minX > 5.5 && b.maxX < 14.5 && b.minY > 2.5 && b.maxY < 7.5
-    if (isOuter) {
-      sawOuter = true
-      assert(!isClockwise(loop),
-        `climb around outer wall should be CCW (positive area); got CW loop bounds=${JSON.stringify(b)}`)
-    } else if (isPocket) {
-      sawPocket = true
-      assert(isClockwise(loop),
-        `climb inside pocket should be CW (negative area); got CCW loop bounds=${JSON.stringify(b)}`)
+function testWaterlineCutDirectionsWindOppositeSides(): void {
+  console.log('Testing waterline climb vs conventional winding around model and inside pocket...')
+  for (const cutDirection of ['climb', 'conventional'] as const) {
+    const { project } = makeProject()
+    replaceProjectFeatures(project, [makePocketBlockModelFeature()])
+    const op: Operation = {
+      ...makeWaterlineOperation(),
+      target: { source: 'features', featureIds: ['model1'] },
+      cutDirection,
+      stepdown: 0.5,
+      stepover: 0.5,
     }
-  }
-  assert(sawOuter, 'expected an outer-wall loop in the waterline output')
-  assert(sawPocket, 'expected a pocket-wall loop in the waterline output')
-}
+    project.operations = [op]
+    const result = generateFinishSurfaceToolpath(project, op)
+    assert(nonBitFitWarnings(result.warnings).length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
+    const cutsAtZ = result.stepLevels.find((z) => z > 2.5 && z < 3.5) ?? null
+    assert(cutsAtZ !== null, `expected at least one waterline Z between pocket floor (2) and top (4) for ${cutDirection}`)
 
-function testWaterlineConventionalWindsOppositeOfClimb(): void {
-  console.log('Testing waterline conventional winds CW around model and CCW inside pocket ...')
-  const { project } = makeProject()
-  replaceProjectFeatures(project, [makePocketBlockModelFeature()])
-  const op: Operation = {
-    ...makeWaterlineOperation(),
-    target: { source: 'features', featureIds: ['model1'] },
-    cutDirection: 'conventional',
-    stepdown: 0.5,
-    stepover: 0.5,
-  }
-  project.operations = [op]
-  const result = generateFinishSurfaceToolpath(project, op)
-  assert(nonBitFitWarnings(result.warnings).length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
-  const cutsAtZ = result.stepLevels.find((z) => z > 2.5 && z < 3.5) ?? null
-  assert(cutsAtZ !== null, 'expected at least one waterline Z')
+    const loops = extractClosedLoopsAtZ(result.moves, cutsAtZ as number)
+    assert(loops.length >= 2, `expected outer-wall and pocket-wall loops at Z=${cutsAtZ} (${cutDirection}), got ${loops.length}`)
 
-  const loops = extractClosedLoopsAtZ(result.moves, cutsAtZ as number)
-  for (const loop of loops) {
-    const b = loopBounds(loop)
-    if (b.minX < 0 && b.maxX > 20) {
-      assert(isClockwise(loop),
-        `conventional around outer wall should be CW; got CCW loop bounds=${JSON.stringify(b)}`)
-    } else if (b.minX > 5.5 && b.maxX < 14.5 && b.minY > 2.5 && b.maxY < 7.5) {
-      assert(!isClockwise(loop),
-        `conventional inside pocket should be CCW; got CW loop bounds=${JSON.stringify(b)}`)
+    let sawOuter = false
+    let sawPocket = false
+    const expectOuterCw = cutDirection === 'conventional'
+    for (const loop of loops) {
+      const b = loopBounds(loop)
+      if (b.minX < 0 && b.maxX > 20) {
+        sawOuter = true
+        assert(isClockwise(loop) === expectOuterCw,
+          `${cutDirection} outer loop expected CW=${expectOuterCw}; got bounds=${JSON.stringify(b)}`)
+      } else if (b.minX > 5.5 && b.maxX < 14.5 && b.minY > 2.5 && b.maxY < 7.5) {
+        sawPocket = true
+        assert(isClockwise(loop) === !expectOuterCw,
+          `${cutDirection} pocket loop expected CW=${!expectOuterCw}; got bounds=${JSON.stringify(b)}`)
+      }
     }
+    assert(sawOuter, `expected an outer-wall loop in ${cutDirection} waterline output`)
+    assert(sawPocket, `expected a pocket-wall loop in ${cutDirection} waterline output`)
   }
 }
 
@@ -2334,9 +1928,7 @@ testMaxContourGapDifferentContours()
 testMaxContourGapEmptyReturnsThickness()
 testWaterlineCumulativeShadowProtectsUpperLevels()
 
-testWaterlineGeneratesContourMoves()
-testWaterlineStepLevelsDescend()
-testWaterlineRepeatIsStable()
+testWaterlineStepLevelsDescendAndRepeatIsStable()
 testWaterlineRespectsContainingPocketDepth()
 testWaterlineRegionActsAsFilterNotBoundaryContour()
 testWaterlineIncludeRegionDilatesForCoverage()
@@ -2371,8 +1963,7 @@ testApplyContourDirectionBySidePocketRole()
 testApplyContourDirectionBySideAroundRole()
 testApplyContourDirectionBySideReversesOpenPolylinesWhenNeeded()
 testApplyContourDirectionBySideAcceptsNaturalWindingHint()
-testWaterlineClimbWindsCorrectlyOnBothSides()
-testWaterlineConventionalWindsOppositeOfClimb()
+testWaterlineCutDirectionsWindOppositeSides()
 testWaterlineSnapsDriftedClosedRingEntryToPreviousEndpoint()
 
 function testWaterlineFinishesOneColumnBeforeNext(): void {
@@ -2430,66 +2021,81 @@ function testWaterlineFinishesOneColumnBeforeNext(): void {
 }
 
 function testWaterlineColumnDescentReusesSameXYWithPlunge(): void {
-  console.log('Testing waterline column descent reuses XY and emits plunge instead of retract...')
-  const { project } = makeProject()
-  replaceProjectFeatures(project, [makePocketBlockModelFeature()])
-  const op: Operation = {
-    ...makeWaterlineOperation(),
-    target: { source: 'features', featureIds: ['model1'] },
-    cutDirection: 'climb',
-    stepdown: 0.5,
-    stepover: 0.5,
-  }
-  project.operations = [op]
-  const result = generateFinishSurfaceToolpath(project, op)
-  assert(nonBitFitWarnings(result.warnings).length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
+  console.log('Testing waterline column descent (flat) and ascent (ball) reuse XY without retracting...')
+  for (const toolType of ['flat_endmill', 'ball_endmill'] as const) {
+    const { project } = makeProject()
+    project.tools = [{ ...project.tools[0], type: toolType }]
+    replaceProjectFeatures(project, [makePocketBlockModelFeature()])
+    const op: Operation = {
+      ...makeWaterlineOperation(),
+      target: { source: 'features', featureIds: ['model1'] },
+      cutDirection: 'climb',
+      stepdown: 0.5,
+      stepover: 0.5,
+    }
+    project.operations = [op]
+    const result = generateFinishSurfaceToolpath(project, op)
+    assert(nonBitFitWarnings(result.warnings).length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
 
-  // Count plunges that are direct descents from a cut Z to a lower cut Z at
-  // the same XY. Each such plunge is one column-step that did not retract to
-  // safe Z. With column ordering + ring rotation, most Z transitions inside
-  // a column should be of this kind.
-  type Col = 'outer' | 'pocket' | 'other'
-  const classifyPoint = (point: { x: number; y: number }): Col => {
-    if (point.x < 0 || point.x > 20 || point.y < 0 || point.y > 10) return 'outer'
-    if (point.x > 5.5 && point.x < 14.5 && point.y > 2.5 && point.y < 7.5) return 'pocket'
-    return 'other'
-  }
-  const safeZ = Math.max(...result.moves.flatMap((move) => [move.from.z, move.to.z]))
-  let columnPlunges = 0
-  let sameColumnSafeZRoundTrips = 0
-  const eps = 1e-3
-  for (let i = 0; i < result.moves.length; i += 1) {
-    const m = result.moves[i]
-    if (m.kind === 'plunge') {
-      // A "column plunge" lands directly from a previous cut Z (m.from.z is well
-      // below safeZ — i.e., not coming from the safe-Z lane).
-      if (m.from.z <= safeZ - eps && m.from.z - m.to.z > 0) {
-        columnPlunges += 1
+    // Count intra-column Z transitions that reuse XY without retracting to safe Z:
+    // flat_endmill descends via plunge (cut-Z -> lower cut-Z);
+    // ball_endmill ascends bottom-to-top via local rapid (cut-Z -> higher cut-Z below safeZ).
+    type Col = 'outer' | 'pocket' | 'other'
+    const classifyPoint = (point: { x: number; y: number }): Col => {
+      if (point.x < 0 || point.x > 20 || point.y < 0 || point.y > 10) return 'outer'
+      if (point.x > 5.5 && point.x < 14.5 && point.y > 2.5 && point.y < 7.5) return 'pocket'
+      return 'other'
+    }
+    const safeZ = Math.max(...result.moves.flatMap((move) => [move.from.z, move.to.z]))
+    let columnPlunges = 0
+    let columnAscents = 0
+    let sameColumnSafeZRoundTrips = 0
+    const eps = 1e-3
+    for (let i = 0; i < result.moves.length; i += 1) {
+      const m = result.moves[i]
+      if (m.kind === 'plunge') {
+        if (m.from.z <= safeZ - eps && m.from.z - m.to.z > 0) {
+          columnPlunges += 1
+        }
+        continue
       }
-      continue
-    }
+      if (
+        m.kind === 'rapid'
+        && m.to.z <= safeZ - eps
+        && m.to.z - m.from.z > eps
+        && Math.hypot(m.to.x - m.from.x, m.to.y - m.from.y) <= eps
+      ) {
+        columnAscents += 1
+        continue
+      }
 
-    if (m.kind !== 'rapid' || m.from.z >= safeZ - eps || m.to.z < safeZ - eps) continue
-    const previousCut = result.moves.slice(0, i).findLast((candidate) => candidate.kind === 'cut')
-    const nextPlungeIndex = result.moves.findIndex((candidate, index) => (
-      index > i && candidate.kind === 'plunge'
-    ))
-    if (!previousCut || nextPlungeIndex < 0) continue
-    const nextPlunge = result.moves[nextPlungeIndex]
-    if (nextPlunge.kind !== 'plunge' || nextPlunge.to.z >= previousCut.to.z - eps) continue
+      if (m.kind !== 'rapid' || m.from.z >= safeZ - eps || m.to.z < safeZ - eps) continue
+      const previousCut = result.moves.slice(0, i).findLast((candidate) => candidate.kind === 'cut')
+      const nextPlungeIndex = result.moves.findIndex((candidate, index) => (
+        index > i && candidate.kind === 'plunge'
+      ))
+      if (!previousCut || nextPlungeIndex < 0) continue
+      const nextPlunge = result.moves[nextPlungeIndex]
+      if (nextPlunge.kind !== 'plunge' || nextPlunge.to.z >= previousCut.to.z - eps) continue
 
-    const nextCut = result.moves.slice(nextPlungeIndex + 1).find((candidate) => candidate.kind === 'cut')
-    if (!nextCut) continue
-    const previousColumn = classifyPoint(previousCut.to)
-    const nextColumn = classifyPoint(nextCut.from)
-    if (previousColumn !== 'other' && previousColumn === nextColumn) {
-      sameColumnSafeZRoundTrips += 1
+      const nextCut = result.moves.slice(nextPlungeIndex + 1).find((candidate) => candidate.kind === 'cut')
+      if (!nextCut) continue
+      const previousColumn = classifyPoint(previousCut.to)
+      const nextColumn = classifyPoint(nextCut.from)
+      if (previousColumn !== 'other' && previousColumn === nextColumn) {
+        sameColumnSafeZRoundTrips += 1
+      }
     }
+    if (toolType === 'flat_endmill') {
+      assert(columnPlunges >= 1,
+        `expected at least one column-descent plunge (cut-Z to cut-Z) for flat_endmill, got ${columnPlunges}`)
+    } else {
+      assert(columnAscents >= 1,
+        `expected at least one column-ascent step (cut-Z to higher cut-Z) for ball_endmill, got ${columnAscents}`)
+    }
+    assert(sameColumnSafeZRoundTrips === 0,
+      `expected no safe-Z retract/rapid/plunge cycles between adjacent rings in the same column (${toolType}), got ${sameColumnSafeZRoundTrips}`)
   }
-  assert(columnPlunges >= 1,
-    `expected at least one column-descent plunge (cut-Z to cut-Z), got ${columnPlunges}; column ordering is not reusing XY between Z levels`)
-  assert(sameColumnSafeZRoundTrips === 0,
-    `expected no safe-Z retract/rapid/plunge cycles between adjacent rings in the same column, got ${sameColumnSafeZRoundTrips}`)
 }
 
 testWaterlineFinishesOneColumnBeforeNext()

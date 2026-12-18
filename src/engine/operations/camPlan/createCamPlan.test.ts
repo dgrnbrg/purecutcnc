@@ -1012,6 +1012,53 @@ function testImportedModelSurfaceFailuresAndStaleness(): void {
   assert(!materializeCamPlan(changedAssetProject, plan).ok, 'changed imported mesh payload cannot be applied through a stale plan')
 }
 
+function testDagToolGroupingInCamPlan(): void {
+  const base = newProject('CAM plan DAG tool grouping', 'inch')
+  base.stock.thickness = 1
+  const project = projectWithFeatures({
+    ...base,
+    tools: [
+      tool('quarter', 'flat_endmill', 0.25),
+      tool('eighth', 'flat_endmill', 0.125),
+      tool('quarter-drill', 'drill', 0.25),
+    ],
+  }, [
+    feature('outer', 'add', rectProfile(0, 0, 4, 4), 1, 0),
+    feature('blind-quarter', 'subtract', rectProfile(0.25, 0.25, 1.5, 1.5), 1, 0.5),
+    feature('drill-hole', 'subtract', circleProfile(3, 1, 0.125), 1, 0, 'circle'),
+    feature('through-slot', 'subtract', rectProfile(0.25, 2.5, 0.7, 0.8), 1, 0),
+  ])
+  const plan = createCamPlan(project, [])
+  const indexByKey = new Map(plan.operations.map((draft, index) => [draft.key, index]))
+  for (const draft of plan.operations) {
+    const index = indexByKey.get(draft.key)!
+    for (const dependency of draft.dependencies) {
+      const depIndex = indexByKey.get(dependency)
+      if (depIndex !== undefined) {
+        assert(depIndex < index, `DAG grouping must keep ${dependency} before ${draft.key}`)
+      }
+    }
+  }
+  const restIndex = plan.operations.findIndex((draft) => draft.chain?.role === 'rest')
+  const pocketRoughIndex = plan.operations.findIndex((draft) => draft.operation.kind === 'pocket' && draft.operation.pass === 'rough')
+  assert(pocketRoughIndex >= 0 && restIndex === pocketRoughIndex + 1, 'linked pocket rest stays contiguous with its rough root')
+
+  // Exit tool of [pocket-rough (quarter), pocket-rest (eighth)] is eighth, so
+  // through-slot (eighth) stays on eighth before switching back to quarter/drill!
+  const throughRough = plan.operations.find((draft) => draft.operation.kind === 'edge_route_inside' && draft.operation.pass === 'rough')
+  assert(throughRough?.operation.toolRef === 'eighth', `through-slot selects eighth, got ${throughRough?.operation.toolRef}`)
+  const throughRoughIndex = plan.operations.indexOf(throughRough!)
+  const pocketFinishIndex = plan.operations.findIndex((draft) => draft.operation.kind === 'pocket' && draft.operation.pass === 'finish' && !draft.rest && !draft.chain)
+  assert(throughRoughIndex > restIndex && throughRoughIndex < pocketFinishIndex, 'DAG grouping continues on eighth exit tool before switching to quarter finish')
+
+  const firstOutside = plan.operations.findIndex((draft) => draft.operation.kind === 'edge_route_outside')
+  const lastInternal = plan.operations.findLastIndex((draft) => draft.operation.kind !== 'edge_route_outside')
+  assert(firstOutside > lastInternal, 'outside separation remains after all internal operations')
+
+  const applied = materializeCamPlan(project, plan)
+  assert(applied.ok, 'DAG-grouped CAM Plan materializes cleanly')
+}
+
 testRepresentativePlan()
 testMatchingHolesShareOneDrillingOperation()
 testHelicalBoringStaysWithinTheBoreLimit()
@@ -1036,4 +1083,5 @@ testReactiveRestReconciliation()
 testReactiveRestRemoval()
 testImportedModelSurfaceRecommendations()
 testImportedModelSurfaceFailuresAndStaleness()
+testDagToolGroupingInCamPlan()
 console.log('CAM plan POC tests passed')
